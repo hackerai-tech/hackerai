@@ -4,10 +4,7 @@ import {
 } from "@/lib/api/chat-stream-resumption";
 import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
-import {
-  shouldExposeFindingWorkflowTools,
-  shouldExposeScheduleTools,
-} from "@/lib/ai/tools/optional-tool-relevance";
+import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
@@ -780,9 +777,7 @@ export const createChatHandler = () => {
         ? isFindingProjectOccurrencesEnabled(userId)
         : Promise.resolve(false);
       const scheduleToolsEnabled =
-        isAgentMode(mode) &&
-        canUseSchedules(subscription) &&
-        shouldExposeScheduleTools(processedMessages);
+        isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);

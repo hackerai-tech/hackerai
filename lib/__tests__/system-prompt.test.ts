@@ -36,6 +36,9 @@ describe("systemPrompt security instructions", () => {
       expect(ask).not.toContain("<target_request_limits>");
       expect(agent).toContain("<agent_deliverables>");
       expect(agent).toContain(
+        "Use get_terminal_files to deliver requested completed reports",
+      );
+      expect(agent).toContain(
         "coding, research, configuration, files, and pentesting",
       );
       expect(agent).toContain(
@@ -243,6 +246,9 @@ describe("systemPrompt security instructions", () => {
     );
     expect(enabled).toContain(
       "provides a separately executed reproduction, not independent discovery or blind validation",
+    );
+    expect(enabled).toContain(
+      "Files a child saves reach the user only after you send them with get_terminal_files.",
     );
   });
 
@@ -785,7 +791,9 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
       "Local sandbox context",
     );
 
-    expect(cloudPrompt).toContain("Compute: 4 vCPU, 4 GiB RAM");
+    expect(cloudPrompt).toContain(
+      "Compute: 4 vCPU with 4 GiB RAM, or 8 GiB if the user chose the Performance workspace size.",
+    );
     expect(cloudPrompt).not.toContain("2 GiB RAM");
     expect(cloudPrompt).toContain(
       "Avoid running multiple CPU-intensive cracking, fuzzing, or scanning jobs concurrently",

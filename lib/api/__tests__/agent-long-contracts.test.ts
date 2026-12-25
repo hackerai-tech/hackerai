@@ -2768,6 +2768,17 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     }
   });
 
+  test("paid Agent runs get the schedule tool whatever the user wrote", () => {
+    // A keyword check on the user's messages hid it from requests like "run
+    // this monthly" and from other languages. Only mode and plan may decide.
+    expect(taskSrc).toContain(
+      "const scheduleToolsEnabled = canUseSchedules(subscription);",
+    );
+    expect(chatHandlerSrc).toMatch(
+      /const scheduleToolsEnabled =\s+isAgentMode\(mode\) && canUseSchedules\(subscription\);/,
+    );
+  });
+
   test("agent-long validates European Trigger placement before processing payload data", () => {
     const runIdx = taskSrc.indexOf(
       "run: async (payload: AgentLongPayload, { ctx, signal: triggerSignal })",

@@ -207,7 +207,7 @@ export const createDelegateTaskTool = (
               ? "The task cannot start because one or more declared dependencies are blocked."
               : gate.missing.length > 0
                 ? "The task cannot start because one or more declared dependencies are missing."
-                : "The task is waiting for its declared dependencies to complete.";
+                : "No child was created because its dependencies are still active. Wait for them with wait_for_agents, then call delegate_task again.";
           return {
             success: false,
             error,

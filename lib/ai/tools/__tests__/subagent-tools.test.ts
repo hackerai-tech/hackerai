@@ -305,7 +305,8 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     expect(result).toMatchObject({
       success: false,
       waiting_dependencies: [dependencyId],
-      error: "The task is waiting for its declared dependencies to complete.",
+      error:
+        "No child was created because its dependencies are still active. Wait for them with wait_for_agents, then call delegate_task again.",
     });
     expect(mockGetSandboxWithFallbackGuard).not.toHaveBeenCalled();
     expect(mockConvexMutation).not.toHaveBeenCalled();
