@@ -4891,11 +4891,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               http_client: httpClient,
               ...curlFailure,
               // cmd uses plain curl. Git Bash can report a storage code, but
-              // its compatibility fallback can also return a bare 403.
+              // its compatibility fallback can also return a bare 403. For
+              // exit 26, no other field here separates the two routes.
               ...(desktopWindowsCurl &&
-                result.exitCode === 22 &&
-                curlFailure?.upload_reported_http_status === 403 &&
-                !curlFailure.upload_storage_diagnostic_present && {
+                (result.exitCode === 26 ||
+                  (result.exitCode === 22 &&
+                    curlFailure?.upload_reported_http_status === 403 &&
+                    !curlFailure.upload_storage_diagnostic_present)) && {
                   desktop_upload_exit_route_v1: route,
                 }),
               ...(result.exitCode === 7 && desktopWindowsCurl
