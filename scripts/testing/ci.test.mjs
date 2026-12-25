@@ -22,9 +22,14 @@ import {
 import { jestArgs } from "./ci.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const env = Object.fromEntries(
-  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
-);
+const env = {
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  ),
+  // Keep this machine's Git configuration out of the fixtures.
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+};
 const all = selectPlan(null);
 
 function repository(t) {

@@ -79,10 +79,18 @@ test("collects staged, unstaged, deleted, renamed and untracked paths without qu
   const dir = mkdtempSync(join(tmpdir(), "test-selection-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   // Hooks export Git selectors. Never let fixture operations inherit the real
-  // repository or its index when creating an isolated temporary repository.
-  const gitEnvironment = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
-  );
+  // repository or its index when creating an isolated temporary repository, or
+  // the hooks and ignore rules of this machine's Git configuration.
+  const isolatedConfig = {
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+  };
+  const gitEnvironment = {
+    ...Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+    ),
+    ...isolatedConfig,
+  };
   const git = (...args) =>
     execFileSync("git", args, { cwd: dir, stdio: "pipe", env: gitEnvironment });
   git("init", "-q");
@@ -112,9 +120,11 @@ test("collects staged, unstaged, deleted, renamed and untracked paths without qu
         Object.entries(process.env).filter(([key]) => key.startsWith("GIT_")),
       );
       for (const key of Object.keys(inherited)) delete process.env[key];
+      Object.assign(process.env, isolatedConfig);
       try {
         return changedFiles(dir).sort();
       } finally {
+        for (const key of Object.keys(isolatedConfig)) delete process.env[key];
         Object.assign(process.env, inherited);
       }
     })(),
