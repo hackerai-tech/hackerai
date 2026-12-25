@@ -1135,7 +1135,17 @@ export async function getPrivateStreamPort(
           ...(writeDelivery && { onStderr: writeDelivery.onStderr }),
         });
       } catch (error) {
-        report({ error, phase: "start" });
+        let timeoutOrigin: StatusWaitTimeoutOrigin | undefined;
+        try {
+          if (observed) timeoutOrigin = statusWaitTimeoutOrigin(error);
+        } catch {
+          /* An unreadable value omits only this hint. */
+        }
+        report({
+          error,
+          phase: "start",
+          ...(timeoutOrigin !== undefined && { timeoutOrigin }),
+        });
         throw error;
       }
       const acknowledgedAt = monotonicNow();
@@ -1676,6 +1686,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // check reporting the sandbox gone mid-request); unclassified for any other
   // TimeoutError. A hint about the SDK's error family, not a cause.
   capture_sdk_wait_timeout_origin_v1?: StatusWaitTimeoutOrigin;
+  // Opted-in GET start rejection, SDK TimeoutError only: the same closed hint
+  // for a status start request that returned no process handle. Not a cause,
+  // and no proof the command did or did not start.
+  capture_sdk_start_timeout_origin_v1?: StatusWaitTimeoutOrigin;
   // Opted-in non-fresh GET's own frame_bridge SDK TimeoutError only, as one
   // pair: start means the SDK returned no process handle; wait means it did and
   // that handle's wait rejected. The origin is the same closed hint as above.
@@ -1864,7 +1878,8 @@ function screenshotJpegSize(bytes: Buffer) {
  * then rejects with the existing closed state.
  * With onFailure, only that GET opts into observeStatusProgress for its own
  * port lookup, adding one bounded progress field to an SDK wait rejection,
- * plus a closed origin hint when that rejection is an SDK TimeoutError, and
+ * plus a closed origin hint when that rejection (or the start request's own,
+ * under a separate field) is an SDK TimeoutError, and
  * for the rpc_deadline origin a coarse first-delivery time of the helper's
  * write-attempt prefix.
  * For an observed lookup, the matching fresh or owned-port callback receives one
@@ -2933,6 +2948,7 @@ export async function captureBrowserFrame(
         BrowserCaptureFailureContext,
         | "capture_sdk_wait_progress_v1"
         | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_start_timeout_origin_v1"
         | "capture_sdk_write_progress_delivery_v1"
         | "capture_status_script_v1"
       > = {};
@@ -2959,6 +2975,10 @@ export async function captureBrowserFrame(
             ...(phase === "wait" &&
               timeoutOrigin !== undefined && {
                 capture_sdk_wait_timeout_origin_v1: timeoutOrigin,
+              }),
+            ...(phase === "start" &&
+              timeoutOrigin !== undefined && {
+                capture_sdk_start_timeout_origin_v1: timeoutOrigin,
               }),
             ...(phase === "wait" &&
               progress !== undefined &&

@@ -370,7 +370,7 @@ function freshStatFields(context?: BrowserCaptureFailureContext) {
 }
 
 const FRAME_BRIDGE_SDK_PHASES = new Set(["start", "wait"]);
-const FRAME_BRIDGE_TIMEOUT_ORIGINS = new Set<
+const SDK_TIMEOUT_ORIGINS = new Set<
   BrowserCaptureFailureContext["capture_frame_bridge_timeout_origin_v1"]
 >([
   "rpc_deadline",
@@ -391,9 +391,7 @@ function frameBridgeSdkFields(context?: BrowserCaptureFailureContext) {
     !FRAME_BRIDGE_SDK_PHASES.has(
       context.capture_frame_bridge_sdk_phase_v1 ?? "",
     ) ||
-    !FRAME_BRIDGE_TIMEOUT_ORIGINS.has(
-      context.capture_frame_bridge_timeout_origin_v1,
-    )
+    !SDK_TIMEOUT_ORIGINS.has(context.capture_frame_bridge_timeout_origin_v1)
   )
     return {};
   return {
@@ -520,8 +518,9 @@ const unavailableGet = (
       capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
       // Appended after that, in a slot still left.
       capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
-      // Appended after that, last of all, in a slot still left.
+      // The final slot can hold either the wait script or the start origin.
       capture_status_script_v1: statusScript,
+      capture_sdk_start_timeout_origin_v1: startTimeoutOrigin,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
       // A route decision input, not part of the unavailable event.
@@ -751,6 +750,16 @@ const unavailableGet = (
         typeof overlapFields.capture_sdk_wait_progress_v1 === "string" &&
         Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_status_script_v1: statusScript,
+        }),
+      // Only a status start timeout, exclusive of the wait field above, in a
+      // slot left after every other field, so it never displaces one.
+      ...(stage === "capture_frame" &&
+        SDK_TIMEOUT_ORIGINS.has(startTimeoutOrigin) &&
+        overlapFields.capture_error_kind === "timeout" &&
+        overlapFields.capture_stage === "stream_status" &&
+        overlapFields.capture_sdk_command_phase === "start" &&
+        Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_sdk_start_timeout_origin_v1: startTimeoutOrigin,
         }),
     });
     after(async () => {
