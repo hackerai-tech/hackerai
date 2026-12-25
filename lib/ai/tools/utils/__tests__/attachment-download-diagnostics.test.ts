@@ -815,6 +815,8 @@ it.each([
   [opensslEof.replace("0A000126", "0A00010B"), true],
   [opensslEof.replace("OpenSSL/3.0.13", "LibreSSL/3.8.2"), true],
   [`${opensslEof} private`, true],
+  // Only Cloud uploads recognize the unversioned wording.
+  [opensslEof.replace("OpenSSL/3.0.13: ", ""), true],
   ["curl: (35) private unrecognized detail", true],
   // Only anchored complete curl35 lines count.
   [` ${illegalMessage}`, false],
