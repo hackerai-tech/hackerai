@@ -49,7 +49,7 @@ const sanitizeTerminalResult = (value: unknown): unknown => {
       changed = true;
     }
   }
-  for (const key of ["output", "stdout"] as const) {
+  for (const key of ["output", "agentOutput", "stdout"] as const) {
     if (typeof sanitized[key] === "string") {
       const output = sanitizeTerminalText(sanitized[key]);
       if (output !== sanitized[key]) {

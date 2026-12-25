@@ -75,6 +75,30 @@ export const stripTerminalControls = (text: string): string =>
   text.replace(TERMINAL_CONTROLS, "");
 
 /**
+ * Text fields of a terminal result. `output` is saved and is later evidence
+ * for the approval reviewer, so it keeps device strings. `agentOutput` is set
+ * only when the agent should read something shorter; see `terminalModelResult`.
+ */
+export const terminalOutputFields = (
+  text: string,
+  redact: (text: string) => string = (value) => value,
+): { output: string; agentOutput?: string } => {
+  const output = capOutput(redact(stripAnsi(text)));
+  const agentOutput = capOutput(redact(stripTerminalControls(text)));
+  return agentOutput === output ? { output } : { output, agentOutput };
+};
+
+/** A saved terminal result as the model reads it, without UI-only fields. */
+export const terminalModelResult = ({
+  rawSnapshot: _rawSnapshot,
+  sessionSnapshot: _sessionSnapshot,
+  callTiming: _callTiming,
+  agentOutput,
+  ...result
+}: Record<string, unknown>): Record<string, unknown> =>
+  typeof agentOutput === "string" ? { ...result, output: agentOutput } : result;
+
+/**
  * Collect output for up to `timeoutMs`, then resolve. Aborts early on `signal`
  * or when the underlying process exits.
  *

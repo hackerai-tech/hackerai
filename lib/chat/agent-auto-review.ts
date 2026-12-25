@@ -310,6 +310,24 @@ const compactUntrustedValue = (
   return compacted;
 };
 
+/**
+ * Terminal results can hold a shorter `agentOutput` beside the full `output`.
+ * The reviewer reads only the full text, so the copy must not use its budget.
+ */
+const withoutAgentOutput = (toolName: string, output: unknown): unknown => {
+  const result = (output as { result?: Record<string, unknown> } | undefined)
+    ?.result;
+  if (
+    (toolName !== "run_terminal_cmd" &&
+      toolName !== "interact_terminal_session") ||
+    typeof result?.output !== "string" ||
+    !("agentOutput" in result)
+  )
+    return output;
+  const { agentOutput: _agentOutput, ...rest } = result;
+  return { ...(output as object), result: rest };
+};
+
 const visibleConversationEntry = (message: UIMessage): string | null => {
   if (message.role !== "assistant") return null;
   const valueBudget = { remainingNodes: MAX_UNTRUSTED_VALUE_NODES };
@@ -330,7 +348,7 @@ const visibleConversationEntry = (message: UIMessage): string | null => {
             {
               state: record.state,
               input: record.input,
-              output: record.output,
+              output: withoutAgentOutput(toolName, record.output),
               errorText: record.errorText,
             },
             valueBudget,

@@ -12,6 +12,8 @@ describe("sanitizeTerminalPartForShare", () => {
         result: {
           output:
             "ordinary stdout\n[Full output (123 chars) saved to: /Users/owner/PrivateProject/output.txt]",
+          agentOutput:
+            "[Full output (123 chars) saved to: /Users/owner/PrivateProject/output.txt]",
           exitCode: 0,
           workingDirectory: "/Users/owner/PrivateProject",
           recordPath: "/Users/owner/PrivateProject/record.json",
@@ -28,6 +30,7 @@ describe("sanitizeTerminalPartForShare", () => {
       output: {
         result: {
           output: "ordinary stdout\n[Full output (123 chars) saved privately]",
+          agentOutput: "[Full output (123 chars) saved privately]",
           exitCode: 0,
         },
       },

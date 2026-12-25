@@ -32,6 +32,7 @@ import {
   BACKEND_UI_ONLY_PART_TYPES,
   stripBulkyUiToolOutputFieldsFromPart,
 } from "@/lib/chat/backend-message-part-sanitizer";
+import { terminalModelResult } from "@/lib/ai/tools/utils/pty-wait-utils";
 /**
  * Get maximum steps allowed for a request.
  * Agent mode: 500 steps. Ask mode: 15 steps (free users only).
@@ -473,6 +474,11 @@ function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
   });
 }
 
+const TERMINAL_PART_TYPES = new Set([
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+]);
+
 /**
  * Strips bulky UI-only fields from historical tool outputs before they're
  * fed back into the model context.
@@ -485,7 +491,9 @@ function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
  * - `tool-update_note`: drops original / modified diff data
  * - `tool-run_terminal_cmd` / `tool-interact_terminal_session`: drops
  *   rawSnapshot and sessionSnapshot (sidebar xterm buffers) and callTiming
- *   (the model already has bounded `output`).
+ *   (the model already has bounded `output`). A saved `agentOutput` replaces
+ *   `output`. The stripper shared with Convex must not do that, because the
+ *   approval reviewer reads those messages and needs the full `output`.
  */
 function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
   return messages.map((message) => {
@@ -497,7 +505,20 @@ function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
     const cleanedParts = message.parts.map((part: any) => {
       const stripped = stripBulkyUiToolOutputFieldsFromPart(part);
       if (stripped.changed) hasChanges = true;
-      return stripped.part;
+      const result = stripped.part?.output?.result;
+      if (
+        !TERMINAL_PART_TYPES.has(part?.type) ||
+        typeof result?.agentOutput !== "string"
+      )
+        return stripped.part;
+      hasChanges = true;
+      return {
+        ...stripped.part,
+        output: {
+          ...stripped.part.output,
+          result: terminalModelResult(result),
+        },
+      };
     });
 
     return hasChanges ? { ...message, parts: cleanedParts } : message;

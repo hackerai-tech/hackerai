@@ -3,6 +3,7 @@ import {
   peekExited,
   stripAnsi,
   stripTerminalControls,
+  terminalOutputFields,
   waitForOutput,
 } from "../pty-wait-utils";
 import type { PtySession } from "../pty-session-manager";
@@ -248,6 +249,17 @@ describe("pty-wait-utils", () => {
     ],
   ])("drops %s from output the agent reads", (_label, input, expected) => {
     expect(stripTerminalControls(input)).toBe(expected);
+  });
+
+  it("redacts both copies and saves a second one only when they differ", () => {
+    const redact = (text: string) => text.replaceAll("hunter2", "[hidden]");
+    expect(terminalOutputFields("\x1b[31mhunter2", redact)).toEqual({
+      output: "[hidden]",
+    });
+    expect(terminalOutputFields("\x1bPq~\x1b\\hunter2", redact)).toEqual({
+      output: "q~[hidden]",
+      agentOutput: "[hidden]",
+    });
   });
 
   it("keeps printed text that only resembles terminal controls", () => {

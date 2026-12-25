@@ -31,6 +31,7 @@ import { createInteractTerminalSession } from "../interact-terminal-session";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createCommandSessionHandle } from "../utils/command-session-handle";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
+import { capOutput, stripAnsi } from "../utils/pty-wait-utils";
 import {
   DEFAULT_PTY_COLS,
   PtySessionManager,
@@ -1031,7 +1032,12 @@ describe("interact_terminal_session — PTY action dispatch", () => {
         action: "view",
         session: sessionId,
       })) as { result: { output: string } };
-      expect(viewed.result.output).toBe(agentOutput);
+      // Saved output is evidence for the approval reviewer in later turns.
+      expect(viewed.result.output).toBe(capOutput(stripAnsi(output)));
+      const model = await (tool.toModelOutput as any)({ output: viewed });
+      const read = JSON.parse(model.value).result;
+      expect(read.output).toBe(agentOutput);
+      expect(read).not.toHaveProperty("agentOutput");
 
       await runTool(tool, { action: "send", session: sessionId, input: "y\n" });
       expect(requestToolApproval).toHaveBeenCalledWith(
@@ -1045,6 +1051,32 @@ describe("interact_terminal_session — PTY action dispatch", () => {
           }),
         }),
       );
+    },
+  );
+
+  test.each([
+    ["wait", { timeout: 0.05 }],
+    ["send", { input: "y\n" }],
+  ])(
+    "%s saves the full output but gives the agent text without device strings",
+    async (action, args) => {
+      const handle = makeFakeHandle();
+      const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+      const sessionId = await createSession(context, handle);
+      const tool = createInteractTerminalSession(context);
+      mockWaitForOutput.mockImplementationOnce(realWaitForOutput);
+      setTimeout(
+        () => handle.emit(new TextEncoder().encode("ok\x1bPq~~\x1b\\done\n")),
+        10,
+      );
+      const result = (await runTool(tool, {
+        action,
+        session: sessionId,
+        ...args,
+      })) as { result: { output: string } };
+      expect(result.result.output).toBe("okq~~done\n");
+      const model = await (tool.toModelOutput as any)({ output: result });
+      expect(JSON.parse(model.value).result.output).toBe("okdone\n");
     },
   );
 
