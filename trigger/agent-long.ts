@@ -124,7 +124,10 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
-import { createWaitForUserTool } from "@/lib/ai/tools/wait-for-user";
+import {
+  createWaitForUserTool,
+  type WaitRevalidationCheck,
+} from "@/lib/ai/tools/wait-for-user";
 
 import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
@@ -3191,11 +3194,16 @@ export const agentLongTask = task({
                 );
               }
             };
-            const revalidateAfterUserWait = async (toolCallId: string) => {
+            const revalidateAfterUserWait = async (
+              toolCallId: string,
+              markCheck: (check: WaitRevalidationCheck) => void,
+            ) => {
+              markCheck("suspension");
               await runWithSuspensionReadCaller(
                 "user_wait",
                 async () => await assertUserCanMakeCostIncurringRequest(userId),
               );
+              markCheck("entitlement_read");
               const currentEntitlement =
                 await getCurrentAgentEntitlementContext({
                   userId,
@@ -3205,11 +3213,13 @@ export const agentLongTask = task({
                 currentEntitlement.subscription !== subscription ||
                 currentEntitlement.organizationId !== organizationId
               ) {
+                markCheck("entitlement_mismatch");
                 throw new AgentApprovalAuthorizationError(
                   "authorization_mismatch",
                   "The current entitlement context differs from the run start.",
                 );
               }
+              markCheck("chat_read");
               const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
@@ -3218,11 +3228,13 @@ export const agentLongTask = task({
                 currentChat.active_agent_user_wait?.toolCallId !== toolCallId ||
                 currentChat.active_agent_user_wait?.status !== "submitting"
               ) {
+                markCheck("chat_mismatch");
                 throw new AgentApprovalAuthorizationError(
                   "authorization_mismatch",
                   "The chat is no longer waiting for this reply.",
                 );
               }
+              markCheck("extra_usage");
               const currentUserCustomization = await getUserCustomization({
                 userId,
               });
@@ -3233,6 +3245,7 @@ export const agentLongTask = task({
                 organizationId: currentEntitlement.organizationId,
                 failClosedOnLookupError: true,
               });
+              markCheck("model_authorization");
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
@@ -3250,6 +3263,7 @@ export const agentLongTask = task({
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
                 );
+              markCheck("capacity");
               await assertResumedAgentRunCapacity({
                 userId,
                 admittedAllowanceReservation: paidDailyFreeAllowanceReservation,
@@ -3266,11 +3280,13 @@ export const agentLongTask = task({
                 onAllowanceLost: logAllowanceLostAfterWait("user_wait"),
               });
               if (currentEntitlement.subscription === "free") {
+                markCheck("free_monthly_limit");
                 await checkFreeMonthlyCostLimit(
                   freeUsageSubject,
                   undefined,
                   freeAllowance,
                 );
+                markCheck("free_run_lock");
                 const lock = await acquireFreeRunConcurrencyLock(
                   freeUsageSubject,
                   FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
