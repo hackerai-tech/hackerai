@@ -845,6 +845,49 @@ describe("an open terminal when only the run's own connection drops, as while it
     },
   );
 
+  test("Stop while waiting for the host prevents publication after reattachment", async () => {
+    const run = await startRun();
+    const { handle, terminal } = await openTerminal(run);
+    const stop = new AbortController();
+    relay.accepting = false;
+    relay.dropWorker();
+    const pending = handle.sendInput(input("canceled\n"), stop.signal);
+    const refused = expect(pending).rejects.toThrow("canceled");
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(relay.published("pty_input")).toEqual([]);
+    stop.abort();
+    await refused;
+    relay.accepting = true;
+    await until(() => run.watch.isReady());
+    expect(relay.published("pty_input")).toEqual([]);
+    const next = handle.sendInput(input("next\n"));
+    await until(() => run.host.terminalInputs.length > 0);
+    await next;
+    expect(run.host.terminalInputs).toEqual(["next\n"]);
+    run.host.exitTerminal(terminal);
+    await handle.exited;
+  });
+
+  test("Stop during Desktop authorization wins before input publication", async () => {
+    const run = await startRun();
+    const { handle, terminal } = await openTerminal(run);
+    const stop = new AbortController();
+    const { authorizeDesktopOperation } = jest.requireMock(
+      "@/lib/desktop/authorized-operation",
+    ) as { authorizeDesktopOperation: jest.Mock };
+    authorizeDesktopOperation.mockImplementationOnce(async () => {
+      stop.abort();
+      return "a".repeat(64);
+    });
+    await expect(
+      handle.sendInput(input("canceled\n"), stop.signal),
+    ).rejects.toThrow("canceled");
+    expect(relay.published("pty_input")).toEqual([]);
+    expect(run.sandbox.getUnknownOperations()).toEqual([]);
+    run.host.exitTerminal(terminal);
+    await handle.exited;
+  });
+
   test("input approved before the paused worker notices its dead sockets is not sent into them", async () => {
     const run = await startRun();
     const { handle } = await openTerminal(run);

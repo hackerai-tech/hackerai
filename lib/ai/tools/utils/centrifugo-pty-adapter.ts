@@ -40,7 +40,9 @@ import type {
 import type { LocalUnreconciledCause } from "@/lib/chat/local-connection-stop";
 import {
   createResolvableExited,
+  TerminalInputCanceledError,
   TerminalInputRefusedError,
+  waitForTerminalReadiness,
 } from "./pty-exited-promise";
 
 // ── Options ────────────────────────────────────────────────────────────
@@ -390,7 +392,10 @@ export async function createCentrifugoPtyHandle(
   // Helper to publish a message on the subscription. Wraps Centrifuge
   // errors (which may be plain objects) as Error instances so callers
   // don't see "[object Object]" from String(err).
-  const publish = async (payload: PtyOutgoingPayload): Promise<void> => {
+  const publish = async (
+    payload: PtyOutgoingPayload,
+    signal?: AbortSignal,
+  ): Promise<void> => {
     if (!subscription) throw new Error(`${LOG_PREFIX} subscription not ready`);
     // Creation and input run commands; kill and resize stay available while
     // the host is unverified. Nothing here is ever published twice.
@@ -402,7 +407,9 @@ export async function createCentrifugoPtyHandle(
       if (input && Date.now() - lastHeardAt > CONNECTION_STALE_MS) reattach();
       // Before authorizing, so a long wait cannot outlast the authorization.
       if (gated)
-        for (let wait = blocker(input); wait; wait = blocker(input)) await wait;
+        for (let wait = blocker(input); wait; wait = blocker(input))
+          await waitForTerminalReadiness(wait, signal);
+      if (signal?.aborted) throw new TerminalInputCanceledError();
       const authorizationId = desktop
         ? await authorizeDesktopOperation(
             userId,
@@ -413,12 +420,14 @@ export async function createCentrifugoPtyHandle(
       if (gated) {
         // Readiness may have lapsed during authorization: read it again in
         // the tick that publishes.
-        for (let wait = blocker(input); wait; wait = blocker(input)) await wait;
+        for (let wait = blocker(input); wait; wait = blocker(input))
+          await waitForTerminalReadiness(wait, signal);
         dispatchAbort.signal.throwIfAborted();
         if (payload.type === "pty_create") markPublished();
       }
       // Settled as unknown while this input waited: it is never sent.
       if (input && outcomeUnknown) throw new TerminalInputRefusedError();
+      if (signal?.aborted) throw new TerminalInputCanceledError();
       publishing = true;
       await subscription.publish({
         ...payload,
@@ -447,14 +456,14 @@ export async function createCentrifugoPtyHandle(
       return pid;
     },
 
-    async sendInput(bytes: Uint8Array): Promise<void> {
+    async sendInput(bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
       const payload: PtyInputPayload = {
         type: "pty_input",
         sessionId,
         data: decoder.decode(bytes),
         targetConnectionId: connectionId,
       };
-      await publish(payload);
+      await publish(payload, signal);
     },
 
     async resize(cols: number, rows: number): Promise<void> {

@@ -2240,13 +2240,18 @@ exit 7
     } as unknown as NonNullable<ToolContext["browserSessions"]>;
 
     setTimeout(() => fakeHandle.resolveExit(0), 10);
-    await runTool(createRunTerminalCmd(context), {
-      command: "python3 -c 'print(123)'",
-      brief: "open a shell before using the browser",
-      is_background: false,
-      timeout: 5,
-      interactive: true,
-    });
+    const { signal } = new AbortController();
+    await runTool(
+      createRunTerminalCmd(context),
+      {
+        command: "python3 -c 'print(123)'",
+        brief: "open a shell before using the browser",
+        is_background: false,
+        timeout: 5,
+        interactive: true,
+      },
+      signal,
+    );
 
     expect(prepareBrowser).toHaveBeenCalledWith(e2b, "interactive_shell");
     expect(mockCreateE2BPtyHandle).toHaveBeenCalledWith(
@@ -2264,6 +2269,7 @@ exit 7
       new TextEncoder().encode(
         "source /tmp/hackerai-browser-111111111111111111111111/bin/../guard.sh || exit 75; export BASH_ENV=/tmp/hackerai-browser-111111111111111111111111/bin/../guard.sh PATH=/tmp/hackerai-browser-111111111111111111111111/bin:\"$PATH\"; umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; python3 -c 'print(123)'\n",
       ),
+      signal,
     );
   });
 

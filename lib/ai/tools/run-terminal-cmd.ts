@@ -665,6 +665,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           if (initialInput !== undefined) {
             await session.handle.sendInput(
               new TextEncoder().encode(initialInput + "\n"),
+              abortSignal,
             );
           }
           session.lastActivityAt = Date.now();

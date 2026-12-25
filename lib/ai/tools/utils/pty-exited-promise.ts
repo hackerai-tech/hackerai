@@ -26,6 +26,30 @@ export interface PtyExitResult {
   outputIncomplete?: true;
 }
 
+/** Only raised before transport dispatch. An in-flight send can still land. */
+export class TerminalInputCanceledError extends Error {
+  constructor() {
+    super("Input was not sent because the action was canceled.");
+    this.name = "TerminalInputCanceledError";
+  }
+}
+
+// Detach just this send. The terminal may still reconnect for a later action.
+export function waitForTerminalReadiness(
+  wait: Promise<void>,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (!signal) return wait;
+  return new Promise<void>((resolve, reject) => {
+    const cancel = () => reject(new TerminalInputCanceledError());
+    signal.addEventListener("abort", cancel, { once: true });
+    if (signal.aborted) cancel();
+    wait
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", cancel));
+  });
+}
+
 /** Input was not sent: the terminal's outcome is unknown. */
 export class TerminalInputRefusedError extends Error {
   constructor() {
