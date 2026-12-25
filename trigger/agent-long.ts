@@ -1068,6 +1068,34 @@ const GROUPED_PROVIDER_ALERT_CATEGORIES = new Set([
   "provider_stream_terminated",
 ]);
 
+type StreamErrorIdentity = "same" | "different" | "absent";
+
+/**
+ * Compare a streaming local lookup failure with the UI stream's captured error.
+ * Object identity only: it does not establish delivery or cancellation.
+ */
+const getLookupStreamErrorIdentity = (
+  error: unknown,
+  streamError: unknown,
+  phase: "setup" | "streaming",
+): StreamErrorIdentity | undefined => {
+  try {
+    if (
+      phase !== "streaming" ||
+      !(error instanceof ChatSDKError) ||
+      error.type !== "bad_request" ||
+      error.surface !== "sandbox" ||
+      error.metadata?.localConnectionLookupFailed !== true
+    )
+      return undefined;
+    if (streamError == null) return "absent";
+    return streamError === error ? "same" : "different";
+  } catch {
+    // Unreadable metadata must not suppress the existing failure record.
+    return undefined;
+  }
+};
+
 const recordAgentLongFailureForDashboard = async (
   error: unknown,
   context: {
@@ -1075,6 +1103,7 @@ const recordAgentLongFailureForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   const summary = classifyAgentLongError(error);
@@ -1271,6 +1300,9 @@ const recordAgentLongFailureForDashboard = async (
     provider_request_bytes_before: requestBytesBefore,
     provider_request_bytes_after: requestBytesAfter,
     provider_request_limit_bytes: requestLimitBytes,
+    ...(context.streamErrorIdentity && {
+      stream_error_identity: context.streamErrorIdentity,
+    }),
     ...summaryLogFields,
     ...emptyAfterProcessingMetadata,
   };
@@ -1358,6 +1390,7 @@ const recordAgentLongCaughtErrorForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   if (isHandledUserRateLimitError(error)) {
@@ -2044,6 +2077,8 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
+    // First error the UI stream's onError captured; provider fallback clears it.
+    let streamError: unknown;
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
       requestRecovery: (target) =>
@@ -2852,7 +2887,6 @@ export const agentLongTask = task({
       // transport would only see a FAILED status with no error message.
       let rateLimitInfo: RateLimitInfo;
 
-      let streamError: unknown;
       // The pre-model limit error itself, to tell a declined rescue apart.
       let rateLimitCheckError: unknown;
       let preparationCanceled = false;
@@ -7328,13 +7362,19 @@ export const agentLongTask = task({
       const caughtErrorUserCorrectable =
         caughtHandledUserRateLimit ||
         isUserCorrectableAgentLongErrorCategory(caughtErrorSummary.category);
+      const phase = streamPiped ? "streaming" : "setup";
       const recordedFailure = await recordAgentLongCaughtErrorForDashboard(
         error,
         {
           chatId,
           userId,
           runId: ctx.run.id,
-          phase: streamPiped ? "streaming" : "setup",
+          phase,
+          streamErrorIdentity: getLookupStreamErrorIdentity(
+            error,
+            streamError,
+            phase,
+          ),
         },
       ).catch((metadataError): RecordedAgentLongFailure => {
         metadata
