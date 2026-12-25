@@ -76,8 +76,8 @@ import {
 } from "./utils/host-command-guard";
 import {
   waitForOutput,
-  capOutput,
-  stripAnsi,
+  terminalModelResult,
+  terminalOutputFields,
   peekExited,
   terminalExitFields,
   TERMINAL_OUTCOME_UNKNOWN_ERROR,
@@ -699,15 +699,13 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           // `interact_terminal_session send` against a dead session. Read it
           // after the checkpoint, during which the outcome may be lost.
           const exited = await peekExited(session);
-          const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
           return {
             result: {
               ...recoveryFields(session),
               pid: session.pid,
-              output: capOutput(
-                context.redactSavedLoginText
-                  ? context.redactSavedLoginText(decodedDelta)
-                  : decodedDelta,
+              ...terminalOutputFields(
+                new TextDecoder().decode(delta),
+                context.redactSavedLoginText,
               ),
               sessionSnapshot: snapshots.cleaned,
               ...(snapshots.raw !== undefined
@@ -1999,12 +1997,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
       if (typeof result !== "object" || result === null) {
         return { type: "text", value: JSON.stringify(output) };
       }
-      const {
-        rawSnapshot: _rawSnapshot,
-        sessionSnapshot: _sessionSnapshot,
-        callTiming: _callTiming,
-        ...rest
-      } = result as Record<string, unknown>;
+      const rest = terminalModelResult(result as Record<string, unknown>);
       const processStatus = getTerminalProcessStatus(rest);
       const serializedResult = JSON.stringify({ result: rest });
 

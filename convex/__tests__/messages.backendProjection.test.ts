@@ -328,7 +328,8 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
         input: { command: "id" },
         output: {
           result: {
-            output: "uid=0(root)",
+            output: "q~~uid=0(root)",
+            agentCuts: [14, 0, 3],
             sessionSnapshot: "uid=0(root)",
             rawSnapshot: "\x1b[31muid=0(root)\x1b[0m".repeat(2_000),
             callTiming: { startedAt: "2026-01-01T00:00:00Z", elapsedMs: 42 },
@@ -387,9 +388,11 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
     // Bulky UI-only fields stripped from tool outputs:
     expect(parts[1].output).toEqual({ content: "1|export const ok = true;\n" });
     expect(parts[2].output).toEqual({ success: true, message: "Note updated" });
+    // The approval reviewer reads this projection, so the full output stays.
     expect(parts[3].output).toEqual({
       result: {
-        output: "uid=0(root)",
+        output: "q~~uid=0(root)",
+        agentCuts: [14, 0, 3],
         exitCode: 0,
       },
     });

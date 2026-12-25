@@ -31,6 +31,7 @@ import { createInteractTerminalSession } from "../interact-terminal-session";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
 import { createCommandSessionHandle } from "../utils/command-session-handle";
 import type { PtyHandle } from "../utils/e2b-pty-adapter";
+import { capOutput, stripAnsi } from "../utils/pty-wait-utils";
 import {
   DEFAULT_PTY_COLS,
   PtySessionManager,
@@ -71,6 +72,15 @@ jest.mock("../utils/pty-wait-utils", () => {
   };
 });
 
+jest.mock("../utils/terminal-execution-record", () => {
+  const actual = jest.requireActual("../utils/terminal-execution-record");
+  return {
+    ...actual,
+    createTerminalRecordStore: jest.fn(actual.createTerminalRecordStore),
+  };
+});
+
+import { createTerminalRecordStore } from "../utils/terminal-execution-record";
 import {
   TERMINAL_OUTPUT_GAP_WARNING,
   waitForOutput,
@@ -1000,6 +1010,85 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     );
   });
 
+  // Hiding device strings from the reviewer would also hide a large image that
+  // must send the decision to the user, or a prompt the string never closed.
+  test.each([
+    [
+      "a large image",
+      `\x1bPq${"~".repeat(9_000)}\x1b\\Proceed? [y/N] `,
+      "\n...[truncated 888 bytes]...\nProceed? [y/N] ",
+      false,
+    ],
+    ["an unclosed string", "\x1bPq~~user@host:/w$ ", "", true],
+  ])(
+    "keeps %s in the approval check but out of the agent's output",
+    async (_label, output, agentOutput, outputComplete) => {
+      const handle = makeFakeHandle();
+      const requestToolApproval = jest.fn(async () => ({
+        approved: true as const,
+        approvalId: "approval-1",
+        sandboxIdentity: "e2b" as const,
+      }));
+      const { context } = makeContext({
+        sandbox: makeFakeE2BSandbox(),
+        requestToolApproval,
+      });
+      const sessionId = await createSession(context, handle);
+      requestToolApproval.mockClear();
+      handle.emit(new TextEncoder().encode(output));
+      const tool = createInteractTerminalSession(context);
+      const viewed = (await runTool(tool, {
+        action: "view",
+        session: sessionId,
+      })) as { result: { output: string } };
+      // Saved output is evidence for the approval reviewer in later turns.
+      expect(viewed.result.output).toBe(capOutput(stripAnsi(output)));
+      const model = await (tool.toModelOutput as any)({ output: viewed });
+      const read = JSON.parse(model.value).result;
+      expect(read.output).toBe(agentOutput);
+      expect(read).not.toHaveProperty("agentCuts");
+
+      await runTool(tool, { action: "send", session: sessionId, input: "y\n" });
+      expect(requestToolApproval).toHaveBeenCalledWith(
+        expect.objectContaining({
+          autoReviewContext: expect.objectContaining({
+            recentOutput: output
+              .replace("\x1bP", "")
+              .replace("\x1b\\", "")
+              .slice(-6_000),
+            outputComplete,
+          }),
+        }),
+      );
+    },
+  );
+
+  test.each([
+    ["wait", { timeout: 0.05 }],
+    ["send", { input: "y\n" }],
+  ])(
+    "%s saves the full output but gives the agent text without device strings",
+    async (action, args) => {
+      const handle = makeFakeHandle();
+      const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+      const sessionId = await createSession(context, handle);
+      const tool = createInteractTerminalSession(context);
+      mockWaitForOutput.mockImplementationOnce(realWaitForOutput);
+      setTimeout(
+        () => handle.emit(new TextEncoder().encode("ok\x1bPq~~\x1b\\done\n")),
+        10,
+      );
+      const result = (await runTool(tool, {
+        action,
+        session: sessionId,
+        ...args,
+      })) as { result: { output: string } };
+      expect(result.result.output).toBe("okq~~done\n");
+      const model = await (tool.toModelOutput as any)({ output: result });
+      expect(JSON.parse(model.value).result.output).toBe("okdone\n");
+    },
+  );
+
   test("does not send automatically reviewed input if terminal state changes during review", async () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();
@@ -1801,5 +1890,29 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(streamed).toContain(SAVED_LOGIN_REDACTION);
     expect(streamed).not.toContain("synthetic-long-session-");
     expect(streamed).not.toContain("-end88");
+  });
+
+  test("does not join a saved login that a recovered record splits", async () => {
+    const redactor = new SavedLoginRedactor();
+    redactor.add(["hunter2secret"]);
+    const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+    context.redactSavedLoginText = (text) => redactor.redact(text);
+    const tool = createInteractTerminalSession(context);
+    const read = async (output: string) => {
+      (createTerminalRecordStore as jest.Mock).mockReturnValueOnce({
+        read: async () => ({ output, status: "completed", exitCode: 0 }),
+        pathFor: () => "/tmp/record.json",
+      });
+      const result = await runTool(tool, { action: "view", session: "gone" });
+      const model = await (tool.toModelOutput as any)({ output: result });
+      return JSON.parse(model.value).result;
+    };
+
+    expect(await read("ok\x1bPq~\x1b\\done")).toMatchObject({
+      recovered: true,
+      output: "okdone",
+    });
+    const split = await read("hunter\x1bPq~\x1b\\2secret");
+    expect(split.output).toBe("hunterq~2secret");
   });
 });

@@ -310,6 +310,24 @@ const compactUntrustedValue = (
   return compacted;
 };
 
+/**
+ * `agentCuts` marks parts of a terminal's `output` that the agent did not read.
+ * The reviewer reads all of `output`, so the positions must not use its budget.
+ */
+const withoutAgentCuts = (toolName: string, output: unknown): unknown => {
+  const result = (output as { result?: Record<string, unknown> } | undefined)
+    ?.result;
+  if (
+    (toolName !== "run_terminal_cmd" &&
+      toolName !== "interact_terminal_session") ||
+    typeof result?.output !== "string" ||
+    !("agentCuts" in result)
+  )
+    return output;
+  const { agentCuts: _agentCuts, ...rest } = result;
+  return { ...(output as object), result: rest };
+};
+
 const visibleConversationEntry = (message: UIMessage): string | null => {
   if (message.role !== "assistant") return null;
   const valueBudget = { remainingNodes: MAX_UNTRUSTED_VALUE_NODES };
@@ -330,7 +348,7 @@ const visibleConversationEntry = (message: UIMessage): string | null => {
             {
               state: record.state,
               input: record.input,
-              output: record.output,
+              output: withoutAgentCuts(toolName, record.output),
               errorText: record.errorText,
             },
             valueBudget,

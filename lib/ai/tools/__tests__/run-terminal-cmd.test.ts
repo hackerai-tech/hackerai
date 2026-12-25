@@ -1112,6 +1112,30 @@ exit 7
     expect(mockCreateCentrifugoPtyHandle).not.toHaveBeenCalled();
   });
 
+  test("saves the full interactive output but gives the agent text without device strings", async () => {
+    const fakeHandle = makeFakeHandle();
+    mockCreateE2BPtyHandle.mockResolvedValue(fakeHandle);
+    const { context } = makeContext({ sandbox: makeFakeE2BSandbox() });
+    setTimeout(() => {
+      fakeHandle.emit(new TextEncoder().encode("ok\x1bPq~~\x1b\\done\n"));
+      fakeHandle.resolveExit(0);
+    }, 10);
+    const tool = createRunTerminalCmd(context);
+    const result = (await runTool(tool, {
+      command: "show-image",
+      brief: "print an inline image",
+      is_background: false,
+      timeout: 0.1,
+      interactive: true,
+    })) as { result: { output: string } };
+
+    expect(result.result.output).toBe("okq~~done\n");
+    const model = (await getModelOutput(tool, result)) as { value: string };
+    const read = JSON.parse(model.value.split("\n").at(-1)!).result;
+    expect(read.output).toBe("okdone\n");
+    expect(read).not.toHaveProperty("agentCuts");
+  });
+
   test("does not duplicate the acquisition lease for a short foreground command", async () => {
     const fakeHandle = makeFakeHandle();
     const e2b = makeFakeE2BSandbox();

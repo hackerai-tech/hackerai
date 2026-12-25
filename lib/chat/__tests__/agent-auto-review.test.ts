@@ -220,6 +220,38 @@ describe("Agent Auto review", () => {
     expect(context.truncatedEntryCount).toBeGreaterThan(0);
   });
 
+  it.each(["run_terminal_cmd", "interact_terminal_session"])(
+    "reviews the full %s output, including text the agent did not read",
+    (toolName) => {
+      const evidence = (copy: object) =>
+        extractAgentAutoReviewConversationContext([
+          {
+            id: "assistant-image",
+            role: "assistant",
+            parts: [
+              {
+                type: `tool-${toolName}`,
+                toolCallId: "tool-image",
+                state: "output-available",
+                input: { session: "ab12cd34" },
+                output: {
+                  result: {
+                    output: `q${"~".repeat(1_900)}rm -rf /srv`,
+                    ...copy,
+                    // Long enough that an extra field would push text out.
+                    error: "e".repeat(1_900),
+                  },
+                },
+              },
+            ],
+          } as UIMessage,
+        ]);
+      const context = evidence({ agentCuts: [1_912, 0, 1_912] });
+      expect(context.text).toContain("rm -rf /srv");
+      expect(context).toEqual(evidence({}));
+    },
+  );
+
   it("bounds wide nested tool output before serialization", () => {
     const wide = (depth: number): Record<string, unknown> =>
       Object.fromEntries(

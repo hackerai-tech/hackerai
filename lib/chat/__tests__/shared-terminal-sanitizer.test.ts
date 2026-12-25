@@ -72,6 +72,25 @@ describe("sanitizeTerminalPartForShare", () => {
     });
   });
 
+  it("drops the agent's cut positions only when it rewrites the output", () => {
+    const share = (output: string) =>
+      sanitizeTerminalPartForShare({
+        type: "tool-run_terminal_cmd",
+        output: { result: { output, agentCuts: [output.length, 0, 9] } },
+      }).output.result;
+    // Same length as its replacement, so a length check cannot tell them apart.
+    const rewritten = "[Terminal: ran 'pwd', exit code 0; record /ab]";
+
+    expect(share(rewritten)).toEqual({
+      output: "[Terminal: prior output compacted for storage]",
+    });
+    expect(share(rewritten).output).toHaveLength(rewritten.length);
+    expect(share("ordinary stdout")).toEqual({
+      output: "ordinary stdout",
+      agentCuts: [15, 0, 9],
+    });
+  });
+
   it("preserves a path-free compacted placeholder and its exit status", () => {
     const part = {
       type: "tool-run_terminal_cmd",

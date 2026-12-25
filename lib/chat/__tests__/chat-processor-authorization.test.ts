@@ -220,4 +220,46 @@ describe("processChatMessages UI-only parts", () => {
       "data-finding-retest-reminder",
     );
   });
+
+  // Ask has no terminal tools, so their own formatter never runs there.
+  it("cuts terminal output for the model without changing the source", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    mockModerationsCreate.mockResolvedValue({
+      results: [{ categories: {}, category_scores: { illicit: 0 } }],
+    });
+    const messages = [
+      makeMessage("Show the image"),
+      {
+        id: "assistant-image",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-interact_terminal_session",
+            toolCallId: "call-1",
+            state: "output-available",
+            input: { action: "view", session: "ab12cd34" },
+            output: { result: { output: "okq~~", agentCuts: [5, 2, 5] } },
+          },
+        ],
+      },
+      { ...makeMessage("What was that?"), id: "message-2" },
+    ] as UIMessage[];
+    const source = JSON.stringify(messages);
+
+    const result = await processChatMessages({
+      messages,
+      mode: "ask",
+      userId: "user-1",
+      subscription: "free",
+    });
+
+    expect(result.processedMessages[1].parts[0]).toMatchObject({
+      output: { result: { output: "ok" } },
+    });
+    expect(JSON.stringify(result.processedMessages)).not.toMatch(
+      /agentCuts|okq~~/,
+    );
+    // The approval reviewer reads these.
+    expect(JSON.stringify(messages)).toBe(source);
+  });
 });

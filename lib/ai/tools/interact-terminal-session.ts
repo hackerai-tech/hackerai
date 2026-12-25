@@ -15,8 +15,9 @@ import {
 } from "./utils/pty-output-formatter";
 import {
   waitForOutput,
-  capOutput,
   stripAnsi,
+  terminalModelResult,
+  terminalOutputFields,
   peekExited,
   terminalExitFields,
   TERMINAL_OUTCOME_UNKNOWN_ERROR,
@@ -579,13 +580,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           buildPtyParserLogContext(session.sessionId),
           context.redactSavedLoginText,
         );
-        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         return {
           result: {
-            output: capOutput(
-              context.redactSavedLoginText
-                ? context.redactSavedLoginText(decodedDelta)
-                : decodedDelta,
+            ...terminalOutputFields(
+              new TextDecoder().decode(delta),
+              context.redactSavedLoginText,
             ),
             sessionSnapshot: snapshots.cleaned,
             ...(snapshots.raw !== undefined
@@ -626,12 +625,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           context.redactSavedLoginText,
         );
         const exited = alreadyExited ?? (await peekExited(session));
-        const decodedDelta = stripAnsi(new TextDecoder().decode(delta));
         const out: Record<string, unknown> = {
-          output: capOutput(
-            context.redactSavedLoginText
-              ? context.redactSavedLoginText(decodedDelta)
-              : decodedDelta,
+          ...terminalOutputFields(
+            new TextDecoder().decode(delta),
+            context.redactSavedLoginText,
           ),
           sessionSnapshot: snapshots.cleaned,
           ...(snapshots.raw !== undefined
@@ -654,15 +651,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         const redactedRaw = context.redactSavedLoginText
           ? context.redactSavedLoginText(rawText)
           : rawText;
-        const strippedRaw = stripAnsi(redactedRaw);
         const persistedRaw = formatPersistedRawSnapshot(redactedRaw);
         return {
           result: {
-            output: capOutput(
-              context.redactSavedLoginText
-                ? context.redactSavedLoginText(strippedRaw)
-                : strippedRaw,
-            ),
+            ...terminalOutputFields(redactedRaw, context.redactSavedLoginText),
             sessionSnapshot: await cleanPtyForUI(
               rawText,
               buildPtyParserLogContext(session.sessionId),
@@ -798,7 +790,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 exitReason: record.exitReason,
                 sandboxInstance: record.sandboxInstance,
                 updatedAt: record.updatedAt,
-                output: capOutput(stripAnsi(record.output)),
+                ...terminalOutputFields(
+                  record.output,
+                  context.redactSavedLoginText,
+                ),
                 outputTruncated: record.outputTruncated,
                 ...(record.outputIncomplete && {
                   outputIncomplete: true as const,
@@ -873,12 +868,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       if (typeof result !== "object" || result === null) {
         return { type: "text", value: JSON.stringify(output) };
       }
-      const {
-        rawSnapshot: _rawSnapshot,
-        sessionSnapshot: _sessionSnapshot,
-        callTiming: _callTiming,
-        ...rest
-      } = result as Record<string, unknown>;
+      const rest = terminalModelResult(result as Record<string, unknown>);
       return { type: "text", value: JSON.stringify({ result: rest }) };
     },
   });

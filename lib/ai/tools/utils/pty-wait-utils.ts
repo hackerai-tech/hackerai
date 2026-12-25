@@ -55,6 +55,88 @@ export const ANSI_REGEX =
 export const stripAnsi = (text: string): string => text.replace(ANSI_REGEX, "");
 
 /**
+ * DCS, SOS, PM and APC strings, e.g. Sixel or Kitty images. They end at ESC \
+ * or U+009C, and CAN or SUB cancels them. An unterminated string follows the
+ * OSC rule above.
+ */
+const DEVICE_STRING =
+  /\x1B[PX^_](?:[^\x18\x1A\x1B\x9C]*(?:[\x18\x1A\x9C]|\x1B\\)|[^\x18\x1A\x1B\x9C\n]*(?=\x1B|$))/;
+const TERMINAL_CONTROLS = new RegExp(
+  `${DEVICE_STRING.source}|${ANSI_REGEX.source}`,
+  "g",
+);
+
+/** Bounds the saved positions; device strings past this stay in the text. */
+const MAX_AGENT_CUTS = 20;
+
+/**
+ * Text fields of a terminal result. `output` keeps device strings, because it
+ * is saved and is later evidence for the approval reviewer: text hidden there
+ * could skip a question to the user. `agentCuts` marks them for
+ * `terminalModelResult`, as the length of `output` and then start and end
+ * pairs. It is not a second copy of the text, which would count toward the
+ * limits that decide how much history the reviewer gets.
+ */
+export const terminalOutputFields = (
+  text: string,
+  redact: (text: string) => string = (value) => value,
+): { output: string; agentCuts?: number[] } => {
+  const full = stripAnsi(text);
+  const redacted = redact(full);
+  const { head, marker, tail } = capParts(redacted);
+  const output = head + marker + tail;
+  // Redaction moves text, so the positions would no longer match.
+  if (redacted !== full) return { output };
+
+  const cuts: number[] = [];
+  const cut = (start: number, end: number) => {
+    if (start >= end) return;
+    if (cuts.length > 0 && cuts.at(-1) === start) cuts[cuts.length - 1] = end;
+    else cuts.push(start, end);
+  };
+  const tailStart = full.length - tail.length;
+  const tailShift = head.length + marker.length - tailStart;
+  let dropped = 0;
+  for (const match of text.matchAll(TERMINAL_CONTROLS)) {
+    const start = match.index - dropped;
+    const end = start + stripAnsi(match[0]).length;
+    dropped += match[0].length - (end - start);
+    cut(start, Math.min(end, head.length));
+    cut(Math.max(start, tailStart) + tailShift, end + tailShift);
+  }
+  if (cuts.length === 0) return { output };
+  const agentCuts = [output.length, ...cuts.slice(0, MAX_AGENT_CUTS * 2)];
+  // Removing a device string can join the two halves of a saved login.
+  const read = terminalModelResult({ output, agentCuts }).output as string;
+  return redact(read) === read ? { output, agentCuts } : { output };
+};
+
+/** A saved terminal result as the model reads it, without UI-only fields. */
+export const terminalModelResult = ({
+  rawSnapshot: _rawSnapshot,
+  sessionSnapshot: _sessionSnapshot,
+  callTiming: _callTiming,
+  agentCuts,
+  ...result
+}: Record<string, unknown>): Record<string, unknown> => {
+  const { output } = result;
+  // A different length means `output` was rewritten after it was saved.
+  if (
+    typeof output !== "string" ||
+    !Array.isArray(agentCuts) ||
+    agentCuts[0] !== output.length
+  )
+    return result;
+  let read = "";
+  let from = 0;
+  for (let i = 1; i + 1 < agentCuts.length; i += 2) {
+    read += output.slice(from, agentCuts[i]);
+    from = agentCuts[i + 1];
+  }
+  return { ...result, output: read + output.slice(from) };
+};
+
+/**
  * Collect output for up to `timeoutMs`, then resolve. Aborts early on `signal`
  * or when the underlying process exits.
  *
@@ -145,15 +227,19 @@ export async function waitForOutput(
  * @param text - The text to potentially truncate
  * @param maxBytes - Maximum allowed bytes (default: 8192)
  */
-export function capOutput(text: string, maxBytes: number = 8 * 1024): string {
-  if (text.length <= maxBytes) return text;
-  const head = Math.floor(maxBytes * 0.7);
-  const tail = maxBytes - head - 64;
+export function capOutput(text: string, maxBytes?: number): string {
+  const { head, marker, tail } = capParts(text, maxBytes);
+  return head + marker + tail;
+}
+
+function capParts(text: string, maxBytes: number = 8 * 1024) {
+  if (text.length <= maxBytes) return { head: text, marker: "", tail: "" };
+  const headLength = Math.floor(maxBytes * 0.7);
   // Surrogate-safe cuts: a lone surrogate makes OpenRouter reject the request.
-  const start = sliceHead(text, head);
-  const end = sliceTail(text, tail);
-  const dropped = text.length - start.length - end.length;
-  return start + `\n...[truncated ${dropped} bytes]...\n` + end;
+  const head = sliceHead(text, headLength);
+  const tail = sliceTail(text, maxBytes - headLength - 64);
+  const dropped = text.length - head.length - tail.length;
+  return { head, marker: `\n...[truncated ${dropped} bytes]...\n`, tail };
 }
 
 /**

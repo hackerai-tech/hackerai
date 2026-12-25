@@ -54,6 +54,8 @@ const sanitizeTerminalResult = (value: unknown): unknown => {
       const output = sanitizeTerminalText(sanitized[key]);
       if (output !== sanitized[key]) {
         sanitized[key] = output;
+        // These are positions in the original `output`.
+        if (key === "output") delete sanitized.agentCuts;
         changed = true;
       }
     }

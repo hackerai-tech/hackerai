@@ -2,6 +2,8 @@ import {
   capOutput,
   peekExited,
   stripAnsi,
+  terminalModelResult,
+  terminalOutputFields,
   waitForOutput,
 } from "../pty-wait-utils";
 import type { PtySession } from "../pty-session-manager";
@@ -73,6 +75,10 @@ function consume(session: PtySession): Uint8Array {
   session.readCursor = joined.byteLength;
   return out;
 }
+
+/** What the agent reads of a saved result. */
+const agentText = (text: string) =>
+  terminalModelResult(terminalOutputFields(text)).output;
 
 describe("pty-wait-utils", () => {
   afterEach(() => {
@@ -214,6 +220,87 @@ describe("pty-wait-utils", () => {
     ["a lone trailing ESC", "ok\x1b", "ok"],
   ])("strips %s without leaking control text", (_label, input, expected) => {
     expect(stripAnsi(input)).toBe(expected);
+    expect(agentText(input)).toBe(expected);
+  });
+
+  it.each([
+    ["an inline image", "ok\x1bPq#0;2;0;0;0~~@@\n-vv\x1b\\red", "okred"],
+    [
+      "a chunked image",
+      "ok\x1b_Gm=1;QUJD\x1b\\\x1b_Gm=0;REVG\x1b\\red",
+      "okred",
+    ],
+    ["a privacy message", "ok\x1b^note\x1b\\red", "okred"],
+    ["a start-of-string message", "ok\x1bXnote\x1b\\red", "okred"],
+    ["a device string holding BEL", "ok\x1bPa\x07b\x1b\\red", "okred"],
+    ["a device string cancelled by CAN", "ok\x1bPq~~\x18red", "okred"],
+    [
+      "a wrapped clipboard sequence",
+      "ok\x1bPtmux;\x1b\x1b]52;c;QUJD\x07\x1b\\red",
+      "okred",
+    ],
+    ["an image cut off at the end of the excerpt", "ok\n\x1b_Gm=1;QUJ", "ok\n"],
+    // Output after the string must survive.
+    [
+      "a string ended by U+009C",
+      "\x1bPq~~\u009cline1\nline2\x1b\\",
+      "line1\nline2",
+    ],
+    [
+      "an unterminated string",
+      "\x1bPq~~\noutput \x1b[31mred",
+      "q~~\noutput red",
+    ],
+  ])("drops %s from output the agent reads", (_label, input, expected) => {
+    expect(agentText(input)).toBe(expected);
+  });
+
+  it("saves the full output with positions the model's copy leaves out", () => {
+    const saved = terminalOutputFields("ok\x1bPq~~\x1b\\done");
+    expect(saved).toEqual({ output: "okq~~done", agentCuts: [9, 2, 5] });
+    expect(terminalModelResult({ ...saved, exitCode: 0 })).toEqual({
+      output: "okdone",
+      exitCode: 0,
+    });
+    // Positions for other text must not cut this one.
+    expect(
+      terminalModelResult({ ...saved, output: "rewritten" + "!" }),
+    ).toEqual({ output: "rewritten!" });
+    expect(terminalOutputFields("\x1b[31mred\x1b[0m")).toEqual({
+      output: "red",
+    });
+  });
+
+  it("cuts an image on both sides of the truncation marker", () => {
+    const text = `before\x1bPq${"~".repeat(20_000)}\x1b\\after`;
+    const saved = terminalOutputFields(text);
+    expect(saved.output).toBe(capOutput(stripAnsi(text)));
+    expect(agentText(text)).toMatch(
+      /^before\n\.\.\.\[truncated \d+ bytes\]\.\.\.\nafter$/,
+    );
+  });
+
+  // History, storage and evidence limits count saved results, so a second copy
+  // of the text could push a user's instruction out of the reviewer's history.
+  it("adds only a few bytes to a saved result with many device strings", () => {
+    const text = "\x1bP+q544e\x1b\\line\n".repeat(600);
+    const { output, ...positions } = terminalOutputFields(text);
+    expect(output).toBe(capOutput(stripAnsi(text)));
+    expect(JSON.stringify(positions).length).toBeLessThan(300);
+    expect(agentText(text)).toMatch(/^line\nline\n/);
+    // Chunks of one image sit next to each other and need one pair.
+    const chunk = "\x1b_Gm=1;QUJD\x1b\\";
+    expect(terminalOutputFields(chunk.repeat(50)).agentCuts).toHaveLength(3);
+  });
+
+  it("does not cut when a saved login is in the text or a cut would form one", () => {
+    const redact = (text: string) => text.replaceAll("hunter2", "[hidden]");
+    expect(terminalOutputFields("\x1bPq~\x1b\\hunter2", redact)).toEqual({
+      output: "q~[hidden]",
+    });
+    expect(terminalOutputFields("hunt\x1bPq~\x1b\\er2", redact)).toEqual({
+      output: "huntq~er2",
+    });
   });
 
   it("keeps printed text that only resembles terminal controls", () => {
