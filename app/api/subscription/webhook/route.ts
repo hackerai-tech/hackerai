@@ -89,6 +89,7 @@ import {
   paymentRiskShadowEnabled,
 } from "@/lib/billing/payment-risk-shadow-intake";
 import { isAutoReloadShadowCandidate } from "@/lib/billing/payment-risk-shadow-rule";
+import { evaluateRenewalSwitchBilling } from "@/lib/billing/renewal-switch.server";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -2288,17 +2289,19 @@ async function handleInvoicePaymentFailed(
     failureInvoice.status === "open" &&
     userIds.length === 1
   ) {
-    await queueRenewalSwitchEmail({
+    const renewal = {
       userId: userIds[0],
       customerId,
       subscriptionId,
       invoiceId: failureInvoice.id,
       firstFailedAt: firstFailureAt ?? eventOccurredAtMs,
-    });
+    };
+    // Optional: it must not delay, fail or retry the billing webhook. The next
+    // failed attempt tries again.
+    after(() => queueRenewalSwitchEmail(renewal));
   }
 }
 
-/** Optional email. It must never fail or retry the billing webhook. */
 async function queueRenewalSwitchEmail(renewal: {
   userId: string;
   customerId: string;
@@ -2313,10 +2316,18 @@ async function queueRenewalSwitchEmail(renewal: {
     stripe_invoice_id: renewal.invoiceId,
   };
   try {
-    const result = await getConvexClient().mutation(
-      api.renewalSwitchEmails.enqueue,
-      { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, appUrl, ...renewal },
-    );
+    // Never email a choice that the billing notice would not offer.
+    const decision = await evaluateRenewalSwitchBilling({
+      userId: renewal.userId,
+      stripeCustomerId: renewal.customerId,
+    });
+    const result = decision.eligible
+      ? await getConvexClient().mutation(api.renewalSwitchEmails.enqueue, {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          appUrl,
+          ...renewal,
+        })
+      : { queued: false, reason: decision.reason };
     phLogger.info("renewal_switch_email_queued", {
       ...logFields,
       queued: result.queued,
@@ -2325,6 +2336,7 @@ async function queueRenewalSwitchEmail(renewal: {
   } catch (error) {
     phLogger.warn("renewal_switch_email_queue_failed", { ...logFields, error });
   }
+  await phLogger.flush();
 }
 
 function customerPaymentMethodChanged(

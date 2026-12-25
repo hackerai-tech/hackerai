@@ -70,8 +70,13 @@ export function RenewalSwitchDialog() {
     [scopeRef],
   );
 
+  // Another account or organization must never see or resume this switch.
+  if (request && request.scope !== scope) {
+    setRequest(null);
+    setOpen(false);
+  }
   // Keep the last request while closed so the exit animation has content.
-  if (!request) return null;
+  if (!request || request.scope !== scope) return null;
   const { offer, surface, renewalAmount } = request;
   const price = new Intl.NumberFormat(undefined, {
     style: "currency",
@@ -126,7 +131,7 @@ export function RenewalSwitchDialog() {
   const switching = phase === "switching";
   return (
     <Dialog
-      open={open && scope === request.scope}
+      open={open}
       onOpenChange={(next) => {
         if (!switching) setOpen(next);
       }}
@@ -142,7 +147,7 @@ export function RenewalSwitchDialog() {
                 Finish at checkout
               </DialogTitle>
               <DialogDescription>
-                {`Ultra is canceled and the renewal won’t be charged. Pro+ starts when you pay ${price} at checkout.`}
+                {`Ultra is canceled and we won’t retry the failed renewal payment. Pro+ starts when you pay ${price} at checkout.`}
               </DialogDescription>
             </DialogHeader>
             <DialogFooter>

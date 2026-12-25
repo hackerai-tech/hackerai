@@ -64,7 +64,16 @@ export async function evaluateRenewalSwitch(
   if (flagState !== "enabled") {
     return { eligible: false, reason: `flag_${flagState}` };
   }
+  return evaluateRenewalSwitchBilling(identity);
+}
 
+/**
+ * The same billing rules without the rollout flag. The email is queued days
+ * ahead, so it checks the flag when it is sent.
+ */
+export async function evaluateRenewalSwitchBilling(
+  identity: BillingIdentity,
+): Promise<RenewalSwitchDecision> {
   const [evaluation, blocker] = await Promise.all([
     evaluateRetentionOffersForUser({
       ...identity,

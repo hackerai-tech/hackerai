@@ -165,6 +165,11 @@ jest.mock("@/lib/rate-limit", () => ({
   clearOrgRemovedUsage: mockClearOrgRemovedUsage,
 }));
 
+const mockEvaluateRenewalSwitchBilling = jest.fn();
+jest.mock("@/lib/billing/renewal-switch.server", () => ({
+  evaluateRenewalSwitchBilling: mockEvaluateRenewalSwitchBilling,
+}));
+
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
     event: mockPostHogEvent,
@@ -4266,7 +4271,18 @@ describe("POST /api/subscription/webhook", () => {
     const originalBaseUrl = process.env.NEXT_PUBLIC_BASE_URL;
     beforeEach(() => {
       process.env.NEXT_PUBLIC_BASE_URL = "https://hackerai.example";
+      mockEvaluateRenewalSwitchBilling.mockResolvedValue({
+        eligible: true,
+      } as never);
     });
+    const deliver = async () => {
+      const { POST } = await import("../route");
+      const { after } = await import("next/server");
+      const callbacks = jest.mocked(after).mock;
+      const first = callbacks.results.length;
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      await Promise.all(callbacks.results.slice(first).map((r) => r.value));
+    };
     afterEach(() => {
       if (originalBaseUrl === undefined)
         delete process.env.NEXT_PUBLIC_BASE_URL;
@@ -4291,8 +4307,7 @@ describe("POST /api/subscription/webhook", () => {
             : { alreadyProcessed: false, queued: true },
         ),
       );
-      const { POST } = await import("../route");
-      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      await deliver();
       expect(queued()).toEqual([
         [
           "renewalSwitchEmails.enqueue",
@@ -4315,8 +4330,21 @@ describe("POST /api/subscription/webhook", () => {
       ["a renewal that has since been paid", { subscriptionStatus: "active" }],
     ])("is not queued for %s", async (_label, overrides) => {
       mockInvoicePaymentFailedAnalytics({ ...failedRenewal, ...overrides });
-      const { POST } = await import("../route");
-      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      await deliver();
+      expect(queued()).toEqual([]);
+    });
+
+    it("is not queued when the billing notice would not offer the switch", async () => {
+      mockInvoicePaymentFailedAnalytics(failedRenewal);
+      mockEvaluateRenewalSwitchBilling.mockResolvedValue({
+        eligible: false,
+        reason: "previous_renewal_needs_review",
+      } as never);
+      await deliver();
+      expect(mockEvaluateRenewalSwitchBilling).toHaveBeenCalledWith({
+        userId: "user_payment_failed",
+        stripeCustomerId: "cus_payment_failed",
+      });
       expect(queued()).toEqual([]);
     });
 
@@ -4327,8 +4355,7 @@ describe("POST /api/subscription/webhook", () => {
           ? Promise.reject(new Error("down"))
           : Promise.resolve({ alreadyProcessed: false }),
       );
-      const { POST } = await import("../route");
-      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      await deliver();
       expect(queued()).toHaveLength(1);
     });
   });

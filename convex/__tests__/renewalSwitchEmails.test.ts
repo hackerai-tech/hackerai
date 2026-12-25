@@ -145,6 +145,7 @@ test("the email offers both ways out and opens billing settings", async () => {
   await expect(enqueue()).resolves.toEqual({ queued: true });
   await attempt();
 
+  await attempt(); // A replayed delivery must not send it again.
   expect(row()).toMatchObject({ status: "sent", sent_at: NOW });
   expect(fetchMock).toHaveBeenCalledTimes(1);
   const body = JSON.parse(fetchMock.mock.calls[0][1].body);
@@ -189,15 +190,13 @@ test("an account outside the rollout can be queued again by a later retry", asyn
   flagResult.mockResolvedValue({ enabled: false });
   await enqueue();
   await attempt();
-  expect(row()).toMatchObject({ status: "canceled", error: "flag_off" });
+  expect(ctx.tables.renewal_switch_emails).toEqual([]);
   expect(retrieveSubscription).not.toHaveBeenCalled();
 
   flagResult.mockResolvedValue({ enabled: true });
   await expect(enqueue()).resolves.toEqual({ queued: true });
   await attempt();
-  expect(ctx.tables.renewal_switch_emails).toHaveLength(1);
   expect(row()).toMatchObject({ status: "sent" });
-  expect(row().error).toBeUndefined();
 });
 
 test.each([
@@ -284,6 +283,8 @@ test("a provider outage retries, but an ambiguous send never does", async () => 
 
   fetchMock.mockResolvedValue(new Response("{}", { status: 503 }));
   await attempt();
+  await attempt();
+  expect(fetchMock).toHaveBeenCalledTimes(1);
   expect(row()).toMatchObject({
     status: "uncertain",
     error: "http_503:unknown",

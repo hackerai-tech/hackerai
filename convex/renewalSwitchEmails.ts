@@ -18,7 +18,8 @@ import { notifyMailConfigured } from "../lib/notify-mail";
  * One email per failed monthly Ultra renewal that offers Pro+ as a way out.
  * The subscription webhook queues it on every failed attempt; the first one
  * that is accepted schedules the email and the rest are duplicates. The
- * delivery action rechecks Stripe and the rollout flag.
+ * delivery action rechecks Stripe and the rollout flag. A row that the flag
+ * stopped is deleted, so a later failed attempt can queue it again.
  */
 
 // Most renewals that recover do so in the first days, at the Ultra price.
@@ -27,8 +28,6 @@ const MAX_DELIVERY_DELAY_MS = 24 * 60 * 60 * 1000;
 const MAX_ATTEMPTS = 4;
 // Longer than the Stripe, WorkOS and send timeouts together.
 const SEND_LEASE_MS = 120_000;
-/** Canceled before anything was sent; a later failed attempt may queue again. */
-const FLAG_OFF = "flag_off";
 
 export const enqueue = mutation({
   args: {
@@ -58,32 +57,21 @@ export const enqueue = mutation({
       .query("renewal_switch_emails")
       .withIndex("by_invoice", (q) => q.eq("stripe_invoice_id", args.invoiceId))
       .first();
-    if (
-      existing &&
-      (existing.status !== "canceled" || existing.error !== FLAG_OFF)
-    )
-      return { queued: false, reason: "duplicate_invoice" };
+    if (existing) return { queued: false, reason: "duplicate_invoice" };
 
-    const queued = {
-      status: "pending" as const,
+    const emailId = await ctx.db.insert("renewal_switch_emails", {
+      user_id: args.userId,
+      stripe_customer_id: args.customerId,
+      stripe_subscription_id: args.subscriptionId,
+      stripe_invoice_id: args.invoiceId,
+      app_url: args.appUrl,
+      unsubscribe_token: randomUnsubscribeToken(),
+      status: "pending",
       attempts: 0,
-      error: undefined,
       send_at: sendAt,
+      created_at: now,
       updated_at: now,
-    };
-    let emailId = existing?._id;
-    if (emailId) await ctx.db.patch(emailId, queued);
-    else
-      emailId = await ctx.db.insert("renewal_switch_emails", {
-        ...queued,
-        user_id: args.userId,
-        stripe_customer_id: args.customerId,
-        stripe_subscription_id: args.subscriptionId,
-        stripe_invoice_id: args.invoiceId,
-        app_url: args.appUrl,
-        unsubscribe_token: randomUnsubscribeToken(),
-        created_at: now,
-      });
+    });
     await ctx.scheduler.runAfter(
       sendAt - now,
       internal.renewalSwitchEmailActions.deliver,
@@ -172,6 +160,10 @@ export const finish = internalMutation({
     const row = await ctx.db.get(emailId);
     if (!row || row.status !== "sending" || row.attempts !== attempt)
       return null;
+    if (status === "canceled" && error === "flag_off") {
+      await ctx.db.delete(emailId);
+      return null;
+    }
     const now = Date.now();
     const retry = status === "retry" && attempt < MAX_ATTEMPTS;
     await ctx.db.patch(emailId, {

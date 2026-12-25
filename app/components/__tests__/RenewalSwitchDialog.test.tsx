@@ -138,5 +138,10 @@ describe("RenewalSwitchDialog", () => {
     await act(async () => finish({ checkoutRequired: true }));
     expect(mockUpgrade).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Back on the first account, the abandoned switch must not reappear.
+    mockUser = { id: "user_1" };
+    view.rerender(<RenewalSwitchDialog />);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 });
