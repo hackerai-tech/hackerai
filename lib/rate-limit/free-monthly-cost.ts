@@ -79,8 +79,9 @@ local function chargeRecurringWeekly(key, points, nowMs, frozenWindowStart, reta
   if redis.call("HINCRBY", key, recurringField(windowStart), points) == points then
     local cutoff = current - 2 * RECURRING_WEEK_MS
     for _, name in ipairs(redis.call("HKEYS", key)) do
-      local start = tonumber(string.match(name, "^w:(%d+)$"))
-      if start and start < cutoff then
+      -- Upstash returns zero values for a non-match. Only convert window fields.
+      local start = string.match(name, "^w:(%d+)$")
+      if start and tonumber(start) < cutoff then
         redis.call("HDEL", key, name)
       end
     end
