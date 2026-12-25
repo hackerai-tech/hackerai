@@ -122,21 +122,32 @@ describe("sandbox acquisition serialization", () => {
     jest.useRealTimers();
   });
 
+  const toolsFor = (
+    mode: "agent" | "ask",
+    policy: Parameters<typeof createTools>[22],
+  ) => {
+    const args: Parameters<typeof createTools> = [
+      "user-1",
+      "chat-1",
+      {} as never,
+      mode,
+      {} as never,
+    ];
+    args[22] = policy;
+    return Object.keys(createTools(...args).tools);
+  };
+
+  it("exposes manage_schedules only to Agent runs whose caller allows schedules", () => {
+    expect(toolsFor("agent", { scheduleTools: {} })).toContain(
+      "manage_schedules",
+    );
+    expect(toolsFor("agent", {})).not.toContain("manage_schedules");
+    expect(toolsFor("ask", { scheduleTools: {} })).not.toContain(
+      "manage_schedules",
+    );
+  });
+
   it("exposes compose_bounty_report only to Agent runs whose flag is on", () => {
-    const toolsFor = (
-      mode: "agent" | "ask",
-      policy: { findingBountyReportToolsEnabled?: boolean },
-    ) => {
-      const args: Parameters<typeof createTools> = [
-        "user-1",
-        "chat-1",
-        {} as never,
-        mode,
-        {} as never,
-      ];
-      args[22] = policy;
-      return Object.keys(createTools(...args).tools);
-    };
     expect(toolsFor("agent", {})).not.toContain("compose_bounty_report");
     expect(
       toolsFor("agent", { findingBountyReportToolsEnabled: false }),
