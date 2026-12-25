@@ -189,7 +189,7 @@ export function RenewalSwitchDialog() {
                       <s>{renewalAmount}</s>{" "}
                     </>
                   )}
-                  not charged
+                  canceled
                 </dd>
               </div>
               <div className="flex justify-between gap-4 py-3 font-medium">

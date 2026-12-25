@@ -726,7 +726,7 @@ export function BillingRecoveryPanel({
       {renewalSwitch && (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-3 border-t border-amber-500/20 pt-4">
           <p className="min-w-0 flex-1 basis-60 text-muted-foreground">
-            {`Or switch to Pro+ for ${switchPrice}/month. The unpaid Ultra renewal won’t be charged.`}
+            {`Or switch to Pro+ for ${switchPrice}/month. This cancels the unpaid Ultra renewal.`}
           </p>
           <Button
             size="sm"

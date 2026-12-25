@@ -42,7 +42,7 @@ export function buildRenewalSwitchEmail({
       paragraphs: [
         `We still can't collect the ${renewal} payment for your Ultra renewal. If it stays unpaid, Ultra ends. You can fix it in one of two ways:`,
         "1. Keep Ultra: update your card or pay the invoice.",
-        `2. Switch to Pro+ for ${proPlus} per month: we cancel Ultra, and the unpaid renewal isn't charged. Pro+ starts when you check out, with about ${PRO_PLUS_SHARE_OF_ULTRA_USAGE_PERCENT}% of Ultra's monthly usage.`,
+        `2. Switch to Pro+ for ${proPlus} per month: we cancel Ultra and its unpaid renewal. Pro+ starts when you check out, with about ${PRO_PLUS_SHARE_OF_ULTRA_USAGE_PERCENT}% of Ultra's monthly usage.`,
         "If you need help, contact us at https://help.hackerai.co/.",
       ],
       action: { label: "Review your options", url: url.toString() },

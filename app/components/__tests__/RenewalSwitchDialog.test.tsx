@@ -47,11 +47,11 @@ describe("RenewalSwitchDialog", () => {
     mockDowngrade.mockResolvedValue({ checkoutRequired: true });
   });
 
-  it("states what is not charged and changes nothing until accepted", async () => {
+  it("states what is canceled and changes nothing until accepted", async () => {
     render(<RenewalSwitchDialog />);
     open();
     const dialog = screen.getByRole("dialog", { name: "Switch to Pro+" });
-    expect(dialog).toHaveTextContent("$200.00 not charged");
+    expect(dialog).toHaveTextContent("$200.00 canceled");
     expect(dialog).toHaveTextContent("$60.00");
     expect(dialog).toHaveTextContent("You’re on Free until you pay for Pro+");
     await userEvent.click(screen.getByRole("button", { name: "Keep Ultra" }));
