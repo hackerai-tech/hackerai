@@ -15517,6 +15517,12 @@ describe("CentrifugoSandbox", () => {
                   upload_signature_remaining_ms: null,
                 }
               : {}),
+            ...(client === "curl" &&
+            exitCode === 26 &&
+            desktop &&
+            platform === "windows"
+              ? { desktop_upload_exit_route_v1: "windows_bash_curl" }
+              : {}),
             exit_code: Number.isSafeInteger(exitCode) ? exitCode : null,
           });
           expect(serialized.length).toBeLessThan(500);
@@ -15671,7 +15677,7 @@ describe("CentrifugoSandbox", () => {
           { client: "powershell" },
           { ...commandFailed, http_client: "powershell" },
         ],
-        ["exit 26", { exitCode: 26 }, { ...curlEvent, exit_code: 26 }],
+        ["exit 56", { exitCode: 56 }, { ...curlEvent, exit_code: 56 }],
       ])("adds no connect fields for %s", async (_, options, expected) => {
         const { error, event } = await failUpload(refused, options);
         expect(event).toEqual(expected);
@@ -15728,10 +15734,10 @@ describe("CentrifugoSandbox", () => {
           { ...forbiddenEvent, platform: "posix" },
         ],
         [
-          "exit 26",
+          "exit 56",
           forbidden,
-          { exitCode: 26 },
-          { ...forbiddenEvent, exit_code: 26 },
+          { exitCode: 56 },
+          { ...forbiddenEvent, exit_code: 56 },
         ],
         [
           "status 404",
@@ -15752,6 +15758,55 @@ describe("CentrifugoSandbox", () => {
         });
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      const readFailed =
+        "curl: (26) Failed to open/read local data from file/application\r\n";
+      const readEvent = { ...curlEvent, exit_code: 26 };
+
+      it.each([
+        ["bash", false, "windows_bash_curl"],
+        ["cmd", true, "windows_cmd_curl"],
+      ])(
+        "labels a Desktop Windows %s curl exit 26 and keeps the failure",
+        async (_, cmd, route) => {
+          const options = { cmd, exitCode: 26 };
+          const { error, serialized, event } = await failUpload(
+            readFailed,
+            options,
+          );
+          const local = await failUpload(readFailed, {
+            ...options,
+            desktop: false,
+          });
+
+          expect(event).toEqual({
+            ...readEvent,
+            desktop_upload_exit_route_v1: route,
+          });
+          expect(local.event).toEqual({ ...readEvent, sandbox_type: "local" });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 26,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|Amz|Failed|local data/,
+          );
+        },
+      );
+
+      it("adds no exit route for PowerShell exit 26", async () => {
+        const { error, event } = await failUpload(readFailed, {
+          client: "powershell",
+          exitCode: 26,
+        });
+        expect(event).toEqual({
+          ...commandFailed,
+          http_client: "powershell",
+          exit_code: 26,
+        });
+        expect(error).toMatchObject({ exitCode: 26 });
       });
 
       const illegalMessage =
@@ -16156,6 +16211,18 @@ describe("CentrifugoSandbox", () => {
               "text/plain",
             ),
           ).rejects.toThrow("Failed to upload file: read failed");
+          // POSIX exit 26 keeps its input probe and gains no route label.
+          const commandFailed = JSON.parse(
+            warn.mock.calls.at(-2)![1] as string,
+          );
+          expect(commandFailed).toMatchObject({
+            event: "sandbox_file_upload_command_failed",
+            platform: "posix",
+            exit_code: 26,
+          });
+          expect(commandFailed).not.toHaveProperty(
+            "desktop_upload_exit_route_v1",
+          );
           const diagnostic = JSON.parse(warn.mock.calls.at(-1)![1] as string);
           expect(diagnostic).toEqual({
             level: "warn",
