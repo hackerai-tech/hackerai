@@ -1,4 +1,11 @@
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
 import type { Id } from "../_generated/dataModel";
 
 jest.mock("../lib/serviceFunctions", () => ({
@@ -365,5 +372,89 @@ describe("NBR message wire-byte reductions", () => {
       },
     ]);
     expect(preview[0]).not.toHaveProperty("content");
+  });
+});
+
+describe("searchMessages index failures", () => {
+  const message = (is_hidden?: boolean) => ({
+    _id: "m1",
+    _creationTime: 500,
+    id: "msg-1",
+    chat_id: "chat-1",
+    user_id: "user-1",
+    content: "invoice notes",
+    update_time: 600,
+    is_hidden,
+  });
+  const chat = {
+    _id: "c2",
+    _creationTime: 400,
+    id: "chat-2",
+    title: "Invoice audit",
+    user_id: "user-1",
+    update_time: 400,
+  };
+  const outage = new Error("search index unavailable");
+
+  const search = (indexes: Record<"messages" | "chats", unknown[] | Error>) =>
+    (searchMessages as any).handler(
+      {
+        auth: {
+          getUserIdentity: jest
+            .fn<any>()
+            .mockResolvedValue({ subject: "user-1" }),
+        },
+        db: {
+          query: (table: "messages" | "chats") => ({
+            withSearchIndex: () => ({
+              take: async () => {
+                const rows = indexes[table];
+                if (rows instanceof Error) throw rows;
+                return rows;
+              },
+            }),
+            withIndex: () => ({ first: async () => null }),
+          }),
+        },
+      },
+      {
+        searchQuery: "invoice",
+        paginationOpts: { cursor: null, numItems: 20 },
+      },
+    );
+
+  beforeEach(() => {
+    jest.spyOn(console, "warn").mockImplementation(() => {});
+    jest.spyOn(console, "error").mockImplementation(() => {});
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it.each([
+    ["both indexes fail", { messages: outage, chats: outage }],
+    ["messages fail and no title matches", { messages: outage, chats: [] }],
+    ["titles fail and no message matches", { messages: [], chats: outage }],
+    [
+      "titles fail and only a hidden message matches",
+      { messages: [message(true)], chats: outage },
+    ],
+  ])("fails instead of reporting no matches when %s", async (_, indexes) => {
+    await expect(search(indexes)).rejects.toThrow();
+  });
+
+  it("returns an empty page when both indexes were searched", async () => {
+    await expect(search({ messages: [], chats: [] })).resolves.toEqual({
+      page: [],
+      isDone: true,
+      continueCursor: "",
+    });
+  });
+
+  it("keeps the matches of the index that was searched", async () => {
+    const titles = await search({ messages: outage, chats: [chat] });
+    expect(titles.page).toMatchObject([{ chat_id: "chat-2" }]);
+    const messages = await search({ messages: [message()], chats: outage });
+    expect(messages.page).toMatchObject([{ id: "msg-1" }]);
   });
 });

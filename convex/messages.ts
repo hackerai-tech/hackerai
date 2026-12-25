@@ -2816,18 +2816,23 @@ export const searchMessages = query({
       const chatResults =
         chatSearch.status === "fulfilled" ? chatSearch.value : [];
 
-      if (messageResults.length === 0 && chatResults.length === 0) {
+      // Filter out hidden messages from search results
+      const visibleMessageResults = messageResults.filter(
+        (msg) => msg.is_hidden !== true,
+      );
+
+      if (visibleMessageResults.length === 0 && chatResults.length === 0) {
+        // An empty page tells the user that nothing matches, which is unknown
+        // when an index could not be searched.
+        if (failedIndexes.length > 0) {
+          throw new Error("Message search did not complete");
+        }
         return {
           page: [],
           isDone: true,
           continueCursor: "",
         };
       }
-
-      // Filter out hidden messages from search results
-      const visibleMessageResults = messageResults.filter(
-        (msg) => msg.is_hidden !== true,
-      );
 
       // Create a map to track which chats have message matches
       const messageChatIds = new Set(
@@ -2991,11 +2996,7 @@ export const searchMessages = query({
             ? { name: error.name, message: error.message }
             : String(error),
       });
-      return {
-        page: [],
-        isDone: true,
-        continueCursor: "",
-      };
+      throw error;
     }
   },
 });
