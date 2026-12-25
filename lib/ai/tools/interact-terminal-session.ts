@@ -24,7 +24,10 @@ import {
   TERMINAL_OUTPUT_GAP_WARNING,
   TERMINAL_OUTPUT_INCOMPLETE_ERROR,
 } from "./utils/pty-wait-utils";
-import { TerminalInputRefusedError } from "./utils/pty-exited-promise";
+import {
+  TerminalInputCanceledError,
+  TerminalInputRefusedError,
+} from "./utils/pty-exited-promise";
 import { translateInput } from "./utils/pty-keys";
 import {
   INTERACT_TERMINAL_DEFAULT_WAIT_TIMEOUT_SECONDS,
@@ -494,7 +497,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         // Tmux key names (C-c, Up, Enter, ...) were translated before review;
         // raw text has a trailing newline normalized to CR for submission.
         try {
-          await session.handle.sendInput(bytes);
+          await session.handle.sendInput(bytes, abortSignal);
           if (hostInput)
             pendingHostLines.set(session, {
               line: hostInput.pendingLine,
@@ -507,6 +510,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                   !hostInput.pendingDiscarded),
             });
         } catch (err) {
+          if (err instanceof TerminalInputCanceledError)
+            return errorResult(err.message);
           // The bytes may have reached the shell even though the send
           // failed, so the pending line is unknown from here on.
           if (hostInput)

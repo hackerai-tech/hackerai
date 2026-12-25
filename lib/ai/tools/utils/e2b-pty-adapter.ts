@@ -16,7 +16,9 @@ import {
 } from "@e2b/code-interpreter";
 import {
   createResolvableExited,
+  TerminalInputCanceledError,
   TerminalInputRefusedError,
+  waitForTerminalReadiness,
   type PtyExitResult,
 } from "./pty-exited-promise";
 
@@ -61,7 +63,7 @@ interface SandboxWithPty {
 
 export interface PtyHandle {
   readonly pid: number;
-  sendInput(bytes: Uint8Array): Promise<void>;
+  sendInput(bytes: Uint8Array, signal?: AbortSignal): Promise<void>;
   resize(cols: number, rows: number): Promise<void>;
   kill(): Promise<void>;
   /** Returns an unsubscribe function. */
@@ -219,13 +221,15 @@ export async function createE2BPtyHandle(
 
   return {
     pid,
-    async sendInput(bytes: Uint8Array): Promise<void> {
+    async sendInput(bytes: Uint8Array, signal?: AbortSignal): Promise<void> {
       // Sent only once its output can be seen again, and never twice.
+      if (signal?.aborted) throw new TerminalInputCanceledError();
       while (reconnecting) {
         terminalNeeded();
-        await reconnecting;
+        await waitForTerminalReadiness(reconnecting, signal);
       }
-      if (lost) throw new TerminalInputRefusedError();
+      if (signal?.aborted) throw new TerminalInputCanceledError();
+      if (lost || killed) throw new TerminalInputRefusedError();
       await pty.sendInput(pid, bytes);
     },
     async resize(cols: number, rows: number): Promise<void> {

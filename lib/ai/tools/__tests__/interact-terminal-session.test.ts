@@ -408,6 +408,73 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     ptySessionManager.forget("chat-1", session.sessionId);
   });
 
+  test("Stop while Cloud input awaits reconnect prevents the pending send", async () => {
+    const controller = new AbortController();
+    const disconnected = Promise.withResolvers<never>();
+    const reconnecting = Promise.withResolvers<void>();
+    const connected = Promise.withResolvers<void>();
+    const pty = {
+      create: async () => ({ pid: 42, wait: () => disconnected.promise }),
+      connect: jest.fn(async () => {
+        reconnecting.resolve();
+        await connected.promise;
+        return { pid: 42, wait: () => new Promise(() => {}) };
+      }),
+      sendInput: jest.fn(async () => {}),
+      kill: async () => true,
+    };
+    const sandbox = { ...makeFakeE2BSandbox(), pty };
+    const { context, ptySessionManager } = makeContext({
+      sandbox,
+      requestToolApproval: async () => {
+        disconnected.reject(new Error("worker paused"));
+        return { approved: true };
+      },
+    });
+    const { createE2BPtyHandle: create } = jest.requireActual<
+      typeof import("../utils/e2b-pty-adapter")
+    >("../utils/e2b-pty-adapter");
+    const session = await ptySessionManager.create("chat-1", {
+      cols: 120,
+      rows: 30,
+      sandboxIdentity: "e2b",
+      originalCommand: "fixture",
+      createHandle: () =>
+        create(sandbox as unknown as Parameters<typeof create>[0], {
+          cols: 120,
+          rows: 30,
+          beforeReconnect: (needed) => needed,
+        }),
+    });
+    try {
+      const pending = runTool(
+        createInteractTerminalSession(context),
+        {
+          action: "send",
+          session: session.sessionId,
+          input: "fixture\n",
+        },
+        controller.signal,
+      );
+      await reconnecting.promise;
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      controller.abort();
+      // Stop must return even if transport recovery is still blocked.
+      const result = await pending;
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      expect(result).toMatchObject({
+        result: { error: expect.stringContaining("canceled") },
+      });
+      connected.resolve();
+      const next = new TextEncoder().encode("next\n");
+      await session.handle.sendInput(next);
+      expect(pty.sendInput.mock.calls).toEqual([[42, next]]);
+    } finally {
+      connected.resolve();
+      await ptySessionManager.closeAll("chat-1");
+    }
+  });
+
   test("a late approval still reaches a terminal that is neither idle nor silent about missed output", async () => {
     jest.useFakeTimers();
     try {

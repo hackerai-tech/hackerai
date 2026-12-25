@@ -2248,6 +2248,51 @@ exit 7
       expect(options).not.toHaveProperty("envVars");
   });
 
+  test("Stop during Cloud shell creation releases the unused shell and its slot", async () => {
+    const stop = new AbortController();
+    const exit = Promise.withResolvers<{ exitCode: number }>();
+    const pty = {
+      create: async () => {
+        stop.abort();
+        return { pid: 42, wait: () => exit.promise };
+      },
+      kill: jest.fn(async () => {
+        exit.resolve({ exitCode: 0 });
+        return true;
+      }),
+      sendInput: jest.fn(),
+    };
+    const { context, ptySessionManager } = makeContext({
+      sandbox: { ...makeFakeE2BSandbox(), pty },
+    });
+    mockCreateE2BPtyHandle.mockImplementationOnce(
+      jest.requireActual<typeof import("../utils/e2b-pty-adapter")>(
+        "../utils/e2b-pty-adapter",
+      ).createE2BPtyHandle,
+    );
+    try {
+      const result = await runTool(
+        createRunTerminalCmd(context),
+        {
+          command: "echo fixture",
+          brief: "open shell",
+          interactive: true,
+          is_background: false,
+          timeout: 5,
+        },
+        stop.signal,
+      );
+      expect(result).toMatchObject({
+        result: { error: expect.stringContaining("canceled") },
+      });
+      expect(pty.sendInput).not.toHaveBeenCalled();
+      expect(pty.kill).toHaveBeenCalledWith(42);
+      expect(ptySessionManager.list("chat-1")).toEqual([]);
+    } finally {
+      await ptySessionManager.closeAll("chat-1");
+    }
+  });
+
   test("owns a cloud shell's browser state before a later browser command", async () => {
     const fakeHandle = makeFakeHandle();
     const e2b = makeFakeE2BSandbox();
@@ -2264,13 +2309,18 @@ exit 7
     } as unknown as NonNullable<ToolContext["browserSessions"]>;
 
     setTimeout(() => fakeHandle.resolveExit(0), 10);
-    await runTool(createRunTerminalCmd(context), {
-      command: "python3 -c 'print(123)'",
-      brief: "open a shell before using the browser",
-      is_background: false,
-      timeout: 5,
-      interactive: true,
-    });
+    const { signal } = new AbortController();
+    await runTool(
+      createRunTerminalCmd(context),
+      {
+        command: "python3 -c 'print(123)'",
+        brief: "open a shell before using the browser",
+        is_background: false,
+        timeout: 5,
+        interactive: true,
+      },
+      signal,
+    );
 
     expect(prepareBrowser).toHaveBeenCalledWith(e2b, "interactive_shell");
     expect(mockCreateE2BPtyHandle).toHaveBeenCalledWith(
@@ -2288,6 +2338,7 @@ exit 7
       new TextEncoder().encode(
         "source /tmp/hackerai-browser-111111111111111111111111/bin/../guard.sh || exit 75; export BASH_ENV=/tmp/hackerai-browser-111111111111111111111111/bin/../guard.sh PATH=/tmp/hackerai-browser-111111111111111111111111/bin:\"$PATH\"; umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; python3 -c 'print(123)'\n",
       ),
+      signal,
     );
   });
 
