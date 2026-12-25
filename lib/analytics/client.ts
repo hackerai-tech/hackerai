@@ -136,6 +136,8 @@ function captureWithPostHogClient(
           properties.chat_edit_save_rejected_version === 1) ||
         (event === "chat_share_rejected" &&
           properties.chat_share_rejected_version === 1) ||
+        (event === "chat_share_fork_rejected" &&
+          properties.chat_share_fork_rejected_version === 1) ||
         (event === "chat_persistence_check_rejected" &&
           properties.chat_persistence_check_rejected_version === 1) ||
         (event === DESKTOP_STREAM_CANCEL_NONCONFIRMATION_EVENT &&

@@ -12,6 +12,7 @@ const mockClient = {
 jest.mock("convex/react", () => ({
   useConvex: () => mockClient,
   useMutation: () => jest.fn(),
+  useConvexAuth: () => ({ isLoading: false, isAuthenticated: true }),
 }));
 jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: jest.fn() }),

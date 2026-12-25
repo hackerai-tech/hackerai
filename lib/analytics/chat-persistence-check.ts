@@ -11,6 +11,8 @@ export const CHAT_EDIT_SAVE_REJECTED_EVENT = "chat_edit_save_rejected";
 const EDIT_VERSION_KEY = "chat_edit_save_rejected_version";
 export const CHAT_SHARE_REJECTED_EVENT = "chat_share_rejected";
 const SHARE_VERSION_KEY = "chat_share_rejected_version";
+export const CHAT_SHARE_FORK_REJECTED_EVENT = "chat_share_fork_rejected";
+const SHARE_FORK_VERSION_KEY = "chat_share_fork_rejected_version";
 const VERSION = 1;
 
 /**
@@ -50,6 +52,13 @@ const EDIT_FAILURE_PREFIX =
 
 const SHARE_FAILURE_PREFIX =
   /^\[CONVEX M\(sharedChats:shareChat\)\] \[Request ID: ([a-f0-9]{16})\] Server Error(?:\n|$)/;
+
+const SHARE_FORK_FAILURE_PREFIX =
+  /^\[CONVEX M\(sharedChats:forkSharedChat\)\] \[Request ID: ([a-f0-9]{16})\] Server Error(?:\n|$)/;
+
+export function readChatShareForkRequestId(error: unknown): string | null {
+  return readServerRequestId(error, SHARE_FORK_FAILURE_PREFIX);
+}
 
 export function readChatShareRequestId(error: unknown): string | null {
   return readServerRequestId(error, SHARE_FAILURE_PREFIX);
@@ -100,10 +109,17 @@ export function projectChatShareRejected(read: ReadField) {
   return projectRejection(read, SHARE_VERSION_KEY);
 }
 
+export function projectChatShareForkRejected(read: ReadField) {
+  return projectRejection(read, SHARE_FORK_VERSION_KEY);
+}
+
 function projectRejection(
   read: ReadField,
   versionKey:
-    typeof VERSION_KEY | typeof EDIT_VERSION_KEY | typeof SHARE_VERSION_KEY,
+    | typeof VERSION_KEY
+    | typeof EDIT_VERSION_KEY
+    | typeof SHARE_VERSION_KEY
+    | typeof SHARE_FORK_VERSION_KEY,
 ): Record<string, unknown> | null {
   const version = read(versionKey);
   const callers = CALLERS[versionKey];
@@ -166,6 +182,18 @@ export function sanitizeChatShareRejectedEvent<T extends object>(
     event,
     CHAT_SHARE_REJECTED_EVENT,
     projectChatShareRejected,
+    resolveExpected,
+  );
+}
+
+export function sanitizeChatShareForkRejectedEvent<T extends object>(
+  event: T | null,
+  resolveExpected: () => FileActionAuthDiagnosticExpectation,
+): T | null {
+  return sanitizeOwnedAuthDiagnosticEvent(
+    event,
+    CHAT_SHARE_FORK_REJECTED_EVENT,
+    projectChatShareForkRejected,
     resolveExpected,
   );
 }

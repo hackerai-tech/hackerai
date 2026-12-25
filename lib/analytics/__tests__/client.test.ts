@@ -138,6 +138,7 @@ describe("client analytics", () => {
       ["unrelated_event", properties],
       ["chat_edit_save_rejected", { chat_edit_save_rejected_version: 2 }],
       ["chat_share_rejected", { chat_share_rejected_version: 2 }],
+      ["chat_share_fork_rejected", { chat_share_fork_rejected_version: 2 }],
       ["sandbox_connection_terminated", { native_auth_diagnostic_version: 2 }],
       ["desktop_bridge_relay_state_changed", { reason: "connected" }],
     ])(
@@ -166,6 +167,17 @@ describe("client analytics", () => {
       );
       expect(mockCapture).toHaveBeenCalledWith("chat_share_rejected", {
         ...share,
+        hackerai_frontend_build_commit: "a".repeat(40),
+      });
+    });
+
+    it("identifies the loaded build for a rejected share fork", () => {
+      const fork = { chat_share_fork_rejected_version: 1 };
+      expect(captureAuthenticatedEvent("chat_share_fork_rejected", fork)).toBe(
+        true,
+      );
+      expect(mockCapture).toHaveBeenCalledWith("chat_share_fork_rejected", {
+        ...fork,
         hackerai_frontend_build_commit: "a".repeat(40),
       });
     });

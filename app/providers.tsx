@@ -61,6 +61,7 @@ import { sanitizeRemoteControlGetTokenAuthDiagnosticEvent } from "@/lib/analytic
 import {
   sanitizeChatEditSaveRejectedEvent,
   sanitizeChatPersistenceCheckRejectedEvent,
+  sanitizeChatShareForkRejectedEvent,
   sanitizeChatShareRejectedEvent,
 } from "@/lib/analytics/chat-persistence-check";
 import { sanitizeAgentHttp413DiagnosticEvent } from "@/lib/analytics/agent-start-privacy";
@@ -353,9 +354,12 @@ export function PostHogProvider({
             );
             const sanitizedEvent = sanitizeStreamCancelAuthDiagnosticEvent(
               sanitizeAgentFollowUpAuthDiagnosticEvent(
-                sanitizeChatShareRejectedEvent(
-                  sanitizeChatEditSaveRejectedEvent(
-                    checkedEvent,
+                sanitizeChatShareForkRejectedEvent(
+                  sanitizeChatShareRejectedEvent(
+                    sanitizeChatEditSaveRejectedEvent(
+                      checkedEvent,
+                      committedDiagnosticExpectation,
+                    ),
                     committedDiagnosticExpectation,
                   ),
                   committedDiagnosticExpectation,
