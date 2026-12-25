@@ -1067,6 +1067,35 @@ it("logs the status script selection in the final spare slot only", async () => 
   }
 });
 
+it("keeps existing fields ahead of the start origin and rejects private values", async () => {
+  const context = {
+    capture_stage: "stream_status",
+    capture_error_kind: "timeout",
+    capture_command_exit_code: "none",
+    capture_sdk_command_diagnostic_version: 1,
+    capture_sdk_command_phase: "start",
+    capture_sdk_start_timeout_origin_v1: "PRIVATE_ERROR",
+  };
+  const key = "capture_sdk_start_timeout_origin_v1";
+  const base = await failedOpenGet(context, "", false);
+  expect(base).not.toHaveProperty(key);
+  for (const spare of [0, 1]) {
+    jest.mocked(phLogger.info).mockClear();
+    const count = 72 - Object.keys(base).length - spare;
+    const filler = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => ["field_" + i, i]),
+    );
+    const fields = await failedOpenGet(
+      { ...filler, ...context, [key]: "rpc_canceled" },
+      "",
+      false,
+    );
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({ ...filler, ...base });
+    expect(key in fields).toBe(spare === 1);
+  }
+});
+
 /** The helper's typed completed-OPEN status deadline, with its delivered progress. */
 const completedOpenContext: Partial<BrowserCaptureFailureContext> = {
   capture_stage: "stream_status",

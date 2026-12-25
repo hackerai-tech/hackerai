@@ -2073,7 +2073,7 @@ describe("GET status wait progress", () => {
   };
   const timeout = () =>
     new TimeoutError("PRIVATE deadline https://private.invalid/?token=PRIVATE");
-  // Literal copies of the texts pinned e2b 2.67.1 appends after its private
+  // Literal copies of the texts the pinned E2B SDK appends after its private
   // transport message as `${message}: ${text}` when it builds a TimeoutError.
   const SDK_TEXTS = {
     rpc_deadline:
@@ -2327,24 +2327,86 @@ describe("GET status wait progress", () => {
       },
     );
 
-    it("omits the hint when the start request rejects", async () => {
+    /** Run GET with a status start request that rejects before any handle. */
+    async function startRejectedGet(error: unknown, fresh = false) {
       const run = jest.fn(async () => {
-        throw sdkTimeout("rpc_deadline");
+        throw error;
       });
       connect(run);
+      const response = await get(
+        fresh ? freshRequest() : getRequest(),
+        routeContext(),
+      );
+      return { response, run };
+    }
 
-      const response = await get(getRequest(), routeContext());
+    it.each(
+      [false, true].flatMap((fresh) =>
+        [...Object.keys(SDK_TEXTS), "unclassified"].map(
+          (origin) => [fresh, origin] as const,
+        ),
+      ),
+    )(
+      "appends the start origin last for a start timeout (fresh: %s, %s)",
+      async (fresh, origin) => {
+        const { response, run } = await startRejectedGet(
+          origin === "unclassified"
+            ? timeout()
+            : sdkTimeout(origin as keyof typeof SDK_TEXTS),
+          fresh,
+        );
 
-      expect(response.status).toBe(503);
-      expect(await response.json()).toEqual({ state: "disconnected" });
-      expect(run).toHaveBeenCalledTimes(1);
-      const { fields } = loggedEvent();
-      expect(progressFields(fields)).toEqual({
-        capture_sdk_command_diagnostic_version: 1,
-        capture_sdk_command_phase: "start",
-      });
-      expect(JSON.stringify(fields)).not.toMatch(LEAKED);
-    });
+        expect(response.status).toBe(503);
+        expect(await response.json()).toEqual({ state: "disconnected" });
+        expect(run).toHaveBeenCalledTimes(1);
+        const { event, fields } = loggedEvent();
+        expect(event).toBe("agent_browser_preview_get_unavailable");
+        expect(fields).toMatchObject({
+          failure_stage: "capture_frame",
+          fresh_requested: fresh,
+          capture_stage: "stream_status",
+          capture_error_kind: "timeout",
+          capture_command_exit_code: "none",
+        });
+        // No wait label: no handle, acknowledgement or helper output exists.
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "start",
+          capture_sdk_start_timeout_origin_v1: origin,
+        });
+        expect(Object.keys(fields).at(-1)).toBe(
+          "capture_sdk_start_timeout_origin_v1",
+        );
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
+
+    it.each<[string, () => unknown, string]>([
+      [
+        "another SDK error",
+        () => new Error(`${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_deadline}`),
+        "other_error",
+      ],
+      [
+        "a thrown string",
+        () => `${PRIVATE_PREFIX}: ${SDK_TEXTS.rpc_canceled}`,
+        "thrown_value",
+      ],
+    ])(
+      "omits the start origin for %s carrying an exact SDK text",
+      async (_case, error, kind) => {
+        const { response } = await startRejectedGet(error());
+
+        expect(response.status).toBe(503);
+        const { fields } = loggedEvent();
+        expect(fields).toHaveProperty("capture_error_kind", kind);
+        expect(progressFields(fields)).toEqual({
+          capture_sdk_command_diagnostic_version: 1,
+          capture_sdk_command_phase: "start",
+        });
+        expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+      },
+    );
   });
 
   it.each<[string, () => unknown]>([
@@ -2616,6 +2678,51 @@ describe("GET status wait progress", () => {
     expect(fields).not.toHaveProperty("capture_sdk_wait_timeout_origin_v1");
     expect(fields).not.toHaveProperty("capture_sdk_delivered_exit_progress_v1");
     expect(fields).not.toHaveProperty("capture_sdk_write_progress_delivery_v1");
+    expect(JSON.stringify(fields)).not.toMatch(LEAKED);
+  });
+
+  it("leaves the POST resume status start timeout without an origin", async () => {
+    const input = {
+      pid: 2,
+      sendStdin: jest.fn(async () => undefined),
+      closeStdin: jest.fn(async () => undefined),
+      wait: jest.fn(async () => ({ exitCode: 0, stdout: "", stderr: "" })),
+    };
+    connect(async (command: string, options?: Record<string, unknown>) => {
+      if (options?.background) {
+        if (options.stdin) return input;
+        throw sdkTimeout("rpc_deadline");
+      }
+      return {
+        exitCode: 0,
+        stdout: command.includes("stream_status")
+          ? JSON.stringify({ data: { port: 1 } })
+          : "",
+        stderr: "",
+      };
+    });
+
+    const response = await post(
+      postRequest({
+        action: "resume",
+        browserSessionName: "default",
+        requestId: "a".repeat(36),
+      }),
+      routeContext(),
+    );
+
+    expect(response.status).toBe(503);
+    const { event, fields } = loggedEvent();
+    expect(event).toBe("agent_browser_preview_post_unavailable");
+    expect(fields).toMatchObject({
+      failure_stage: "capture_frame",
+      capture_stage: "stream_status",
+      capture_error_kind: "timeout",
+    });
+    expect(progressFields(fields)).toEqual({
+      capture_sdk_command_diagnostic_version: 1,
+      capture_sdk_command_phase: "start",
+    });
     expect(JSON.stringify(fields)).not.toMatch(LEAKED);
   });
 
@@ -3006,6 +3113,7 @@ describe("GET status wait progress", () => {
       expect(progressFields(fields)).toEqual({
         capture_sdk_command_diagnostic_version: 1,
         capture_sdk_command_phase: "start",
+        capture_sdk_start_timeout_origin_v1: "rpc_deadline",
       });
       expect(fields).not.toHaveProperty("capture_status_script_v1");
     });
@@ -3935,6 +4043,7 @@ describe("GET status wait progress", () => {
           ["capture_frame_bridge_sdk_phase_v1", phase],
           ["capture_frame_bridge_timeout_origin_v1", origin],
         ]);
+        expect(progressFields(fields)).toEqual({});
         expect(JSON.stringify(fields)).not.toMatch(LEAKED);
       },
     );
