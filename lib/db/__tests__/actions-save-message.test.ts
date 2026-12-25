@@ -1533,9 +1533,11 @@ describe("getChatById", () => {
     "<html><title>502 Bad Gateway</title><body>unrelated host</body></html>",
     "<html><title>403 Forbidden</title><body>cloudflare</body></html>",
     "Cloudflare 502 Bad Gateway",
-  ])("does not add retries for an unrelated error page: %s", async (page) => {
+    "[Request ID: 7f4291c0] ArgumentValidationError: Object is missing a field",
+    "Value is too large (1429551 bytes > maximum size 1048576 bytes)",
+  ])("does not add retries for an unrelated failure: %s", async (message) => {
     const { getChatById, mockQuery } = await loadSaveMessageWithMocks();
-    mockQuery.mockRejectedValue(new Error(page) as never);
+    mockQuery.mockRejectedValue(new Error(message) as never);
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -1593,6 +1595,29 @@ describe("getChatById", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it.each(["429 Too Many Requests", "HTTP 429", '{"status":429}'])(
+    "retries a rate limited chat read: %s",
+    async (message) => {
+      const { getChatById, mockQuery } = await loadSaveMessageWithMocks();
+      mockQuery
+        .mockRejectedValueOnce(new Error(message) as never)
+        .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" } as never);
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        await expect(getChatById({ id: "chat-1" })).resolves.toMatchObject({
+          id: "chat-1",
+        });
+        expect(JSON.parse(String(warnSpy.mock.calls[0][0]))).toMatchObject({
+          event: "chat_fetch_retry_scheduled",
+          retry_reason: "convex_rate_limited",
+        });
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
 
   it("retries Convex queue saturation failures before returning a chat", async () => {
     const { getChatById, mockQuery } = await loadSaveMessageWithMocks();
