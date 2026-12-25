@@ -58,6 +58,7 @@ import {
   type FindingNavigation,
 } from "@/app/components/findings/FindingDetail";
 import { getFindingSeverityDotClasses } from "@/app/components/findings/FindingCard";
+import { FindingCheckBadge } from "@/app/components/findings/FindingCheckBadge";
 import {
   FINDING_EVIDENCE_BASIS_NOTE,
   FindingEvidenceBadge,
@@ -68,6 +69,16 @@ import {
 } from "@/app/components/findings/FindingExportMenu";
 import { FindingRelativeTime } from "@/app/components/findings/FindingTime";
 import { useGlobalState } from "@/app/contexts/GlobalState";
+import {
+  fetchFindingChecksEnabled,
+  useFindingChecksEnabled,
+  useFindingCheckStates,
+} from "@/app/hooks/useFindingChecks";
+import {
+  findingCheckResultLabel,
+  findingCheckState,
+} from "@/lib/findings/independent-check";
+import { useRefutedExportWarning } from "@/app/components/findings/RefutedExportDialog";
 import { useProjects } from "@/app/hooks/useProjects";
 import { useSharedProjectList } from "@/app/contexts/ChatLayoutLists";
 import { useFindingsList } from "@/app/contexts/FindingsList";
@@ -354,6 +365,7 @@ function FindingsPageContent() {
     text: string;
   } | null>(null);
   const [isExporting, setIsExporting] = useState(false);
+  const { confirmRefuted, refutedDialog } = useRefutedExportWarning();
 
   const projectIdFilter =
     project && PROJECT_ID_PATTERN.test(project)
@@ -527,6 +539,17 @@ function FindingsPageContent() {
       ? []
       : (findingsQuery.results ?? [])
   ) as FindingSummary[];
+  const checkStates = useFindingCheckStates(
+    findings,
+    useFindingChecksEnabled(),
+  );
+  const checksShown = checkStates.size > 0;
+  useEffect(() => {
+    if (!checksShown) return;
+    captureAuthenticatedEvent("finding_independent_check_viewed", {
+      surface: "findings_list",
+    });
+  }, [checksShown]);
   const lastObservedSearch = useRef<string | null>(null);
   useEffect(() => {
     if (!isAuthenticated || findingsQuery.status === "LoadingFirstPage") return;
@@ -787,6 +810,11 @@ function FindingsPageContent() {
     try {
       const filters = queryFilters;
       const exportedFindings: FindingSummary[] = [];
+      // An unreadable rollout means off. With it on, a failed read of the
+      // checks fails the export: one could be a refutation to warn about.
+      const withChecks = await fetchFindingChecksEnabled().catch(() => false);
+      const checkLabels = new Map<string, string>();
+      let refuted = 0;
       let cursor: string | null = null;
       let isDone = false;
 
@@ -800,6 +828,16 @@ function FindingsPageContent() {
           paginationOpts: { cursor, numItems: 25 },
         });
         exportedFindings.push(...result.page);
+        if (withChecks) {
+          const checks = await convex.query(
+            api.findingIndependentChecks.getCheckStates,
+            { findingIds: result.page.map(({ finding_id }) => finding_id) },
+          );
+          for (const check of checks) {
+            checkLabels.set(check.finding_id, findingCheckResultLabel(check));
+            if (check.status === "refuted") refuted += 1;
+          }
+        }
         isDone = result.isDone || !result.continueCursor;
         cursor = result.continueCursor || null;
       }
@@ -814,19 +852,31 @@ function FindingsPageContent() {
           finding.cvss_score.toFixed(1),
           finding.status,
           new Date(finding.created_at).toISOString(),
+          ...(withChecks ? [checkLabels.get(finding.finding_id) ?? ""] : []),
         ]);
       const csv = [
-        ["Title", "Target", "Category", "Severity", "CVSS", "Status", "Found"],
+        [
+          "Title",
+          "Target",
+          "Category",
+          "Severity",
+          "CVSS",
+          "Status",
+          "Found",
+          ...(withChecks ? ["Independent check"] : []),
+        ],
         ...rows,
       ]
         .map((row) => row.map(escapeCsvCell).join(","))
         .join("\n");
 
-      const result = await downloadFile({
-        filename: `findings-${new Date().toISOString().slice(0, 10)}.csv`,
-        content: csv,
-        mimeType: "text/csv;charset=utf-8",
-      });
+      const result = (await confirmRefuted(refuted, rows.length))
+        ? await downloadFile({
+            filename: `findings-${new Date().toISOString().slice(0, 10)}.csv`,
+            content: csv,
+            mimeType: "text/csv;charset=utf-8",
+          })
+        : { outcome: "canceled" as const };
       captureFindingEvent({
         operation: "export",
         ...result,
@@ -905,6 +955,7 @@ function FindingsPageContent() {
                 {isExporting ? "Exporting…" : "Export all as CSV"}
               </span>
             </Button>
+            {refutedDialog}
             <Button
               type="button"
               size="sm"
@@ -1357,6 +1408,7 @@ function FindingsPageContent() {
                         aria-label="Findings"
                       >
                         {findings.map((finding) => {
+                          const check = checkStates.get(finding.finding_id);
                           const isChecked = selectedIdSet.has(
                             finding.finding_id,
                           );
@@ -1503,6 +1555,12 @@ function FindingsPageContent() {
                                       {finding.disposition.reason}
                                     </p>
                                   )}
+                                  {check ? (
+                                    <FindingCheckBadge
+                                      state={findingCheckState(check)}
+                                      className="mt-1.5"
+                                    />
+                                  ) : null}
                                 </div>
 
                                 {/* These wrappers only exist to regroup the

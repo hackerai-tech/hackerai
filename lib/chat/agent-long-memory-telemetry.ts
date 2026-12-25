@@ -124,6 +124,7 @@ const BUILT_IN_TOOL_START_FAMILIES: ReadonlyMap<string, ToolStartFamily> =
         "record_finding_hunt_candidate",
         "complete_finding_hunt",
         "compose_bounty_report",
+        "check_finding_independently",
         "manage_schedules",
       ] as const
     ).map((name) => [name, "other_built_in"] as const),

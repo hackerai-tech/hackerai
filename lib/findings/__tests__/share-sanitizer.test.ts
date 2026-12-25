@@ -27,6 +27,7 @@ describe("public finding sanitizer", () => {
       "record_finding_hunt_candidate",
       "complete_finding_hunt",
       "compose_bounty_report",
+      "check_finding_independently",
     ].flatMap((toolName) =>
       [
         "input-streaming",

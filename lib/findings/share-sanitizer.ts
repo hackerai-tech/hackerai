@@ -28,6 +28,7 @@ const PRIVATE_FINDING_FOLLOWUP_TOOLS = new Set([
   "record_finding_hunt_candidate",
   "complete_finding_hunt",
   "compose_bounty_report",
+  "check_finding_independently",
   "manage_schedules",
 ]);
 

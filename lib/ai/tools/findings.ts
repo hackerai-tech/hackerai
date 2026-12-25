@@ -1,5 +1,5 @@
 import { createFindingWithDedupe } from "@/lib/findings/semantic-dedupe";
-import type { FindingCheckStart } from "./finding-check";
+import type { StartFindingCheck } from "./check-finding-independently";
 import { observeFindingTool } from "./finding-telemetry";
 import { tool } from "ai";
 import type { AnySandbox, ToolContext } from "@/types";
@@ -119,16 +119,11 @@ const projectFindingsDescription = (
     ? { description: projectFindingToolDescriptions[name] }
     : {};
 
-/** Present only when this run may check new findings automatically. */
-export type CheckCreatedFinding = (
-  context: ToolContext,
-  created: { findingId: string; toolCallId: string },
-) => Promise<FindingCheckStart>;
-
 export const createCreateVulnerabilityReport = (
   context: ToolContext,
   getCurrentSandbox: () => AnySandbox | null = () => null,
-  checkCreatedFinding?: CheckCreatedFinding,
+  /** Present only when this run may check new findings automatically. */
+  checkCreatedFinding?: StartFindingCheck,
 ) =>
   tool({
     ...createVulnerabilityReportTool,

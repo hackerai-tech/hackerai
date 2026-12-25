@@ -69,6 +69,15 @@ import {
 } from "./FindingEvidenceBadge";
 import { FindingFollowupActions } from "./FindingFollowupActions";
 import { useFindingBountyReport } from "@/app/hooks/useFindingBountyReport";
+import {
+  useFindingCheck,
+  useFindingChecksEnabled,
+} from "@/app/hooks/useFindingChecks";
+import {
+  findingCheckState,
+  isCheckableSeverity,
+} from "@/lib/findings/independent-check";
+import { FindingIndependentCheck } from "./FindingIndependentCheck";
 import { FindingRetestReminder } from "./FindingRetestReminder";
 import {
   FindingAgentRetests,
@@ -507,6 +516,19 @@ export function FindingDetail({
   const retestState = useFindingRetestState(shownFindingId);
   const huntState = useFindingHuntState(shownFindingId);
   const { data: bountyState } = useFindingBountyReport(shownFindingId);
+  const checksEnabled = useFindingChecksEnabled();
+  const latestCheck = useFindingCheck(
+    checksEnabled ? shownFindingId : undefined,
+  );
+  // A severity that cannot be checked shows only a check made before an edit.
+  const check =
+    latestCheck?.origin ||
+    (persistedFinding &&
+      !(persistedFinding instanceof Error) &&
+      isCheckableSeverity(persistedFinding.severity))
+      ? latestCheck
+      : undefined;
+  const checkState = check && findingCheckState(check);
   // The selected tab belongs to one finding; another finding opens on Overview.
   const [tabState, setTabState] = useState<{
     findingId?: string;
@@ -602,7 +624,9 @@ export function FindingDetail({
 
   // Exposure: once per finding encounter, only when the enabled controls are
   // actually shown in the header. Never from flag reads or hidden tabs.
-  const exposed = useRef<{ retest?: string; hunt?: string }>({});
+  const exposed = useRef<{ retest?: string; hunt?: string; check?: string }>(
+    {},
+  );
   useEffect(() => {
     if (!shownFindingId) return;
     if (retestState?.enabled && exposed.current.retest !== shownFindingId) {
@@ -618,7 +642,14 @@ export function FindingDetail({
         hunt_count: huntState.hunts.length,
       });
     }
-  }, [shownFindingId, retestState, huntState, surface]);
+    if (checkState && exposed.current.check !== shownFindingId) {
+      exposed.current.check = shownFindingId;
+      captureExposure("finding_independent_check_viewed", {
+        surface,
+        state: checkState,
+      });
+    }
+  }, [shownFindingId, retestState, huntState, checkState, surface]);
 
   const observed = useRef<string | null>(null);
   useEffect(() => {
@@ -936,6 +967,7 @@ export function FindingDetail({
             retestState={retestState}
             huntState={huntState}
             bountyState={bountyState}
+            check={check}
             showSource={surface === "findings_page"}
             onCloseFinding={
               surface === "findings_page" && finding.status === "active"
@@ -1037,6 +1069,21 @@ export function FindingDetail({
                   {disposition.reason}
                 </p>
               </section>
+            ) : null}
+            {check ? (
+              <FindingIndependentCheck
+                key={finding.finding_id}
+                finding={finding}
+                check={check}
+                onCloseAsFalsePositive={
+                  surface === "findings_page" && finding.status === "active"
+                    ? () => {
+                        setClosureReason("false_positive");
+                        setIsCloseDialogOpen(true);
+                      }
+                    : undefined
+                }
+              />
             ) : null}
             <OverviewSection
               id={sectionId("overview")}

@@ -365,3 +365,62 @@ it("focuses the bug bounty report first in the narrow export dialog", async () =
     ).toHaveFocus(),
   );
 });
+
+describe("independent check action", () => {
+  const high = { ...finding, severity: "high" } as FindingDetailRecord;
+  const openMore = () =>
+    userEvent.click(screen.getByRole("button", { name: "More actions" }));
+
+  it.each([
+    [{ status: "not_checked", outdated: false }, "Check independently"],
+    [
+      { status: "not_checked", outdated: false, origin: "automatic" },
+      "Check again",
+    ],
+    [
+      { status: "confirmed", outdated: true, origin: "automatic" },
+      "Check again",
+    ],
+  ] as const)(
+    "replaces Verify with Agent for %j with an unsent request",
+    async (check, name) => {
+      renderActions({ finding: high, check });
+      await openMore();
+      expect(screen.queryByRole("menuitem", { name: /Verify/ })).toBeNull();
+      await userEvent.click(screen.getByRole("menuitem", { name }));
+      expect(getDraftContentById("chat-1")).toContain(
+        'check_finding_independently with finding_id "finding-1"',
+      );
+      expect(push).toHaveBeenCalledWith("/c/chat-1");
+      expect(setInput).not.toHaveBeenCalled();
+    },
+  );
+
+  it("offers no second check while one runs", async () => {
+    renderActions({
+      finding: high,
+      check: { status: "checking", outdated: false, origin: "on_demand" },
+    });
+    await openMore();
+    expect(screen.getByRole("menuitem", { name: /Checking/ })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  });
+
+  it.each([
+    ["the rollout is off or unknown", high, undefined],
+    [
+      "the severity cannot be checked",
+      { ...finding, severity: "medium" } as FindingDetailRecord,
+      { status: "not_checked", outdated: false } as const,
+    ],
+  ])("keeps Verify with Agent when %s", async (_name, shown, check) => {
+    renderActions({ finding: shown, check });
+    await openMore();
+    expect(
+      screen.getByRole("menuitem", { name: "Verify with Agent" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Check/ })).toBeNull();
+  });
+});

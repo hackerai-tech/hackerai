@@ -21,7 +21,12 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
+import { fetchFindingChecksEnabled } from "@/app/hooks/useFindingChecks";
 import { captureFindingEvent } from "@/lib/findings/client-telemetry";
+import {
+  hasFindingCheckResult,
+  type FindingCheckView,
+} from "@/lib/findings/independent-check";
 import { downloadFindingsReport } from "@/lib/findings/export-client";
 import type { FindingExportFormat } from "@/lib/findings/export";
 import { cn } from "@/lib/utils";
@@ -31,6 +36,7 @@ import {
   BountyReportMenuItem,
   type BountyReportEntry,
 } from "./FindingBountyReportItem";
+import { useRefutedExportWarning } from "./RefutedExportDialog";
 
 /** Thrown by getFindings when any requested finding no longer exists. */
 export class FindingExportUnavailableError extends Error {
@@ -52,14 +58,44 @@ const EXPORT_FORMATS: Array<{
   { format: "sarif", label: "SARIF 2.1", hint: "For code scanning tools" },
 ];
 
+const exportedCheck = ({
+  origin: _origin,
+  subagent_id: _subagentId,
+  started_at: _startedAt,
+  ...check
+}: FindingCheckView) => check;
+
 /**
- * The one export flow for findings: download, telemetry, errors and a busy
- * guard. Keep the hook in a component that stays mounted while a menu closes,
- * so every entry point shares the guard and the status announcement.
+ * The findings with their independent check results, for a user who may see
+ * them. An unreadable rollout means off. A check that cannot be read fails
+ * the export instead: it could be a refutation the user must be warned about.
+ */
+async function withIndependentChecks(
+  findings: FindingDetailRecord[],
+  readCheck: (findingId: string) => Promise<FindingCheckView | null>,
+): Promise<FindingDetailRecord[]> {
+  if (!(await fetchFindingChecksEnabled().catch(() => false))) return findings;
+  return Promise.all(
+    findings.map(async (finding) => {
+      const check = await readCheck(finding.finding_id);
+      return check && hasFindingCheckResult(check)
+        ? { ...finding, independent_check: exportedCheck(check) }
+        : finding;
+    }),
+  );
+}
+
+/**
+ * The one export flow for findings: independent checks, the warning before a
+ * refuted finding, download, telemetry, errors and a busy guard. Keep the hook
+ * in a component that stays mounted while a menu closes, so every entry point
+ * shares the guard, and render its FindingExportStatus.
  */
 export function useFindingExport(
   getFindings: () => Promise<FindingDetailRecord[]>,
 ) {
+  const convex = useConvex();
+  const { confirmRefuted, refutedDialog } = useRefutedExportWarning();
   const [busyFormat, setBusyFormat] = useState<FindingExportFormat | null>(
     null,
   );
@@ -78,10 +114,20 @@ export function useFindingExport(
     });
     let resultCount: number | undefined;
     try {
-      const findings = await getFindings();
-      if (findings.length === 0) throw new FindingExportUnavailableError();
-      resultCount = findings.length;
-      const result = await downloadFindingsReport(findings, format);
+      const selected = await getFindings();
+      if (selected.length === 0) throw new FindingExportUnavailableError();
+      resultCount = selected.length;
+      const findings = await withIndependentChecks(selected, (findingId) =>
+        convex.query(api.findingIndependentChecks.getLatestCheck, {
+          findingId,
+        }),
+      );
+      const refuted = findings.filter(
+        (finding) => finding.independent_check?.status === "refuted",
+      ).length;
+      const result = (await confirmRefuted(refuted, findings.length))
+        ? await downloadFindingsReport(findings, format)
+        : { outcome: "canceled" as const };
       captureFindingEvent({
         operation: "export",
         phase: "save",
@@ -116,20 +162,24 @@ export function useFindingExport(
     }
   };
 
-  return { busyFormat, isBusy: busyFormat !== null, exportAs };
+  return { busyFormat, isBusy: busyFormat !== null, exportAs, refutedDialog };
 }
 
 export type FindingExporter = ReturnType<typeof useFindingExport>;
 
+/** Announces the export and asks before a refuted finding. One per exporter. */
 export function FindingExportStatus({
   exporter,
 }: {
   exporter: FindingExporter;
 }) {
   return (
-    <span className="sr-only" role="status" aria-live="polite">
-      {exporter.isBusy ? "Preparing export…" : ""}
-    </span>
+    <>
+      <span className="sr-only" role="status" aria-live="polite">
+        {exporter.isBusy ? "Preparing export…" : ""}
+      </span>
+      {exporter.refutedDialog}
+    </>
   );
 }
 

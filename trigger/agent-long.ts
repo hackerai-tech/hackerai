@@ -450,9 +450,11 @@ import {
   type SubagentToolsRuntimeConfig,
 } from "@/lib/ai/tools/subagent-tools";
 import {
+  currentUserRequest,
   findingCheckUserScope,
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
+import type { StartFindingCheck } from "@/lib/ai/tools/check-finding-independently";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -3607,6 +3609,21 @@ export const agentLongTask = task({
                   ),
               };
             };
+            const startCheck =
+              (origin: "automatic" | "on_demand"): StartFindingCheck =>
+              (toolContext, finding) =>
+                startFindingCheck(toolContext, delegationConfig(), {
+                  ...finding,
+                  origin,
+                  userScope: findingCheckUserScope(
+                    messagesForProcessing,
+                    userFollowUps,
+                  ),
+                  currentRequest: currentUserRequest(
+                    messagesForProcessing,
+                    userFollowUps,
+                  ),
+                });
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3686,15 +3703,10 @@ export const agentLongTask = task({
                 // for a check on the paid model.
                 ...((await findingCheckAssignment) &&
                   !paidDailyFreeAllowanceReservation && {
-                    checkCreatedFinding: (toolContext, created) =>
-                      startFindingCheck(toolContext, delegationConfig(), {
-                        ...created,
-                        origin: "automatic",
-                        userScope: findingCheckUserScope(
-                          messagesForProcessing,
-                          userFollowUps,
-                        ),
-                      }),
+                    checkCreatedFinding: startCheck("automatic"),
+                    ...(findingWorkflowToolsRelevant && {
+                      checkFindingOnDemand: startCheck("on_demand"),
+                    }),
                   }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {

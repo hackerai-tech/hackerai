@@ -80,3 +80,19 @@ it("asks a hunt to start first, save candidates one by one and never touch the r
   expect(hunt).not.toContain("private analysis text");
   expect(hunt).not.toContain("update_vulnerability_report");
 });
+
+it("asks for an independent check without steering the validator that reads it", () => {
+  const finding = {
+    finding_id: "f1",
+    updated_at: 7,
+    target: "https://private.example.test",
+    evidence: "sensitive capture",
+    poc_script_code: "curl /private",
+  } as FindingDetailRecord;
+  const check = findingFollowupPrompt(finding, "check");
+  expect(check).toContain('check_finding_independently with finding_id "f1"');
+  // This text becomes part of the scope the validator receives.
+  for (const leaked of [finding.target, finding.evidence, "curl"])
+    expect(check).not.toContain(leaked);
+  expect(check).not.toMatch(/do not test|get_report|confirmed|vulnerab/i);
+});

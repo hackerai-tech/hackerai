@@ -37,6 +37,11 @@ import {
   findingFollowupPrompt,
   type FindingFollowupIntent,
 } from "@/lib/findings/followup";
+import {
+  findingCheckAction,
+  isCheckableSeverity,
+  type FindingCheckView,
+} from "@/lib/findings/independent-check";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { v4 as uuidv4 } from "uuid";
 import { captureFindingEvent } from "@/lib/findings/client-telemetry";
@@ -65,6 +70,7 @@ const REQUEST_NAMES: Record<FindingFollowupIntent, string> = {
   verify: "verification request",
   retest: "retest request",
   hunt: "hunt request",
+  check: "independent check request",
 };
 
 /**
@@ -169,6 +175,7 @@ export function FindingFollowupActions({
   retestState,
   huntState,
   bountyState,
+  check,
   showSource,
   onCloseFinding,
 }: {
@@ -179,6 +186,8 @@ export function FindingFollowupActions({
   huntState: FindingHuntState | undefined;
   /** Offers the bug bounty report in Export only when the rollout is on. */
   bountyState?: BountyReportState;
+  /** The finding's independent check; absent unless the rollout is on. */
+  check?: FindingCheckView;
   showSource: boolean;
   onCloseFinding?: () => void;
 }) {
@@ -299,10 +308,22 @@ export function FindingFollowupActions({
               event.preventDefault();
             }}
           >
-            <DropdownMenuItem onSelect={() => prepare("verify")}>
-              <ShieldCheck className="size-4" aria-hidden="true" />
-              Verify with Agent
-            </DropdownMenuItem>
+            {check && isCheckableSeverity(finding.severity) ? (
+              <DropdownMenuItem
+                disabled={check.status === "checking"}
+                onSelect={() => prepare("check")}
+              >
+                <ShieldCheck className="size-4" aria-hidden="true" />
+                {check.status === "checking"
+                  ? "Checking…"
+                  : findingCheckAction(check)}
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuItem onSelect={() => prepare("verify")}>
+                <ShieldCheck className="size-4" aria-hidden="true" />
+                Verify with Agent
+              </DropdownMenuItem>
+            )}
             {exportInMore ? (
               <DropdownMenuItem
                 disabled={exporter.isBusy}

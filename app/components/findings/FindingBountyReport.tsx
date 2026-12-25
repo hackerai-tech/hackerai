@@ -15,6 +15,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Button } from "@/components/ui/button";
 import { MemoizedMarkdown } from "@/app/components/MemoizedMarkdown";
 import { BountyReportBody } from "./FindingBountyReportBody";
+import { RefutedExportDialog } from "./RefutedExportDialog";
 import { downloadFile } from "@/lib/utils/file-download";
 import { cn } from "@/lib/utils";
 import type { BountyCheck, BountyCheckId } from "@/lib/findings/bounty-report";
@@ -503,6 +504,10 @@ export function FindingBountyReport({
   const shown = showingLatest ? latest : older;
   const [pendingSecret, setPendingSecret] = useState<string | null>(null);
   const [busy, setBusy] = useState<"copy" | "download" | null>(null);
+  // An export of a refuted finding, waiting for the user's confirmation.
+  const [confirming, setConfirming] = useState<"copy" | "download" | null>(
+    null,
+  );
 
   // While a pinned version's own read is pending (a newer compose made it
   // no longer the latest), keep showing the report already on screen.
@@ -582,13 +587,28 @@ export function FindingBountyReport({
     }
   };
 
-  const copy = async () => {
+  // The server refuses a refuted finding this page did not know about.
+  const askRefuted = (error: unknown, action: "copy" | "download") => {
+    if (
+      !(error instanceof BountyReportRequestError) ||
+      error.code !== "refuted"
+    )
+      return false;
+    if (report) refresh(report.version);
+    setConfirming(action);
+    return true;
+  };
+
+  const copy = async (confirmRefuted = false) => {
     if (!report) return;
     setBusy("copy");
     try {
-      await copyText(() => loadBountyReportMarkdown(findingId, report.version));
+      await copyText(() =>
+        loadBountyReportMarkdown(findingId, report.version, confirmRefuted),
+      );
       toast.success("Report copied as Markdown.");
     } catch (error) {
+      if (askRefuted(error, "copy")) return;
       if (error instanceof BountyReportRequestError)
         refused(error, report.version);
       else toast.error("Could not copy the report.");
@@ -597,20 +617,27 @@ export function FindingBountyReport({
     }
   };
 
-  const download = async () => {
+  const download = async (confirmRefuted = false) => {
     if (!report) return;
     setBusy("download");
     try {
       await downloadFile({
         filename: `bug-bounty-report-v${report.version}.md`,
-        content: () => loadBountyReportMarkdown(findingId, report.version),
+        content: () =>
+          loadBountyReportMarkdown(findingId, report.version, confirmRefuted),
         mimeType: "text/markdown",
       });
     } catch (error) {
+      if (askRefuted(error, "download")) return;
       refused(error, report.version);
     } finally {
       setBusy(null);
     }
+  };
+
+  const exportReport = (action: "copy" | "download") => {
+    if (report?.independentCheck?.refuted) setConfirming(action);
+    else void (action === "copy" ? copy() : download());
   };
 
   const canExport = !!report?.canExport && busy === null && !pendingSecret;
@@ -712,6 +739,20 @@ export function FindingBountyReport({
             ) : (
               <MemoizedMarkdown content={report.markdown} />
             )}
+            {report.independentCheck ? (
+              <section
+                aria-labelledby="bounty-independent-check"
+                className="mt-8 border-t border-border pt-6"
+              >
+                <h2
+                  id="bounty-independent-check"
+                  className="mb-3 text-lg font-semibold"
+                >
+                  Independent check
+                </h2>
+                <MemoizedMarkdown content={report.independentCheck.markdown} />
+              </section>
+            ) : null}
           </article>
         </div>
       </>
@@ -736,7 +777,7 @@ export function FindingBountyReport({
               size="sm"
               className="min-h-11 flex-1 sm:min-h-8 sm:flex-none"
               disabled={!canExport}
-              onClick={() => void copy()}
+              onClick={() => exportReport("copy")}
             >
               {busy === "copy" ? "Copying…" : "Copy Markdown"}
             </Button>
@@ -744,7 +785,7 @@ export function FindingBountyReport({
               size="sm"
               className="min-h-11 flex-1 sm:min-h-8 sm:flex-none"
               disabled={!canExport}
-              onClick={() => void download()}
+              onClick={() => exportReport("download")}
             >
               {busy === "download" ? "Downloading…" : "Download .md"}
             </Button>
@@ -752,6 +793,15 @@ export function FindingBountyReport({
         ) : null}
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto">{body}</div>
+      <RefutedExportDialog
+        open={confirming !== null}
+        action={confirming === "copy" ? "Copy" : "Download"}
+        onCancel={() => setConfirming(null)}
+        onConfirm={() => {
+          setConfirming(null);
+          void (confirming === "copy" ? copy(true) : download(true));
+        }}
+      />
     </div>
   );
 }

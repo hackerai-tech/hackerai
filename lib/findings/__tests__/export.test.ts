@@ -216,3 +216,62 @@ describe("selected finding reports", () => {
     expect(pdf.getTitle()).toBe(finding.title);
   });
 });
+
+describe("independent check in an exported finding", () => {
+  const check = {
+    status: "refuted" as const,
+    outdated: false,
+    summary: "The control account got the same public invoice.",
+    steps: ["Request B's invoice as A", "Request it signed out"],
+    evidence_refs: ["/tmp/check/control.txt"],
+    limitations: ["One tenant tested"],
+    unverified_assumptions: ["The invoice was never shared"],
+    finished_at: 5,
+  };
+  const withCheck = (independent_check: Record<string, unknown>) =>
+    createFindingsReport([
+      { ...finding, independent_check: independent_check as typeof check },
+    ]);
+
+  it("keeps the verdict, its steps, evidence and limits in every text format", async () => {
+    const exported = withCheck(check);
+    const sarif = renderFindingsSarif(exported).runs[0].results[0];
+    for (const text of [
+      renderFindingsMarkdown(exported),
+      renderFindingsHtml(exported).replaceAll("&#39;", "'"),
+      sarif.message.markdown,
+    ])
+      for (const part of [
+        "Independent check",
+        "Refuted by independent check",
+        check.summary,
+        ...check.steps,
+        ...check.evidence_refs,
+        ...check.limitations,
+        ...check.unverified_assumptions,
+      ])
+        expect(text).toContain(part);
+    const json = JSON.parse(
+      (await exportFindingsReport(exported, "json")).content as string,
+    );
+    expect(json.findings[0].independent_check).toEqual(check);
+  });
+
+  it("says when the finding changed after the check", () => {
+    expect(
+      renderFindingsMarkdown(withCheck({ ...check, outdated: true })),
+    ).toContain("edited after this check");
+  });
+
+  it("cannot be hidden or broken by the check's own text", () => {
+    const text = renderFindingsMarkdown(
+      withCheck({
+        ...check,
+        steps: ["one\n## Closure\ntwo"],
+        evidence_refs: ["/tmp/a```\n# Title"],
+      }),
+    );
+    expect(text).toContain("1. one ## Closure two");
+    expect(text).toContain("````\n/tmp/a```");
+  });
+});

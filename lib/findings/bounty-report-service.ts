@@ -34,6 +34,13 @@ import {
   type BountyStep,
 } from "./bounty-report";
 import type { Cvss40Basis, Cvss40Breakdown } from "./cvss40";
+import { renderFindingCheckMarkdown } from "./markdown";
+import {
+  collectCredentialValues,
+  findSecrets,
+  redactSecrets,
+  SecretScanLimitError,
+} from "./secrets";
 
 const serviceKey = () => process.env.CONVEX_SERVICE_ROLE_KEY!;
 
@@ -66,7 +73,8 @@ export type BountyReportAgentInput = {
 
 export type BountyReportFailure = {
   success: false;
-  error: "not_found" | "conflict" | "invalid" | "too_large" | "blocked";
+  error:
+    "not_found" | "conflict" | "invalid" | "too_large" | "blocked" | "refuted";
   message: string;
   checks?: BountyCheck[];
 };
@@ -525,6 +533,52 @@ const loadCheckedReport = async (
   };
 };
 
+/** The finding's independent check, as the page and the download show it. */
+export type BountyReportCheck = { refuted: boolean; markdown: string };
+
+/** Every likely secret goes, with the values `sources` label as credentials. */
+const redactCheck = (markdown: string, sources: readonly string[]) => {
+  try {
+    const known = sources.flatMap(collectCredentialValues);
+    return redactSecrets(
+      markdown,
+      findSecrets(markdown, known),
+      () => "<REDACTED>",
+    );
+  } catch (error) {
+    if (error instanceof SecretScanLimitError)
+      return "Withheld: this result could not be scanned for secrets.";
+    throw error;
+  }
+};
+
+/**
+ * The finding's latest check result, or undefined without one. It is not part
+ * of the stored report, so it is redacted here: secrets of its own, and any
+ * the finding labels. Evidence paths are private to the sandbox and left out.
+ */
+const loadIndependentCheck = async (
+  userId: string,
+  chatId: string,
+  findingId: string,
+): Promise<BountyReportCheck | undefined> => {
+  const check = await getConvexClient().query(
+    api.findingIndependentChecks.getLatestCheckForBackend,
+    { serviceKey: serviceKey(), userId, findingId },
+  );
+  const markdown =
+    check && renderFindingCheckMarkdown({ ...check, evidence_refs: [] });
+  if (!markdown) return undefined;
+  const finding = await readFinding(userId, chatId, findingId);
+  return {
+    refuted: check.status === "refuted",
+    markdown: redactCheck(
+      markdown,
+      finding ? BOUNTY_RESTORE_FIELDS.map((field) => finding[field] ?? "") : [],
+    ),
+  };
+};
+
 /**
  * The stored report in the parts the report view lays out, with no value
  * restored. A row that no longer renders gives none; the view then shows
@@ -550,14 +604,20 @@ export async function getBountyReportView({
   userId,
   findingId,
   version,
+  independentCheck = false,
 }: {
   userId: string;
   findingId: string;
   version?: number;
+  /** Include the finding's independent check, when this user may see it. */
+  independentCheck?: boolean;
 }) {
   const loaded = await loadCheckedReport(userId, findingId, version);
   if (!loaded) return failure("not_found", "The report is not available.");
   const { row, keptValues, checks, canExport } = loaded;
+  const check = independentCheck
+    ? await loadIndependentCheck(userId, row.chat_id, findingId)
+    : undefined;
   return {
     success: true as const,
     version: row.version,
@@ -568,6 +628,7 @@ export async function getBountyReportView({
     checks,
     canExport,
     secrets: toSecretViews(row.secrets, keptValues),
+    ...(check && { independentCheck: check }),
   };
 }
 
@@ -578,12 +639,14 @@ export async function setBountySecretDecision({
   version,
   secretId,
   decision,
+  independentCheck,
 }: {
   userId: string;
   findingId: string;
   version: number;
   secretId: string;
   decision: "redact" | "keep";
+  independentCheck?: boolean;
 }) {
   const result = await getConvexClient().mutation(
     api.findingBountyReports.setDecisionForBackend,
@@ -597,23 +660,28 @@ export async function setBountySecretDecision({
     },
   );
   if (!result.success) return failure(result.error, result.message);
-  return getBountyReportView({ userId, findingId, version });
+  return getBountyReportView({ userId, findingId, version, independentCheck });
 }
 
 /**
  * The Markdown to download. Refused while a check blocks export, with the
  * same checks the view shows. Kept values are read again from the finding
  * and restored in memory only; a Keep whose value no longer matches its hash
- * is unresolved, so it blocks the download.
+ * is unresolved, so it blocks the download. A finding its independent check
+ * refuted is refused too, until the user confirms.
  */
 export async function renderBountyReportDownload({
   userId,
   findingId,
   version,
+  independentCheck = false,
+  confirmRefuted = false,
 }: {
   userId: string;
   findingId: string;
   version?: number;
+  independentCheck?: boolean;
+  confirmRefuted?: boolean;
 }) {
   const loaded = await loadCheckedReport(userId, findingId, version, false);
   if (!loaded) return failure("not_found", "The report is not available.");
@@ -624,9 +692,23 @@ export async function renderBountyReportDownload({
       "Resolve the checklist before downloading the report.",
       checks,
     );
+  const check = independentCheck
+    ? await loadIndependentCheck(userId, row.chat_id, findingId)
+    : undefined;
+  if (check?.refuted && !confirmRefuted)
+    return failure(
+      "refuted",
+      "An independent check refuted this finding. Confirm to export it anyway.",
+    );
+  const withCheck = (report: string) => ({
+    success: true as const,
+    version: row.version,
+    markdown: check
+      ? `${report.trimEnd()}\n\n## Independent check\n\n${check.markdown}\n`
+      : report,
+  });
   // With kept values, the rendering the checks were derived from.
-  if (restored !== undefined)
-    return { success: true as const, version: row.version, markdown: restored };
+  if (restored !== undefined) return withCheck(restored);
   let markdown;
   try {
     markdown = renderRedactedBountyReportMarkdown({
@@ -638,5 +720,5 @@ export async function renderBountyReportDownload({
       return failure("invalid", error.message);
     throw error;
   }
-  return { success: true as const, version: row.version, markdown };
+  return withCheck(markdown);
 }

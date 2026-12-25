@@ -108,6 +108,7 @@ const OTHER_BUILD_VALUE = "Hc3Wq8Ln5Rv2Kx7Tb4Ym9Pd6Js1Fg0Za5Ue8Mo3";
 let tables: Tables;
 let ctx: any;
 let finding: Record<string, any>;
+let check: Record<string, unknown> | null;
 const mockClient = {
   query: async (ref: any, args: any) => {
     const name = getFunctionName(ref);
@@ -117,6 +118,10 @@ const mockClient = {
         args.findingId === finding.finding_id
         ? { success: true, report: finding }
         : { success: false, error: "not_found", message: "Not found." };
+    if (name === "findingIndependentChecks:getLatestCheckForBackend") {
+      if (check === null) throw new Error("the check must not be read");
+      return check;
+    }
     return dispatch(name, args);
   },
   mutation: async (ref: any, args: any) => dispatch(getFunctionName(ref), args),
@@ -231,6 +236,7 @@ const compose = (
 const read = { userId: "user-1", findingId: "finding-1" };
 
 beforeEach(() => {
+  check = null;
   finding = {
     finding_id: "finding-1",
     user_id: "user-1",
@@ -1267,4 +1273,80 @@ describe("per-step capture provenance", () => {
       "reconstructed",
     ]);
   });
+});
+
+describe("the independent check in a bug bounty report", () => {
+  const FINDING_PASSWORD = "Winter-2026-staging";
+  const on = { ...read, independentCheck: true };
+  beforeEach(async () => {
+    finding.poc_description = `password=${FINDING_PASSWORD}`;
+    await compose();
+    await setBountySecretDecision({
+      ...read,
+      version: 1,
+      secretId: "high_entropy-1",
+      decision: "redact",
+    });
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Read the draft with ${FINDING_PASSWORD} and ${BUILD_VALUE}.`,
+      steps: ["Read the other draft"],
+      evidence_refs: ["/tmp/check/pair.txt"],
+      limitations: ["One tenant tested"],
+    };
+  });
+
+  it("leaves the report as it was, and reads no check, unless asked for", async () => {
+    check = null;
+    const view = await getBountyReportView(read);
+    expect(view).not.toHaveProperty("independentCheck");
+    await expect(renderBountyReportDownload(read)).resolves.toMatchObject({
+      markdown: freshRender({ "high_entropy-1": "redact" }),
+    });
+  });
+
+  it("adds the result shown on the page to the download, redacted", async () => {
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    expect(view.independentCheck.refuted).toBe(false);
+    expect(download.markdown).toContain(view.independentCheck.markdown);
+    expect(download.markdown.startsWith(view.markdown.trimEnd())).toBe(true);
+    for (const text of [
+      "Confirmed by independent check",
+      "Read the other draft",
+      "One tenant tested",
+    ])
+      expect(download.markdown).toContain(text);
+    // Neither secrets nor private sandbox paths leave with the report.
+    for (const value of [FINDING_PASSWORD, BUILD_VALUE, "/tmp/check"])
+      expect(JSON.stringify([view, download])).not.toContain(value);
+  });
+
+  it("downloads a refuted finding only with the user's confirmation", async () => {
+    check = { ...check, status: "refuted" };
+    await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
+      success: false,
+      error: "refuted",
+    });
+    await expect(
+      renderBountyReportDownload({ ...on, confirmRefuted: true }),
+    ).resolves.toMatchObject({
+      success: true,
+      markdown: expect.stringContaining("Refuted by independent check"),
+    });
+  });
+
+  it.each(["not_checked", "checking"])(
+    "adds nothing for %s",
+    async (status) => {
+      check = { status, outdated: false };
+      expect(await getBountyReportView(on)).not.toHaveProperty(
+        "independentCheck",
+      );
+      await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
+        markdown: freshRender({ "high_entropy-1": "redact" }),
+      });
+    },
+  );
 });

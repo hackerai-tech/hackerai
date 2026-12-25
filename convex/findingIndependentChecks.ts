@@ -1,4 +1,4 @@
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import {
@@ -8,6 +8,7 @@ import {
   type QueryCtx,
 } from "./lib/serviceFunctions";
 import { isUserBlockedFromChatHistory } from "./lib/suspensionGuards";
+import { validateServiceKey } from "./lib/utils";
 import {
   findingCheckOriginValidator,
   findingCheckResultFields,
@@ -146,19 +147,82 @@ export async function settleFindingCheck(
   await ctx.db.patch(check._id, { ...outcome, finished_at: Date.now() });
 }
 
+const checkViewValidator = v.object({
+  ...findingCheckResultFields,
+  status: findingCheckStatusValidator,
+  origin: v.optional(findingCheckOriginValidator),
+  subagent_id: v.optional(v.string()),
+  started_at: v.optional(v.number()),
+  finished_at: v.optional(v.number()),
+  /** The claim or evidence was edited after the check started. */
+  outdated: v.boolean(),
+});
+
+/** The latest check of a finding this user owns, or null. */
+async function readLatestCheck(
+  ctx: ReadCtx,
+  userId: string,
+  findingId: string,
+) {
+  const finding = await findFinding(ctx, findingId);
+  if (!finding || finding.user_id !== userId) return null;
+  const check = await latestCheck(ctx, findingId);
+  if (!check) return { status: "not_checked" as const, outdated: false };
+  return {
+    status: check.status,
+    origin: check.origin,
+    subagent_id: check.subagent_id,
+    reason: check.reason,
+    summary: check.summary,
+    steps: check.steps,
+    evidence_refs: check.evidence_refs,
+    limitations: check.limitations,
+    unverified_assumptions: check.unverified_assumptions,
+    started_at: check.started_at,
+    finished_at: check.finished_at,
+    outdated: (await findingClaimRevision(finding)) !== check.claim_revision,
+  };
+}
+
 /** The latest independent check of the signed-in user's finding. */
 export const getLatestCheck = query({
   args: { findingId: v.string() },
-  returns: v.union(
-    v.null(),
+  returns: v.union(v.null(), checkViewValidator),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (
+      !identity ||
+      (await isUserBlockedFromChatHistory(ctx, identity.subject))
+    )
+      return null;
+    return readLatestCheck(ctx, identity.subject, args.findingId);
+  },
+});
+
+/** The same check for a server that already authenticated the owner. */
+export const getLatestCheckForBackend = query({
+  args: { serviceKey: v.string(), userId: v.string(), findingId: v.string() },
+  returns: v.union(v.null(), checkViewValidator),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
+    return readLatestCheck(ctx, args.userId, args.findingId);
+  },
+});
+
+/** Each finding is read whole, so one call stays well inside read limits. */
+const MAX_CHECK_STATES = 25;
+
+/**
+ * Check states for a page of the signed-in user's findings. Findings without
+ * a check, missing ones and other users' ones are omitted.
+ */
+export const getCheckStates = query({
+  args: { findingIds: v.array(v.string()) },
+  returns: v.array(
     v.object({
-      ...findingCheckResultFields,
+      finding_id: v.string(),
       status: findingCheckStatusValidator,
-      origin: v.optional(findingCheckOriginValidator),
-      subagent_id: v.optional(v.string()),
-      started_at: v.optional(v.number()),
-      finished_at: v.optional(v.number()),
-      /** The claim or evidence was edited after the check started. */
       outdated: v.boolean(),
     }),
   ),
@@ -168,25 +232,27 @@ export const getLatestCheck = query({
       !identity ||
       (await isUserBlockedFromChatHistory(ctx, identity.subject))
     )
-      return null;
-    const finding = await findFinding(ctx, args.findingId);
-    if (!finding || finding.user_id !== identity.subject) return null;
-    const check = await latestCheck(ctx, args.findingId);
-    if (!check) return { status: "not_checked" as const, outdated: false };
-    return {
-      status: check.status,
-      origin: check.origin,
-      subagent_id: check.subagent_id,
-      reason: check.reason,
-      summary: check.summary,
-      steps: check.steps,
-      evidence_refs: check.evidence_refs,
-      limitations: check.limitations,
-      unverified_assumptions: check.unverified_assumptions,
-      started_at: check.started_at,
-      finished_at: check.finished_at,
-      outdated: (await findingClaimRevision(finding)) !== check.claim_revision,
-    };
+      return [];
+    if (args.findingIds.length > MAX_CHECK_STATES)
+      throw new ConvexError({
+        code: "TOO_MANY_FINDINGS",
+        message: `Request at most ${MAX_CHECK_STATES} findings`,
+      });
+    const states = await Promise.all(
+      [...new Set(args.findingIds)].map(async (findingId) => {
+        const check = await readLatestCheck(ctx, identity.subject, findingId);
+        return check && "origin" in check
+          ? [
+              {
+                finding_id: findingId,
+                status: check.status,
+                outdated: check.outdated,
+              },
+            ]
+          : [];
+      }),
+    );
+    return states.flat();
   },
 });
 

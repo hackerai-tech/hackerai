@@ -2,12 +2,13 @@ import { render, screen } from "@testing-library/react";
 import { AgentsTab } from "../AgentsTab";
 
 let mockAgentSteeringEnabled = false;
+let mockSubscription = "pro";
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
     queueBehavior: "queue",
     setQueueBehavior: jest.fn(),
     agentSteeringEnabled: mockAgentSteeringEnabled,
-    subscription: "pro",
+    subscription: mockSubscription,
     sandboxPreference: "e2b",
     setSandboxPreference: jest.fn(),
   }),
@@ -17,6 +18,9 @@ jest.mock("../CloudNetworkSettings", () => ({
 }));
 jest.mock("../CloudWorkspaceSizeSetting", () => ({
   CloudWorkspaceSizeSetting: () => null,
+}));
+jest.mock("../FindingAutoCheckSetting", () => ({
+  FindingAutoCheckSetting: () => <div>Automatic checks</div>,
 }));
 jest.mock("../SandboxSelector", () => ({ SandboxSelector: () => null }));
 jest.mock("../AgentPermissionSelector", () => ({
@@ -51,3 +55,16 @@ it.each([
     expect(select).toHaveTextContent("Queue after current message");
   },
 );
+
+it.each([
+  ["pro", 1],
+  ["free", 0],
+])("offers automatic finding checks to %s users: %i", (subscription, count) => {
+  mockSubscription = subscription;
+  try {
+    render(<AgentsTab />);
+    expect(screen.queryAllByText("Automatic checks")).toHaveLength(count);
+  } finally {
+    mockSubscription = "pro";
+  }
+});
