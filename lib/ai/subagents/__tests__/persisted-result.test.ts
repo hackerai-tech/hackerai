@@ -104,6 +104,28 @@ describe("resultFromPersistedSubagent", () => {
     });
   });
 
+  it("keeps unverified assumptions apart from limitations", () => {
+    expect(
+      resultFromPersistedSubagent({
+        profile: "security_validation",
+        status: "completed",
+        structured_result: {
+          verdict: "inconclusive",
+          confidence: "low",
+          summary: "The second account was signed out.",
+          reproduction_steps: [],
+          evidence_refs: [],
+          limitations: ["Only one region was tested."],
+          unverified_assumptions: ["The second account can sign in.", 42, " "],
+          recommended_severity: "info",
+        },
+      }),
+    ).toMatchObject({
+      limitations: ["Only one region was tested."],
+      unverified_assumptions: ["The second account can sign in."],
+    });
+  });
+
   it("bounds malformed persisted values instead of throwing", () => {
     const result = resultFromPersistedSubagent({
       profile: "security_validation",
