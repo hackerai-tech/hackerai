@@ -8,10 +8,13 @@ import {
 } from "@/lib/analytics/client";
 import {
   CHAT_PERSISTENCE_CHECK_REJECTED_EVENT,
+  CHAT_SHARE_FORK_REJECTED_EVENT,
   CHAT_SHARE_REJECTED_EVENT,
   projectChatPersistenceCheckRejected,
+  projectChatShareForkRejected,
   projectChatShareRejected,
   readChatPersistenceCheckRequestId,
+  readChatShareForkRequestId,
   readChatShareRequestId,
   type ChatPersistenceCheckCaller,
   type ChatShareCaller,
@@ -58,6 +61,13 @@ const SHARE: RejectionDiagnostic = {
   project: projectChatShareRejected,
 };
 
+const SHARE_FORK: RejectionDiagnostic = {
+  event: CHAT_SHARE_FORK_REJECTED_EVENT,
+  versionKey: "chat_share_fork_rejected_version",
+  readRequestId: readChatShareForkRequestId,
+  project: projectChatShareForkRejected,
+};
+
 /** Observe a messages:isUserMessagePersisted lookup's SDK server failure. */
 export function useChatPersistenceCheck(convexAuth: ConvexAuth) {
   return useRejectionObserver<ChatPersistenceCheckCaller>(
@@ -72,11 +82,23 @@ export function useChatShareObserver(convexAuth: ConvexAuth) {
 }
 
 /**
+ * Observe a sharedChats:forkSharedChat mutation's SDK server failure. It has a
+ * single caller, so its event carries none.
+ */
+export function useChatShareForkObserver(convexAuth: ConvexAuth) {
+  const observe = useRejectionObserver<null>(convexAuth, SHARE_FORK);
+  return useCallback(
+    <T>(request: () => Promise<T>) => observe(null, request),
+    [observe],
+  );
+}
+
+/**
  * Record an SDK server failure and which caller it came from. The request runs
  * exactly once; its result, synchronous throw and rejection reach the caller
  * unchanged. The returned observer is stable for the component's lifetime.
  */
-function useRejectionObserver<Caller extends string>(
+function useRejectionObserver<Caller extends string | null>(
   convexAuth: ConvexAuth,
   diagnostic: RejectionDiagnostic,
 ) {

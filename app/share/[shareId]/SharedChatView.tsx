@@ -1,7 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { useConvex, useMutation } from "convex/react";
+import { useConvex, useConvexAuth, useMutation } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { SharedMessages, type SharedMessage } from "./SharedMessages";
 import { Loader2, AlertCircle } from "lucide-react";
@@ -14,6 +14,7 @@ import { SidebarProvider } from "@/components/ui/sidebar";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useComposerInput } from "@/app/contexts/ComposerState";
+import { useChatShareForkObserver } from "@/app/hooks/useChatPersistenceCheck";
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { upsertDraft } from "@/lib/utils/client-storage";
@@ -166,6 +167,8 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
   const router = useRouter();
   const convex = useConvex();
   const forkSharedChatMutation = useMutation(api.sharedChats.forkSharedChat);
+  // Diagnostics only: the fork's result and rejection are unchanged.
+  const observeFork = useChatShareForkObserver(useConvexAuth());
   const [isForking, setIsForking] = useState(false);
   const [snapshot, setSnapshot] = useState<SharedSnapshot>(() => ({
     shareId,
@@ -241,7 +244,9 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
     if (isForking) return;
     setIsForking(true);
     try {
-      const newChatId = await forkSharedChatMutation({ shareId });
+      const newChatId = await observeFork(() =>
+        forkSharedChatMutation({ shareId }),
+      );
       // Save the user's typed input as a draft for the new chat
       // so it appears in the textarea when they land on the new chat page
       if (input.trim()) {
