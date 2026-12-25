@@ -221,7 +221,7 @@ describe("Agent Auto review", () => {
   });
 
   it.each(["run_terminal_cmd", "interact_terminal_session"])(
-    "reviews the full %s output, never the shorter copy the agent read",
+    "reviews the full %s output, including text the agent did not read",
     (toolName) => {
       const evidence = (copy: object) =>
         extractAgentAutoReviewConversationContext([
@@ -246,7 +246,7 @@ describe("Agent Auto review", () => {
             ],
           } as UIMessage,
         ]);
-      const context = evidence({ agentOutput: "a".repeat(500) });
+      const context = evidence({ agentCuts: [1_912, 0, 1_912] });
       expect(context.text).toContain("rm -rf /srv");
       expect(context).toEqual(evidence({}));
     },

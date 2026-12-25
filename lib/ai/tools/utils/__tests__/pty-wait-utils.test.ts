@@ -2,7 +2,7 @@ import {
   capOutput,
   peekExited,
   stripAnsi,
-  stripTerminalControls,
+  terminalModelResult,
   terminalOutputFields,
   waitForOutput,
 } from "../pty-wait-utils";
@@ -75,6 +75,10 @@ function consume(session: PtySession): Uint8Array {
   session.readCursor = joined.byteLength;
   return out;
 }
+
+/** What the agent reads of a saved result. */
+const agentText = (text: string) =>
+  terminalModelResult(terminalOutputFields(text)).output;
 
 describe("pty-wait-utils", () => {
   afterEach(() => {
@@ -216,7 +220,7 @@ describe("pty-wait-utils", () => {
     ["a lone trailing ESC", "ok\x1b", "ok"],
   ])("strips %s without leaking control text", (_label, input, expected) => {
     expect(stripAnsi(input)).toBe(expected);
-    expect(stripTerminalControls(input)).toBe(expected);
+    expect(agentText(input)).toBe(expected);
   });
 
   it.each([
@@ -248,17 +252,54 @@ describe("pty-wait-utils", () => {
       "q~~\noutput red",
     ],
   ])("drops %s from output the agent reads", (_label, input, expected) => {
-    expect(stripTerminalControls(input)).toBe(expected);
+    expect(agentText(input)).toBe(expected);
   });
 
-  it("redacts both copies and saves a second one only when they differ", () => {
-    const redact = (text: string) => text.replaceAll("hunter2", "[hidden]");
-    expect(terminalOutputFields("\x1b[31mhunter2", redact)).toEqual({
-      output: "[hidden]",
+  it("saves the full output with positions the model's copy leaves out", () => {
+    const saved = terminalOutputFields("ok\x1bPq~~\x1b\\done");
+    expect(saved).toEqual({ output: "okq~~done", agentCuts: [9, 2, 5] });
+    expect(terminalModelResult({ ...saved, exitCode: 0 })).toEqual({
+      output: "okdone",
+      exitCode: 0,
     });
+    // Positions for other text must not cut this one.
+    expect(
+      terminalModelResult({ ...saved, output: "rewritten" + "!" }),
+    ).toEqual({ output: "rewritten!" });
+    expect(terminalOutputFields("\x1b[31mred\x1b[0m")).toEqual({
+      output: "red",
+    });
+  });
+
+  it("cuts an image on both sides of the truncation marker", () => {
+    const text = `before\x1bPq${"~".repeat(20_000)}\x1b\\after`;
+    const saved = terminalOutputFields(text);
+    expect(saved.output).toBe(capOutput(stripAnsi(text)));
+    expect(agentText(text)).toMatch(
+      /^before\n\.\.\.\[truncated \d+ bytes\]\.\.\.\nafter$/,
+    );
+  });
+
+  // History, storage and evidence limits count saved results, so a second copy
+  // of the text could push a user's instruction out of the reviewer's history.
+  it("adds only a few bytes to a saved result with many device strings", () => {
+    const text = "\x1bP+q544e\x1b\\line\n".repeat(600);
+    const { output, ...positions } = terminalOutputFields(text);
+    expect(output).toBe(capOutput(stripAnsi(text)));
+    expect(JSON.stringify(positions).length).toBeLessThan(300);
+    expect(agentText(text)).toMatch(/^line\nline\n/);
+    // Chunks of one image sit next to each other and need one pair.
+    const chunk = "\x1b_Gm=1;QUJD\x1b\\";
+    expect(terminalOutputFields(chunk.repeat(50)).agentCuts).toHaveLength(3);
+  });
+
+  it("does not cut when a saved login is in the text or a cut would form one", () => {
+    const redact = (text: string) => text.replaceAll("hunter2", "[hidden]");
     expect(terminalOutputFields("\x1bPq~\x1b\\hunter2", redact)).toEqual({
       output: "q~[hidden]",
-      agentOutput: "[hidden]",
+    });
+    expect(terminalOutputFields("hunt\x1bPq~\x1b\\er2", redact)).toEqual({
+      output: "huntq~er2",
     });
   });
 

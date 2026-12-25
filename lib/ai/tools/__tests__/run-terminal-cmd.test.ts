@@ -1133,7 +1133,7 @@ exit 7
     const model = (await getModelOutput(tool, result)) as { value: string };
     const read = JSON.parse(model.value.split("\n").at(-1)!).result;
     expect(read.output).toBe("okdone\n");
-    expect(read).not.toHaveProperty("agentOutput");
+    expect(read).not.toHaveProperty("agentCuts");
   });
 
   test("does not duplicate the acquisition lease for a short foreground command", async () => {

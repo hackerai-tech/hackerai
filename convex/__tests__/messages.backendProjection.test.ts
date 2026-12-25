@@ -329,7 +329,7 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
         output: {
           result: {
             output: "q~~uid=0(root)",
-            agentOutput: "uid=0(root)",
+            agentCuts: [14, 0, 3],
             sessionSnapshot: "uid=0(root)",
             rawSnapshot: "\x1b[31muid=0(root)\x1b[0m".repeat(2_000),
             callTiming: { startedAt: "2026-01-01T00:00:00Z", elapsedMs: 42 },
@@ -392,7 +392,7 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
     expect(parts[3].output).toEqual({
       result: {
         output: "q~~uid=0(root)",
-        agentOutput: "uid=0(root)",
+        agentCuts: [14, 0, 3],
         exitCode: 0,
       },
     });

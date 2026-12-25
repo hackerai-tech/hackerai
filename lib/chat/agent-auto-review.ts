@@ -311,20 +311,20 @@ const compactUntrustedValue = (
 };
 
 /**
- * Terminal results can hold a shorter `agentOutput` beside the full `output`.
- * The reviewer reads only the full text, so the copy must not use its budget.
+ * `agentCuts` marks parts of a terminal's `output` that the agent did not read.
+ * The reviewer reads all of `output`, so the positions must not use its budget.
  */
-const withoutAgentOutput = (toolName: string, output: unknown): unknown => {
+const withoutAgentCuts = (toolName: string, output: unknown): unknown => {
   const result = (output as { result?: Record<string, unknown> } | undefined)
     ?.result;
   if (
     (toolName !== "run_terminal_cmd" &&
       toolName !== "interact_terminal_session") ||
     typeof result?.output !== "string" ||
-    !("agentOutput" in result)
+    !("agentCuts" in result)
   )
     return output;
-  const { agentOutput: _agentOutput, ...rest } = result;
+  const { agentCuts: _agentCuts, ...rest } = result;
   return { ...(output as object), result: rest };
 };
 
@@ -348,7 +348,7 @@ const visibleConversationEntry = (message: UIMessage): string | null => {
             {
               state: record.state,
               input: record.input,
-              output: withoutAgentOutput(toolName, record.output),
+              output: withoutAgentCuts(toolName, record.output),
               errorText: record.errorText,
             },
             valueBudget,

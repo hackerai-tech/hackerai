@@ -491,9 +491,9 @@ const TERMINAL_PART_TYPES = new Set([
  * - `tool-update_note`: drops original / modified diff data
  * - `tool-run_terminal_cmd` / `tool-interact_terminal_session`: drops
  *   rawSnapshot and sessionSnapshot (sidebar xterm buffers) and callTiming
- *   (the model already has bounded `output`). A saved `agentOutput` replaces
- *   `output`. The stripper shared with Convex must not do that, because the
- *   approval reviewer reads those messages and needs the full `output`.
+ *   (the model already has bounded `output`), and applies `agentCuts`. The
+ *   stripper shared with Convex must not cut, because the approval reviewer
+ *   reads those messages and needs the full `output`.
  */
 function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
   return messages.map((message) => {
@@ -508,7 +508,7 @@ function stripOriginalContentFromMessages(messages: UIMessage[]): UIMessage[] {
       const result = stripped.part?.output?.result;
       if (
         !TERMINAL_PART_TYPES.has(part?.type) ||
-        typeof result?.agentOutput !== "string"
+        !Array.isArray(result?.agentCuts)
       )
         return stripped.part;
       hasChanges = true;

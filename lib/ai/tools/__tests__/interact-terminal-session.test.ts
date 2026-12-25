@@ -1007,7 +1007,7 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     [
       "a large image",
       `\x1bPq${"~".repeat(9_000)}\x1b\\Proceed? [y/N] `,
-      "Proceed? [y/N] ",
+      "\n...[truncated 888 bytes]...\nProceed? [y/N] ",
       false,
     ],
     ["an unclosed string", "\x1bPq~~user@host:/w$ ", "", true],
@@ -1037,7 +1037,7 @@ describe("interact_terminal_session — PTY action dispatch", () => {
       const model = await (tool.toModelOutput as any)({ output: viewed });
       const read = JSON.parse(model.value).result;
       expect(read.output).toBe(agentOutput);
-      expect(read).not.toHaveProperty("agentOutput");
+      expect(read).not.toHaveProperty("agentCuts");
 
       await runTool(tool, { action: "send", session: sessionId, input: "y\n" });
       expect(requestToolApproval).toHaveBeenCalledWith(
