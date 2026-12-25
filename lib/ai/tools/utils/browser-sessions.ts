@@ -37,6 +37,7 @@ import {
 import {
   SIGNED_OUT_PAGE_RULE,
   classifySavedLoginCheck,
+  isAmbiguousCheckHttpStatus,
 } from "@/lib/saved-logins/identity-check";
 import type {
   SavedLoginBrowser,
@@ -259,11 +260,13 @@ function classifySignInRecheck(
   { check, previous, cookiesGone }: SignInRecheck,
 ) {
   if (check.blocked) return "logged_out";
-  if (check.url === null) return "unknown";
+  if (check.url === null || isAmbiguousCheckHttpStatus(check.status))
+    return "unknown";
   const status = classifySavedLoginCheck({
     target: watch.url,
     finalUrl: check.url,
     markerFound: check.marker ?? undefined,
+    httpStatus: check.status ?? undefined,
   });
   return status === "unknown" &&
     (previous || (cookiesGone && watch.cookiesOnly))

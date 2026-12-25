@@ -4,6 +4,8 @@ import type { SavedLoginRedactor } from "./redactor";
 export type SavedLoginCheckResult = {
   url: string | null;
   marker: boolean | null;
+  /** HTTP status of the check page, when readable. */
+  status?: number | null;
   /** A refused navigation is conclusive even when no destination was loaded. */
   blocked?: boolean;
 };

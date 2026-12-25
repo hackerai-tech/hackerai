@@ -447,6 +447,7 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
               target,
               finalUrl: check.url ?? undefined,
               markerFound: check.marker ?? undefined,
+              httpStatus: check.status ?? undefined,
             });
         if (!reloadAliases) {
           await recordStatus(status);

@@ -222,11 +222,35 @@ def current_url(name):
 class NavigationBlocked(Exception):
     pass
 
+def page_status(name):
+    """Best-effort HTTP response status of the current document via Navigation Timing."""
+    try:
+        raw = cli(
+            name,
+            'eval',
+            "(() => { const n = performance.getEntriesByType('navigation')[0]; return n && Number.isInteger(n.responseStatus) && n.responseStatus > 0 ? n.responseStatus : null; })()",
+            capture=True,
+            timeout=10,
+        ).stdout.decode('utf-8', 'replace').strip()
+        if not raw or raw == 'null':
+            return None
+        if raw.startswith('{'):
+            parsed = json.loads(raw)
+            val = parsed.get('data', {}).get('result', parsed.get('result'))
+        else:
+            val = int(raw.strip('"'))
+        return val if isinstance(val, int) and not isinstance(val, bool) and 100 <= val <= 599 else None
+    except Exception:
+        return None
+
+def ambiguous_http_status(status):
+    return status in (403, 429) or (isinstance(status, int) and 500 <= status <= 599)
+
 def check_page(name, url, marker, allowed):
     """Open the check page and report where it landed (origin and path, never
-    the query) and whether the identity marker appeared."""
+    the query), whether the identity marker appeared, and its HTTP status."""
     parse = __import__('urllib.parse', fromlist=['urlsplit']).urlsplit
-    landed, found = None, None
+    landed, found, status = None, None, None
     def require_allowed(value):
         if allowed is not None and origin_of(value) not in allowed:
             raise NavigationBlocked()
@@ -249,31 +273,47 @@ def check_page(name, url, marker, allowed):
             parts = parse(before)
             candidate_url = parts.scheme + '://' + parts.netloc + parts.path
             if not marker:
+                candidate_status = page_status(name)
+                after = current_url(name)
+                require_allowed(after)
+                after_parts = parse(after)
+                if after_parts.scheme + '://' + after_parts.netloc + after_parts.path != candidate_url:
+                    landed, status = None, None
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.5)
+                    continue
                 landed = candidate_url
+                status = candidate_status
                 break
             text = cli(name, 'get', 'text', 'body', capture=True, timeout=10).stdout.decode('utf-8', 'replace')
+            candidate_status = page_status(name)
             after = current_url(name)
             require_allowed(after)
             after_parts = parse(after)
             after_url = after_parts.scheme + '://' + after_parts.netloc + after_parts.path
             if after_url != candidate_url:
                 # Document navigated between reads; discard the split pair.
-                landed, found = None, None
+                landed, found, status = None, None, None
                 if time.monotonic() >= deadline:
                     break
                 time.sleep(0.5)
                 continue
             landed = candidate_url
             found = marker in text
-            if found or time.monotonic() >= deadline:
+            status = candidate_status
+            if found or ambiguous_http_status(status) or time.monotonic() >= deadline:
                 break
             time.sleep(1)
     except NavigationBlocked:
         return {'blocked': True, 'url': None, 'marker': False}
     except Exception:
         # Never pair an updated URL with a stale marker from an earlier poll.
-        landed, found = None, None
-    return {'url': landed, 'marker': found}
+        landed, found, status = None, None, None
+    out = {'url': landed, 'marker': found}
+    if status is not None:
+        out['status'] = status
+    return out
 
 def sign_in_page(url):
     """Whether the address reads like a sign-in or signed-out page. A hint only."""
@@ -372,7 +412,7 @@ def recheck_login(name, url):
                 cli(name, 'tab', 'new', timeout=10)
                 tab = current
                 result['check'] = check_page(name, watched_login['url'], watched_login.get('marker'), allowed)
-                if result['check']['url']:
+                if result['check']['url'] and not ambiguous_http_status(result['check'].get('status')):
                     seen['cleared'] = hint
                     seen['cleared_at'] = time.time()
                     result['cookiesGone'] = cookies_gone()

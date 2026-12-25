@@ -1518,6 +1518,30 @@ describe("lazy isolated browser sandbox runtime", () => {
         {},
         { check: { url: null, marker: null }, cookiesGone: true },
       ],
+      [
+        "the check page returned 429 rate limit",
+        { marker: "Signed in" },
+        {
+          check: { ...onTarget, marker: false, status: 429 },
+          cookiesGone: true,
+        },
+      ],
+      [
+        "the check page returned 503 overload",
+        { marker: "Signed in" },
+        {
+          check: { ...onTarget, marker: false, status: 503 },
+          previous: true,
+        },
+      ],
+      [
+        "the check page returned a 403 block page",
+        { marker: "Signed in" },
+        {
+          check: { url: ORIGIN + "/waf", marker: false, status: 403 },
+          cookiesGone: true,
+        },
+      ],
     ])("only warns when %s", async (_case, row, signIn) => {
       const s = await signedIn(row);
       s.answer({ ...signedOutPage, signIn });

@@ -81,6 +81,10 @@ if (process.env.FAKE_NAVIGATION) {
     process.stdout.write(site?.unreadable ? 'unknown' : site?.passwords?.includes(fs.readFileSync(current,'utf8')) ? '1' : '0');
   if (op === 'cookies')
     process.stdout.write(site?.unreadable ? 'unknown' : JSON.stringify({ success:true, data:{ cookies:(site?.cookies ?? []).map(name => ({ name })) } }));
+  if (op === 'eval' && site?.statuses) {
+    const code = site.statuses[fs.readFileSync(current,'utf8')];
+    if (code !== undefined) process.stdout.write(String(code));
+  }
   const ext = process.env.AGENT_BROWSER_EXTENSIONS;
   const previous = path.join(bin,'previous-url');
   if (op === 'back' && fs.existsSync(previous))
@@ -1402,6 +1406,7 @@ if (typeof it !== "undefined") {
       redirects?: Record<string, string>;
       passwords?: string[];
       cookies?: string[];
+      statuses?: Record<string, number>;
       text?: string;
       unreadable?: boolean;
     };
@@ -1628,6 +1633,37 @@ if (typeof it !== "undefined") {
         expect(close("saved-admin")).toBe(0);
         expect(existsSync(h.root + "/verify-required")).toBe(false);
       }),
+    );
+    linux(
+      "reports check-page HTTP 429, 503 and 403 statuses without marking cookies gone or re-opening previous",
+      () =>
+        scenario(({ site, act, load }) => {
+          const marked = { ...saved, marker: "Signed in as Alice" };
+          for (const statusCode of [429, 503, 403]) {
+            site({
+              cookies: ["sid"],
+              statuses: { [accountUrl]: statusCode },
+              text: "Temporarily blocked",
+            });
+            expect(load()).toEqual({
+              url: accountUrl,
+              marker: null,
+              status: statusCode,
+            });
+            site({
+              cookies: [],
+              passwords: [dashboard],
+              statuses: { [accountUrl]: statusCode },
+              text: "Temporarily blocked",
+            });
+            const { signIn } = act({ action: "open", url: dashboard }, marked);
+            expect(signIn).toEqual({
+              check: { url: accountUrl, marker: false, status: statusCode },
+              previous: false,
+              cookiesGone: false,
+            });
+          }
+        }),
     );
   });
   describe("values a site changes during the run", () => {

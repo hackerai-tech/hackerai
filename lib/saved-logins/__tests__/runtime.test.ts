@@ -589,6 +589,39 @@ describe("loading the chat's logins", () => {
     },
   );
 
+  it.each([429, 503, 403])(
+    "keeps a loaded login active as unknown when initial check page returns HTTP %s",
+    async (httpStatus) => {
+      const convex = fakeConvex({
+        "savedLogins:getForWorker": () =>
+          row("a", "alice", {
+            identity_marker: "Signed in as Alice",
+          }),
+        "savedLogins:recordUseForWorker": () => null,
+      });
+      const run = new runtime.SavedLoginRun<string>(
+        { ...scope, savedLoginIds: ["a"] },
+        convex.client,
+      );
+      const fake = fakeBrowser(`${ORIGIN}/account`, false);
+      fake.browser.checkSession = async () => ({
+        url: `${ORIGIN}/account`,
+        marker: false,
+        status: httpStatus,
+      });
+      fake.bind(run);
+      const context = await run.load(fake.browser, "sandbox-1");
+      expect(convex.calls.at(-1)?.args).toMatchObject({
+        savedLoginId: "a",
+        status: "unknown",
+      });
+      expect(fake.closed).toHaveLength(0);
+      expect(context).toContain("saved-alice");
+      expect(context).not.toContain("the site asked to sign in again");
+      expectNoValueLogged();
+    },
+  );
+
   it("watches the sign-in cookies that reach the check page", async () => {
     const watched: SavedLoginWatch[] = [];
     const cookies = [
