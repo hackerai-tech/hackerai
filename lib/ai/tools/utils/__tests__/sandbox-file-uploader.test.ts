@@ -1041,6 +1041,88 @@ describe("uploadSandboxFileToConvex", () => {
     },
   );
 
+  describe("Cloud curl 35 hint", () => {
+    const unversionedEof =
+      "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading";
+    const wrongVersion =
+      "curl: (35) TLS connect error: OpenSSL/3.5.1: error:0A00010B:SSL routines::wrong version number";
+
+    async function failUpload(stderr: string, exitCode = 35, cloud = true) {
+      const sandbox = makeSandbox(1234, cloud);
+      if (!cloud)
+        sandbox.files.uploadToUrl.mockRejectedValueOnce(new Error("native"));
+      const run = sandbox.commands.run.getMockImplementation()!;
+      sandbox.commands.run.mockImplementation(async (command) =>
+        command.includes("curl -fsSL -X PUT")
+          ? { stdout: "", stderr, exitCode }
+          : run(command),
+      );
+      const onTransferAttemptFailure = jest.fn();
+      await expect(
+        uploadSandboxFileToConvex({
+          sandbox: sandbox as any,
+          userId: "u1",
+          fullPath: "/private/report.txt",
+          onTransferAttemptFailure,
+        }),
+      ).rejects.toThrow(`Failed to upload file /private/report.txt: ${stderr}`);
+      const log = consoleErrorSpy.mock.calls
+        .map(([line]) => JSON.parse(line))
+        .find(
+          (value) => value.event === "sandbox_generated_file_upload_failed",
+        );
+      return { failure: onTransferAttemptFailure.mock.lastCall![0], log };
+    }
+
+    test.each([
+      ["the unversioned EOF", `${unversionedEof}\n`, "openssl_unexpected_eof"],
+      ["an existing versioned line", wrongVersion, "openssl_wrong_version"],
+      ["conflicting", `${unversionedEof}\n${wrongVersion}`, "multiple"],
+      ["a prefix", `private ${unversionedEof}`, "unclassified"],
+      ["a suffix", `${unversionedEof} private`, "unclassified"],
+      [
+        "another reason code",
+        unversionedEof.replace("0A000126", "0A00010B"),
+        "unclassified",
+      ],
+      // The scanned prefix alone would look like a complete public error.
+      [
+        "truncated",
+        `${"x".repeat(8191 - unversionedEof.length)}\n${unversionedEof} private`,
+        "unclassified",
+      ],
+    ])("reports only a closed reason for %s", async (_, stderr, hint) => {
+      const { failure, log } = await failUpload(stderr);
+      expect(failure).toMatchObject({
+        transfer_attempt_kind: "command",
+        sandbox_type: "cloud",
+        transfer_exit_code: 35,
+        cloud_upload_curl35_hint_v1: hint,
+      });
+      expect(log).toMatchObject({ cloud_upload_curl35_hint_v1: hint });
+      expect(JSON.stringify(failure)).not.toMatch(
+        /private|report\.txt|example|curl:|0A00|SSL routines/,
+      );
+    });
+
+    test.each([
+      ["another Cloud exit", 28, true],
+      ["a connected computer", 35, false],
+    ])("adds no hint for %s", async (_, exitCode, cloud) => {
+      const { failure, log } = await failUpload(
+        unversionedEof,
+        exitCode,
+        cloud,
+      );
+      expect(failure).toMatchObject({
+        transfer_attempt_kind: "command",
+        transfer_exit_code: exitCode,
+      });
+      expect(failure).not.toHaveProperty("cloud_upload_curl35_hint_v1");
+      expect(log).not.toHaveProperty("cloud_upload_curl35_hint_v1");
+    });
+  });
+
   test.each([false, true])(
     "a transfer diagnostics failure cannot replace the original error (async: %s)",
     async (asyncFailure) => {

@@ -297,6 +297,61 @@ describe("generated artifact delivery over HTTP", () => {
     expect(context.fileAccumulator.getAll()).toEqual([]);
   });
 
+  it("sends one closed TLS reason when a Cloud upload's curl exits 35, without another attempt", async () => {
+    const source = join(directory, "tls-report.txt");
+    const bin = join(directory, "tls-bin");
+    const curlCalls = join(directory, "tls-curl-calls");
+    const stderr =
+      "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading";
+    await writeFile(source, contents);
+    await mkdir(bin);
+    // The real upload command runs; only curl itself is replaced.
+    await writeFile(
+      join(bin, "curl"),
+      `#!/bin/sh\necho call >> '${curlCalls}'\necho '${stderr}' >&2\nexit 35\n`,
+      { mode: 0o755 },
+    );
+    const context = cloudContext(source);
+    const { sandbox } = await context.sandboxManager.getSandbox();
+    const run = sandbox.commands.run as (command: string) => Promise<unknown>;
+    sandbox.commands.run = ((command: string) =>
+      run(`PATH='${bin}':"$PATH"\n${command}`)) as any;
+    jest.mocked(phLogger.event).mockClear();
+
+    const result = await (createGetTerminalFiles(context).execute as any)(
+      { files: [source] },
+      { toolCallId: "tls-report" },
+    );
+
+    expect(result).toMatchObject({
+      files: [],
+      deliveryReceipts: [],
+      failedFiles: [{ path: source, reason: expect.stringContaining(stderr) }],
+    });
+    expect(await readFile(curlCalls, "utf8")).toBe("call\n");
+    expect(uploadAttempts).toEqual([]);
+    expect(runMutation).not.toHaveBeenCalled();
+    const attempts = jest
+      .mocked(phLogger.event)
+      .mock.calls.filter(
+        ([event]) => event === "agent_file_transfer_attempt_failed",
+      );
+    expect(attempts).toEqual([
+      [
+        "agent_file_transfer_attempt_failed",
+        expect.objectContaining({
+          transfer_attempt_kind: "command",
+          sandbox_type: "cloud",
+          transfer_exit_code: 35,
+          cloud_upload_curl35_hint_v1: "openssl_unexpected_eof",
+        }),
+      ],
+    ]);
+    expect(JSON.stringify(attempts)).not.toMatch(
+      /tls-report|127\.0\.0\.1|curl:|0A000126|SSL routines/,
+    );
+  });
+
   const permissionTest =
     process.platform === "win32" || process.getuid?.() === 0 ? it.skip : it;
   permissionTest(

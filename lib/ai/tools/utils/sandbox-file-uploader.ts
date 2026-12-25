@@ -22,6 +22,7 @@ import {
   type S3StorageRegion,
 } from "@/lib/constants/s3";
 import { logger } from "@/lib/logger";
+import { cloudUploadCurl35Hint } from "./attachment-download-diagnostics";
 import {
   getLocalFileRequestFailure,
   isDesktopStopUnconfirmed,
@@ -83,6 +84,9 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
   transfer_attempt_kind: "native" | "command";
   transfer_exit_code: number | null;
   sandbox_type: "cloud" | "desktop" | "remote-connection";
+  /** Only for a Cloud command that exited 35: curl's own TLS wording as a
+   * closed reason, not the proven cause. */
+  cloud_upload_curl35_hint_v1?: ReturnType<typeof cloudUploadCurl35Hint>;
 };
 
 /** The fresh stat taken after every transfer attempt reported a signature
@@ -539,6 +543,10 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     kind: GeneratedFileTransferAttemptFailure["transfer_attempt_kind"],
     error: unknown,
     exitCode: number | null = null,
+    curl35?: Pick<
+      GeneratedFileTransferAttemptFailure,
+      "cloud_upload_curl35_hint_v1"
+    >,
   ) => {
     if (!args.onFailure) return;
     // A failed diagnostic getter must not hide an uncertain attempt from the
@@ -568,6 +576,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
               ? exitCode
               : null,
           ...getUploadFailureDiagnostics(uploadUrl, error),
+          ...curl35,
         }),
       ).catch(() => {
         // Optional analytics must not replace the upload's result or error.
@@ -682,7 +691,16 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
   result = parseUploadResult(result);
 
   if (result.exitCode !== 0) {
-    reportFailure("command", result.stderr || result.stdout, result.exitCode);
+    const curl35 =
+      sandboxType === "cloud" && result.exitCode === 35
+        ? { cloud_upload_curl35_hint_v1: cloudUploadCurl35Hint(result.stderr) }
+        : undefined;
+    reportFailure(
+      "command",
+      result.stderr || result.stdout,
+      result.exitCode,
+      curl35,
+    );
     logger.error("sandbox_generated_file_upload_failed", undefined, {
       event: "sandbox_generated_file_upload_failed",
       service: "chat-handler",
@@ -692,6 +710,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
       media_type: mediaType,
       exit_code: result.exitCode,
       ...getUploadFailureDiagnostics(uploadUrl, result.stderr || result.stdout),
+      ...curl35,
       stderr: result.stderr?.slice(0, 500),
       stdout: result.stdout?.slice(0, 500),
     });

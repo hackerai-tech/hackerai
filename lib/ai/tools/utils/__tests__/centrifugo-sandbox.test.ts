@@ -15484,6 +15484,12 @@ describe("CentrifugoSandbox", () => {
           "multiple",
         ],
         ["unknown", true, `private stderr ${url}`, "unclassified"],
+        [
+          "the Cloud-only unversioned EOF",
+          false,
+          "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading",
+          "unclassified",
+        ],
         // The scanned prefix alone would look like a complete public error.
         [
           "truncated",

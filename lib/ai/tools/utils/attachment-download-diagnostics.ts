@@ -270,11 +270,24 @@ const CURL35_LINES: ReadonlyArray<readonly [RegExp, Curl35Hint]> = [
     "openssl_wrong_version",
   ],
 ];
+// Observed in Cloud uploads, whose curl omits the library version. Other
+// transfers keep this wording unclassified.
+const CLOUD_UPLOAD_CURL35_LINES: typeof CURL35_LINES = [
+  ...CURL35_LINES,
+  [
+    /^curl: \(35\) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading$/,
+    "openssl_unexpected_eof",
+  ],
+];
 
 /** Complete public curl exit35 error-buffer lines only. The hint is observed
  * text, not the proven TLS backend, network cause or final inner retry. SSPI
  * codes, hosts and system text are never kept; conflicting families stay explicit. */
-function curl35Context(stderr: string, truncated: boolean) {
+function curl35Context(
+  stderr: string,
+  truncated: boolean,
+  publicLines = CURL35_LINES,
+) {
   const lines = stderr.split(/\r?\n/);
   // A truncated final segment may continue past the scan budget.
   const complete = truncated ? lines.slice(0, -1) : lines;
@@ -283,7 +296,7 @@ function curl35Context(stderr: string, truncated: boolean) {
     const status = SCHANNEL_CONTEXT_FAILED.exec(line)?.[1];
     const hint =
       status === undefined
-        ? CURL35_LINES.find(([pattern]) => pattern.test(line))?.[1]
+        ? publicLines.find(([pattern]) => pattern.test(line))?.[1]
         : SCHANNEL_STATUS.get(status);
     if (hint) hints.add(hint);
   }
@@ -306,6 +319,16 @@ export function curl35Hint(stderr: unknown) {
   if (typeof stderr !== "string") return "unclassified";
   return curl35Context(stderr.slice(0, 8192), stderr.length > 8192)
     .attachment_download_curl35_hint;
+}
+
+/** curl35Hint for the Cloud upload command, with its unversioned wording. */
+export function cloudUploadCurl35Hint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  return curl35Context(
+    stderr.slice(0, 8192),
+    stderr.length > 8192,
+    CLOUD_UPLOAD_CURL35_LINES,
+  ).attachment_download_curl35_hint;
 }
 
 type Curl60Hint =
