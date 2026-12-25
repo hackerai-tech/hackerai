@@ -30,7 +30,11 @@ tokens = math.max(0, math.min(allocation, tokens))
 local reset = periodEnd or (refilledAt + interval)
 if not held then
   if periodEnd then
-    if now >= periodEnd then tokens = 0 end
+    if now >= periodEnd then
+      tokens = 0
+      -- The month is closed. A late refund must not credit a later payment hold.
+      redis.call("HDEL", key, "debitCycleId")
+    end
   elseif now >= reset then
     refilledAt = refilledAt + math.floor((now - refilledAt) / interval) * interval
     local nextAllocation = tonumber(redis.call("HGET", key, "nextCycleAllocation"))

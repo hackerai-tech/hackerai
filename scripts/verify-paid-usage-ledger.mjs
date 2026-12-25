@@ -269,6 +269,83 @@ try {
       }
     },
   );
+  const debitCycle = (key, at, points) =>
+    evalLua(limitLua, key, [
+      290000,
+      30 * day,
+      at,
+      points,
+      0,
+      `${key}-cycle`,
+    ])[5];
+  const limitHeld = (key, at) =>
+    evalLua(limitLua, key, [250000, 30 * day, at, 0, 0, "", 290000])[1];
+  const refundCycle = (key, cycle, id, points) =>
+    evalLua(refundLua, key, [`usage-refund:${id}`, points, 290000, cycle]);
+  const holdBucket = (key, at, invoice) =>
+    evalLua(holdLua, key, [
+      290000,
+      at,
+      at,
+      35 * 86400,
+      "sub_current",
+      invoice,
+      250000,
+    ]);
+  const paidPro = (key, at, end) =>
+    evalLua(paidLua, key, [
+      290000,
+      290000,
+      290000,
+      at,
+      at,
+      35 * 86400,
+      at,
+      "sub_current",
+      "in_paid",
+      end,
+    ]);
+  await check(
+    "a payment hold returns refunded points from the paid cycle exactly once",
+    () => {
+      const key = "hold-refund";
+      const end = start + 30 * day;
+      paidPro(key, start, end);
+      const cycle = debitCycle(key, start, 1000);
+      assert.deepEqual(holdBucket(key, end, "in_failed"), [1, 289000, 290000]);
+      assert.deepEqual(
+        refundCycle(key, cycle, "failed-run", 1000),
+        [1, 290000, 1000],
+      );
+      // A lost response retries the same refund and reports the same amount.
+      assert.deepEqual(
+        refundCycle(key, cycle, "failed-run", 1000),
+        [0, 290000, 1000],
+      );
+      assert.equal(limitHeld(key, end + day), 290000);
+      // A later failed invoice keeps the original paid allocation as the cap.
+      debitCycle(key, end + day, 5000);
+      holdBucket(key, end + 2 * day, "in_failed_again");
+      assert.deepEqual(
+        refundCycle(key, cycle, "held-run", 5000),
+        [1, 290000, 5000],
+      );
+      assert.deepEqual(refundCycle(key, cycle, "excess", 1000), [1, 290000, 0]);
+    },
+  );
+  await check(
+    "a payment hold cannot revive points from an expired month",
+    () => {
+      const key = "expired-hold-refund";
+      const end = start + 30 * day;
+      paidPro(key, start, end);
+      const cycle = debitCycle(key, start, 1000);
+      assert.equal(limit(key, end)[1], 0);
+      holdBucket(key, end + 1, "in_failed");
+      assert.equal(refundCycle(key, cycle, "expired-run", 1000)[0], 2);
+      assert.equal(limit(key, end + day)[1], 0);
+    },
+  );
   await check("rejected debit leaves included credits intact", () => {
     paid("reject", start, start + 31 * day, "in_reject", 50);
     assert.deepEqual(limit("reject", start, 70), [0, 50, start + 31 * day, 50]);
