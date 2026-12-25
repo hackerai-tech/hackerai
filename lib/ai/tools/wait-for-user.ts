@@ -27,6 +27,19 @@ type WaitFailureStage =
   | "revalidation"
   | "release";
 
+/** The resume check that was running when revalidation threw. Closed values only. */
+export type WaitRevalidationCheck =
+  | "suspension"
+  | "entitlement_read"
+  | "entitlement_mismatch"
+  | "chat_read"
+  | "chat_mismatch"
+  | "extra_usage"
+  | "model_authorization"
+  | "capacity"
+  | "free_monthly_limit"
+  | "free_run_lock";
+
 export const createWaitForUserTool = (
   context: ToolContext,
   options: {
@@ -43,7 +56,11 @@ export const createWaitForUserTool = (
     pauseActiveTime?: () => void;
     resumeActiveTime?: () => void;
     abortRun?: (outcome: "timed_out" | "failed") => void;
-    revalidateAfterSuspend?: (toolCallId: string) => Promise<void>;
+    /** Calls `markCheck` as each check starts, so a failure names its gate. */
+    revalidateAfterSuspend?: (
+      toolCallId: string,
+      markCheck: (check: WaitRevalidationCheck) => void,
+    ) => Promise<void>;
   } = {},
 ) =>
   tool({
@@ -102,6 +119,7 @@ export const createWaitForUserTool = (
       // can still be overtaken by a product stop during the release below.
       let replied = false;
       let stage: WaitFailureStage = "setup";
+      let revalidationCheck: WaitRevalidationCheck | undefined;
       // Call before abortRun("failed"), which aborts the same signal. An earlier
       // stop already explains the run's end, so it is not a wait failure.
       const reportFailure = (failureStage: WaitFailureStage) => {
@@ -113,6 +131,9 @@ export const createWaitForUserTool = (
             trigger_run_id: runId,
             version: 1,
             failure_stage: failureStage,
+            ...(failureStage === "revalidation" && revalidationCheck
+              ? { revalidation_check: revalidationCheck }
+              : {}),
           });
         } catch {
           // A diagnostic must not affect the failure, its abort or the release.
@@ -207,7 +228,14 @@ export const createWaitForUserTool = (
           };
         }
         stage = "revalidation";
-        await options.revalidateAfterSuspend?.(execution.toolCallId);
+        await options.revalidateAfterSuspend?.(
+          execution.toolCallId,
+          (check) => {
+            revalidationCheck = check;
+          },
+        );
+        // Every check passed: a later failure belongs to none of them.
+        revalidationCheck = undefined;
         options.signal?.throwIfAborted();
         phLogger.event("agent_wait_for_user_resumed", {
           userId: context.userID,
