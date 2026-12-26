@@ -1119,7 +1119,9 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
                                 ) : sidebarContent.results.length === 0 ? (
                                   <div className="flex items-center justify-center py-8">
                                     <div className="text-muted-foreground text-sm">
-                                      No results found
+                                      {sidebarContent.failure
+                                        ? `Search ${sidebarContent.failure}`
+                                        : "No results found"}
                                     </div>
                                   </div>
                                 ) : (

@@ -546,6 +546,33 @@ describe("web search sidebar output", () => {
       toolCallId: "call-search",
     });
   });
+
+  it.each([
+    ["Error performing web search: Unknown error occurred", "failed"],
+    ["Error: Operation aborted", "stopped"],
+    [[], undefined],
+  ])("records how a completed search ended for %j", (output, failure) => {
+    const [webSearch] = extractSidebarContentFromMessage({
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-web_search",
+          toolCallId: "call-search",
+          state: "output-available",
+          input: { queries: ["example query"] },
+          output,
+        },
+      ],
+    });
+
+    expect(webSearch).toEqual({
+      query: "example query",
+      results: [],
+      isSearching: false,
+      failure,
+      toolCallId: "call-search",
+    });
+  });
 });
 
 describe("report tool sidebar history", () => {
