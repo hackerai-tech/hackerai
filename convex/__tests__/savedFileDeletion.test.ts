@@ -128,8 +128,10 @@ it("purges only uploads left out of every message for a day", async () => {
     runPurge,
     {
       scheduler: chat.ctx.scheduler,
-      runMutation: (_: unknown, args: unknown) =>
-        run(purgeExpiredUnattachedFiles, chat.ctx, args),
+      runMutation: (reference: unknown, args: unknown) => {
+        expect(reference).toBe("fileStorage.purgeExpiredUnattachedFiles");
+        return run(purgeExpiredUnattachedFiles, chat.ctx, args);
+      },
     },
     {},
   );
