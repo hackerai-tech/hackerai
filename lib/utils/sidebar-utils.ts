@@ -23,6 +23,7 @@ import {
   createToolInputErrorContent,
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
+import { getWebToolFailure } from "@/lib/chat/web-tool-failure";
 import { parseAgentAutoReviewLifecycle } from "@/types";
 import { extractFileReadContent } from "@/lib/utils/file-read-content";
 import {
@@ -521,6 +522,7 @@ function extractSidebarContentFromMessageInternal(
         query,
         results,
         isSearching: false,
+        failure: getWebToolFailure(part.output),
         toolCallId: part.toolCallId || "",
       });
     }
