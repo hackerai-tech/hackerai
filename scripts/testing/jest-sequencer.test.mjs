@@ -76,7 +76,7 @@ test("BalancedTestSequencer partitions every test losslessly, deterministically,
   const sorted = seq.sort(reversed).map((t) => t.path.slice(root.length + 1));
   assert.equal(
     sorted[0],
-    "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+    "app/components/__tests__/ChatInput.integration.test.tsx",
   );
   assert.ok(
     sorted.indexOf(

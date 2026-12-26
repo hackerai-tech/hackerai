@@ -8,7 +8,12 @@ import {
   refreshNotesInModelMessages,
   type NoteInjectionOpts,
 } from "@/lib/api/chat-stream-helpers";
+import {
+  AGENT_RUNTIME_CHECKPOINT_FLAG,
+  resolveAgentRunFlag,
+} from "@/lib/chat/agent-runtime-checkpoint";
 import * as recall from "@/lib/notes/recall";
+import { getPostHogBooleanFlagDecisionsForUser } from "@/lib/posthog/server";
 
 const mockGetNotes = jest.fn();
 const mockRecallCandidates = jest.fn();
@@ -20,8 +25,10 @@ jest.mock("@/lib/db/actions", () => ({
 const mockFlag = jest.fn();
 const mockEvent = jest.fn();
 jest.mock("@/lib/posthog/server", () => ({
-  getPostHogBooleanFlagDecisionForUser: (...args: unknown[]) =>
-    mockFlag(...args),
+  getPostHogBooleanFlagDecisionsForUser: async (keys: string[]) =>
+    Object.fromEntries(
+      await Promise.all(keys.map(async (key) => [key, await mockFlag(key)])),
+    ),
   phLogger: { event: (...args: unknown[]) => mockEvent(...args) },
 }));
 jest.mock("@/lib/logger", () => ({
@@ -39,6 +46,7 @@ const source = ts.createSourceFile(
 );
 const NOTES_DECLARATIONS = new Set([
   "notesEnabled",
+  "earlyRunFlags",
   "notesRecallAssignment",
   "notesRecallScope",
   "preloadedRecall",
@@ -111,6 +119,12 @@ function start({
 }> {
   const dependencies = {
     ...recall,
+    AGENT_RUNTIME_CHECKPOINT_FLAG,
+    resolveAgentRunFlag,
+    getPostHogBooleanFlagDecisionsForUser,
+    userStopSignal: new AbortController(),
+    // A goal asks for no other flag here, so mockFlag stands for notes recall.
+    activeGoal: { generation: 1 },
     injectNotesIntoMessages,
     processChatMessages,
     beforeInjection,

@@ -4,10 +4,20 @@ import { safeEncode } from "@/lib/token-utils";
 
 const MODERATION_TOKEN_LIMIT = 512;
 
+/** Content-free: safe to copy into analytics. */
+export type ModerationTiming = {
+  /** Whole milliseconds the request waited, SDK retries included. */
+  waitMs: number;
+  /** No usable answer came back, so routing used the empty result. */
+  failed: boolean;
+};
+
 export type ModerationResult = {
   shouldUncensorResponse: boolean;
   allowsFreeAbliteration: boolean;
   moderationText: string;
+  /** Absent when no moderation call was made. */
+  timing?: ModerationTiming;
 };
 
 const emptyModerationResult = (): ModerationResult => ({
@@ -39,6 +49,12 @@ export async function getModerationResult(
   const { text: input, truncated: inputTruncated } =
     prepareInput(targetMessage);
 
+  const startedAt = performance.now();
+  const timing = (failed: boolean): ModerationTiming => ({
+    waitMs: Math.round(performance.now() - startedAt),
+    failed,
+  });
+
   try {
     const moderation = await openai.moderations.create({
       model: "omni-moderation-latest",
@@ -48,7 +64,11 @@ export async function getModerationResult(
     // Check if moderation results exist and are not empty
     if (!moderation?.results || moderation.results.length === 0) {
       console.error("Moderation API returned no results");
-      return { ...emptyModerationResult(), moderationText: input };
+      return {
+        ...emptyModerationResult(),
+        moderationText: input,
+        timing: timing(true),
+      };
     }
 
     const result = moderation.results[0];
@@ -73,9 +93,10 @@ export async function getModerationResult(
         result.categories.illicit === false &&
         result.categories["illicit/violent"] === false,
       moderationText: input,
+      timing: timing(false),
     };
   } catch (_error: any) {
-    return emptyModerationResult();
+    return { ...emptyModerationResult(), timing: timing(true) };
   }
 }
 

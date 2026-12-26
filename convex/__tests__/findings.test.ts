@@ -2896,6 +2896,51 @@ describe("finding totals, severity sort and rank backfill", () => {
   });
 });
 
+describe("getEarlierChatMatchForBackend", () => {
+  const saved = (id: string, overrides: Row = {}): Row => ({
+    _id: id,
+    finding_id: id,
+    user_id: "user-1",
+    chat_id: "chat-2",
+    target: "https://app.example.test",
+    cwe: "CWE-639",
+    created_at: 1,
+    ...overrides,
+  });
+  const match = async (findings: Row[], pageExtras = {}) => {
+    const { getEarlierChatMatchForBackend } = await import("../findings");
+    const { ctx } = createMockCtx(
+      { ...seedTables(), findings },
+      "user-1",
+      undefined,
+      pageExtras,
+    );
+    return (getEarlierChatMatchForBackend as any).handler(ctx, {
+      serviceKey: "service-key",
+      userId: "user-1",
+      chatId: "chat-1",
+      target: "app.example.test/invoices",
+      cwe: "CWE-639",
+    });
+  };
+
+  it("matches only this user's findings in other chats", async () => {
+    await expect(match([saved("other-chat")])).resolves.toBe("same_weakness");
+    await expect(
+      match([
+        saved("this-chat", { chat_id: "chat-1" }),
+        saved("other-user", { user_id: "other-user" }),
+      ]),
+    ).resolves.toBe("none");
+  });
+
+  it("does not claim there is no match when the read stopped early", async () => {
+    await expect(
+      match([saved("elsewhere", { target: "other.test" })], { isDone: false }),
+    ).resolves.toBe("unknown");
+  });
+});
+
 describe("project finding occurrences", () => {
   const projectArgs = (overrides: Record<string, unknown> = {}) =>
     createArgs({ projectFindings: true, ...overrides });

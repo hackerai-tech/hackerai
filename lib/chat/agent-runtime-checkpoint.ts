@@ -1,19 +1,19 @@
 export const AGENT_RUNTIME_CHECKPOINT_FLAG = "agent-runtime-checkpoint-v1";
 
 /** Optional assignment must not hold startup through analytics SDK retries. */
-export function resolveAgentRunFlag({
+export function resolveAgentRunFlag<T = boolean>({
   loadDecision,
   signal,
 }: {
-  loadDecision: () => Promise<boolean | null>;
+  loadDecision: () => Promise<T | null>;
   signal: AbortSignal;
-}): Promise<boolean | null> {
+}): Promise<T | null> {
   if (signal.aborted) return Promise.resolve(null);
   return new Promise((resolve) => {
-    const finish = (enabled: boolean | null) => {
+    const finish = (decision: T | null) => {
       clearTimeout(timer);
       signal.removeEventListener("abort", onAbort);
-      resolve(enabled);
+      resolve(decision);
     };
     const onAbort = () => finish(null);
     const timer = setTimeout(() => finish(null), 1000);
@@ -24,12 +24,6 @@ export function resolveAgentRunFlag({
       .then(loadDecision)
       .then(finish, () => finish(null));
   });
-}
-
-export async function resolveAgentRuntimeCheckpointEnabled(
-  options: Parameters<typeof resolveAgentRunFlag>[0],
-) {
-  return (await resolveAgentRunFlag(options)) === true;
 }
 
 export type AgentRuntimeCheckpoint = {
