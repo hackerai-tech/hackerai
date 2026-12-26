@@ -275,6 +275,13 @@ test("shared runtime and desktop changes retain their scoped safety integrations
     assert.equal(plan.lintFull, false, path);
     assert.ok(plan.languages.includes("javascript-typescript"), path);
   }
+  const trigger = selectPlan(["trigger/agent-long.ts"]);
+  assert.deepEqual(trigger.tooling, ["trigger-runtime"]);
+  assert.equal(planOutputs(trigger).tooling_needs_node, "true");
+  assert.deepEqual(
+    selectPlan(["trigger/agent-long.ts", "pnpm-lock.yaml"]),
+    all,
+  );
   const rustPlan = selectPlan(["packages/desktop/src-tauri/src/main.rs"]);
   assert.deepEqual(rustPlan.integrations, ["desktop-linux"]);
   assert.deepEqual(rustPlan.languages, ["rust"]);
