@@ -289,6 +289,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                             size="icon"
                             className="h-8 w-8 rounded-full border-none hover:bg-muted"
                             onClick={handleDecrementSeats}
+                            aria-label="Decrease seats"
                             disabled={seats <= minSeats}
                           >
                             <Minus className="h-5 w-5" />
@@ -299,6 +300,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                             size="icon"
                             className="h-8 w-8 rounded-full border-none hover:bg-muted"
                             onClick={handleIncrementSeats}
+                            aria-label="Increase seats"
                             disabled={seats >= maxSeats}
                           >
                             <Plus className="h-5 w-5" />
@@ -454,6 +456,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                 <div className="flex w-full max-w-[400px] flex-col items-center md:max-w-[600px]">
                   <button
                     onClick={onClose}
+                    aria-label="Close"
                     className="text-foreground self-start mt-8 mb-6 opacity-50 transition hover:opacity-75 md:fixed md:start-4 md:top-4 md:mt-0"
                   >
                     <X className="h-6 w-6" />
@@ -574,6 +577,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                           size="icon"
                           className="h-12 w-12 rounded-lg"
                           onClick={handleDecrementSeats}
+                          aria-label="Decrease seats"
                           disabled={seats <= minSeats}
                         >
                           <Minus className="h-5 w-5" />
@@ -584,6 +588,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                           size="icon"
                           className="h-12 w-12 rounded-lg"
                           onClick={handleIncrementSeats}
+                          aria-label="Increase seats"
                           disabled={seats >= maxSeats}
                         >
                           <Plus className="h-5 w-5" />

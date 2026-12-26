@@ -545,6 +545,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
               variant="ghost"
               size="sm"
               onClick={onClose}
+              aria-label="Close"
               className="h-8 w-8 p-0 hover:bg-muted/50 shrink-0"
             >
               <X size={18} />
