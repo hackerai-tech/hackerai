@@ -147,6 +147,16 @@ function suspension502Fields(response: Response) {
   };
 }
 
+/** Bounded evidence for a Browser handoff read that receives HTTP 502. */
+function browserHandoff502Fields(response: Response) {
+  const presence = edgeHeaderPresence(response);
+  return {
+    browser_handoff_502_response_type_v1: declaredResponseType(response),
+    browser_handoff_502_retry_after_v1: presence?.retryAfter,
+    browser_handoff_502_cf_mitigated_v1: presence?.mitigated,
+  };
+}
+
 /**
  * Classify HTTP 500 for opted-in list and history reads, including GET Schedules.
  * Only signed, observed reads reach this helper. It cannot authorize a retry.
@@ -282,6 +292,7 @@ export function createServiceFetch(
     let cfRay: string | undefined;
     let query503: ReturnType<typeof query503Fields> | undefined;
     let suspension502: ReturnType<typeof suspension502Fields>;
+    let browserHandoff502: ReturnType<typeof browserHandoff502Fields>;
     let reported = false;
     /** Emit one bounded failure receipt per RPC without replacing its result. */
     const reportFailure = (
@@ -377,6 +388,7 @@ export function createServiceFetch(
             status_body_sent_wait_ms_v1: statusWaitMs,
             ...query503,
             ...suspension502,
+            ...browserHandoff502,
             ...(cfRay ? { cf_ray: cfRay } : {}),
             ...(["connect", "read", "write", "shutdown"].includes(syscall ?? "")
               ? { transport_syscall: syscall }
@@ -507,6 +519,16 @@ export function createServiceFetch(
         secret
       ) {
         suspension502 = suspension502Fields(response);
+      }
+      if (
+        !reported &&
+        statusCode === 502 &&
+        init.method === "POST" &&
+        url.pathname === "/api/query" &&
+        browserHandoffRead &&
+        secret
+      ) {
+        browserHandoff502 = browserHandoff502Fields(response);
       }
       if (statusCode >= 500 && statusCode <= 599) reportFailure("http_5xx");
       else if (browserHandoffRead && statusCode >= 400 && statusCode <= 499)
