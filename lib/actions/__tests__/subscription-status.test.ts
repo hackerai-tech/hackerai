@@ -579,10 +579,13 @@ describe("getSubscriptionCancellationStatusAction", () => {
 describe("blocked-chat renewal recovery eligibility", () => {
   const subscription = {
     id: "sub_recovery",
+    customer: "cus_test",
     status: "past_due",
     collection_method: "charge_automatically",
     latest_invoice: {
       id: "in_renewal",
+      customer: "cus_test",
+      parent: { subscription_details: { subscription: "sub_recovery" } },
       status: "open",
       billing_reason: "subscription_cycle",
       collection_method: "charge_automatically",
@@ -606,9 +609,28 @@ describe("blocked-chat renewal recovery eligibility", () => {
       expect(await getStatus()).toMatchObject({
         renewalPaymentRequired: true,
         latestInvoiceId: "in_renewal",
+        renewalSubscriptionId: "sub_recovery",
       });
     },
   );
+  it.each([
+    { customer: "cus_other" },
+    { parent: { subscription_details: { subscription: "sub_other" } } },
+    { parent: null },
+    { billing_reason: "subscription_update" },
+  ])("omits attribution for an unverified renewal %j", async (invoice) => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          ...subscription,
+          latest_invoice: { ...subscription.latest_invoice, ...invoice },
+        },
+      ],
+    } as never);
+    const { default: getStatus } = await import("../subscription-status");
+    expect(await getStatus()).not.toHaveProperty("renewalSubscriptionId");
+  });
+
   describe("Pro+ switch", () => {
     const withPlan = (lookupKey: string) =>
       mockListSubscriptions.mockResolvedValue({
@@ -710,6 +732,26 @@ describe("blocked-chat renewal recovery eligibility", () => {
       },
     },
   });
+  it.each([
+    [{ code: "card_declined", decline_code: "generic_decline" }, "declined"],
+    [{ code: "processing_error" }, undefined],
+    [null, undefined],
+  ] as const)(
+    "uses explicit evidence for a zero-attempt renewal with error %j",
+    async (error, expected) => {
+      mockListSubscriptions.mockResolvedValue({
+        data: [withPaymentIntent({ attempt_count: 0 })],
+      } as never);
+      mockRetrievePaymentIntent.mockResolvedValue({
+        id: "pi_renewal",
+        status: "requires_payment_method",
+        last_payment_error: error,
+      } as never);
+      const { default: getStatus } = await import("../subscription-status");
+      expect((await getStatus()).renewalPaymentFailure).toBe(expected);
+    },
+  );
+
   it("identifies an active bank verification even before Stripe records an error", async () => {
     mockListSubscriptions.mockResolvedValue({
       data: [withPaymentIntent()],
@@ -798,6 +840,8 @@ describe("blocked-chat renewal recovery eligibility", () => {
     expect(await getStatus()).toMatchObject({
       subscriptionStatus: "active",
       renewalInvoicePaid: true,
+      latestInvoiceId: "in_renewal",
+      renewalSubscriptionId: "sub_recovery",
     });
     expect(mockRetrievePaymentIntent).not.toHaveBeenCalled();
   });

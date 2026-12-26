@@ -10,6 +10,7 @@ import {
   captureQueuedAuthenticatedEvent,
   getPermittedAnalyticsUserId,
 } from "@/lib/analytics/client";
+import { recoveryProperties } from "@/lib/billing/recovery-analytics";
 import { paidFunnelProperties } from "@/lib/analytics/paid-funnel";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
@@ -92,9 +93,7 @@ export function BillingRecoveryReturnNotice() {
           ...(status?.subscriptionStatus && {
             subscription_status: status.subscriptionStatus,
           }),
-          ...(status?.latestInvoiceId && {
-            stripe_invoice_id: status.latestInvoiceId,
-          }),
+          ...recoveryProperties(status),
         }),
         dedupeKey: `returned:${uuidv4()}`,
       });

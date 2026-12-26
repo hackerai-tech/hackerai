@@ -19,7 +19,10 @@ import {
 import { subscriptionPauseFromMetadata } from "@/lib/billing/retention-offers";
 import { resolvePendingPlanChange } from "@/lib/billing/subscription-schedule";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
-import { isPayableRenewalInvoice } from "@/lib/billing/renewal-invoice";
+import {
+  isCurrentAutomaticRenewal,
+  isPayableRenewalInvoice,
+} from "@/lib/billing/renewal-invoice";
 import { evaluateRenewalSwitch } from "@/lib/billing/renewal-switch.server";
 import { planLookupKeyToTier } from "@/lib/analytics/paid-funnel";
 import {
@@ -223,6 +226,14 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
         })
       : undefined;
   const latestInvoiceId = stripeObjectId(currentSubscription.latest_invoice);
+  // The return notice also needs the pair after payment. Never infer the
+  // subscription from a bare invoice ID or a different customer's invoice.
+  const verifiedRenewal =
+    latestInvoiceId &&
+    typeof invoice === "object" &&
+    invoice &&
+    (renewalPaymentRequired || invoice.status === "paid") &&
+    isCurrentAutomaticRenewal(currentSubscription, invoice, stripeCustomerId);
   let renewalPaymentFailure: SubscriptionCancellationStatus["renewalPaymentFailure"];
   if (renewalPaymentRequired && typeof invoice === "object" && invoice) {
     const paymentIntentId = invoicePaymentIntentId(invoice);
@@ -239,12 +250,21 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
             failureCode: paymentError.code,
             declineCode: paymentError.decline_code,
           });
-          renewalPaymentFailure =
-            group === "insufficient_funds"
-              ? "insufficient_funds"
-              : group === "authentication_failed"
-                ? "authentication_required"
-                : "declined";
+          if (group === "insufficient_funds") {
+            renewalPaymentFailure = "insufficient_funds";
+          } else if (group === "authentication_failed") {
+            renewalPaymentFailure = "authentication_required";
+          } else if (
+            paymentError.decline_code ||
+            group === "card_declined" ||
+            group === "generic_decline" ||
+            group === "do_not_honor" ||
+            group === "transaction_not_allowed" ||
+            paymentError.code === "payment_method_provider_decline"
+          ) {
+            // A processing error alone does not establish a decline.
+            renewalPaymentFailure = "declined";
+          }
         }
       } catch (error) {
         // The open invoice remains authoritative if Stripe cannot provide the
@@ -339,6 +359,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
       },
     }),
     ...(latestInvoiceId && { latestInvoiceId }),
+    ...(verifiedRenewal && { renewalSubscriptionId: currentSubscription.id }),
     ...(renewalPaymentRequired && { renewalPaymentRequired: true }),
     ...(typeof invoice === "object" &&
       invoice?.billing_reason === "subscription_cycle" &&

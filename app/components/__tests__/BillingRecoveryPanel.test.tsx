@@ -413,6 +413,49 @@ describe("BillingRecoveryPanel", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("leads a full-panel decline with another method, then the payable invoice", async () => {
+    mockPortal.mockResolvedValue("#card");
+    draw({ ...overdue, renewalPaymentFailure: "declined" });
+    expect(screen.getByText("Your renewal payment was declined")).toBeVisible();
+    expect(
+      screen.getByText(/Use a different payment method or pay the invoice/),
+    ).toBeVisible();
+    const actions = screen
+      .getAllByRole("button")
+      .map((button) => button.textContent);
+    expect(actions).toEqual([
+      "Use another method",
+      "Pay invoice",
+      "Check payment status",
+    ]);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Use another method" }),
+    );
+    await waitFor(() => expect(window.location.hash).toBe("#card"));
+    expect(mockPortal).toHaveBeenCalledWith("payment_method", {
+      renewalInvoiceId: "in_renewal",
+      surface: "pricing_dialog",
+      returnPath: "/c/test",
+    });
+  });
+
+  it("never mentions the invoice for a full-panel decline that is not payable", () => {
+    draw({
+      ...overdue,
+      renewalPaymentFailure: "declined",
+      renewalInvoicePayable: false,
+    });
+    expect(
+      screen.getByText(
+        "Use a different payment method to continue your subscription.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText(/invoice/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Use another method" }),
+    ).toBeEnabled();
+  });
+
   it("keeps a failed request visible and allows another attempt", async () => {
     mockInvoice.mockRejectedValue(
       new Error("Invoice state changed. Check billing."),
@@ -574,7 +617,11 @@ describe("BillingRecoveryPanel", () => {
     it("names the failed renewal and opens the shared card update without blocking chat", async () => {
       identifyAnalyticsOwner("user-a");
       mockPortal.mockResolvedValue("#card");
-      render(compact());
+      render(
+        compact({
+          status: { ...overdue, renewalSubscriptionId: "sub_renewal" },
+        }),
+      );
       expect(
         screen.getByText("Your Pro renewal payment failed."),
       ).toBeInTheDocument();
@@ -595,6 +642,8 @@ describe("BillingRecoveryPanel", () => {
       ).toMatchObject({
         surface: "chat_notice",
         stripe_invoice_id: "in_renewal",
+        stripe_subscription_id: "sub_renewal",
+        recovery_reason: "unknown",
       });
       expect(mockSuccess).not.toHaveBeenCalled();
     });
@@ -700,19 +749,92 @@ describe("BillingRecoveryPanel", () => {
       ).toBeInTheDocument();
     });
 
-    it("offers a card change for a generic decline without an invoice shortcut", () => {
+    it("leads a decline with another method and opens the payable invoice", async () => {
+      identifyAnalyticsOwner("user-a");
+      mockInvoice.mockResolvedValue("#invoice");
       render(
-        compact({ status: { ...overdue, renewalPaymentFailure: "declined" } }),
+        compact({
+          planName: "Pro+",
+          status: {
+            ...overdue,
+            renewalPaymentFailure: "declined",
+            renewalSubscriptionId: "sub_renewal",
+          },
+        }),
       );
       expect(
-        screen.getByText("Your Pro renewal payment was declined."),
+        screen.getByText("Your Pro+ renewal payment was declined."),
       ).toBeInTheDocument();
       expect(
-        screen.getByRole("button", { name: "Update payment" }),
+        screen.getByText("Try a different payment method to keep Pro+."),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByRole("button", { name: "Use another method" }),
       ).toBeEnabled();
+      await userEvent.click(
+        screen.getByRole("button", { name: "Pay invoice" }),
+      );
+      await waitFor(() => expect(window.location.hash).toBe("#invoice"));
+      expect(mockInvoice).toHaveBeenCalledWith();
+      expect(mockPortal).not.toHaveBeenCalled();
+      const recovery = {
+        stripe_invoice_id: "in_renewal",
+        stripe_subscription_id: "sub_renewal",
+        recovery_reason: "declined",
+      };
+      expect(captured("recovery_prompt_impressed")).toEqual([
+        expect.objectContaining({ surface: "chat_notice", ...recovery }),
+      ]);
+      const [click] = captured("billing_renewal_invoice_open_clicked");
+      expect(click).toMatchObject({ handoff_action: "invoice", ...recovery });
+      const [ready] = captured("billing_recovery_handoff");
+      expect(ready).toMatchObject({
+        handoff_stage: "url_ready",
+        handoff_attempt_id: click.handoff_attempt_id,
+        ...recovery,
+      });
+    });
+
+    it("offers only another method for a decline the server did not verify payable", async () => {
+      mockPortal.mockResolvedValue("#card");
+      render(
+        compact({
+          status: {
+            ...overdue,
+            renewalPaymentFailure: "declined",
+            renewalInvoicePayable: false,
+          },
+        }),
+      );
       expect(
         screen.queryByRole("button", { name: "Pay invoice" }),
       ).not.toBeInTheDocument();
+      await userEvent.click(
+        screen.getByRole("button", { name: "Use another method" }),
+      );
+      await waitFor(() => expect(window.location.hash).toBe("#card"));
+      expect(mockPortal).toHaveBeenCalledWith("payment_method", {
+        renewalInvoiceId: "in_renewal",
+        surface: "chat_notice",
+        returnPath: "/c/test",
+      });
+      expect(mockInvoice).not.toHaveBeenCalled();
+    });
+
+    it("keeps a click attributed to the invoice alone without a verified subscription", async () => {
+      identifyAnalyticsOwner("user-a");
+      mockPortal.mockResolvedValue("#card");
+      render(compact());
+      await userEvent.click(
+        screen.getByRole("button", { name: "Update payment" }),
+      );
+      await waitFor(() => expect(window.location.hash).toBe("#card"));
+      const [click] = captured("billing_past_due_payment_update_clicked");
+      expect(click).toMatchObject({
+        stripe_invoice_id: "in_renewal",
+        recovery_reason: "unknown",
+      });
+      expect(click).not.toHaveProperty("stripe_subscription_id");
     });
 
     it("stays neutral when Stripe provided no attempt detail", () => {
