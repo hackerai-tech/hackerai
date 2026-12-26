@@ -389,10 +389,16 @@ describe("credentials in quotes, encodings and other syntaxes", () => {
 
 describe("secret detection bounds", () => {
   // Generous budgets: the quadratic versions take minutes on these inputs.
+  // Best of three: other Jest workers can stall one run past its budget, but a
+  // quadratic scan misses it every time.
   const within = (budgetMs: number, run: () => void) => {
-    const started = performance.now();
-    run();
-    expect(performance.now() - started).toBeLessThan(budgetMs);
+    let fastest = Infinity;
+    for (let i = 0; i < 3 && fastest >= budgetMs; i++) {
+      const started = performance.now();
+      run();
+      fastest = Math.min(fastest, performance.now() - started);
+    }
+    expect(fastest).toBeLessThan(budgetMs);
   };
 
   it("scans 20k unterminated private key markers in linear time", () => {
