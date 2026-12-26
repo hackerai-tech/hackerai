@@ -127,6 +127,7 @@ import {
   type NativePathReceiverMode,
   getLocalFileRequestFailure,
   hasUnknownExecutionOutcome,
+  isDesktopStopUnconfirmed,
   isLocalCommandRelayUnsubscribedError,
   markDesktopStopUnconfirmed,
   markWindowsPathConversionError,
@@ -4448,8 +4449,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               ? null
               : this.detectCurlCaps(signal, false),
           ]);
-        // An unconfirmed Stop outranks a sibling's confirmed one: callers must
-        // not treat the computer as idle.
+        // An unconfirmed Stop, of this run or an earlier command, outranks any
+        // other failure: callers must not treat the computer as idle.
         for (const [step, answer] of [
           ["shell_context", contextAnswer],
           ["http_client", clientAnswer],
@@ -4457,7 +4458,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         ] as const) {
           if (
             answer.status === "rejected" &&
-            answer.reason instanceof AttachmentCommandCleanupError
+            (answer.reason instanceof AttachmentCommandCleanupError ||
+              isDesktopStopUnconfirmed(answer.reason))
           ) {
             phase = step;
             throw answer.reason;
