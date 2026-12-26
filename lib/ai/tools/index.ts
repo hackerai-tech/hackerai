@@ -40,7 +40,6 @@ import {
   createListReports,
   createGetReport,
   createUpdateVulnerabilityReport,
-  type CheckCreatedFinding,
 } from "./findings";
 import {
   createCompleteFindingRetest,
@@ -54,6 +53,10 @@ import {
   createStartFindingHunt,
 } from "./finding-hunts";
 import { createComposeBountyReport } from "./finding-bounty-report";
+import {
+  createCheckFindingIndependently,
+  type StartFindingCheck,
+} from "./check-finding-independently";
 import { createManageSchedules } from "./schedules";
 import type { ScheduledAgentRunTemplate } from "@/lib/schedules/agent-run";
 // match tool removed — usage analytics showed it wasn't being used enough to justify
@@ -146,7 +149,10 @@ export type CreateToolsRuntimePolicy = {
   projectFindingsEnabled?: boolean;
   /** Durable Agent runs with finding_independent_check_v1 on: starts an
    * independent check of a finding this run just created. */
-  checkCreatedFinding?: CheckCreatedFinding;
+  checkCreatedFinding?: StartFindingCheck;
+  /** Same runs, once the chat is about a saved finding: starts the check the
+   * user asked for. */
+  checkFindingOnDemand?: StartFindingCheck;
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
@@ -581,6 +587,12 @@ export const createTools = (
       }),
       ...(runtimePolicy.findingBountyReportToolsEnabled && {
         compose_bounty_report: createComposeBountyReport(context),
+      }),
+      ...(runtimePolicy.checkFindingOnDemand && {
+        check_finding_independently: createCheckFindingIndependently(
+          context,
+          runtimePolicy.checkFindingOnDemand,
+        ),
       }),
       ...(runtimePolicy.scheduleTools && {
         manage_schedules: createManageSchedules(

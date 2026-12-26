@@ -1,5 +1,11 @@
 import { findingEvidenceLabel } from "./evidence-status";
 import { findingStatusLabel, getFindingDisposition } from "./disposition";
+import {
+  FINDING_CHECK_LABELS,
+  findingCheckReason,
+  hasFindingCheckResult,
+  type FindingCheckView,
+} from "./independent-check";
 import { FINDING_CLOSURE_REASON_LABELS } from "./lifecycle";
 import type { FindingDetailRecord } from "@/types/finding";
 
@@ -25,6 +31,59 @@ export const codeBlock = (code: string, language = "") => {
   return `${marker}${language}\n${content}\n${marker}`;
 };
 
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/** The result as Markdown, without a heading. Undefined without a result. */
+export function renderFindingCheckMarkdown(
+  check: Pick<
+    FindingCheckView,
+    | "status"
+    | "outdated"
+    | "reason"
+    | "summary"
+    | "steps"
+    | "evidence_refs"
+    | "limitations"
+    | "unverified_assumptions"
+    | "finished_at"
+  >,
+): string | undefined {
+  if (!hasFindingCheckResult(check)) return undefined;
+  const list = (title: string, items: string[] = [], numbered = false) =>
+    items.length > 0
+      ? [
+          `### ${title}`,
+          items
+            .map(
+              (item, index) =>
+                `${numbered ? `${index + 1}.` : "-"} ${oneLine(item)}`,
+            )
+            .join("\n"),
+        ]
+      : [];
+  return [
+    `Result: ${FINDING_CHECK_LABELS[check.status]}`,
+    ...(check.outdated
+      ? [
+          "Outdated: the finding was edited after this check started, so the result may no longer apply.",
+        ]
+      : []),
+    ...(check.finished_at
+      ? [`Checked: ${new Date(check.finished_at).toISOString()}`]
+      : []),
+    findingCheckReason(check),
+    check.summary && oneLine(check.summary),
+    ...list("Steps performed", check.steps, true),
+    ...(check.evidence_refs?.length
+      ? ["### Verified evidence", codeBlock(check.evidence_refs.join("\n"))]
+      : []),
+    ...list("Unverified assumptions", check.unverified_assumptions),
+    ...list("Limits", check.limitations),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 /** Export the saved finding without another model call or sandbox execution. */
 export function renderFindingMarkdown(finding: FindingDetailRecord): string {
   // Derived from the record itself so every export of the same saved state agrees.
@@ -33,6 +92,12 @@ export function renderFindingMarkdown(finding: FindingDetailRecord): string {
     [
       "Evidence basis",
       `${findingEvidenceLabel(finding.evidence_status)}. Agent-reported assessment, not independent verification.\n\n${finding.evidence_status_reason ?? "The evidence basis was not recorded for this report; no runtime reproduction is inferred."}`,
+    ],
+    // Present only when the export asked for it and the check has a result.
+    [
+      "Independent check",
+      finding.independent_check &&
+        renderFindingCheckMarkdown(finding.independent_check),
     ],
     ["Description", finding.description],
     ["Impact", finding.impact],

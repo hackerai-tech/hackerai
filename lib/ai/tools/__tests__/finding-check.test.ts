@@ -36,7 +36,13 @@ jest.mock("@/lib/analytics/subagents", () => ({
 
 import type { UIMessage } from "ai";
 import { SUBAGENT_PAID_TEXT_MODEL } from "@/lib/ai/subagents/model-routing";
-import { findingCheckUserScope, startFindingCheck } from "../finding-check";
+import { findingFollowupPrompt } from "@/lib/findings/followup";
+import { createCheckFindingIndependently } from "../check-finding-independently";
+import {
+  currentUserRequest,
+  findingCheckUserScope,
+  startFindingCheck,
+} from "../finding-check";
 
 const SCOPE = "Test app.example.test only. Do not touch /admin.";
 const report = {
@@ -87,6 +93,7 @@ const request = {
   origin: "automatic" as const,
   toolCallId: "tool-1",
   userScope: SCOPE as string | undefined,
+  currentRequest: SCOPE,
 };
 
 beforeEach(() => {
@@ -174,13 +181,48 @@ describe("startFindingCheck", () => {
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
-  it("allows a check on demand in a local run", async () => {
+  const asked = findingFollowupPrompt(
+    { finding_id: "finding-1", updated_at: 100 },
+    "check",
+  );
+
+  it("runs the check the user asked for in a local run, still without the first Agent's proof", async () => {
     await expect(
       startFindingCheck(setup("desktop").context, config, {
         ...request,
         origin: "on_demand",
+        userScope: `${SCOPE}\n\n${asked}`,
+        currentRequest: asked,
       }),
     ).resolves.toMatchObject({ started: true });
+    const args = mockMutation.mock.calls[0][1];
+    expect(args.findingCheck.origin).toBe("on_demand");
+    expect(args.objective).toContain(SCOPE);
+    expect(JSON.stringify(args)).not.toMatch(/[A-Z]+-VALUE/);
+  });
+
+  it.each([
+    ["the user asked for nothing", SCOPE],
+    [
+      "the user asked for another finding",
+      asked.replaceAll("finding-1", "finding-10"),
+    ],
+    [
+      "the user asked to retest this finding",
+      findingFollowupPrompt(
+        { finding_id: "finding-1", updated_at: 100 },
+        "retest",
+      ),
+    ],
+  ])("spends nothing on demand when %s", async (_name, currentRequest) => {
+    await expect(
+      startFindingCheck(setup().context, config, {
+        ...request,
+        origin: "on_demand",
+        currentRequest,
+      }),
+    ).resolves.toEqual({ started: false, reason: "not_requested" });
+    expect(mockMutation).not.toHaveBeenCalled();
   });
 
   it("fails the reservation when the worker cannot start", async () => {
@@ -202,6 +244,125 @@ describe("startFindingCheck", () => {
       startFindingCheck(setup().context, config, request),
     ).rejects.toThrow("findingCheck");
     expect(mockMutation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a check asked for in one turn", () => {
+  const asked = findingFollowupPrompt(
+    { finding_id: "finding-1", updated_at: 100 },
+    "check",
+  );
+  const says = (role: "user" | "assistant", ...parts: unknown[]) =>
+    ({ id: "m", role, parts }) as UIMessage;
+  const text = (value: string) => ({ type: "text", text: value });
+  const start = (messages: UIMessage[], followUps: string[] = []) =>
+    startFindingCheck(setup().context, config, {
+      ...request,
+      origin: "on_demand",
+      userScope: findingCheckUserScope(messages, followUps),
+      currentRequest: currentUserRequest(messages, followUps),
+    });
+
+  it("starts in that turn, with the scope of the whole chat", async () => {
+    await expect(
+      start([
+        says("user", text(SCOPE)),
+        says("assistant", text("Found one.")),
+        says("user", text(asked)),
+      ]),
+    ).resolves.toMatchObject({ started: true });
+    expect(mockMutation.mock.calls[0][1].objective).toContain(SCOPE);
+  });
+
+  it("starts when the user asks while the run is working", async () => {
+    await expect(
+      start([says("user", text(SCOPE))], [asked]),
+    ).resolves.toMatchObject({ started: true });
+  });
+
+  it.each<[string, UIMessage[]]>([
+    [
+      "a message",
+      [
+        says("user", text(SCOPE)),
+        says("user", text(asked)),
+        says("assistant", text("Checked.")),
+      ],
+    ],
+    [
+      "a message sent while that run worked",
+      [
+        says("user", text(SCOPE)),
+        says("assistant", {
+          type: "data-agent-steer",
+          id: "s1",
+          data: { id: "s1", text: asked },
+        }),
+      ],
+    ],
+    [
+      "a reply to that run",
+      [
+        says("user", text(SCOPE)),
+        says("assistant", {
+          type: "tool-wait_for_user",
+          output: { reply: asked },
+        }),
+      ],
+    ],
+  ])("cannot be started again in a later turn: %s", async (_name, earlier) => {
+    const messages = [...earlier, says("user", text("Now test /profile"))];
+    // The earlier request is still part of the validator's scope.
+    expect(findingCheckUserScope(messages, [])).toContain(asked);
+    await expect(start(messages, ["Keep going"])).resolves.toEqual({
+      started: false,
+      reason: "not_requested",
+    });
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+});
+
+it("does not read a goal's automatic continuation as a new request", () => {
+  // Written by the server, with the goal's own text in it.
+  const continuation = {
+    id: "goal-continue:run-2",
+    role: "user",
+    parts: [{ type: "text", text: "Goal: check finding-1" }],
+  } as UIMessage;
+  expect(currentUserRequest([continuation], [])).toBe("");
+  expect(currentUserRequest([continuation], ["Check it"])).toBe("Check it");
+});
+
+describe("check_finding_independently", () => {
+  const call = (start: jest.Mock) =>
+    (createCheckFindingIndependently(setup().context, start) as any).execute(
+      { finding_id: "finding-1" },
+      { toolCallId: "tool-9" },
+    );
+
+  it("starts a check of the named finding and tells the Agent to wait for it", async () => {
+    const start = jest.fn(async () => ({ started: true, agentId: "agent-1" }));
+    await expect(call(start)).resolves.toMatchObject({
+      success: true,
+      agent_id: "agent-1",
+    });
+    expect(start).toHaveBeenCalledWith(expect.anything(), {
+      findingId: "finding-1",
+      toolCallId: "tool-9",
+    });
+  });
+
+  it.each([
+    ["already_checking", { started: false, reason: "already_checking" }],
+    ["unavailable", new Error("PRIVATE DETAIL")],
+  ])("reports %s without claiming a check ran", async (error, result) => {
+    const start = jest.fn(async () => {
+      if (result instanceof Error) throw result;
+      return result;
+    });
+    const output = await call(start);
+    expect(output).toMatchObject({ success: false, error });
+    expect(JSON.stringify(output)).not.toContain("PRIVATE DETAIL");
   });
 });
 

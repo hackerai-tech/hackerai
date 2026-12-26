@@ -6,6 +6,7 @@ import { getUserIDAndPro } from "@/lib/auth/get-user-id";
 import { ChatSDKError } from "@/lib/errors";
 import { phLogger } from "@/lib/posthog/server";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
+import { canUseFindingChecks } from "@/lib/findings/independent-check-policy";
 import {
   getBountyReportView,
   renderBountyReportDownload,
@@ -39,6 +40,7 @@ const STATUS: Record<BountyReportFailure["error"], number> = {
   invalid: 400,
   conflict: 409,
   blocked: 409,
+  refuted: 409,
   too_large: 413,
 };
 
@@ -60,7 +62,7 @@ const unavailable = (stage: string, error: unknown) => {
 
 export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
   try {
-    const { userId } = await getUserIDAndPro(req);
+    const { userId, subscription } = await getUserIDAndPro(req);
     const params = req.nextUrl.searchParams;
     if (!(await isFindingBountyReportEnabled(userId)))
       // A download must never succeed with the state body as its text.
@@ -77,10 +79,16 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
       userId,
       findingId: id.data,
       ...(requested?.success && { version: requested.data }),
+      ...((await canUseFindingChecks(userId, subscription)) && {
+        independentCheck: true,
+      }),
     };
 
     if (params.get("format") === "markdown") {
-      const download = await renderBountyReportDownload(args);
+      const download = await renderBountyReportDownload({
+        ...args,
+        ...(params.get("confirmRefuted") === "1" && { confirmRefuted: true }),
+      });
       if (!download.success) return failed(download);
       return new Response(download.markdown, {
         headers: {
@@ -103,12 +111,18 @@ export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
 
 export async function POST(req: NextRequest) {
   try {
-    const { userId } = await getUserIDAndPro(req);
+    const { userId, subscription } = await getUserIDAndPro(req);
     if (!(await isFindingBountyReportEnabled(userId)))
       return json({ message: "Bug bounty reports are not available." }, 404);
     const body = decisionRequest.safeParse(await req.json().catch(() => null));
     if (!body.success) return json({ message: "Invalid decision" }, 400);
-    const view = await setBountySecretDecision({ userId, ...body.data });
+    const view = await setBountySecretDecision({
+      userId,
+      ...body.data,
+      ...((await canUseFindingChecks(userId, subscription)) && {
+        independentCheck: true,
+      }),
+    });
     if (!view.success) return failed(view);
     const { success: _success, ...report } = view;
     return json({ enabled: true, ...report });

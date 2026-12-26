@@ -24,7 +24,9 @@ import * as subagents from "../subagents";
 import {
   deleteFindingChecksForChatBatch,
   deleteForFinding,
+  getCheckStates,
   getLatestCheck,
+  getLatestCheckForBackend,
 } from "../findingIndependentChecks";
 
 type Row = { _id: string; [key: string]: any };
@@ -566,6 +568,49 @@ describe("reading and deleting checks", () => {
     await expect(latest(createCtx(tables, null))).resolves.toBeNull();
     mockBlocked.mockResolvedValue(true);
     await expect(latest(createCtx(tables))).resolves.toBeNull();
+  });
+
+  it("lists the latest state of the owner's checked findings only", async () => {
+    const { ctx, tables, subagentId } = await startCheck(
+      seed(finding("f1"), finding("f2"), finding("f3", { user_id: "user-2" })),
+    );
+    await finish(ctx, subagentId);
+    tables.findings[0].title = "Edited after the check";
+    tables.finding_independent_checks.push({
+      _id: "other",
+      finding_id: "f3",
+      user_id: "user-2",
+      status: "refuted",
+    });
+    const list = (reader: any, findingIds: string[]) =>
+      (getCheckStates as any).handler(reader, { findingIds });
+    // f2 was never checked, f3 belongs to someone else, f4 does not exist.
+    await expect(list(ctx, ["f1", "f1", "f2", "f3", "f4"])).resolves.toEqual([
+      { finding_id: "f1", status: "confirmed", outdated: true },
+    ]);
+    await expect(list(createCtx(tables, null), ["f1"])).resolves.toEqual([]);
+    await expect(
+      list(
+        ctx,
+        Array.from({ length: 26 }, (_, i) => `f${i}`),
+      ),
+    ).rejects.toThrow();
+  });
+
+  it("gives a service the check of the named owner's finding only", async () => {
+    const { ctx, subagentId } = await startCheck();
+    await finish(ctx, subagentId);
+    const read = (userId: string) =>
+      (getLatestCheckForBackend as any).handler(ctx, {
+        serviceKey: "k",
+        userId,
+        findingId: "f1",
+      });
+    await expect(read("user-1")).resolves.toMatchObject({
+      status: "confirmed",
+      outdated: false,
+    });
+    await expect(read("user-2")).resolves.toBeNull();
   });
 
   it("deletes a chat's checks but moves those of a finding kept elsewhere", async () => {

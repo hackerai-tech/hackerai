@@ -39,6 +39,9 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 jest.mock("@/lib/findings/bounty-policy", () => ({
   isFindingBountyReportEnabled: (...args: unknown[]) => mockEnabled(...args),
 }));
+jest.mock("@/lib/findings/independent-check-policy", () => ({
+  canUseFindingChecks: (...args: unknown[]) => mockChecks(...args),
+}));
 jest.mock("@/lib/findings/bounty-report-service", () => ({
   getBountyReportView: (...args: unknown[]) => mockView(...args),
   renderBountyReportDownload: (...args: unknown[]) => mockDownload(...args),
@@ -48,6 +51,7 @@ import * as route from "../route";
 
 const mockEnabled = jest.fn(),
   mockAuth = jest.fn(),
+  mockChecks = jest.fn(),
   mockView = jest.fn(),
   mockDownload = jest.fn(),
   mockDecide = jest.fn();
@@ -72,6 +76,36 @@ describe("/api/finding-bounty-reports", () => {
     jest.clearAllMocks();
     mockAuth.mockResolvedValue({ userId: "owner", subscription: "pro" });
     mockEnabled.mockResolvedValue(true);
+    mockChecks.mockResolvedValue(false);
+  });
+
+  it("asks for the independent check only when this user may see it", async () => {
+    mockView.mockResolvedValue({ success: true, version: 1 });
+    mockDownload.mockResolvedValue({
+      success: false,
+      error: "refuted",
+      message: "Confirm first.",
+    });
+    mockChecks.mockResolvedValue(true);
+    await route.GET(get({ findingId: "f1" }));
+    expect(mockChecks).toHaveBeenCalledWith("owner", "pro");
+    expect(mockView).toHaveBeenCalledWith({
+      userId: "owner",
+      findingId: "f1",
+      independentCheck: true,
+    });
+    const refused = await route.GET(
+      get({ findingId: "f1", format: "markdown" }),
+    );
+    expect(refused.status).toBe(409);
+    expect(await refused.json()).toMatchObject({ error: "refuted" });
+    await route.GET(
+      get({ findingId: "f1", format: "markdown", confirmRefuted: "1" }),
+    );
+    expect(mockDownload.mock.calls.map(([args]) => args)).toEqual([
+      expect.not.objectContaining({ confirmRefuted: true }),
+      expect.objectContaining({ independentCheck: true, confirmRefuted: true }),
+    ]);
   });
 
   it("requires a signed-in user before reading or deciding anything", async () => {

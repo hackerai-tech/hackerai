@@ -11,6 +11,7 @@ import { getSandboxWithFallbackGuard } from "@/lib/ai/tools/utils/sandbox-fallba
 import { extractAgentAutoReviewAuthorizationContext } from "@/lib/chat/agent-auto-review";
 import { splitAgentSteerMessages } from "@/lib/chat/agent-steer";
 import { getReport } from "@/lib/db/actions";
+import { findingCheckRequest } from "@/lib/findings/independent-check";
 import { reserveSubagent } from "@/lib/db/subagents";
 import { phLogger } from "@/lib/posthog/server";
 import type { ToolContext } from "@/types";
@@ -67,6 +68,26 @@ export const findingCheckUserScope = (
   return complete && text ? text : undefined;
 };
 
+/**
+ * What the user asks for now: their latest message and what they added while
+ * this run was working. An earlier turn, its steers and its replies are not
+ * part of it, so they cannot authorize anything again. Neither can a goal's
+ * automatic continuation, which the server writes and which repeats the goal.
+ */
+export const currentUserRequest = (
+  messages: UIMessage[],
+  followUps: readonly string[],
+): string => {
+  const latest = messages.findLast((message) => message.role === "user");
+  const written = latest?.id.startsWith("goal-continue:") ? undefined : latest;
+  return [
+    ...(written?.parts ?? []).flatMap((part) =>
+      part.type === "text" ? [part.text] : [],
+    ),
+    ...followUps,
+  ].join("\n\n");
+};
+
 export type FindingCheckStart =
   { started: true; agentId: string } | { started: false; reason: string };
 
@@ -76,6 +97,8 @@ type FindingCheckRequest = {
   toolCallId: string;
   /** From findingCheckUserScope. Without it, no check may start. */
   userScope: string | undefined;
+  /** From currentUserRequest. A check on demand must be asked for in it. */
+  currentRequest: string;
 };
 
 /**
@@ -103,7 +126,13 @@ export async function startFindingCheck(
 async function reserveAndStart(
   context: ToolContext,
   config: SubagentToolsRuntimeConfig,
-  { findingId, origin, toolCallId, userScope }: FindingCheckRequest,
+  {
+    findingId,
+    origin,
+    toolCallId,
+    userScope,
+    currentRequest,
+  }: FindingCheckRequest,
 ): Promise<FindingCheckStart> {
   const refuse = (reason: string) => ({ started: false as const, reason });
   const parentTriggerRunId = context.triggerRunId;
@@ -116,6 +145,13 @@ async function reserveAndStart(
   )
     return refuse("cloud_only");
   if (!userScope) return refuse("scope_unavailable");
+  // A check on demand costs credits, so the user must be asking for this one
+  // now. A request from an earlier turn stays in userScope but is spent.
+  if (
+    origin === "on_demand" &&
+    !currentRequest.includes(findingCheckRequest(findingId))
+  )
+    return refuse("not_requested");
 
   const saved = await getReport({
     userId: context.userID,

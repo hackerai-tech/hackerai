@@ -9,6 +9,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { toast } from "sonner";
 import userEvent from "@testing-library/user-event";
 import { ChatLayoutListsProvider } from "@/app/contexts/ChatLayoutLists";
 import { useState } from "react";
@@ -29,6 +30,11 @@ jest.mock("@/app/components/findings/FindingFollowupActions", () => ({
         Start closing finding
       </button>
     ) : null,
+}));
+let mockChecksEnabled = false;
+jest.mock("@/app/hooks/useFindingChecks", () => ({
+  ...jest.requireActual<object>("@/app/hooks/useFindingChecks"),
+  useFindingChecksEnabled: () => mockChecksEnabled,
 }));
 const mockUsePaginatedQuery = jest.fn();
 // What the server reports for the current filters; undefined while loading.
@@ -608,6 +614,65 @@ describe("FindingsPage", () => {
     });
   });
 
+  it("shows each finding's check state in the list only with the rollout on", async () => {
+    const rows = [
+      { id: "refuted", severity: "high" },
+      { id: "edited", severity: "critical" },
+      { id: "unchecked", severity: "high" },
+      { id: "medium", severity: "medium" },
+    ].map(({ id, severity }) => ({
+      ...mockFinding,
+      finding_id: id,
+      title: `Finding ${id}`,
+      severity,
+    }));
+    mockUsePaginatedQuery.mockReturnValue({
+      results: rows,
+      status: "Exhausted",
+      loadMore: jest.fn(),
+    });
+    const askedFor: string[][] = [];
+    mockUseQuery.mockImplementation((ref: unknown, args: any) => {
+      if (args?.findingIds) {
+        askedFor.push(args.findingIds);
+        return [
+          { finding_id: "refuted", status: "refuted", outdated: false },
+          { finding_id: "edited", status: "confirmed", outdated: true },
+        ];
+      }
+      return answerQuery(ref, args);
+    });
+    const row = (id: string) =>
+      screen.getByText(`Finding ${id}`).closest("li")!;
+
+    const off = render(<Page />);
+    expect(askedFor).toEqual([]);
+    expect(screen.queryByText("Refuted by independent check")).toBeNull();
+    expect(screen.queryByText("Not checked")).toBeNull();
+    off.unmount();
+
+    mockChecksEnabled = true;
+    try {
+      render(<Page />);
+      expect(row("refuted")).toHaveTextContent("Refuted by independent check");
+      // The refuted finding keeps its severity and its own review state.
+      expect(row("refuted")).toHaveTextContent(/high.*Unreviewed/);
+      expect(row("edited")).toHaveTextContent("Outdated");
+      expect(row("edited")).not.toHaveTextContent("Confirmed by");
+      expect(row("unchecked")).toHaveTextContent("Not checked");
+      expect(row("medium")).not.toHaveTextContent("Not checked");
+      expect(
+        mockCapture.mock.calls.filter(
+          ([event]) => event === "finding_independent_check_viewed",
+        ),
+      ).toEqual([
+        ["finding_independent_check_viewed", { surface: "findings_list" }],
+      ]);
+    } finally {
+      mockChecksEnabled = false;
+    }
+  });
+
   it("only shows selection controls after opting in and discards cancelled or filtered selections", async () => {
     render(<Page />);
     expect(screen.queryAllByRole("checkbox")).toHaveLength(0);
@@ -812,6 +877,93 @@ describe("FindingsPage", () => {
           ),
         }),
       );
+    });
+  });
+
+  describe("independent checks in the CSV", () => {
+    const states = [
+      { finding_id: "a", status: "refuted", outdated: false },
+      { finding_id: "b", status: "confirmed", outdated: true },
+      { finding_id: "c", status: "not_checked", outdated: false },
+    ];
+    const exportCsv = (enabled: boolean, checks: () => unknown) => {
+      global.fetch = jest.fn(async () => ({
+        ok: true,
+        json: async () => ({ enabled }),
+      })) as unknown as typeof fetch;
+      mockConvexQuery.mockImplementation(async (_ref: unknown, args: any) =>
+        args.findingIds
+          ? checks()
+          : {
+              page: ["a", "b", "c"].map((id) => ({
+                ...mockFinding,
+                finding_id: id,
+                title: `Finding ${id}`,
+              })),
+              isDone: true,
+              continueCursor: "",
+            },
+      );
+      render(<Page />);
+      fireEvent.click(
+        screen.getByRole("button", {
+          name: "Export all matching findings as CSV",
+        }),
+      );
+    };
+    const csvRows = () =>
+      (mockDownloadFile.mock.calls[0][0].content as string).split("\n");
+    afterEach(() => {
+      delete (global as { fetch?: unknown }).fetch;
+    });
+
+    it("warns before a refuted finding, then exports each result", async () => {
+      exportCsv(true, () => states);
+      const dialog = await screen.findByRole("alertdialog");
+      expect(dialog).toHaveTextContent("1 of the 3");
+      expect(mockDownloadFile).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "Export anyway" }));
+      await waitFor(() => expect(mockDownloadFile).toHaveBeenCalled());
+      const [header, a, b, c] = csvRows();
+      expect(header).toMatch(/,"Found","Independent check"$/);
+      expect(a).toMatch(/,"Refuted by independent check"$/);
+      expect(b).toMatch(/,"Confirmed by independent check \(outdated\)"$/);
+      // No result yet.
+      expect(c).toMatch(/,""$/);
+    });
+
+    it("exports nothing when the warning is canceled", async () => {
+      exportCsv(true, () => states);
+      await screen.findByRole("alertdialog");
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", {
+            name: "Export all matching findings as CSV",
+          }),
+        ).toBeEnabled(),
+      );
+      expect(mockDownloadFile).not.toHaveBeenCalled();
+    });
+
+    it("exports nothing when the checks cannot be read", async () => {
+      const error = jest.spyOn(toast, "error");
+      exportCsv(true, () => Promise.reject(new Error("offline")));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith(
+          "Could not export findings. Try again.",
+        ),
+      );
+      expect(mockDownloadFile).not.toHaveBeenCalled();
+    });
+
+    it("keeps the same columns with the flag off", async () => {
+      exportCsv(false, () => states);
+      await waitFor(() => expect(mockDownloadFile).toHaveBeenCalled());
+      expect(csvRows()[0]).toBe(
+        '"Title","Target","Category","Severity","CVSS","Status","Found"',
+      );
+      expect(screen.queryByRole("alertdialog")).toBeNull();
     });
   });
 
