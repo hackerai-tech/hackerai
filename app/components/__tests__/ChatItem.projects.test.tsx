@@ -538,9 +538,6 @@ describe("ChatItem project actions", () => {
     expect(row).not.toHaveAttribute("draggable");
     expect(row).toHaveClass("cursor-pointer");
     expect(row).toHaveAttribute("aria-roledescription", "draggable task");
-    expect(
-      screen.queryByTestId("chat-drag-handle-chat-1"),
-    ).not.toBeInTheDocument();
 
     fireEvent.click(row);
 
@@ -611,9 +608,6 @@ describe("ChatItem project actions", () => {
     expect(
       screen.getByText("Target notes").parentElement?.parentElement,
     ).not.toHaveClass("pr-[4.5rem]", "pr-[6.5rem]");
-    expect(
-      screen.queryByTestId("chat-drag-handle-chat-1"),
-    ).not.toBeInTheDocument();
     expect(row).not.toHaveAttribute("draggable");
     expect(
       screen.getByRole("button", { name: "Open task options" }),

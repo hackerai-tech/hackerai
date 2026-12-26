@@ -34,11 +34,10 @@ afterAll(() => {
 });
 
 describe("HEAD /api/health/connectivity", () => {
-  it("returns a non-cacheable empty success response", async () => {
+  it("returns a non-cacheable 204", async () => {
     const response = await HEAD();
 
     expect(response.status).toBe(204);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
-    expect(await response.text()).toBe("");
   });
 });

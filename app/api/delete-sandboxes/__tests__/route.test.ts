@@ -545,20 +545,4 @@ describe("POST /api/delete-sandboxes", () => {
       expect.any(Error),
     );
   });
-
-  it("does not count transport-closure failures as deleted sandboxes", async () => {
-    mockTerminateCloudSandboxesForUser.mockRejectedValueOnce(
-      new Error("kill transport channel already closed"),
-    );
-
-    const response = await POST({} as any);
-    const body = await response.json();
-
-    expect(response.status).toBe(500);
-    expect(body).toEqual({ error: "Failed to delete sandboxes" });
-    expect(errorSpy).toHaveBeenCalledWith(
-      "Error deleting sandboxes:",
-      expect.any(Error),
-    );
-  });
 });

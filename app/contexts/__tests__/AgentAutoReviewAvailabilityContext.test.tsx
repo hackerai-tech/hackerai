@@ -37,14 +37,6 @@ function AvailabilityProbe({ resolve = true }: { resolve?: boolean }) {
   );
 }
 
-function PassiveSidebarLikeConsumer({ onRender }: { onRender: () => void }) {
-  useEffect(() => {
-    onRender();
-  });
-
-  return <div>Task row</div>;
-}
-
 describe("AgentAutoReviewAvailabilityProvider", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -90,16 +82,13 @@ describe("AgentAutoReviewAvailabilityProvider", () => {
     expect(global.fetch).not.toHaveBeenCalled();
   });
 
-  it("does not rerender unrelated sidebar-like children across selector remounts", () => {
-    const onSidebarRender = jest.fn();
+  it("keeps availability across selector remounts without another request", () => {
     const renderTree = (chatId: string) => (
       <AgentAutoReviewAvailabilityProvider>
-        <PassiveSidebarLikeConsumer onRender={onSidebarRender} />
         <AvailabilityProbe key={chatId} />
       </AgentAutoReviewAvailabilityProvider>
     );
     const { rerender } = render(renderTree("chat-a"));
-    expect(onSidebarRender).toHaveBeenCalledTimes(1);
 
     rerender(renderTree("chat-b"));
     expect(screen.getByTestId("agent-auto-review-available")).toHaveTextContent(

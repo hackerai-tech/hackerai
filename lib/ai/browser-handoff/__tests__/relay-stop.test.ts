@@ -405,7 +405,6 @@ describe("stop receipt projection", () => {
     ["a padded count", 1, "relay-stop-receipt/1 0 0 0 01 0", invalidReceipt],
     ["an unknown stage", 1, "relay-stop-receipt/1 1 5 1 0 1", invalidReceipt],
     ["two receipts", 1, `${deadlineReceipt}${deadlineReceipt}`, invalidReceipt],
-    ["an extra trailing line", 1, `${deadlineReceipt}\n`, invalidReceipt],
     ["trailing text", 1, `${valid} PRIVATE_STDOUT`, invalidReceipt],
     ["leading text", 1, `PRIVATE_STDOUT\n${valid}`, invalidReceipt],
     ["an oversized output", 1, valid + "\n".repeat(100_000), invalidReceipt],

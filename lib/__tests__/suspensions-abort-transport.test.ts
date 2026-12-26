@@ -144,6 +144,9 @@ it("still blocks a live scoped read that returns an active suspension", async ()
   expect(globalThis.fetch).toHaveBeenCalledTimes(1);
 });
 
+// Real time: the retry gets the same deadline, so it must outlast a busy runner.
+const READ_DEADLINE_MS = 500;
+
 describe("partial-save history read deadline", () => {
   const historyRead = (init?: RequestInit) => {
     const wire = JSON.parse(String(init?.body));
@@ -179,7 +182,7 @@ describe("partial-save history read deadline", () => {
       assertUserCanAccessChatHistory("synthetic-user", {
         retryNetworkFailure: true,
         signal: new AbortController().signal,
-        attemptTimeoutMs: 25,
+        attemptTimeoutMs: READ_DEADLINE_MS,
       }),
     ).resolves.toBeUndefined();
     expect(transport).toHaveBeenCalledTimes(2);
@@ -214,7 +217,7 @@ describe("partial-save history read deadline", () => {
       await expect(
         assertUserCanAccessChatHistory("synthetic-user", {
           retryNetworkFailure: true,
-          attemptTimeoutMs: 25,
+          attemptTimeoutMs: READ_DEADLINE_MS,
         }),
       ).rejects.toMatchObject({
         type: "offline",

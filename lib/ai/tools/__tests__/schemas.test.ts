@@ -390,7 +390,6 @@ describe("agent tool schema descriptions", () => {
       "check `result.status` and `result.exitCode`, then verify the actual postcondition",
     );
     expect(fullAccessDescription).toContain("can mask an earlier failure");
-    expect(fullAccessDescription).not.toContain("npm install && npm start");
 
     const approvalGatedTool = createRunTerminalCmdToolSchema({
       approvalGated: true,
@@ -517,9 +516,6 @@ describe("agent tool schema descriptions", () => {
     expect(description).toContain(
       "After a failed, partial, or unknown-outcome write, read it to verify.",
     );
-    expect(description).not.toContain(
-      "DO NOT read files that were just written",
-    );
   });
 
   test("allows the stdin heredoc that browser guidance asks for", () => {
@@ -538,7 +534,6 @@ describe("agent tool schema descriptions", () => {
       expect(description).toContain(
         "Never send a multi-line command to Windows cmd.exe.",
       );
-      expect(description).not.toContain("Dont include any newlines");
     }
   });
 

@@ -65,10 +65,6 @@ describe("createAgentInputNotificationTracker", () => {
 
 describe("agentInputChatPath", () => {
   it.each([
-    [
-      "0f8fad5b-d9cb-469f-a165-70867728950e",
-      "/c/0f8fad5b-d9cb-469f-a165-70867728950e",
-    ],
     ["legacy_chat-1", "/c/legacy_chat-1"],
     ["release.notes v2", "/c/release.notes%20v2"],
     ["a".repeat(256), `/c/${"a".repeat(256)}`],

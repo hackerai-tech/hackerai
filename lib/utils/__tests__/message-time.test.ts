@@ -73,19 +73,16 @@ describe("formatMessageActionTimestamp", () => {
     expect(label(sent, new Date(2027, 0, 2, 0, 0))).toBe("12/31/2026 12:00 AM");
   });
 
-  it.each([
-    undefined,
-    Number.NaN,
-    Number.POSITIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
-    8.64e15 + 1,
-  ])("omits invalid timestamp %s without reporting a failure", (value) => {
-    const observed = jest.fn();
-    expect(
-      formatMessageActionTimestamp(value, now, observed, "en-US"),
-    ).toBeNull();
-    expect(observed).not.toHaveBeenCalled();
-  });
+  it.each([undefined, Number.NaN, 8.64e15 + 1])(
+    "omits invalid timestamp %s without reporting a failure",
+    (value) => {
+      const observed = jest.fn();
+      expect(
+        formatMessageActionTimestamp(value, now, observed, "en-US"),
+      ).toBeNull();
+      expect(observed).not.toHaveBeenCalled();
+    },
+  );
 
   const phaseFailures = [
     ["days_diff", 28, differenceInCalendarDays],

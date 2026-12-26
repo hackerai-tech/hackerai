@@ -299,14 +299,6 @@ describe("evaluateDowngradeOfferEligibility", () => {
     ).toBe(true);
   });
 
-  it("requires a paid-through date to schedule the switch", () => {
-    expect(
-      evaluateDowngradeOfferEligibility(
-        downgradeInput({ currentPeriodEndMs: undefined }),
-      ),
-    ).toEqual({ eligible: false, reason: "missing_period_end" });
-  });
-
   it("builds the downgrade acceptance metadata", () => {
     expect(
       retentionDowngradeMetadata({

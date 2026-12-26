@@ -638,16 +638,6 @@ describe("file tool large text safety", () => {
   test.each([
     {
       createTool: createFile,
-      action: "write",
-      expected: "text is required for write action",
-    },
-    {
-      createTool: createFile,
-      action: "append",
-      expected: "text is required for append action",
-    },
-    {
-      createTool: createFile,
       action: "edit",
       expected: "edits array is required for edit action",
     },

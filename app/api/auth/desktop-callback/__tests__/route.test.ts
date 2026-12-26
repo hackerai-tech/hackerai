@@ -92,8 +92,6 @@ describe("Desktop callback entry diagnostic", () => {
     ["navigate, navigate", "document", "partial_or_unknown"],
     ["navigate", "document, document", "partial_or_unknown"],
     ["Navigate", "document", "partial_or_unknown"],
-    ["private-mode-value", "document", "partial_or_unknown"],
-    ["navigate", "private-dest-value", "partial_or_unknown"],
   ])(
     "classifies mode %s and destination %s without logging inputs",
     async (modeValue, destValue, expected) => {

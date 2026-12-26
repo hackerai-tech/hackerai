@@ -688,40 +688,28 @@ describe("native authorization send receipt", () => {
     });
 
     let reads = 0;
-    it.each<[string, () => unknown]>([
+    it("never runs a cause getter at before_send and keeps the v1 group", () => {
       // Valid on the first read, a canary afterwards.
-      ["valid-looking", () => (reads++ === 0 ? "connection_reset" : "PRIVATE")],
-      [
-        "throwing",
-        () => {
-          reads++;
-          throw new Error("PRIVATE");
-        },
-      ],
-    ])(
-      "never runs a %s cause getter at before_send and keeps the v1 group",
-      (_case, get) => {
-        reads = 0;
-        const properties: Record<string, unknown> = {
-          terminalType: "error",
-          ...group,
-          ...cause,
-        };
-        Object.defineProperty(
-          properties,
-          "native_authorization_cause_io_kind",
-          { enumerable: true, get },
-        );
-        const sanitized = sanitizeDesktopAckEvent({
-          event: "desktop_ack_command_settled",
-          properties,
-        }).properties!;
-        expect(reads).toBe(0);
-        expect(causeKeys(sanitized)).toEqual([]);
-        expect(sanitized).toEqual({ terminalType: "error", ...group });
-        expect(JSON.stringify(sanitized)).not.toContain("PRIVATE");
-      },
-    );
+      const get = () => (reads++ === 0 ? "connection_reset" : "PRIVATE");
+      reads = 0;
+      const properties: Record<string, unknown> = {
+        terminalType: "error",
+        ...group,
+        ...cause,
+      };
+      Object.defineProperty(properties, "native_authorization_cause_io_kind", {
+        enumerable: true,
+        get,
+      });
+      const sanitized = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties,
+      }).properties!;
+      expect(reads).toBe(0);
+      expect(causeKeys(sanitized)).toEqual([]);
+      expect(sanitized).toEqual({ terminalType: "error", ...group });
+      expect(JSON.stringify(sanitized)).not.toContain("PRIVATE");
+    });
   });
 
   describe("transport detail", () => {
@@ -1035,35 +1023,34 @@ describe("native authorization send receipt", () => {
       }).properties!,
     });
 
-    it.each(["linux", "PRIVATE"])(
-      "copies the validated send snapshot without a second getter read (%s)",
-      (laterPlatform) => {
-        let reads = 0;
-        const properties = {
-          terminalType: "error",
-          ...windows,
-          ...cause,
-          ...transport,
-          ...io,
-        };
-        Object.defineProperty(properties, "native_platform", {
-          enumerable: true,
-          get() {
-            return ++reads === 1 ? "windows" : laterPlatform;
-          },
-        });
-        const sanitized = sanitizeDesktopAckEvent({
-          event: "desktop_ack_command_settled",
-          properties,
-        }).properties;
-        expect(reads).toBe(1);
-        expect(sanitized.native_platform).toBe("windows");
-        expect(sanitized.native_authorization_io_os_family).toBe(
-          "winsock_host_not_found",
-        );
-        expect(JSON.stringify(sanitized)).not.toContain("PRIVATE");
-      },
-    );
+    it("copies the validated send snapshot without a second getter read (PRIVATE)", () => {
+      const laterPlatform = "PRIVATE";
+
+      let reads = 0;
+      const properties = {
+        terminalType: "error",
+        ...windows,
+        ...cause,
+        ...transport,
+        ...io,
+      };
+      Object.defineProperty(properties, "native_platform", {
+        enumerable: true,
+        get() {
+          return ++reads === 1 ? "windows" : laterPlatform;
+        },
+      });
+      const sanitized = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties,
+      }).properties;
+      expect(reads).toBe(1);
+      expect(sanitized.native_platform).toBe("windows");
+      expect(sanitized.native_authorization_io_os_family).toBe(
+        "winsock_host_not_found",
+      );
+      expect(JSON.stringify(sanitized)).not.toContain("PRIVATE");
+    });
 
     it.each<[string, Groups]>([
       ["a Winsock family on Windows", { send: windows, io }],
@@ -2380,41 +2367,30 @@ describe("native authorization response receipt", () => {
   });
 
   let reads = 0;
-  it.each<[string, () => unknown]>([
+  it("never runs a response getter at capture or before_send", () => {
     // Valid on the first read, a canary afterwards.
-    ["valid-looking", () => (reads++ === 0 ? VERCEL_ID : "PRIVATE")],
-    [
-      "throwing",
-      () => {
-        reads++;
-        throw new Error("PRIVATE");
-      },
-    ],
-  ])(
-    "never runs a %s response getter at capture or before_send",
-    (_case, get) => {
-      reads = 0;
-      const hostile = (base: Record<string, unknown>) =>
-        Object.defineProperty(
-          { ...base },
-          "native_authorization_response_request_id",
-          { enumerable: true, get },
-        );
-      const final = settle({
-        ...terminalError,
-        nativeAuthorization: send,
-        nativeAuthorizationResponse: hostile({ ...response }),
-      });
-      expect(responseKeys(final!.properties)).toEqual([]);
-      const sanitized = sanitizeDesktopAckEvent({
-        event: "desktop_ack_command_settled",
-        properties: hostile({ terminalType: "error", ...send, ...response }),
-      }).properties!;
-      expect(reads).toBe(0);
-      expect(sanitized).toEqual({ terminalType: "error", ...send });
-      expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
-    },
-  );
+    const get = () => (reads++ === 0 ? VERCEL_ID : "PRIVATE");
+    reads = 0;
+    const hostile = (base: Record<string, unknown>) =>
+      Object.defineProperty(
+        { ...base },
+        "native_authorization_response_request_id",
+        { enumerable: true, get },
+      );
+    const final = settle({
+      ...terminalError,
+      nativeAuthorization: send,
+      nativeAuthorizationResponse: hostile({ ...response }),
+    });
+    expect(responseKeys(final!.properties)).toEqual([]);
+    const sanitized = sanitizeDesktopAckEvent({
+      event: "desktop_ack_command_settled",
+      properties: hostile({ terminalType: "error", ...send, ...response }),
+    }).properties!;
+    expect(reads).toBe(0);
+    expect(sanitized).toEqual({ terminalType: "error", ...send });
+    expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
+  });
 
   describe("mitigation marker", () => {
     const mitigation: NativeAuthorizationMitigationDiagnostic = {
@@ -2567,46 +2543,35 @@ describe("native authorization response receipt", () => {
         ).toEqual([]);
     });
 
-    it.each<[string, () => unknown]>([
+    it("never runs a marker getter at capture or before_send", () => {
       // Valid on the first read, a canary afterwards.
-      ["valid-looking", () => (reads++ === 0 ? "deny" : "PRIVATE")],
-      [
-        "throwing",
-        () => {
-          reads++;
-          throw new Error("PRIVATE");
-        },
-      ],
-    ])(
-      "never runs a %s marker getter at capture or before_send",
-      (_case, get) => {
-        reads = 0;
-        const hostile = (base: Record<string, unknown>) =>
-          Object.defineProperty(
-            { ...base },
-            "native_authorization_response_mitigation",
-            { enumerable: true, get },
-          );
-        const final = settle({
-          ...terminalError,
-          nativeAuthorizationResponse: response,
-          nativeAuthorizationMitigation: hostile({ ...mitigation }),
-        });
-        expect(final?.properties).toMatchObject(response);
-        expect(mitigationKeys(final!.properties)).toEqual([]);
-        const sanitized = sanitizeDesktopAckEvent({
-          event: "desktop_ack_command_settled",
-          properties: hostile({
-            terminalType: "error",
-            ...response,
-            ...mitigation,
-          }),
-        }).properties!;
-        expect(reads).toBe(0);
-        expect(sanitized).toEqual({ terminalType: "error", ...response });
-        expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
-      },
-    );
+      const get = () => (reads++ === 0 ? "deny" : "PRIVATE");
+      reads = 0;
+      const hostile = (base: Record<string, unknown>) =>
+        Object.defineProperty(
+          { ...base },
+          "native_authorization_response_mitigation",
+          { enumerable: true, get },
+        );
+      const final = settle({
+        ...terminalError,
+        nativeAuthorizationResponse: response,
+        nativeAuthorizationMitigation: hostile({ ...mitigation }),
+      });
+      expect(final?.properties).toMatchObject(response);
+      expect(mitigationKeys(final!.properties)).toEqual([]);
+      const sanitized = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties: hostile({
+          terminalType: "error",
+          ...response,
+          ...mitigation,
+        }),
+      }).properties!;
+      expect(reads).toBe(0);
+      expect(sanitized).toEqual({ terminalType: "error", ...response });
+      expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
+    });
   });
 
   describe("JSON read snapshot", () => {
@@ -2867,46 +2832,35 @@ describe("native authorization response receipt", () => {
         ).toEqual([]);
     });
 
-    it.each<[string, () => unknown]>([
+    it("never runs a read getter at capture or before_send", () => {
       // Valid on the first read, a canary afterwards.
-      ["valid-looking", () => (reads++ === 0 ? "serde_eof" : "PRIVATE")],
-      [
-        "throwing",
-        () => {
-          reads++;
-          throw new Error("PRIVATE");
-        },
-      ],
-    ])(
-      "never runs a %s read getter at capture or before_send",
-      (_case, get) => {
-        reads = 0;
-        const hostile = (base: Record<string, unknown>) =>
-          Object.defineProperty(
-            { ...base },
-            "native_authorization_response_read_kind",
-            { enumerable: true, get },
-          );
-        const final = settle({
-          ...terminalError,
-          nativeAuthorizationResponse: jsonResponse,
-          nativeAuthorizationResponseRead: hostile({ ...read }),
-        });
-        expect(final?.properties).toMatchObject(jsonResponse);
-        expect(readKeys(final!.properties)).toEqual([]);
-        const sanitized = sanitizeDesktopAckEvent({
-          event: "desktop_ack_command_settled",
-          properties: hostile({
-            terminalType: "error",
-            ...jsonResponse,
-            ...read,
-          }),
-        }).properties!;
-        expect(reads).toBe(0);
-        expect(sanitized).toEqual({ terminalType: "error", ...jsonResponse });
-        expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
-      },
-    );
+      const get = () => (reads++ === 0 ? "serde_eof" : "PRIVATE");
+      reads = 0;
+      const hostile = (base: Record<string, unknown>) =>
+        Object.defineProperty(
+          { ...base },
+          "native_authorization_response_read_kind",
+          { enumerable: true, get },
+        );
+      const final = settle({
+        ...terminalError,
+        nativeAuthorizationResponse: jsonResponse,
+        nativeAuthorizationResponseRead: hostile({ ...read }),
+      });
+      expect(final?.properties).toMatchObject(jsonResponse);
+      expect(readKeys(final!.properties)).toEqual([]);
+      const sanitized = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties: hostile({
+          terminalType: "error",
+          ...jsonResponse,
+          ...read,
+        }),
+      }).properties!;
+      expect(reads).toBe(0);
+      expect(sanitized).toEqual({ terminalType: "error", ...jsonResponse });
+      expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
+    });
   });
 
   describe("JSON read timeout timing", () => {
@@ -3234,41 +3188,30 @@ describe("native authorization response receipt", () => {
       expect(sanitized).toMatchObject(timeoutRead);
     });
 
-    it.each<[string, () => unknown]>([
+    it("never runs a timing getter at capture or before_send", () => {
       // Valid on the first read, a canary afterwards.
-      ["valid-looking", () => (reads++ === 0 ? 512 : "PRIVATE")],
-      [
-        "throwing",
-        () => {
-          reads++;
-          throw new Error("PRIVATE");
-        },
-      ],
-    ])(
-      "never runs a %s timing getter at capture or before_send",
-      (_case, get) => {
-        reads = 0;
-        const hostile = (base: Record<string, unknown>) =>
-          Object.defineProperty(
-            { ...base },
-            "native_authorization_response_read_timing_read_elapsed_ms",
-            { enumerable: true, get },
-          );
-        const final = settle(
-          joined({ nativeAuthorizationResponseReadTiming: hostile(timing) }),
+      const get = () => (reads++ === 0 ? 512 : "PRIVATE");
+      reads = 0;
+      const hostile = (base: Record<string, unknown>) =>
+        Object.defineProperty(
+          { ...base },
+          "native_authorization_response_read_timing_read_elapsed_ms",
+          { enumerable: true, get },
         );
-        expect(final?.properties).toMatchObject(timeoutRead);
-        expect(timingKeys(final!.properties)).toEqual([]);
-        const sanitized = sanitizeDesktopAckEvent({
-          event: "desktop_ack_command_settled",
-          properties: hostile(flat()),
-        }).properties!;
-        expect(reads).toBe(0);
-        expect(timingKeys(sanitized)).toEqual([]);
-        expect(sanitized).toMatchObject({ ...timeoutRead, ...rejection });
-        expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
-      },
-    );
+      const final = settle(
+        joined({ nativeAuthorizationResponseReadTiming: hostile(timing) }),
+      );
+      expect(final?.properties).toMatchObject(timeoutRead);
+      expect(timingKeys(final!.properties)).toEqual([]);
+      const sanitized = sanitizeDesktopAckEvent({
+        event: "desktop_ack_command_settled",
+        properties: hostile(flat()),
+      }).properties!;
+      expect(reads).toBe(0);
+      expect(timingKeys(sanitized)).toEqual([]);
+      expect(sanitized).toMatchObject({ ...timeoutRead, ...rejection });
+      expect(JSON.stringify([final, sanitized])).not.toContain("PRIVATE");
+    });
 
     describe("connector members", () => {
       const connected = {

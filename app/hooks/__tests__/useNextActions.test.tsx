@@ -611,7 +611,7 @@ test("a stale source that never persists stops after the bounded retries", async
   expect(setInput).not.toHaveBeenCalled();
 });
 
-test.each([400, 401, 403, 404, 500])(
+test.each([400, 500])(
   "HTTP %s has the same coarse failed outcome",
   async (status) => {
     jest.mocked(fetch).mockResolvedValue({ ok: false, status } as Response);

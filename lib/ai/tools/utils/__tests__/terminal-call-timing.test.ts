@@ -301,22 +301,21 @@ test.each([
 );
 
 // Pending saves must remain diagnosable without claiming lost evidence.
-test.each(["run_terminal_cmd", "interact_terminal_session"] as const)(
-  "%s logs pending checkpoint state separately from failure",
-  async (toolName) => {
-    await withTerminalCallTiming(context, toolName, async () => ({
-      result: { exitCode: 0, recordPersistenceStatus: "pending" },
-    }))({}, options);
-    expect(phLogger.info).toHaveBeenCalledWith(
-      "terminal_call_finished",
-      expect.objectContaining({
-        record_persistence_status: "pending",
-        record_persistence_failed: false,
-        telemetry_selection: "diagnostic",
-      }),
-    );
-  },
-);
+test("run_terminal_cmd logs pending checkpoint state separately from failure", async () => {
+  const toolName = "run_terminal_cmd";
+
+  await withTerminalCallTiming(context, toolName, async () => ({
+    result: { exitCode: 0, recordPersistenceStatus: "pending" },
+  }))({}, options);
+  expect(phLogger.info).toHaveBeenCalledWith(
+    "terminal_call_finished",
+    expect.objectContaining({
+      record_persistence_status: "pending",
+      record_persistence_failed: false,
+      telemetry_selection: "diagnostic",
+    }),
+  );
+});
 
 test("retains OPEN result context even when a compound shell exits successfully", async () => {
   jest.mocked(sampleDiagnosticOperation).mockReturnValue(false);

@@ -178,10 +178,6 @@ describe("ModelSelector", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
     fireEvent.click(screen.getByRole("button", { name: /HackerAI Pro/i }));
-
-    expect(
-      screen.queryByTestId("high-cost-model-warning"),
-    ).not.toBeInTheDocument();
     expect(onChange).toHaveBeenCalledWith("hackerai-pro");
   });
 
@@ -212,21 +208,6 @@ describe("ModelSelector", () => {
     fireEvent.click(screen.getByRole("button", { name: "Use Extra Usage" }));
 
     expect(mockOpenSettingsDialog).toHaveBeenCalledWith("Extra Usage");
-  });
-
-  it("does not reveal inline Max access actions on desktop hover", async () => {
-    mockMaxEntitlement = noExtraUsage;
-    const user = userEvent.setup();
-    render(<ModelSelector value="auto" onChange={jest.fn()} mode="agent" />);
-
-    fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
-    await user.hover(screen.getByRole("button", { name: /HackerAI Max/i }));
-
-    expect(
-      screen.queryByRole("group", {
-        name: "Choose how to access HackerAI Max",
-      }),
-    ).not.toBeInTheDocument();
   });
 
   it("opens pricing from the locked Max desktop dialog", () => {

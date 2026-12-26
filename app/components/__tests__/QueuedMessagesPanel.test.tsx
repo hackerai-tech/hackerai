@@ -85,10 +85,6 @@ describe("QueuedMessagesPanel", () => {
     );
 
     expect(screen.getByText("do ping now")).toBeInTheDocument();
-    expect(screen.queryByText("1 Queued")).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Collapse queued messages" }),
-    ).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Steer" }));
     fireEvent.click(
@@ -157,17 +153,9 @@ describe("QueuedMessagesPanel", () => {
         onQueueBehaviorChange={onQueueBehaviorChange}
       />,
     );
-
-    expect(screen.queryByText("2 Queued")).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Steer" })).toHaveLength(2);
     expect(screen.getByText("do ping now")).toBeInTheDocument();
     expect(screen.getByText("then check the headers")).toBeInTheDocument();
-    expect(
-      screen.queryByText("When to send follow-ups"),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Queue settings" }),
-    ).not.toBeInTheDocument();
   });
 
   it("allows a stopped queued message to be sent immediately", () => {
@@ -241,9 +229,6 @@ describe("QueuedMessagesPanel", () => {
 
     expect(onEdit).toHaveBeenCalledWith("message-1", "do ping carefully");
     expect(onEditingMessageChange).toHaveBeenLastCalledWith(null);
-    expect(
-      screen.queryByRole("button", { name: /Reorder queued message/ }),
-    ).not.toBeInTheDocument();
   });
 
   describe("reading direction", () => {

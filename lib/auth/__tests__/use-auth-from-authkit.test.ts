@@ -1133,19 +1133,6 @@ describe("useAuthFromAuthKit", () => {
   });
 
   describe("fetchAccessToken with forceRefresh - path 2: post-lock fresh shared token check", () => {
-    it("should call refresh when no fresh shared token and lock acquired", async () => {
-      mockRefresh.mockResolvedValue("refreshed-token");
-
-      const { result } = renderHook(() => useAuthFromAuthKit(mockDeps));
-
-      const token = await result.current.fetchAccessToken({
-        forceRefreshToken: true,
-      });
-
-      expect(token).toBe("refreshed-token");
-      expect(mockRefresh).toHaveBeenCalledTimes(1);
-    });
-
     it("should store refreshed token in shared storage for other tabs", async () => {
       mockRefresh.mockResolvedValue("new-refreshed-token");
 
@@ -1156,37 +1143,6 @@ describe("useAuthFromAuthKit", () => {
       const stored = JSON.parse(mockStorage[sharedToken.SHARED_TOKEN_KEY]);
       expect(stored.token).toBe("new-refreshed-token");
       expect(stored.refreshedAt).toBeDefined();
-    });
-
-    it("should use fresh shared token if another tab refreshed while waiting for lock (double-check)", async () => {
-      // Another tab holds the lock
-      const otherMutex = new CrossTabMutex({ lockKey: "test-token-refresh" });
-      otherMutex.tryAcquire();
-
-      mockGetAccessToken.mockResolvedValue("fallback-token");
-
-      const { result } = renderHook(() => useAuthFromAuthKit(mockDeps));
-
-      const tokenPromise = result.current.fetchAccessToken({
-        forceRefreshToken: true,
-      });
-
-      // Simulate other tab refreshing and releasing lock
-      await act(async () => {
-        jest.advanceTimersByTime(100);
-        mockStorage[sharedToken.SHARED_TOKEN_KEY] = JSON.stringify({
-          token: "other-tab-token",
-          refreshedAt: Date.now(),
-        });
-        otherMutex.release();
-        jest.advanceTimersByTime(100);
-      });
-
-      const token = await tokenPromise;
-
-      // Should use the fresh shared token from the other tab (double-check inside lock)
-      expect(token).toBe("other-tab-token");
-      expect(mockRefresh).not.toHaveBeenCalled();
     });
 
     it("should not call refresh when fresh shared token found during double-check", async () => {

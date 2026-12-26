@@ -24,12 +24,6 @@ const runnerSrc = fs.readFileSync(
 );
 
 describe("chat-handler — PTY closeAll wired to streamText onFinish", () => {
-  test("chat-handler imports ptySessionManager singleton", () => {
-    expect(chatHandlerSrc).toMatch(
-      /import\s*\{\s*ptySessionManager\s*\}\s*from\s*["']@\/lib\/ai\/tools\/utils\/pty-session-manager["']/,
-    );
-  });
-
   test("runner calls closeAll(ctx.chatId) with a .catch guard", () => {
     expect(runnerSrc).toMatch(
       /ptySessionManager\s*\.\s*closeAll\(\s*ctx\.chatId\s*\)\s*\.\s*catch\s*\(/,

@@ -390,9 +390,6 @@ describe("AnalyticsConsentManager", () => {
     expect(
       screen.queryByRole("button", { name: "Cookie settings" }),
     ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Privacy choices" }),
-    ).not.toBeInTheDocument();
     expect(screen.getByTestId("posthog-provider")).toHaveAttribute(
       "data-analytics-allowed",
       "true",

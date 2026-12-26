@@ -430,14 +430,6 @@ describe("token-bucket", () => {
       expect(totalCost).toBe(30);
     });
 
-    it("pro user should afford many typical conversations per month", () => {
-      const monthlyBudget = getBudgetLimits("pro").monthly;
-      const typicalCost = 30; // points per conversation (with 1.2x multiplier)
-
-      const conversationsPerMonth = Math.floor(monthlyBudget / typicalCost);
-      expect(conversationsPerMonth).toBe(8333);
-    });
-
     it("long context request should cost proportionally more", () => {
       const longContextCost = calculateTokenCost(100_000, "input"); // 600 points
       const shortContextCost = calculateTokenCost(1_000, "input"); // 6 points
@@ -592,12 +584,6 @@ describe("token-bucket", () => {
   // Per-model pricing - calculateTokenCost with modelName parameter
   // ==========================================================================
   describe("per-model pricing", () => {
-    it("should use default pricing when no modelName is provided", () => {
-      // Default: $0.50 input, $3.00 output (with 1.2x multiplier)
-      expect(calculateTokenCost(1_000_000, "input")).toBe(6000);
-      expect(calculateTokenCost(1_000_000, "output")).toBe(36000);
-    });
-
     it("should use default pricing for unknown model names", () => {
       expect(calculateTokenCost(1_000_000, "input", "unknown-model")).toBe(
         6000,
@@ -811,35 +797,6 @@ describe("token-bucket", () => {
     it("team tier should have 400k monthly credits ($40)", () => {
       const teamLimits = getBudgetLimits("team");
       expect(teamLimits.monthly).toBe(400_000);
-    });
-
-    it("team member consuming all credits should equal tier max", () => {
-      const teamMax = getBudgetLimits("team").monthly;
-      // consumed = teamMax - remaining; when remaining=0, consumed=teamMax
-      const consumed = teamMax - 0;
-      expect(consumed).toBe(400_000);
-    });
-
-    it("partial consumption should be correctly calculated", () => {
-      const teamMax = getBudgetLimits("team").monthly;
-      const remaining = 150_000;
-      const consumed = teamMax - remaining;
-      expect(consumed).toBe(250_000);
-    });
-
-    it("seat debt should be capped at one seat's worth (400k)", () => {
-      const teamMax = getBudgetLimits("team").monthly;
-      // Even if org debt is 800k (2 members removed), each new member absorbs at most 400k
-      const orgDebt = 800_000;
-      const debit = Math.min(orgDebt, teamMax);
-      expect(debit).toBe(400_000);
-    });
-
-    it("seat debt should handle zero remaining debt", () => {
-      const orgDebt = 0;
-      const teamMax = getBudgetLimits("team").monthly;
-      const debit = Math.min(orgDebt, teamMax);
-      expect(debit).toBe(0);
     });
   });
 

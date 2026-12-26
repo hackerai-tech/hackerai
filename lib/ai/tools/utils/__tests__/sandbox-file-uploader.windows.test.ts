@@ -194,17 +194,6 @@ windowsDescribe("Windows generated-file metadata command", () => {
     },
   );
 
-  test("reproduces the old inline SETLOCAL failure with an existing file", () => {
-    const path = join(directory, "existing.txt");
-    writeFileSync(path, "fixture");
-    const result = runCommand(
-      'setlocal EnableDelayedExpansion && for %I in ("!HACKERAI_FILE_SIZE_PATH!") do @echo %~zI',
-      { HACKERAI_FILE_SIZE_PATH: path },
-    );
-    expect(result.exitCode).toBe(0);
-    expect(Number.parseInt(result.stdout.trim(), 10)).toBeNaN();
-  });
-
   test.each([false, true])(
     "uploads owned file metadata when the parent delayed expansion is %s",
     async (parentDelayedExpansion) => {

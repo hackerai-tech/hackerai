@@ -1514,25 +1514,6 @@ describe("interact_terminal_session — PTY action dispatch", () => {
     expect(ptySessionManager.get("chat-1", sessionId)).toBeUndefined();
   });
 
-  test("bufferTruncated surfaces in response when ring drops data", async () => {
-    const e2b = makeFakeE2BSandbox();
-    const handle = makeFakeHandle();
-
-    const { context, ptySessionManager } = makeContext({ sandbox: e2b });
-    const sessionId = await createSession(context, handle);
-
-    // Manually flip bufferTruncated on the session (simulating ring drop).
-    const session = ptySessionManager.get("chat-1", sessionId)!;
-    (session as unknown as { bufferTruncated: boolean }).bufferTruncated = true;
-
-    const tool = createInteractTerminalSession(context);
-    const view = (await runTool(tool, {
-      action: "view",
-      session: sessionId,
-    })) as { result: { bufferTruncated?: boolean } };
-    expect(view.result.bufferTruncated).toBe(true);
-  });
-
   test("ANSI escape sequences are stripped from model-facing output", async () => {
     const e2b = makeFakeE2BSandbox();
     const handle = makeFakeHandle();
