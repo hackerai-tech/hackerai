@@ -746,7 +746,7 @@ describe("deductWithAutoReload", () => {
       expect(ctx.runQuery).not.toHaveBeenCalled();
     });
 
-    it("continues a top-up charge under the same operation ID", async () => {
+    it("keeps the operation ID when a possible top-up is not needed", async () => {
       const calls: any[] = [];
       const ctx: any = {
         runQuery: jest.fn().mockResolvedValueOnce(null).mockResolvedValue({
@@ -779,6 +779,71 @@ describe("deductWithAutoReload", () => {
           result: expect.objectContaining({ success: true }),
         }),
       ]);
+    });
+
+    it("debits again after a top-up under the same operation ID", async () => {
+      mockListOrganizationMemberships.mockResolvedValue({
+        data: [
+          {
+            organizationId: "org_team",
+            status: "active",
+            role: { slug: "admin" },
+          },
+        ],
+      } as never);
+      mockGetOrganization.mockResolvedValue({
+        stripeCustomerId: "cus_team",
+      } as never);
+      const topUp = makeAutoReloadMutationMock({
+        amountDollars: 15,
+        initialDeduct: {
+          ...charged,
+          success: false,
+          newBalancePoints: 0,
+          newBalanceDollars: 0,
+          insufficientFunds: true,
+        },
+        finalDeduct: { ...charged, newBalancePoints: 20_000 },
+      });
+      const calls: any[] = [];
+      const ctx: any = {
+        runQuery: jest.fn().mockResolvedValueOnce(null).mockResolvedValue({
+          balanceDollars: 0,
+          balancePoints: 0,
+          enabled: true,
+          autoReloadEnabled: true,
+          autoReloadThresholdPoints: 0,
+          autoReloadAmountDollars: 15,
+          autoReloadOperationPending: false,
+        }),
+        runMutation: jest.fn(async (ref: unknown, args: any) => {
+          calls.push(args);
+          if (isOneTransactionSettlement(args)) return { needsTopUp: true };
+          if ("operation_id" in args)
+            return "result" in args || "auto_reload_operation_id" in args
+              ? null
+              : { claimed: true, result: null };
+          return topUp(ref, args);
+        }),
+      };
+      expect(await callDeductWithAutoReload(ctx, charge)).toMatchObject({
+        success: true,
+        autoReloadTriggered: true,
+        autoReloadResult: { success: true, chargedAmountDollars: 15 },
+      });
+      expect(mockInvoicesPay).toHaveBeenCalledTimes(1);
+      const debits = calls.slice(1).filter((args) => "amountPoints" in args);
+      expect(debits).toEqual(
+        [0, 1].map((settlementDebitSequence) => ({
+          ...charge,
+          serviceKey: SERVICE_KEY,
+          settlementDebitSequence,
+        })),
+      );
+      expect(calls.at(-1)).toMatchObject({
+        operation_id: charge.settlementOperationId,
+        result: { success: true },
+      });
     });
   });
 
