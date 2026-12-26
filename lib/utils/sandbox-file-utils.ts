@@ -1942,6 +1942,17 @@ const logSandboxUploadEvent = (
   }
 };
 
+const getSandboxUploadFailureReasonCounts = (
+  result: SandboxUploadResult,
+): Record<string, number> =>
+  (result.failureDetails ?? []).reduce<Record<string, number>>(
+    (counts, failure) => {
+      counts[failure.reason] = (counts[failure.reason] ?? 0) + 1;
+      return counts;
+    },
+    {},
+  );
+
 const uploadSandboxFilesOnce = async (
   sandboxFiles: SandboxFile[],
   sandbox: any,
@@ -2636,9 +2647,51 @@ export const uploadSandboxFiles = async (
         options,
         "reconnect_retry",
       );
+      logSandboxUploadEvent(
+        "sandbox_attachment_reconnect_retry_completed",
+        refreshedSandbox,
+        options,
+        {
+          ...getSandboxLogFields(refreshedSandbox),
+          recovery_strategy: "reconnect",
+          initial_failure_reason:
+            firstResult.failureDetails?.[0]?.reason ?? "unknown",
+          initial_failure_reason_counts:
+            getSandboxUploadFailureReasonCounts(firstResult),
+          retry_outcome: retryResult.failedCount === 0 ? "succeeded" : "failed",
+          retry_total_count: sandboxFiles.length,
+          retry_failed_count: retryResult.failedCount,
+          retry_failure_reason_counts:
+            getSandboxUploadFailureReasonCounts(retryResult),
+          retry_same_sandbox:
+            typeof previousId === "string" && typeof nextId === "string"
+              ? previousId === nextId
+              : null,
+        },
+        retryResult.failedCount === 0 ? "info" : "warn",
+      );
       return { ...retryResult, retriedAfterReconnect: true };
     } catch (error) {
       throwIfAttachmentAborted(signal, error);
+      logSandboxUploadEvent(
+        "sandbox_attachment_reconnect_refresh_failed",
+        sandbox,
+        options,
+        {
+          ...getSandboxLogFields(sandbox),
+          recovery_strategy: "reconnect",
+          initial_failure_reason:
+            firstResult.failureDetails?.[0]?.reason ?? "unknown",
+          initial_failure_reason_counts:
+            getSandboxUploadFailureReasonCounts(firstResult),
+          retry_outcome: "refresh_failed",
+          retry_total_count: 0,
+          retry_failed_count: 0,
+          retry_failure_reason_counts: {},
+          refresh_failure_reason: classifySandboxUploadReadinessFailure(error),
+        },
+        "warn",
+      );
       console.error("Failed to refresh sandbox for upload retry:", error);
       return { ...firstResult, retriedAfterReconnect: true };
     }
