@@ -939,6 +939,47 @@ describe("bounded RPC failure diagnostics", () => {
       },
     );
 
+    it.each(safetyReads)(
+      "records bounded edge evidence for a real SDK %s HTTP502 rejection",
+      async (name) => {
+        globalThis.fetch = jest.fn(
+          async () =>
+            new Response(`PRIVATE_BODY ${secret} unavailable`, {
+              status: 502,
+              headers: {
+                "cf-ray": ray,
+                "content-type": "text/html; charset=UTF-8",
+                "set-cookie": "PRIVATE_COOKIE",
+              },
+            }),
+        );
+        const failure = await readThroughSdk(name);
+        expect(failure).toBeInstanceOf(Error);
+        expect(failure.name).toBe("Error");
+        expect(failure.message).toBe("PRIVATE_BODY [Redacted] unavailable");
+        expect(diagnostics()).toEqual([
+          {
+            event: "convex_service_rpc_failed",
+            browser_handoff_read_diagnostic_version: 1,
+            browser_handoff_502_response_type_v1: "html",
+            browser_handoff_502_retry_after_v1: false,
+            browser_handoff_502_cf_mitigated_v1: false,
+            client_instance_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+            rpc_kind: "query",
+            function_name: name,
+            stage: "request",
+            reason: "http_5xx",
+            transport_observation: "unavailable",
+            cf_ray: ray,
+            status_code: 502,
+            transport_elapsed_ms: expect.any(Number),
+          },
+        ]);
+        expectPrivate();
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
     it.each(
       safetyReads.flatMap((name) => [
         [

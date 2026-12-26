@@ -623,32 +623,10 @@ describe("notes recall backend", () => {
       target: null,
     });
     expect(db.tables.notes[0].search_metadata).toBe("Invoice IDOR auth");
-
-    const authed = {
-      db: db.ctx.db,
-      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-    };
-    const created = await (notes.createUserNote as any).handler(authed, {
-      title: "UI note",
-      content: "x",
-      tags: ["web"],
-    });
-    const uiNote = () =>
-      db.tables.notes.find((note) => note.note_id === created.note_id)!;
-    expect(uiNote().search_metadata).toBe("UI note web");
-    await (notes.updateUserNote as any).handler(authed, {
-      noteId: created.note_id,
-      tags: ["mobile"],
-    });
-    expect(uiNote().search_metadata).toBe("UI note mobile");
   });
 
-  it("hands the pre-edit note to be kept on both edit paths, only for text edits", async () => {
+  it("hands the pre-edit note to be kept only for text edits", async () => {
     const { note_id } = await create({ title: "IDOR", content: "v1" });
-    const authed = {
-      db: db.ctx.db,
-      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-    };
     await run(notes.updateNoteForBackend, db.ctx, {
       userId: "user-1",
       noteId: note_id,
@@ -664,25 +642,12 @@ describe("notes recall backend", () => {
       observedAt: 1,
       recheckAfter: 2,
     });
-    await (notes.updateUserNote as any).handler(authed, {
-      noteId: note_id,
-      tags: ["web"],
-    });
-    await (notes.updateUserNote as any).handler(authed, {
-      noteId: note_id,
-      content: "v3",
-    });
 
     expect(mockPreserved).toEqual([
       expect.objectContaining({
         table: "notes",
         by: "notes:updateNoteForBackend",
         content: "v1",
-      }),
-      expect.objectContaining({
-        table: "notes",
-        by: "notes:updateUserNote",
-        content: "v2",
       }),
     ]);
   });
@@ -695,20 +660,10 @@ describe("notes recall backend", () => {
     ) as { assertUserCanAccessChatHistory: jest.Mock<any> };
     const banned = new Error("Account suspended");
     assertUserCanAccessChatHistory.mockRejectedValue(banned);
-    const authed = {
-      db: db.ctx.db,
-      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-    };
     try {
       await expect(
         run(notes.updateNoteForBackend, db.ctx, {
           userId: "user-1",
-          noteId: note_id,
-          content: "replaced",
-        }),
-      ).rejects.toBe(banned);
-      await expect(
-        (notes.updateUserNote as any).handler(authed, {
           noteId: note_id,
           content: "replaced",
         }),

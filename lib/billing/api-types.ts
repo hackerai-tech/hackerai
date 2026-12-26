@@ -44,6 +44,8 @@ export type SubscriptionCancellationStatus = {
   currentPeriodEnd?: number;
   subscriptionStatus?: "active" | "trialing" | "past_due" | "unpaid";
   latestInvoiceId?: string;
+  /** Verified subscription for the latest automatic renewal. Analytics only. */
+  renewalSubscriptionId?: string;
   /** Current automatic renewal is still open and unpaid. Never grants access. */
   renewalPaymentRequired?: boolean;
   renewalInvoicePayable?: boolean;

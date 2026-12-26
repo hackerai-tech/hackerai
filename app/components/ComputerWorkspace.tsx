@@ -853,7 +853,12 @@ export function ComputerWorkspace({
       onKeyDown={(event) => {
         if (event.key === "Escape") {
           event.stopPropagation();
-          if (event.defaultPrevented) return;
+          if (
+            event.defaultPrevented ||
+            event.nativeEvent.isComposing ||
+            event.keyCode === 229
+          )
+            return;
           if (fullscreen) setExpanded(false);
           else onClose();
         }

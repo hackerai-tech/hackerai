@@ -50,6 +50,7 @@ import type {
 } from "@/types";
 import { isSubscriptionTier } from "@/types";
 import type { ChatSDKError } from "@/lib/errors";
+import type { ModerationTiming } from "@/lib/moderation";
 import type { PostHog } from "posthog-node";
 import { after } from "next/server";
 import { phLogger } from "@/lib/posthog/server";
@@ -2327,6 +2328,7 @@ export function captureUsageCost({
   canceledUsageRecovery,
   usageLog,
   subagent,
+  moderationTiming,
 }: {
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
   usageMeasurement?: ReturnType<
@@ -2365,6 +2367,8 @@ export function captureUsageCost({
   usageLog?: UsageLogPersistence | "not_applicable";
   /** Child execution costs are separate records; never add them to the parent. */
   subagent?: { id: string; parentTriggerRunId: string };
+  /** The moderation call this request waited for before its first model call. */
+  moderationTiming?: ModerationTiming;
 }) {
   if (!posthog) return;
   const settlementId = usageSettlementId ?? usageSettlement?.id;
@@ -2470,6 +2474,10 @@ export function captureUsageCost({
       cache_read_tokens: usage.cacheReadTokens ?? 0,
       cache_write_tokens: usage.cacheWriteTokens ?? 0,
       cost_source: usage.costSource,
+      ...(moderationTiming && {
+        moderation_wait_ms: moderationTiming.waitMs,
+        moderation_failed: moderationTiming.failed,
+      }),
       ...(analyticsRequestContext?.posthogSessionId && {
         $session_id: analyticsRequestContext.posthogSessionId,
       }),

@@ -1005,6 +1005,15 @@ export class HybridSandboxManager implements SandboxManager {
       if (connections.length === 0) {
         return connections;
       }
+      // filterConnectionsByPresence keeps the watched connection whatever the
+      // relay answers, so with nothing else listed the lookup decides nothing.
+      if (
+        connections.every(
+          (connection) => connection.connectionId === this.watchedConnectionId,
+        )
+      ) {
+        return connections;
+      }
 
       const presence = await queryLiveSandboxConnectionIds(
         this.userID,

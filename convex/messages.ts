@@ -12,7 +12,7 @@ import {
   getAbliterationHistoryEntry,
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
-import { query, mutation, internalQuery } from "./lib/serviceFunctions";
+import { query, mutation } from "./lib/serviceFunctions";
 import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
   v,
@@ -433,6 +433,22 @@ class MessageFileValidationError extends Error {
   }
 }
 
+type MissingFileScope = "partial" | "all";
+
+// Only classifies unambiguous results: several distinct files, every read
+// succeeded, and each surviving row belongs to the caller.
+const getMissingFileScope = (
+  fileIds: Id<"files">[],
+  files: (Doc<"files"> | null)[],
+  hasFailedReads: boolean,
+  userId: string,
+): MissingFileScope | undefined => {
+  if (hasFailedReads || new Set(fileIds).size < 2) return undefined;
+  const survivingFiles = files.filter((file) => file !== null);
+  if (survivingFiles.some((file) => file.user_id !== userId)) return undefined;
+  return survivingFiles.length > 0 ? "partial" : "all";
+};
+
 /**
  * Helper function to check if deleted messages invalidate the chat summary
  * Clears latest_summary_id if the summary's cutoff message was deleted
@@ -637,18 +653,6 @@ const clearChatSummaries = async (ctx: any, chatId: string) => {
   }
 };
 
-export const verifyChatOwnership = internalQuery({
-  args: {
-    chatId: v.string(),
-    userId: v.string(),
-  },
-  returns: v.boolean(),
-  handler: async (ctx, args) => {
-    await loadOwnedChat(ctx, args.chatId, args.userId);
-    return true;
-  },
-});
-
 async function findOwnedChat(
   ctx: { db: GenericDatabaseReader<DataModel> },
   chatId: string,
@@ -780,6 +784,7 @@ export const saveMessage = mutation({
         return "stale_run" as const;
     }
     let failureStage = "start";
+    let missingFileScope: MissingFileScope | undefined;
     let messageOwnershipMismatch: "chat" | "user" | "chat_and_user" | undefined;
     let chatForInsert: Doc<"chats"> | null = null;
 
@@ -806,6 +811,17 @@ export const saveMessage = mutation({
         for (let i = 0; i < fileIds.length; i++) {
           const file = files[i];
           if (!file) {
+            if (
+              args.role === "user" &&
+              failureStage === "validate_new_message_file_ownership"
+            ) {
+              missingFileScope = getMissingFileScope(
+                fileIds,
+                files,
+                failedReads.size > 0,
+                args.userId,
+              );
+            }
             throw new MessageFileValidationError(
               failedReads.has(i) ? "file_lookup_failed" : "file_missing",
             );
@@ -1273,6 +1289,10 @@ export const saveMessage = mutation({
           }),
           ...(fileValidationReason && {
             file_validation_reason: fileValidationReason,
+          }),
+          // Keep the scope out of the public error below.
+          ...(missingFileScope && {
+            missing_file_scope_v1: missingFileScope,
           }),
           service: "convex",
           timestamp: new Date().toISOString(),
@@ -2784,18 +2804,23 @@ export const searchMessages = query({
       const chatResults =
         chatSearch.status === "fulfilled" ? chatSearch.value : [];
 
-      if (messageResults.length === 0 && chatResults.length === 0) {
+      // Filter out hidden messages from search results
+      const visibleMessageResults = messageResults.filter(
+        (msg) => msg.is_hidden !== true,
+      );
+
+      if (visibleMessageResults.length === 0 && chatResults.length === 0) {
+        // An empty page tells the user that nothing matches, which is unknown
+        // when an index could not be searched.
+        if (failedIndexes.length > 0) {
+          throw new Error("Message search did not complete");
+        }
         return {
           page: [],
           isDone: true,
           continueCursor: "",
         };
       }
-
-      // Filter out hidden messages from search results
-      const visibleMessageResults = messageResults.filter(
-        (msg) => msg.is_hidden !== true,
-      );
 
       // Create a map to track which chats have message matches
       const messageChatIds = new Set(
@@ -2959,11 +2984,7 @@ export const searchMessages = query({
             ? { name: error.name, message: error.message }
             : String(error),
       });
-      return {
-        page: [],
-        isDone: true,
-        continueCursor: "",
-      };
+      throw error;
     }
   },
 });

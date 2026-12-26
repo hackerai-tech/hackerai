@@ -8,6 +8,8 @@ import {
   jest,
 } from "@jest/globals";
 
+import type { WaitRevalidationCheck } from "../wait-for-user";
+
 const createToken = jest.fn<any>();
 const forToken = jest.fn<any>();
 const setActiveWait = jest.fn<any>();
@@ -39,7 +41,10 @@ const execute = async (
     onWaitResume?: () => void;
     pauseActiveTime?: () => void;
     resumeActiveTime?: () => void;
-    revalidateAfterSuspend?: (toolCallId: string) => Promise<void>;
+    revalidateAfterSuspend?: (
+      toolCallId: string,
+      markCheck: (check: WaitRevalidationCheck) => void,
+    ) => Promise<void>;
   } = {},
   toolCallId = "tool-1",
 ) => {
@@ -232,6 +237,81 @@ describe("wait_for_user", () => {
     expect(failureEvents()).toEqual([failureReceipt("revalidation")]);
   });
 
+  it("names only the last check that started when revalidation fails", async () => {
+    const abortRun = jest.fn();
+    const error = new Error("PRIVATE capacity detail");
+    await expect(
+      execute(
+        {},
+        {
+          abortRun,
+          revalidateAfterSuspend: async (_toolCallId, markCheck) => {
+            markCheck("model_authorization");
+            markCheck("capacity");
+            throw error;
+          },
+        },
+      ),
+    ).rejects.toBe(error);
+    expect(abortRun.mock.calls).toEqual([["failed"]]);
+    expect(failureEvents()).toEqual([
+      { ...failureReceipt("revalidation"), revalidation_check: "capacity" },
+    ]);
+  });
+
+  it("does not blame a passed check when recording the resume throws", async () => {
+    const error = new Error("analytics unavailable");
+    captureEvent.mockImplementation((name: unknown) => {
+      if (name === "agent_wait_for_user_resumed") throw error;
+    });
+    await expect(
+      execute(
+        {},
+        {
+          revalidateAfterSuspend: async (_toolCallId, markCheck) =>
+            markCheck("free_run_lock"),
+        },
+      ),
+    ).rejects.toBe(error);
+    expect(failureEvents()).toEqual([failureReceipt("revalidation")]);
+  });
+
+  it("keeps the checks of overlapping waits on one tool apart", async () => {
+    const { createWaitForUserTool } = await import("../wait-for-user");
+    createToken.mockImplementation(async ({ idempotencyKey }: any) => ({
+      id: idempotencyKey.split(":").at(-1),
+    }));
+    forToken.mockImplementation(async ({ id }: any) => ({
+      ok: true,
+      output: { ...contextToIdentity(id), replyId: "reply", text: "Yes" },
+    }));
+    const firstMarked = Promise.withResolvers<void>();
+    const secondFailed = Promise.withResolvers<void>();
+    const waitTool = createWaitForUserTool(context as any, {
+      revalidateAfterSuspend: async (toolCallId, markCheck) => {
+        if (toolCallId === "tool-1") {
+          markCheck("chat_read");
+          firstMarked.resolve();
+          await secondFailed.promise;
+        } else {
+          await firstMarked.promise;
+          markCheck("capacity");
+        }
+        throw new Error(toolCallId);
+      },
+    });
+    const run = (toolCallId: string) =>
+      waitTool.execute?.({}, { toolCallId } as any) as Promise<unknown>;
+    const first = expect(run("tool-1")).rejects.toThrow("tool-1");
+    await expect(run("tool-2")).rejects.toThrow("tool-2");
+    secondFailed.resolve();
+    await first;
+    expect(failureEvents()).toEqual([
+      { ...failureReceipt("revalidation"), revalidation_check: "capacity" },
+      { ...failureReceipt("revalidation"), revalidation_check: "chat_read" },
+    ]);
+  });
+
   it("recovers a failed release so the same run can ask another question", async () => {
     let activeTool: string | undefined;
     let releaseFailed = false;
@@ -298,7 +378,14 @@ describe("wait_for_user", () => {
         setActiveWait
           .mockResolvedValueOnce("acquired")
           .mockRejectedValue(new Error("database unavailable"));
-        const result = execute({}, { abortRun });
+        const result = execute(
+          {},
+          {
+            abortRun,
+            revalidateAfterSuspend: async (_toolCallId, markCheck) =>
+              markCheck("free_run_lock"),
+          },
+        );
         const expectation = alreadyFailed
           ? expect(result).rejects.toBe(originalError)
           : expect(result).rejects.toThrow(
@@ -962,7 +1049,12 @@ describe("wait_for_user product stop", () => {
         signal: stop.signal,
         ...(phase === "preparing" ? { beforeSuspend: failAfterStop } : {}),
         ...(phase === "revalidating"
-          ? { revalidateAfterSuspend: failAfterStop }
+          ? {
+              revalidateAfterSuspend: async (_toolCallId, markCheck) => {
+                markCheck("capacity");
+                await failAfterStop();
+              },
+            }
           : {}),
       },
     );

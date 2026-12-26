@@ -1,9 +1,16 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { fireEvent, render, screen } from "@testing-library/react";
+import { AppRouterContext } from "next/dist/shared/lib/app-router-context.shared-runtime";
+import { NEW_CHAT_OPTIMISTIC_ID } from "../chat-route";
 import type { SubscriptionTier } from "@/types";
 
 let mockPathname = "/";
+// Jest resolves next/link to the Pages Router link; use the one the app ships.
+jest.mock("next/link", () =>
+  jest.requireActual("next/dist/client/app-dir/link"),
+);
+jest.mock("react-server-dom-webpack/client", () => ({}), { virtual: true });
 jest.mock("next/navigation", () => ({
   usePathname: () => mockPathname,
   useRouter: () => ({ push: jest.fn() }),
@@ -12,6 +19,7 @@ jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => false }));
 const mockToggleSidebar = jest.fn();
 const mockStartNewChat = jest.fn();
 const mockCloseSidebar = jest.fn();
+const mockSetOptimisticChatId = jest.fn();
 let mockSubscription: SubscriptionTier = "free";
 let mockIsCheckingProPlan = false;
 
@@ -37,6 +45,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     subscription: mockSubscription,
     closeSidebar: mockCloseSidebar,
     setChatSidebarOpen: jest.fn(),
+    setOptimisticChatId: mockSetOptimisticChatId,
     isCheckingProPlan: mockIsCheckingProPlan,
   }),
 }));
@@ -55,6 +64,15 @@ jest.mock("../MessageSearchDialog", () => ({
     isOpen ? <div role="dialog">Task search</div> : null,
 }));
 
+// Next preloads exactly the links it registers with this observer, and repeats
+// that for every visible one after each auth token refresh.
+const mockObserve = jest.fn();
+globalThis.IntersectionObserver = class {
+  observe = mockObserve;
+  unobserve = jest.fn();
+} as unknown as typeof IntersectionObserver;
+
+const Link = require("next/link").default as typeof import("next/link").default;
 const SidebarHeaderContent = require("../SidebarHeader")
   .default as typeof import("../SidebarHeader").default;
 
@@ -193,6 +211,48 @@ describe("SidebarHeaderContent", () => {
     fireEvent.click(homeLink);
     expect(handleCloseSidebar).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["/findings", [[NEW_CHAT_OPTIMISTIC_ID]]],
+    ["/", []],
+  ])("opens a new chat from the home link on %s", (pathname, optimisticIds) => {
+    mockPathname = pathname;
+    render(
+      <SidebarHeaderContent
+        handleCloseSidebar={jest.fn()}
+        isCollapsed={false}
+      />,
+    );
+
+    const homeLink = screen.getByRole("link", { name: "HackerAI home" });
+    expect(homeLink).toHaveAttribute("href", "/");
+    fireEvent.click(homeLink);
+
+    expect(mockSetOptimisticChatId.mock.calls).toEqual(optimisticIds);
+  });
+
+  it.each([
+    ["expanded", false, 3],
+    ["collapsed", true, 2],
+  ])(
+    "does not preload pages from the %s sidebar links",
+    (_label, isCollapsed, linkCount) => {
+      mockSchedulesVisible = true;
+      render(
+        <AppRouterContext.Provider value={{} as never}>
+          <Link href="/pricing">Preloaded control</Link>
+          <SidebarHeaderContent
+            handleCloseSidebar={jest.fn()}
+            isCollapsed={isCollapsed}
+          />
+        </AppRouterContext.Provider>,
+      );
+
+      const [control, ...sidebarLinks] = screen.getAllByRole("link");
+      expect(sidebarLinks).toHaveLength(linkCount);
+      expect(mockObserve.mock.calls).toEqual([[control]]);
+    },
+  );
 
   it("moves search into the header and closes the sidebar from its icon", () => {
     const handleCloseSidebar = jest.fn();

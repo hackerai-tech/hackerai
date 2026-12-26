@@ -520,6 +520,7 @@ const unavailableGet = (
       capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
       // The final slot can hold either the wait script or the start origin.
       capture_status_script_v1: statusScript,
+      capture_sdk_wait_stdout_v1: waitStdout,
       capture_sdk_start_timeout_origin_v1: startTimeoutOrigin,
       capture_sdk_delivered_exit_progress_v1: deliveredExitProgress,
       capture_sdk_write_progress_delivery_v1: writeProgressDelivery,
@@ -749,6 +750,15 @@ const unavailableGet = (
         overlapFields.capture_sdk_wait_timeout_origin_v1 === "rpc_deadline" &&
         typeof overlapFields.capture_sdk_wait_progress_v1 === "string" &&
         Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          // Reserve the script slot first, even when stdout is available.
+          ...((waitStdout === "empty" || waitStdout === "nonempty") &&
+            overlapFields.capture_sdk_wait_progress_v1.startsWith(
+              "none_delivered:",
+            ) &&
+            Object.keys(overlapFields).length + 2 <=
+              MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+              capture_sdk_wait_stdout_v1: waitStdout,
+            }),
           capture_status_script_v1: statusScript,
         }),
       // Only a status start timeout, exclusive of the wait field above, in a

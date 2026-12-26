@@ -8,14 +8,16 @@ import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
-import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   getLatestUserTaskText,
-  isNotesRelevantRecallEnabled,
+  NOTES_RELEVANT_RECALL_FLAG,
+  preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
-import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
-import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
+import { FINDING_BOUNTY_REPORT_FLAG } from "@/lib/findings/bounty-policy";
+import { FINDING_PROJECT_OCCURRENCES_FLAG } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -124,7 +126,10 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
-import { createWaitForUserTool } from "@/lib/ai/tools/wait-for-user";
+import {
+  createWaitForUserTool,
+  type WaitRevalidationCheck,
+} from "@/lib/ai/tools/wait-for-user";
 
 import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { generateTitleFromUserMessageWithWriter } from "@/lib/actions";
@@ -268,12 +273,11 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   phLogger,
-  getPostHogBooleanFlagDecisionForUser,
+  getPostHogBooleanFlagDecisionsForUser,
 } from "@/lib/posthog/server";
 import {
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
-  resolveAgentRuntimeCheckpointEnabled,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
 import {
@@ -1065,6 +1069,34 @@ const GROUPED_PROVIDER_ALERT_CATEGORIES = new Set([
   "provider_stream_terminated",
 ]);
 
+type StreamErrorIdentity = "same" | "different" | "absent";
+
+/**
+ * Compare a streaming local lookup failure with the UI stream's captured error.
+ * Object identity only: it does not establish delivery or cancellation.
+ */
+const getLookupStreamErrorIdentity = (
+  error: unknown,
+  streamError: unknown,
+  phase: "setup" | "streaming",
+): StreamErrorIdentity | undefined => {
+  try {
+    if (
+      phase !== "streaming" ||
+      !(error instanceof ChatSDKError) ||
+      error.type !== "bad_request" ||
+      error.surface !== "sandbox" ||
+      error.metadata?.localConnectionLookupFailed !== true
+    )
+      return undefined;
+    if (streamError == null) return "absent";
+    return streamError === error ? "same" : "different";
+  } catch {
+    // Unreadable metadata must not suppress the existing failure record.
+    return undefined;
+  }
+};
+
 const recordAgentLongFailureForDashboard = async (
   error: unknown,
   context: {
@@ -1072,6 +1104,7 @@ const recordAgentLongFailureForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   const summary = classifyAgentLongError(error);
@@ -1268,6 +1301,9 @@ const recordAgentLongFailureForDashboard = async (
     provider_request_bytes_before: requestBytesBefore,
     provider_request_bytes_after: requestBytesAfter,
     provider_request_limit_bytes: requestLimitBytes,
+    ...(context.streamErrorIdentity && {
+      stream_error_identity: context.streamErrorIdentity,
+    }),
     ...summaryLogFields,
     ...emptyAfterProcessingMetadata,
   };
@@ -1355,6 +1391,7 @@ const recordAgentLongCaughtErrorForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   if (isHandledUserRateLimitError(error)) {
@@ -2041,6 +2078,8 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
+    // First error the UI stream's onError captured; provider fallback clears it.
+    let streamError: unknown;
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
       requestRecovery: (target) =>
@@ -2480,6 +2519,34 @@ export const agentLongTask = task({
 
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
+      const notesEnabled = userCustomization?.include_notes ?? true;
+      // Evaluated once per task run, in two requests: these flags overlap
+      // message preparation, and the rest wait for a run that gets past it.
+      const earlyRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(notesEnabled ? [NOTES_RELEVANT_RECALL_FLAG] : []),
+              ...(activeGoal ? [] : [AGENT_RUNTIME_CHECKPOINT_FLAG]),
+            ],
+            userId,
+          ),
+      });
+      // Shared by the tools and recall.
+      const notesRecallAssignment = earlyRunFlags.then(
+        (flags) => flags?.[NOTES_RELEVANT_RECALL_FLAG] === true,
+      );
+      const notesRecallScope = {
+        taskText: getLatestUserTaskText(truncatedMessages),
+        projectId: projectContext.projectId,
+      };
+      // Overlaps message preparation instead of delaying the first model call.
+      const preloadedRecall = preloadRelevantNotesSection(
+        notesRecallAssignment,
+        { userId, scope: notesRecallScope },
+      );
+
       let {
         processedMessages,
         selectedModel,
@@ -2488,6 +2555,7 @@ export const agentLongTask = task({
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: messagesForProcessing,
         mode,
@@ -2636,17 +2704,36 @@ export const agentLongTask = task({
       const findingHuntAssignment = findingWorkflowToolsRelevant
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
-      const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
-      const findingBountyReportAssignment =
-        isFindingBountyReportEnabled(userId);
-      const projectFindingsAssignment =
-        isFindingProjectOccurrencesEnabled(userId);
+      const budgetFinishEligible = !activeGoal && !payload.scheduledRun;
+      const lateRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(hasSavedLoginRuntimeIsolation()
+                ? [SAVED_TEST_LOGINS_FLAG]
+                : []),
+              FINDING_BOUNTY_REPORT_FLAG,
+              // Outside a project the wider scope reaches nothing, and its tool
+              // wording would point the Agent at reports it cannot open.
+              ...(projectContext.projectId
+                ? [FINDING_PROJECT_OCCURRENCES_FLAG]
+                : []),
+              ...(budgetFinishEligible ? [AGENT_BUDGET_FINISH_FLAG] : []),
+            ],
+            userId,
+          ),
+      });
+      const savedLoginAssignment = lateRunFlags.then(
+        (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
+      );
+      const findingBountyReportAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_BOUNTY_REPORT_FLAG] === true,
+      );
+      const projectFindingsAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_PROJECT_OCCURRENCES_FLAG] === true,
+      );
       const scheduleToolsEnabled = canUseSchedules(subscription);
-      const notesEnabled = userCustomization?.include_notes ?? true;
-      // Evaluated once per task run and shared by the tools and recall.
-      const notesRecallAssignment = notesEnabled
-        ? isNotesRelevantRecallEnabled(userId)
-        : Promise.resolve(false);
 
       const estimatedInputTokens = await estimatePreflightInputTokens({
         mode,
@@ -2731,34 +2818,17 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
-      // Start alongside the independent runtime check. A missing flag or slow
-      // decision must preserve the old loop and remain distinct from control.
-      const budgetFinishDecision =
-        activeGoal || payload.scheduledRun
-          ? undefined
-          : resolveAgentRunFlag({
-              signal: userStopSignal.signal,
-              loadDecision: () =>
-                getPostHogBooleanFlagDecisionForUser(
-                  AGENT_BUDGET_FINISH_FLAG,
-                  userId,
-                  undefined,
-                  { sendFeatureFlagEvents: false },
-                ),
-            });
+      // A missing flag or slow decision must preserve the old loop and remain
+      // distinct from control.
+      const budgetFinishDecision = budgetFinishEligible
+        ? lateRunFlags.then(
+            (flags) => flags?.[AGENT_BUDGET_FINISH_FLAG] ?? null,
+          )
+        : undefined;
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
         enabled:
           !activeGoal &&
-          (await resolveAgentRuntimeCheckpointEnabled({
-            signal: userStopSignal.signal,
-            loadDecision: () =>
-              getPostHogBooleanFlagDecisionForUser(
-                AGENT_RUNTIME_CHECKPOINT_FLAG,
-                userId,
-                undefined,
-                { sendFeatureFlagEvents: false },
-              ),
-          })),
+          (await earlyRunFlags)?.[AGENT_RUNTIME_CHECKPOINT_FLAG] === true,
         maxDurationMs: agentLongMaxDurationMs,
         getElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
         onExposed: (timing) =>
@@ -2849,7 +2919,6 @@ export const agentLongTask = task({
       // transport would only see a FAILED status with no error message.
       let rateLimitInfo: RateLimitInfo;
 
-      let streamError: unknown;
       // The pre-model limit error itself, to tell a declined rescue apart.
       let rateLimitCheckError: unknown;
       let preparationCanceled = false;
@@ -3191,11 +3260,16 @@ export const agentLongTask = task({
                 );
               }
             };
-            const revalidateAfterUserWait = async (toolCallId: string) => {
+            const revalidateAfterUserWait = async (
+              toolCallId: string,
+              markCheck: (check: WaitRevalidationCheck) => void,
+            ) => {
+              markCheck("suspension");
               await runWithSuspensionReadCaller(
                 "user_wait",
                 async () => await assertUserCanMakeCostIncurringRequest(userId),
               );
+              markCheck("entitlement_read");
               const currentEntitlement =
                 await getCurrentAgentEntitlementContext({
                   userId,
@@ -3205,11 +3279,13 @@ export const agentLongTask = task({
                 currentEntitlement.subscription !== subscription ||
                 currentEntitlement.organizationId !== organizationId
               ) {
+                markCheck("entitlement_mismatch");
                 throw new AgentApprovalAuthorizationError(
                   "authorization_mismatch",
                   "The current entitlement context differs from the run start.",
                 );
               }
+              markCheck("chat_read");
               const currentChat = await getChatStatusForBackend({ id: chatId });
               if (
                 !currentChat ||
@@ -3218,11 +3294,13 @@ export const agentLongTask = task({
                 currentChat.active_agent_user_wait?.toolCallId !== toolCallId ||
                 currentChat.active_agent_user_wait?.status !== "submitting"
               ) {
+                markCheck("chat_mismatch");
                 throw new AgentApprovalAuthorizationError(
                   "authorization_mismatch",
                   "The chat is no longer waiting for this reply.",
                 );
               }
+              markCheck("extra_usage");
               const currentUserCustomization = await getUserCustomization({
                 userId,
               });
@@ -3233,6 +3311,7 @@ export const agentLongTask = task({
                 organizationId: currentEntitlement.organizationId,
                 failClosedOnLookupError: true,
               });
+              markCheck("model_authorization");
               const currentlyAllowedModel = normalizeMaxModelForSubscription(
                 selectedModelOverride,
                 currentEntitlement.subscription,
@@ -3250,6 +3329,7 @@ export const agentLongTask = task({
                   currentlyAllowedModel,
                   currentEntitlement.subscription,
                 );
+              markCheck("capacity");
               await assertResumedAgentRunCapacity({
                 userId,
                 admittedAllowanceReservation: paidDailyFreeAllowanceReservation,
@@ -3266,11 +3346,13 @@ export const agentLongTask = task({
                 onAllowanceLost: logAllowanceLostAfterWait("user_wait"),
               });
               if (currentEntitlement.subscription === "free") {
+                markCheck("free_monthly_limit");
                 await checkFreeMonthlyCostLimit(
                   freeUsageSubject,
                   undefined,
                   freeAllowance,
                 );
+                markCheck("free_run_lock");
                 const lock = await acquireFreeRunConcurrencyLock(
                   freeUsageSubject,
                   FREE_AGENT_LONG_RUN_LOCK_TTL_SECONDS,
@@ -3917,10 +3999,7 @@ export const agentLongTask = task({
               subscription,
               shouldIncludeNotes: userCustomization?.include_notes ?? true,
               relevantRecall: (await notesRecallAssignment)
-                ? {
-                    taskText: getLatestUserTaskText(truncatedMessages),
-                    projectId: projectContext.projectId,
-                  }
+                ? notesRecallScope
                 : undefined,
             };
             const trackedProvider = createTrackedProvider();
@@ -3937,7 +4016,10 @@ export const agentLongTask = task({
                 cloudSandboxProvider,
                 selectedModelOverride,
               ),
-              injectNotesIntoMessages(finalMessages, noteInjectionOpts),
+              injectNotesIntoMessages(finalMessages, {
+                ...noteInjectionOpts,
+                preloadedRecall,
+              }),
             ]);
             // Keep system prompt immutable across goal continuation runs so
             // cross-run KV prompt caching and cache_stable_history_v1 stay
@@ -4188,6 +4270,7 @@ export const agentLongTask = task({
                 }
                 runReporting.captureCost(captureUsageCost, {
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  moderationTiming,
                   usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
                   usageLog: settled.usageLog,
@@ -7312,13 +7395,19 @@ export const agentLongTask = task({
       const caughtErrorUserCorrectable =
         caughtHandledUserRateLimit ||
         isUserCorrectableAgentLongErrorCategory(caughtErrorSummary.category);
+      const phase = streamPiped ? "streaming" : "setup";
       const recordedFailure = await recordAgentLongCaughtErrorForDashboard(
         error,
         {
           chatId,
           userId,
           runId: ctx.run.id,
-          phase: streamPiped ? "streaming" : "setup",
+          phase,
+          streamErrorIdentity: getLookupStreamErrorIdentity(
+            error,
+            streamError,
+            phase,
+          ),
         },
       ).catch((metadataError): RecordedAgentLongFailure => {
         metadata

@@ -634,6 +634,26 @@ describe("goal controls", () => {
     },
   );
 
+  it.each(["running", "achieved"])(
+    "keeps the first words of a truncated right-to-left objective in a %s goal",
+    async (state) => {
+      const objective = "افحص نقاط النهاية ثم اكتب التقرير النهائي";
+      setMockQueryResult({ ...goal, state, objective, achievedAt: 2000 });
+      render(
+        <AgentGoalPanel
+          chatId="chat"
+          exists
+          eligible
+          idle
+          send={jest.fn()}
+          settings={settings}
+        />,
+      );
+      expect(screen.getByText(objective)).toHaveAttribute("dir", "auto");
+      await act(async () => {});
+    },
+  );
+
   it("has no permanent launcher when no goal exists", async () => {
     render(
       <AgentGoalPanel

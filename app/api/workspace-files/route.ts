@@ -203,6 +203,13 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
               context.attachment_command_receiver_publish_completed,
           }
         : undefined;
+    // The receiver accepted a message for this command before its deadline.
+    // Readiness signals, incomplete fragments and unrecovered sequence gaps do
+    // not count, so false does not prove that the host sent nothing.
+    const firstMessageObserved =
+      dispatch && receiver && reason === "deadline"
+        ? context?.attachment_command_receiver_first_message_observed
+        : undefined;
     const publicationStarted = dispatch
       ? error.dispatched
       : receiver && context?.attachment_command_receiver_publication_started;
@@ -212,6 +219,9 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
         ? { reader_publication_started: publicationStarted }
         : {}),
       ...receiver,
+      ...(typeof firstMessageObserved === "boolean"
+        ? { reader_first_message_observed: firstMessageObserved }
+        : {}),
     };
   } catch {
     // Optional detail must not drop the existing rejection fields.

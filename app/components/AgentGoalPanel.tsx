@@ -515,7 +515,9 @@ export function AgentGoalPanel({
                 {!isMobile && (
                   <>
                     <span aria-hidden="true">·</span>
-                    <span className="min-w-0 truncate">{goal.objective}</span>
+                    <span className="min-w-0 truncate" dir="auto">
+                      {goal.objective}
+                    </span>
                   </>
                 )}
                 <ChevronDown
@@ -647,7 +649,9 @@ export function AgentGoalPanel({
             >
               {goalLabel}
             </span>
-            <span className="min-w-0 truncate">{goal.objective}</span>
+            <span className="min-w-0 truncate" dir="auto">
+              {goal.objective}
+            </span>
             {goal.startedAt !== undefined && (
               <>
                 <span aria-hidden="true">·</span>

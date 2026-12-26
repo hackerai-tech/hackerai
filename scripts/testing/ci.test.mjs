@@ -22,9 +22,14 @@ import {
 import { jestArgs } from "./ci.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-const env = Object.fromEntries(
-  Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
-);
+const env = {
+  ...Object.fromEntries(
+    Object.entries(process.env).filter(([key]) => !key.startsWith("GIT_")),
+  ),
+  // Keep this machine's Git configuration out of the fixtures.
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+};
 const all = selectPlan(null);
 
 function repository(t) {
@@ -270,6 +275,13 @@ test("shared runtime and desktop changes retain their scoped safety integrations
     assert.equal(plan.lintFull, false, path);
     assert.ok(plan.languages.includes("javascript-typescript"), path);
   }
+  const trigger = selectPlan(["trigger/agent-long.ts"]);
+  assert.deepEqual(trigger.tooling, ["trigger-runtime"]);
+  assert.equal(planOutputs(trigger).tooling_needs_node, "true");
+  assert.deepEqual(
+    selectPlan(["trigger/agent-long.ts", "pnpm-lock.yaml"]),
+    all,
+  );
   const rustPlan = selectPlan(["packages/desktop/src-tauri/src/main.rs"]);
   assert.deepEqual(rustPlan.integrations, ["desktop-linux"]);
   assert.deepEqual(rustPlan.languages, ["rust"]);
@@ -306,6 +318,16 @@ test("main and nightly retain full coverage; manual runs retain the complete PR 
     assert.deepEqual(plan.languages, all.languages);
     assert.deepEqual(plan.tooling, all.tooling);
     assert.equal(plan.coverage, event !== "workflow_dispatch");
+    const args = jestArgs({
+      mode: plan.jest,
+      shard: "1/4",
+      coverage: plan.coverage,
+    });
+    assert.equal(args.includes("--coverage"), plan.coverage);
+    assert.deepEqual(
+      args.filter((arg) => arg.startsWith("--coverageReporters")),
+      plan.coverage ? ["--coverageReporters=text"] : [],
+    );
   }
   assert.deepEqual(
     JSON.parse(planOutputs(planForEvent({ GITHUB_EVENT_NAME: "push" })).shards),

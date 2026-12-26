@@ -4,10 +4,6 @@ import { getDocumentSize } from "convex/values";
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: (config: unknown) => config,
   query: (config: unknown) => config,
-  internalQuery: (config: unknown) => config,
-}));
-jest.mock("../_generated/api", () => ({
-  internal: { messages: { verifyChatOwnership: "verifyChatOwnership" } },
 }));
 jest.mock("../fileAggregate", () => ({ fileCountAggregate: {} }));
 jest.mock("../lib/suspensionGuards", () => ({

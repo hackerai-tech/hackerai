@@ -34,9 +34,15 @@ import {
   sealAgentBrowserState,
   type BrowserState,
 } from "@/lib/saved-logins/browser-state";
+import {
+  SIGNED_OUT_PAGE_RULE,
+  classifySavedLoginCheck,
+  isAmbiguousCheckHttpStatus,
+} from "@/lib/saved-logins/identity-check";
 import type {
   SavedLoginBrowser,
   SavedLoginCheckResult,
+  SavedLoginWatch,
 } from "@/lib/saved-logins/shared/run-hooks";
 
 import { BROWSER_SESSION_MAX_LIFETIME_MS } from "@/lib/ai/browser-handoff/constants";
@@ -106,8 +112,25 @@ export type ProtectedBrowserActionResult = {
   closed?: boolean;
   blocked?: boolean;
   blockedOrigin?: string | null;
+  /** The site signed this saved login out during the run; its session is closed. */
+  loginExpired?: true;
+  notice?: string;
   error?: string;
 };
+
+/** What the broker saw after a page hinted that a watched login was signed out. */
+type SignInRecheck = {
+  check: SavedLoginCheckResult;
+  /** A page this login opened earlier in the run now asks to sign in. */
+  previous?: boolean;
+  /** The site removed every sign-in cookie, even after its check page. */
+  cookiesGone?: boolean;
+};
+
+const LOGIN_EXPIRED_ERROR = `This saved login expired during the run: the site signed the account out. The session is closed. Stop testing as this account and ask the user to sign in again, with start_sign_in and browser_handoff or from Settings. ${SIGNED_OUT_PAGE_RULE}`;
+const MAYBE_SIGNED_OUT_NOTICE = `This saved login may be signed out: this page looks like a sign-in page and the login could not be confirmed. Check that the account is still signed in before you continue. ${SIGNED_OUT_PAGE_RULE}`;
+// Added to the action's own limit: a recheck is capped at 60 s plus 20 s to return.
+const LOGIN_RECHECK_TIMEOUT_MS = 90_000;
 
 // The native daemon closes an idle browser after AGENT_BROWSER_IDLE_TIMEOUT_MS
 // (6 minutes). Ping every 2 minutes while a human holds the page for a 3x margin.
@@ -228,6 +251,29 @@ function withCancellation<T>(
   });
 }
 
+/**
+ * Classifies a recheck of a login that was accepted when it was loaded, so a
+ * check page that is now refused means the site sent it elsewhere to sign in.
+ */
+function classifySignInRecheck(
+  watch: SavedLoginWatch,
+  { check, previous, cookiesGone }: SignInRecheck,
+) {
+  if (check.blocked) return "logged_out";
+  if (check.url === null || isAmbiguousCheckHttpStatus(check.status))
+    return "unknown";
+  const status = classifySavedLoginCheck({
+    target: watch.url,
+    finalUrl: check.url,
+    markerFound: check.marker ?? undefined,
+    httpStatus: check.status ?? undefined,
+  });
+  return status === "unknown" &&
+    (previous || (cookiesGone && watch.cookiesOnly))
+    ? "logged_out"
+    : status;
+}
+
 /** One owner per tool factory, never shared between a parent and its children. */
 export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private readonly encryptionKey = randomBytes(32).toString("hex");
@@ -245,6 +291,9 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private isolatedSession?: BrowserSession;
   private retirement?: Promise<void>;
   private readonly savedSessionNames = new Set<string>();
+  private readonly loginWatches = new Map<string, SavedLoginWatch>();
+  /** Saved sessions the site signed out; each later action gets the same answer. */
+  private readonly expiredLogins = new Set<string>();
   private reloading?: Promise<string | void>;
   private transition?: Promise<boolean | null>;
   private transitionNotice?: { id: string; text: string };
@@ -859,6 +908,8 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     ) => Promise<string | void>,
   ): Promise<ProtectedBrowserActionResult> {
     signal?.throwIfAborted();
+    if (this.expiredLogins.has(sessionName))
+      return this.loginExpiredResult(sessionName);
     const refreshing = this.reloading;
     await this.retireExpiredBrowser();
     // Never replay an interaction selected against the previous page.
@@ -902,6 +953,44 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     return reloadContext ? { ...result, reloadContext } : result;
   }
 
+  watchSession(sessionName: string, watch: SavedLoginWatch) {
+    this.loginWatches.set(sessionName, watch);
+  }
+
+  private loginExpiredResult(session: string): ProtectedBrowserActionResult {
+    return {
+      ok: false,
+      session,
+      loginExpired: true,
+      error: LOGIN_EXPIRED_ERROR,
+    };
+  }
+
+  /** Ends a saved login's session once, even if its browser cannot be closed. */
+  private async expireLogin(
+    sandbox: AnySandbox,
+    sessionName: string,
+    watch: SavedLoginWatch,
+    signal?: AbortSignal,
+  ) {
+    if (this.expiredLogins.has(sessionName)) return;
+    this.expiredLogins.add(sessionName);
+    this.forgetSession(sessionName);
+    const cleanup = Promise.all([
+      watch.onExpired().catch(() => undefined),
+      this.closeSession(sandbox, sessionName).catch(() =>
+        console.warn("[browser-sessions] expired login not closed"),
+      ),
+    ]);
+    await withCancellation(cleanup, signal);
+  }
+
+  private forgetSession(sessionName: string) {
+    this.savedSessionNames.delete(sessionName);
+    this.protectedSessionOrigins.delete(sessionName);
+    this.loginWatches.delete(sessionName);
+  }
+
   private async runProtectedAction(
     sessionName: string,
     action: ProtectedBrowserAction,
@@ -923,9 +1012,16 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     signal?.throwIfAborted();
     if (this.closed || this.isolatedBrowser.currentSandbox !== session.sandbox)
       throw new Error("Protected browser session expired.");
+    if (this.expiredLogins.has(sessionName))
+      return this.loginExpiredResult(sessionName);
+    // Only a loaded saved login is watched, never a page where the user signs in.
+    const watch = this.loginWatches.get(sessionName);
     const payload = JSON.stringify({
       ...normalizedAction,
       allowedOrigins,
+      ...(watch && {
+        login: { url: watch.url, marker: watch.marker, cookies: watch.cookies },
+      }),
     });
     const result = await session.sandbox.commands.run(
       brokerBrowserCommand(session.directory, sessionName),
@@ -934,7 +1030,9 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           ...env,
           HACKERAI_BROWSER_BROKER_ACTION: payload,
         }),
-        timeoutMs: normalizedAction.action === "open" ? 90_000 : 60_000,
+        timeoutMs:
+          (normalizedAction.action === "open" ? 90_000 : 60_000) +
+          (watch ? LOGIN_RECHECK_TIMEOUT_MS : 0),
       },
     );
     if (result.exitCode !== 0) {
@@ -942,6 +1040,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     }
     let reply: Omit<ProtectedBrowserActionResult, "session"> & {
       state?: unknown;
+      signIn?: SignInRecheck;
     };
     try {
       reply = JSON.parse(result.stdout);
@@ -950,7 +1049,17 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       throw new Error("Protected browser action failed.");
     }
     // The state holds live cookies. It ends here, whatever the result is.
-    const { state, ...parsed } = reply;
+    const { state, signIn, ...parsed } = reply;
+    let notice: string | undefined;
+    if (watch && signIn) {
+      const status = classifySignInRecheck(watch, signIn);
+      if (status === "logged_out")
+        await this.expireLogin(session.sandbox, sessionName, watch, signal);
+      else if (status === "unknown") notice = MAYBE_SIGNED_OUT_NOTICE;
+    }
+    // Another action may have ended this login while this one was running.
+    if (this.expiredLogins.has(sessionName))
+      return this.loginExpiredResult(sessionName);
     if (parsed.ok && !parsed.closed && !this.maskSessionState(state))
       return {
         ok: false,
@@ -967,11 +1076,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         this.isolatedBrowser.currentSandbox !== session.sandbox
       )
         throw new Error("Protected browser session expired.");
+      if (this.expiredLogins.has(sessionName))
+        return this.loginExpiredResult(sessionName);
     }
-    if (parsed.ok && parsed.closed) {
-      this.protectedSessionOrigins.delete(sessionName);
-      this.savedSessionNames.delete(sessionName);
-    }
+    if (parsed.ok && parsed.closed) this.forgetSession(sessionName);
     if (parsed.blocked) {
       return {
         ok: false,
@@ -983,9 +1091,10 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           new ProtectedNavigationBlockedError(parsed.blockedOrigin ?? null)
             .message +
           " Go back, open an allowed page and take a fresh snapshot, or close the session.",
+        ...(notice && { notice }),
       };
     }
-    return { ...parsed, session: sessionName };
+    return { ...parsed, session: sessionName, ...(notice && { notice }) };
   }
 
   /**
@@ -1434,6 +1543,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       );
       if (result.exitCode !== 0) throw result;
       if (allowedOrigins) {
+        this.expiredLogins.delete(sessionName);
         this.savedSessionNames.add(sessionName);
         this.protectedSessionOrigins.set(sessionName, allowedOrigins);
       }
@@ -1454,6 +1564,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     sessionName: string,
     url: string,
     marker?: string,
+    cookies?: string[],
   ): Promise<SavedLoginCheckResult> {
     const blocked = { url: null, marker: false, blocked: true };
     try {
@@ -1466,6 +1577,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
         savedLoginCommand("check-login", session.directory, sessionName, {
           url: origins ? assertProtectedNavigationAllowed(url, origins) : url,
           marker,
+          cookies,
         }),
         {
           ...buildSandboxCommandOptions(session.sandbox, undefined, {
@@ -1488,6 +1600,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       return {
         url: typeof parsed?.url === "string" ? parsed.url : null,
         marker: typeof parsed?.marker === "boolean" ? parsed.marker : null,
+        ...(typeof parsed?.status === "number" && { status: parsed.status }),
       };
     } catch (error) {
       if (error instanceof ProtectedNavigationBlockedError) return blocked;
@@ -1506,8 +1619,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     );
     if (result.exitCode !== 0)
       throw new SavedLoginStateError("failed", result.exitCode);
-    this.savedSessionNames.delete(sessionName);
-    this.protectedSessionOrigins.delete(sessionName);
+    this.forgetSession(sessionName);
   }
 
   /** Opening the isolated page does not itself admit a human takeover. */
@@ -1977,6 +2089,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     this.sessions.clear();
     this.viewerIds.clear();
     this.savedSessionNames.clear();
+    this.loginWatches.clear();
     this.transitionNotice = undefined;
     this.viewer = undefined;
     this.failedSessions.clear();

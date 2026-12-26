@@ -9,10 +9,12 @@ import {
   browserStateValues,
   filterBrowserState,
   savedLoginValues,
+  signInCookieNames,
   type SavedLoginStateErrorCode,
 } from "./browser-state";
 import { decryptSavedLogin, encryptSavedLogin } from "./crypto";
 import {
+  SIGNED_OUT_PAGE_RULE,
   classifySavedLoginCheck,
   savedLoginCheckUrl,
   type SavedLoginCheckStatus,
@@ -188,6 +190,11 @@ export function savedLoginRunContext(
       isolated
         ? "These sessions only accept typed page actions through protected_browser and only navigate within their allowed sites. Do not try to extract cookies, storage or saved state; use the pages as that user."
         : "These sessions refuse commands that read or export cookies, storage, saved state or request headers. Do not try to extract their values; use the pages as that user.",
+    );
+  }
+  if (loaded.length || loggedOut.length) {
+    lines.push(
+      `If a site asks one of these logins to sign in again, stop testing as that account and ask the user to sign in again. ${SIGNED_OUT_PAGE_RULE}`,
     );
   }
   for (const name of loggedOut) {
@@ -378,6 +385,10 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
                 : {}),
             })
             .catch(() => console.warn("[saved-logins] status unavailable"));
+        const recordExpired = async () => {
+          await recordStatus("logged_out");
+          phLogger.event("saved_login_expired", { userId });
+        };
         stage = "open";
         const plaintext = decryptSavedLogin(
           {
@@ -397,11 +408,16 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         } catch (error) {
           // It was not empty when saved, so its cookies have expired since.
           if (
-            !reloadAliases &&
             error instanceof SavedLoginStateError &&
             error.code === "nothing_to_save"
-          )
+          ) {
+            if (reloadAliases) {
+              await recordExpired();
+              loggedOut.push(row.name);
+              continue;
+            }
             await recordStatus("logged_out");
+          }
           throw error;
         }
         // Mask the values before the browser can show them anywhere.
@@ -417,11 +433,13 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
         );
         stage = "check";
         const target = savedLoginCheckUrl(row.origins, row.check_path);
+        const cookies = signInCookieNames(state, target);
         const check = await browser.checkSession(
           sandbox,
           sessionName,
           target,
           row.identity_marker,
+          cookies,
         );
         const status = check.blocked
           ? "unknown"
@@ -429,10 +447,13 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
               target,
               finalUrl: check.url ?? undefined,
               markerFound: check.marker ?? undefined,
+              httpStatus: check.status ?? undefined,
             });
         if (!reloadAliases) {
           await recordStatus(status);
           phLogger.event("saved_login_loaded", { userId, status });
+        } else if (status === "logged_out") {
+          await recordExpired();
         }
         if (check.blocked || status === "logged_out") {
           try {
@@ -444,6 +465,13 @@ export class SavedLoginRun<Sandbox> implements SavedLoginRunHooks<Sandbox> {
             reportFailure("load", userId, "close_failed", "close", closeError);
           }
         } else {
+          browser.watchSession(sessionName, {
+            url: target,
+            marker: row.identity_marker,
+            cookies,
+            cookiesOnly: !state.origins.length,
+            onExpired: recordExpired,
+          });
           loaded.push({
             sessionName,
             name: row.name,

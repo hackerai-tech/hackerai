@@ -376,3 +376,188 @@ it("keeps a recovered first status 404 in collector diagnostics only", async () 
     global.fetch = originalFetch;
   }
 });
+
+describe("unhealthy report dimension diagnostics", () => {
+  const minutesAgo = (minutes: number) =>
+    new Date(NOW.getTime() - minutes * 60_000).toISOString();
+  const collectedLog = () => {
+    const rows = jest
+      .mocked(console.info)
+      .mock.calls.map(([row]) => JSON.parse(row))
+      .filter((row) => row.event === "trigger_health_collected");
+    expect(rows).toHaveLength(1);
+    return rows[0];
+  };
+  const baseLog = {
+    event: "trigger_health_collected",
+    probe_status: "healthy",
+    report_reused: false,
+    published: true,
+  };
+  const priorDimensions = {
+    flow: "healthy",
+    execution: "unknown",
+    liveness: "degraded",
+  } as const;
+  const timeout = {
+    status: "unknown",
+    error: "trigger_report_timeout",
+  } as const;
+
+  it.each([
+    {
+      status: "failing",
+      severities: { flow: "warn", execution: "crit", liveness: "ok" },
+      logged: { flow: "degraded", execution: "failing", liveness: "healthy" },
+    },
+    {
+      status: "degraded",
+      severities: { flow: "ok", execution: "ok", liveness: "warn" },
+      logged: { flow: "healthy", execution: "healthy", liveness: "degraded" },
+    },
+  ])(
+    "logs only closed statuses from a newly fetched $status report",
+    async ({ status, severities, logged }) => {
+      const { getReport: realReport } =
+        jest.requireActual<typeof import("../trigger-report")>(
+          "../trigger-report",
+        );
+      reportFetch.mockImplementationOnce(realReport);
+      // Unhealthy prior evidence must not be mistaken for the new report's.
+      mockGet.mockResolvedValue({
+        ...snapshot(),
+        report: {
+          status: "failing",
+          generatedAt: minutesAgo(2),
+          dimensions: priorDimensions,
+        },
+      });
+      const originalFetch = global.fetch;
+      global.fetch = jest.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          title: "health",
+          generatedAt: NOW.toISOString(),
+          windowMinutes: 60,
+          summary: { severity: "warn", headline: "PRIVATE" },
+          findings: Object.entries(severities).map(([type, severity]) => ({
+            type,
+            severity,
+            reason: "PRIVATE",
+            attribution: { runId: "run_PRIVATE" },
+          })),
+          facts: { trustworthy: true, project: "PRIVATE" },
+          links: ["https://PRIVATE.test"],
+        }),
+      });
+      try {
+        expect(await refreshTriggerHealth()).toEqual({ ok: true });
+      } finally {
+        global.fetch = originalFetch;
+      }
+      expect(collectedLog()).toEqual({
+        ...baseLog,
+        report_status: status,
+        report_flow_status_v1: logged.flow,
+        report_execution_status_v1: logged.execution,
+        report_liveness_status_v1: logged.liveness,
+      });
+      expect(published()).toEqual({
+        ...snapshot(),
+        report: {
+          status,
+          generatedAt: NOW.toISOString(),
+          dimensions: logged,
+        },
+      });
+    },
+  );
+
+  it("marks retained prior dimensions with the refresh error", async () => {
+    const report = {
+      status: "degraded",
+      generatedAt: minutesAgo(3),
+      dimensions: priorDimensions,
+    };
+    mockGet.mockResolvedValue({ ...snapshot(), report });
+    reportFetch.mockResolvedValue(timeout);
+    expect(await refreshTriggerHealth()).toEqual({ ok: true });
+    expect(collectedLog()).toEqual({
+      ...baseLog,
+      report_status: "degraded",
+      report_flow_status_v1: "healthy",
+      report_execution_status_v1: "unknown",
+      report_liveness_status_v1: "degraded",
+      report_error: "trigger_report_timeout",
+    });
+    expect(published()).toEqual({
+      ...snapshot(),
+      report,
+      reportRefreshError: "trigger_report_timeout",
+    });
+  });
+
+  it.each([
+    {
+      name: "a reused healthy report",
+      prior: { status: "healthy", generatedAt: NOW.toISOString() },
+      fetched: timeout,
+      logged: { report_status: "healthy", report_reused: true },
+    },
+    {
+      name: "an expired failing report",
+      prior: { status: "failing", generatedAt: minutesAgo(6) },
+      fetched: timeout,
+      logged: {
+        report_status: "unknown",
+        report_error: "trigger_report_timeout",
+      },
+    },
+    {
+      name: "a new untrustworthy report",
+      prior: { status: "failing", generatedAt: minutesAgo(2) },
+      fetched: {
+        status: "unknown",
+        generatedAt: NOW.toISOString(),
+        dimensions: priorDimensions,
+      } as const,
+      logged: { report_status: "unknown" },
+    },
+  ])("omits dimensions for $name", async ({ prior, fetched, logged }) => {
+    mockGet.mockResolvedValue({
+      ...snapshot(),
+      report: { ...prior, dimensions: priorDimensions },
+    });
+    reportFetch.mockResolvedValue(fetched);
+    await refreshTriggerHealth();
+    expect(collectedLog()).toEqual({ ...baseLog, ...logged });
+  });
+
+  it.each([
+    { name: "missing", dimensions: undefined, logged: {} },
+    {
+      name: "partly malformed",
+      dimensions: {
+        flow: "PRIVATE",
+        execution: { status: "failing", reason: "PRIVATE" },
+        liveness: "failing",
+        PRIVATE: "failing",
+      },
+      logged: { report_liveness_status_v1: "failing" },
+    },
+  ])("does not guess $name dimensions", async ({ dimensions, logged }) => {
+    reportFetch.mockResolvedValue({
+      status: "failing",
+      generatedAt: NOW.toISOString(),
+      dimensions: dimensions as Awaited<
+        ReturnType<typeof getReport>
+      >["dimensions"],
+    });
+    expect(await refreshTriggerHealth()).toEqual({ ok: true });
+    expect(collectedLog()).toEqual({
+      ...baseLog,
+      report_status: "failing",
+      ...logged,
+    });
+  });
+});

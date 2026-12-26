@@ -21,12 +21,14 @@ const {
   loadPostHogClient,
   setAuthenticatedAnalyticsUserId,
 } = require("../client") as typeof import("../client");
-const { getAgentPartialSaveBodyBucket } =
+const { getAgentPartialSaveBodyBucket, getAgentPartialSaveOversizeSource } =
   require("../agent-start-diagnostics") as typeof import("../agent-start-diagnostics");
 const { fetchAgentPartialSaveWithDiagnostic } =
   require("../agent-partial-save-diagnostics") as typeof import("../agent-partial-save-diagnostics");
 const { createAgentPartialSaveQueue } =
   require("@/lib/chat/agent-partial-save-queue") as typeof import("@/lib/chat/agent-partial-save-queue");
+const { getLatestAgentLongAssistantMessageForPartialSave } =
+  require("@/lib/chat/agent-partial-save-snapshot") as typeof import("@/lib/chat/agent-partial-save-snapshot");
 const { AGENT_PARTIAL_SAVE_ENDPOINT } =
   require("@/lib/api/agent-endpoints") as typeof import("@/lib/api/agent-endpoints");
 
@@ -119,6 +121,34 @@ const BODY = JSON.stringify({
   runCorrelationToken: "PRIVATE_TOKEN",
 });
 
+const utf8 = (value: string) => new TextEncoder().encode(value).length;
+const textPart = (text: string) => ({ type: "text", text });
+
+/** The body chat.tsx serializes, with its real message snapshot. */
+function writerBody(parts: unknown[], clientReason = "PRIVATE_REASON") {
+  const message = getLatestAgentLongAssistantMessageForPartialSave(
+    [{ id: "run_PRIVATE", role: "assistant", parts }] as never,
+    "run_PRIVATE",
+  );
+  if (!message) throw new Error("fixture has no savable message");
+  return JSON.stringify({
+    chatId: "PRIVATE_CHAT",
+    message,
+    generationStartedAt: message.generationStartedAt,
+    generationTimeMs: message.generationTimeMs,
+    clientReason,
+    triggerRunId: "run_PRIVATE",
+    runCorrelationToken: "PRIVATE_TOKEN",
+  });
+}
+
+/** Text that makes `serialize(text)` exactly `bytes` of UTF-8. */
+function fill(bytes: number, serialize: (text: string) => string, unit = "a") {
+  const room = bytes - utf8(serialize(""));
+  const width = utf8(unit);
+  return unit.repeat(Math.floor(room / width)) + "a".repeat(room % width);
+}
+
 beforeAll(async () => {
   process.env.NEXT_PUBLIC_POSTHOG_KEY = "phc_test";
   await loadPostHogClient();
@@ -157,8 +187,6 @@ afterEach(() => {
 });
 
 describe("getAgentPartialSaveBodyBucket", () => {
-  const utf8 = (value: string) => new TextEncoder().encode(value).length;
-
   it.each<[string, () => string, string]>([
     ["empty", () => "", "lte_4_mib"],
     ["exactly 4 MiB of ASCII", () => "a".repeat(4 * MIB), "lte_4_mib"],
@@ -220,6 +248,102 @@ describe("getAgentPartialSaveBodyBucket", () => {
     expect(getAgentPartialSaveBodyBucket({ toString })).toBe("unknown");
     expect(getAgentPartialSaveBodyBucket(undefined)).toBe("unknown");
     expect(toString).not.toHaveBeenCalled();
+  });
+});
+
+describe("getAgentPartialSaveOversizeSource", () => {
+  const part = (text: string) => JSON.stringify(textPart(text));
+  const twoParts = (text: string) =>
+    JSON.stringify([textPart("€😀é"), textPart(text)]);
+
+  it.each(["a", "é", "€", "😀"])(
+    "splits single from combined parts at one byte over 4 MiB of %s",
+    (unit) => {
+      const within = fill(4 * MIB, part, unit);
+      expect(utf8(part(within))).toBe(4 * MIB);
+      // The array brackets alone put the parts over the cap.
+      expect(
+        getAgentPartialSaveOversizeSource(writerBody([textPart(within)])),
+      ).toBe("combined_parts");
+      expect(
+        getAgentPartialSaveOversizeSource(
+          writerBody([textPart("x"), textPart(`${within}a`), textPart("y")]),
+        ),
+      ).toBe("single_part");
+    },
+  );
+
+  it("splits combined parts from the envelope at one byte over 4 MiB", () => {
+    const within = fill(4 * MIB, twoParts);
+    expect(utf8(twoParts(within))).toBe(4 * MIB);
+    const bodyOf = (text: string) =>
+      writerBody([textPart("€😀é"), textPart(text)]);
+    expect(getAgentPartialSaveOversizeSource(bodyOf(within))).toBe("envelope");
+    expect(getAgentPartialSaveOversizeSource(bodyOf(`${within}a`))).toBe(
+      "combined_parts",
+    );
+  });
+
+  it("attributes a large field after small parts to the envelope", () => {
+    expect(
+      getAgentPartialSaveOversizeSource(
+        writerBody([textPart("hi")], "a".repeat(5 * MIB)),
+      ),
+    ).toBe("envelope");
+  });
+
+  it("ignores brackets, quotes and escapes inside strings", () => {
+    // Unescaped, the first quote would close the string before `}]`.
+    const hostile = '"}]"[{\n\ud83d\\';
+    const block = textPart(hostile.repeat(100_000));
+    expect(utf8(JSON.stringify(block))).toBeLessThan(4 * MIB);
+    expect(
+      getAgentPartialSaveOversizeSource(writerBody([block, block, block])),
+    ).toBe("combined_parts");
+    expect(
+      getAgentPartialSaveOversizeSource(
+        writerBody([textPart(hostile.repeat(250_000))]),
+      ),
+    ).toBe("single_part");
+  });
+
+  it("counts a deeply nested part without recursion", () => {
+    const depth = 2_100_000;
+    const nested = `${"[".repeat(depth)}${"]".repeat(depth)}`;
+    const body = writerBody([textPart("MARK")]).replace('"MARK"', nested);
+    expect(getAgentPartialSaveOversizeSource(body)).toBe("single_part");
+  });
+
+  it.each<[string, () => unknown]>([
+    ["a non-string body", () => ({ toString: () => "PRIVATE" })],
+    ["an absent body", () => undefined],
+    ["text that is not the writer's JSON", () => "a".repeat(5 * MIB)],
+    ["parts that are not an array", () => BODY.replace(/\[.*\]/, "{}")],
+    [
+      "parts under a user message",
+      () => writerBody([textPart("a")]).replace('"assistant"', '"user"'),
+    ],
+    [
+      "a truncated array",
+      () => writerBody([textPart("a".repeat(5 * MIB))]).slice(0, 4.9 * MIB),
+    ],
+    [
+      "an oversized part followed by an unterminated array",
+      () => writerBody([textPart("a".repeat(5 * MIB))]).split("]")[0],
+    ],
+    [
+      "a body ending on an escape",
+      () => `${writerBody([textPart("a")]).split('a"}')[0]}\\`,
+    ],
+  ])("omits %s", (_name, make) => {
+    expect(getAgentPartialSaveOversizeSource(make())).toBeUndefined();
+  });
+
+  it("omits a body beyond the scan budget without reading it", () => {
+    const body = writerBody([textPart("a".repeat(8 * MIB))]);
+    const charCodeAt = jest.spyOn(String.prototype, "charCodeAt");
+    expect(getAgentPartialSaveOversizeSource(body)).toBeUndefined();
+    expect(charCodeAt).not.toHaveBeenCalled();
   });
 });
 
@@ -397,6 +521,47 @@ describe("fetchAgentPartialSaveWithDiagnostic on the partial-save queue", () => 
       expect.objectContaining({ request_body_utf8_bucket: "gt_8_mib" }),
     ]);
     expect(scans()).toBe(0);
+  });
+
+  it.each<[string, () => string, Record<string, unknown>]>([
+    [
+      "one part above the cap",
+      () => writerBody([textPart("PRIVATE_PROMPT".repeat(400_000))]),
+      {
+        request_body_utf8_bucket: "gt_4_5_lte_8_mib",
+        request_body_oversize_source: "single_part",
+      },
+    ],
+    [
+      "parts above the cap only together",
+      () => {
+        const text = textPart("PRIVATE_PROMPT".repeat(200_000));
+        return writerBody([text, text]);
+      },
+      {
+        request_body_utf8_bucket: "gt_4_5_lte_8_mib",
+        request_body_oversize_source: "combined_parts",
+      },
+    ],
+    [
+      "an oversized body of another shape",
+      () => "PRIVATE_PROMPT".repeat(400_000),
+      { request_body_utf8_bucket: "gt_4_5_lte_8_mib" },
+    ],
+  ])("reports %s by fixed labels only", async (_name, make, labels) => {
+    fetchMock.mockResolvedValue(httpResponse(413).response);
+    await save(make()).saved;
+    expect(diagnostics()).toEqual([
+      {
+        agent_partial_save_http413_diagnostic_version: 1,
+        http_status: 413,
+        ...labels,
+        vercel_error_state: "absent",
+        platform_request_id_state: "absent",
+        build_state: "measured",
+        hackerai_frontend_build_commit: BUILD,
+      },
+    ]);
   });
 
   it("gives each 413 attempt its own event identity", async () => {
@@ -580,6 +745,10 @@ describe("partial-save writer source", () => {
     expect(chatSource).not.toMatch(/fetch\(\s*AGENT_PARTIAL_SAVE_ENDPOINT/);
     expect(chatSource.match(/AGENT_PARTIAL_SAVE_ENDPOINT/g)?.length ?? 0).toBe(
       2,
+    );
+    // The oversize source is located by this field order; a reorder omits it.
+    expect(chatSource).toMatch(
+      /const requestBody = JSON\.stringify\(\{\s*chatId,\s*message: partialMessage,/,
     );
     // The queued write is gated (skipped once Convex holds the saved reply), but
     // its only network path is still the diagnostic wrapper.

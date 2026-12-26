@@ -432,6 +432,30 @@ it("keeps Files discoverable, loads it on selection, and preserves its search th
   );
 });
 
+it.each([{ isComposing: true }, { keyCode: 229 }])(
+  "keeps the workspace open when an input method uses Escape in a file search (%j)",
+  (composition) => {
+    const onClose = jest.fn();
+    render(<ComputerWorkspace {...props} onClose={onClose} />);
+    const search = screen.getByRole("textbox");
+    fireEvent.keyDown(search, { key: "Escape", ...composition });
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+    fireEvent.keyDown(search, { key: "Escape", ...composition });
+    expect(
+      screen.getByRole("dialog", { name: "Computer workspace" }),
+    ).toBeVisible();
+
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  },
+);
+
 it("retains the loaded workspace bytes when the live file changes and opens the new revision separately", async () => {
   let revision = "one";
   global.fetch = jest.fn().mockImplementation(async (_url, options) => {

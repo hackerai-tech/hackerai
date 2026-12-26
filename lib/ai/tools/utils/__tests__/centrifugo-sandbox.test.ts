@@ -12203,6 +12203,297 @@ describe("CentrifugoSandbox", () => {
       }
     });
 
+    describe("remote exit 124 wait", () => {
+      const isCurl = (command: string) => command.includes("curl -fsSL");
+      const exit124Fields = (context: object | undefined) =>
+        Object.fromEntries(
+          Object.entries(context ?? {}).filter(([key]) =>
+            key.startsWith("attachment_download_exit124_"),
+          ),
+        );
+      const observed = (wait: string, marker = true, receipt = "exit") => ({
+        attachment_download_exit124_version: 1,
+        attachment_download_exit124_timeout_marker: marker,
+        attachment_download_exit124_wait: wait,
+        attachment_download_exit124_receipt: receipt,
+      });
+      beforeEach(() => {
+        let id = 0;
+        crypto.randomUUID = jest.fn(() => `cmd-${id++}`) as any;
+      });
+
+      /** Open command `index` on the relay; the caller settles it later. */
+      async function openCommand(index: number) {
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[index];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        const emit = (frame: Record<string, unknown>) =>
+          reply.emit("publication", {
+            data: { commandId: `cmd-${index}`, ...frame },
+          });
+        return {
+          emit,
+          /** The runner's own wording and status for a killed command. */
+          exit124: () => {
+            emit({
+              type: "stderr",
+              data: "\n[Command timed out and was terminated]",
+            });
+            emit({ type: "exit", exitCode: 124 });
+          },
+        };
+      }
+      /** Settle one attempt, then let its existing retry delay elapse. */
+      async function attemptAfter(
+        index: number,
+        waitMs: number,
+        frame?: Record<string, unknown>,
+      ) {
+        const command = await openCommand(index);
+        await jest.advanceTimersByTimeAsync(waitMs);
+        if (frame) command.emit(frame);
+        else command.exit124();
+        await jest.advanceTimersByTimeAsync(500 * (index + 1));
+      }
+
+      it.each([
+        [120_200, 1_000, "under_half"],
+        [1_000, 90_000, "half_to_near"],
+        [1_000, 120_200, "near_deadline"],
+      ])(
+        "describes only the selected third attempt (earlier %sms, final %sms)",
+        async (earlierMs, finalMs, wait) => {
+          const { sandbox, commands } = sandboxFor(false, "linux", isCurl);
+          const pending = sandbox.files
+            .downloadFromUrl(URL, DEST)
+            .catch((error: unknown) => error);
+          await attemptAfter(0, earlierMs);
+          await attemptAfter(1, earlierMs);
+          await attemptAfter(2, finalMs);
+          const context = getAttachmentDownloadFailureContext(await pending);
+          expect(context).toMatchObject({
+            attachment_download_platform: "posix",
+            attachment_download_exit_code: 124,
+            attachment_download_attempt: 3,
+            attachment_download_stderr_signal: "other",
+            attachment_download_target_dir_writable: true,
+          });
+          expect(exit124Fields(context)).toEqual(observed(wait));
+          // Three transfers and the one existing directory probe.
+          expect(commands.filter(isCurl)).toHaveLength(3);
+          expect(commands).toHaveLength(4);
+        },
+      );
+
+      it("reports a result delivered well after the deadline separately", async () => {
+        // A host that retains output can deliver long after execution ended.
+        const { sandbox } = sandboxFor(false, "linux", isCurl);
+        (sandbox as any).connectionInfo.capabilities = {
+          operationChannels: true,
+          sessionRecovery: true,
+        };
+        crypto.randomUUID = jest.fn(() => FIXED_UUID) as any;
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        for (const [waitMs, delayMs] of [
+          [1_000, 500],
+          [1_000, 1_000],
+          [150_000, 0],
+        ]) {
+          const reply = await sendTerminal({ type: "operation_ready" });
+          await jest.advanceTimersByTimeAsync(waitMs);
+          reply.emit("publication", {
+            data: {
+              type: "exit",
+              exitCode: 124,
+              commandId: FIXED_UUID,
+              sequence: 0,
+              outputProtocol: "ack-v1",
+            },
+          });
+          await jest.advanceTimersByTimeAsync(delayMs);
+        }
+        expect(
+          exit124Fields(getAttachmentDownloadFailureContext(await pending)),
+        ).toEqual(observed("beyond_deadline", false));
+      });
+
+      it.each([
+        ["a different exit", { type: "exit", exitCode: 28 }],
+        ["an error frame", errorFrame("PRIVATE runner failure")],
+      ])(
+        "keeps nothing from earlier exit 124 attempts when the last returns %s",
+        async (_label, frame) => {
+          const { sandbox } = sandboxFor(false, "linux", isCurl);
+          const pending = sandbox.files
+            .downloadFromUrl(URL, DEST)
+            .catch((error: unknown) => error);
+          await attemptAfter(0, 120_200);
+          await attemptAfter(1, 120_200);
+          await attemptAfter(2, 1_000, frame);
+          const context = getAttachmentDownloadFailureContext(await pending);
+          expect(context).toMatchObject({ attachment_download_attempt: 3 });
+          expect(exit124Fields(context)).toEqual({});
+        },
+      );
+
+      it("keeps nothing from earlier exit 124 attempts when the last is never delivered", async () => {
+        const { sandbox, commands } = sandboxFor(false, "linux", isCurl);
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        await attemptAfter(0, 120_200);
+        await attemptAfter(1, 120_200);
+        await openCommand(2);
+        await jest.advanceTimersByTimeAsync(125_000);
+        const context = getAttachmentDownloadFailureContext(await pending);
+        expect(context).toMatchObject({
+          attachment_download_attempt: 3,
+          attachment_download_result_state: "not_observed",
+          attachment_command_receiver_reason: "deadline",
+        });
+        expect(exit124Fields(context)).toEqual({});
+        // A rejected attempt still runs no directory probe.
+        expect(commands).toHaveLength(3);
+      });
+
+      it("preserves cancellation during a retry after exit 124", async () => {
+        const { sandbox } = sandboxFor(false, "linux", isCurl);
+        const controller = new AbortController();
+        const reason = Object.freeze(new Error("private stop reason"));
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST, { signal: controller.signal })
+          .catch((error: unknown) => error);
+        const command = await openCommand(0);
+        await jest.advanceTimersByTimeAsync(120_200);
+        command.exit124();
+        await jest.advanceTimersByTimeAsync(100);
+        controller.abort(reason);
+        expect(await pending).toBe(reason);
+        expect(
+          exit124Fields(getAttachmentDownloadFailureContext(reason)),
+        ).toEqual({});
+        expect(mockSubscriptions).toHaveLength(1);
+      });
+
+      it.each([
+        ["Desktop", true, "linux", "curl"],
+        ["an undeclared host", undefined, "linux", "curl"],
+        ["Windows", false, "win32", "curl"],
+        ["an unrecognized OS", false, "PRIVATE_OS", "curl"],
+        ["wget", false, "linux", "wget"],
+      ] as const)(
+        "stays off %s exit 124",
+        async (_label, isDesktop, platform, client) => {
+          const { sandbox } = sandboxFor(isDesktop, platform, (command) =>
+            /curl -fsSL|wget -q/.test(command),
+          );
+          (sandbox as any).httpClient = client;
+          const pending = sandbox.files
+            .downloadFromUrl(URL, DEST)
+            .catch((error: unknown) => error);
+          for (let index = 0; index < 3; index++)
+            await attemptAfter(index, 1_000);
+          const context = getAttachmentDownloadFailureContext(await pending);
+          expect(context).toMatchObject({
+            attachment_download_exit_code: 124,
+            attachment_download_attempt: 3,
+          });
+          expect(exit124Fields(context)).toEqual({});
+        },
+      );
+
+      it("marks a result without a relay receipt as unavailable", async () => {
+        const { sandbox } = sandboxFor(false, "darwin", () => false);
+        const run = jest.mocked(sandbox.commands.run);
+        const fallback = run.getMockImplementation()!;
+        run.mockImplementation(async (command, opts) =>
+          isCurl(command)
+            ? { stdout: "", stderr: "", exitCode: 124 }
+            : fallback(command, opts),
+        );
+        const pending = sandbox.files
+          .downloadFromUrl(URL, DEST)
+          .catch((error: unknown) => error);
+        await jest.advanceTimersByTimeAsync(1_500);
+        expect(
+          exit124Fields(getAttachmentDownloadFailureContext(await pending)),
+        ).toEqual(observed("under_half", false, "unavailable"));
+      });
+
+      it("keeps concurrent files separate and forwards the primary one to staging sinks", async () => {
+        const { sandbox, commands } = sandboxFor(false, "linux", isCurl);
+        const event = jest.spyOn(phLogger, "event").mockImplementation();
+        const error = jest.spyOn(console, "error").mockImplementation();
+        try {
+          const pending = uploadSandboxFiles(
+            [
+              { kind: "url", url: URL, localPath: DEST },
+              { kind: "url", url: URL, localPath: `${DEST}.second` },
+            ],
+            async () => sandbox,
+            {
+              logContext: {
+                service: "agent-long",
+                requestId: "run-exit-124",
+                userId: "user-1",
+                chatId: "chat-exit-124",
+              },
+            },
+          );
+          for (let i = 0; i < 20 && mockSubscriptions.length < 2; i++)
+            await jest.advanceTimersByTimeAsync(0);
+          // Both files are in flight in every round: the first is killed near
+          // its deadline while the second ends early.
+          for (let round = 0; round < 3; round++) {
+            const start = round * 2;
+            const secondFirst = commands
+              .filter(isCurl)
+              [start].includes(".second");
+            const slow = start + (secondFirst ? 1 : 0);
+            const quick = start + (secondFirst ? 0 : 1);
+            const slowCommand = await openCommand(slow);
+            const quickCommand = await openCommand(quick);
+            await jest.advanceTimersByTimeAsync(1_000);
+            // Only the final round differs, after both files' retries align.
+            if (round === 2) quickCommand.exit124();
+            await jest.advanceTimersByTimeAsync(119_200);
+            slowCommand.exit124();
+            if (round < 2) quickCommand.exit124();
+            await jest.advanceTimersByTimeAsync(500 * (round + 1));
+          }
+          const result = await pending;
+          expect(result.failedCount).toBe(2);
+          expect(
+            result.failureDetails?.map((detail) =>
+              exit124Fields(detail.downloadFailureContext),
+            ),
+          ).toEqual([observed("near_deadline"), observed("under_half")]);
+          const sinks = [
+            ...event.mock.calls
+              .filter(([name]) => name === "sandbox_attachment_staging_failed")
+              .map(([, fields]) => fields),
+            getSandboxUploadFailureMetadata(result),
+          ];
+          expect(sinks).toHaveLength(2);
+          for (const sink of sinks) {
+            expect(sink).toMatchObject({
+              attachment_download_route: "native_method",
+              attachment_download_attempt: 3,
+            });
+            // Closed values only: no elapsed time, limit, path or output.
+            expect(exit124Fields(sink)).toEqual(observed("near_deadline"));
+          }
+          expect(commands.filter(isCurl)).toHaveLength(6);
+        } finally {
+          event.mockRestore();
+          error.mockRestore();
+        }
+      });
+    });
+
     // stream_lifecycle.rs STOP_UNCONFIRMED, as the Desktop bridge relays it.
     const STOP =
       "Desktop could not confirm an earlier command stopped. New commands are blocked for this session. Close and reopen Desktop before running more commands.";
@@ -15226,6 +15517,12 @@ describe("CentrifugoSandbox", () => {
                   upload_signature_remaining_ms: null,
                 }
               : {}),
+            ...(client === "curl" &&
+            exitCode === 26 &&
+            desktop &&
+            platform === "windows"
+              ? { desktop_upload_exit_route_v1: "windows_bash_curl" }
+              : {}),
             exit_code: Number.isSafeInteger(exitCode) ? exitCode : null,
           });
           expect(serialized.length).toBeLessThan(500);
@@ -15380,11 +15677,141 @@ describe("CentrifugoSandbox", () => {
           { client: "powershell" },
           { ...commandFailed, http_client: "powershell" },
         ],
-        ["exit 26", { exitCode: 26 }, { ...curlEvent, exit_code: 26 }],
+        ["exit 56", { exitCode: 56 }, { ...curlEvent, exit_code: 56 }],
       ])("adds no connect fields for %s", async (_, options, expected) => {
         const { error, event } = await failUpload(refused, options);
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      const unresolved =
+        "curl: (6) Could not resolve host: storage.example.com\r\n";
+      const resolveEvent = { ...curlEvent, exit_code: 6 };
+
+      it.each<[string, boolean, string, string]>([
+        ["Git Bash, upload host", false, unresolved, "upload_host"],
+        ["cmd, upload host", true, unresolved, "upload_host"],
+        [
+          "Git Bash, another host",
+          false,
+          "curl: (6) Could not resolve host: proxy.private.example\r\n",
+          "other_host",
+        ],
+        [
+          "cmd, another host",
+          true,
+          "curl: (6) Could not resolve host: proxy.private.example\r\n",
+          "other_host",
+        ],
+        ["multiple lines", false, unresolved + unresolved, "unclassified"],
+        [
+          "unparseable",
+          true,
+          `private stderr C:\\private\\report-secret.txt ${url}`,
+          "unclassified",
+        ],
+      ])(
+        "reports only the Desktop Windows curl 6 hint (%s)",
+        async (_, cmd, stderr, hint) => {
+          const options = { cmd, exitCode: 6 };
+          const { error, serialized, event } = await failUpload(
+            stderr,
+            options,
+          );
+          const local = await failUpload(stderr, {
+            ...options,
+            desktop: false,
+          });
+          expect(event).toEqual({
+            ...resolveEvent,
+            desktop_upload_resolve_hint_v1: hint,
+          });
+          expect(local.event).toEqual({
+            ...resolveEvent,
+            sandbox_type: "local",
+          });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 6,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|proxy|Amz|Could not/,
+          );
+        },
+      );
+
+      it.each([
+        [
+          "POSIX",
+          { platform: "linux" },
+          { ...resolveEvent, platform: "posix" },
+        ],
+        [
+          "PowerShell",
+          { client: "powershell" },
+          { ...commandFailed, http_client: "powershell", exit_code: 6 },
+        ],
+        ["exit 56", { exitCode: 56 }, { ...resolveEvent, exit_code: 56 }],
+      ])("adds no resolve hint for %s", async (_, options, expected) => {
+        const { error, event } = await failUpload(unresolved, {
+          exitCode: 6,
+          ...options,
+        });
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      it("takes the resolve hint from the PUT and still runs the separate probe", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const { sandbox } = createWindowsBashSandbox();
+        (sandbox as any).connectionInfo.isDesktop = true;
+        const host = "qa-bucket.s3.us-east-1.amazonaws.com";
+        (sandbox as any).commands.run = jest.fn(async (command: string) =>
+          command.includes("--head")
+            ? {
+                stdout: "private invalid probe output",
+                stderr: "curl: (6) Could not resolve host: other.example\n",
+                exitCode: 6,
+              }
+            : {
+                stdout: "",
+                stderr: `curl: (6) Could not resolve host: ${host}\r\n`,
+                exitCode: 6,
+              },
+        );
+        try {
+          await expect(
+            sandbox.files.uploadToUrl(
+              "C:/private/file.txt",
+              `https://${host}/private-key?X-Amz-Signature=secret`,
+              "text/plain",
+            ),
+          ).rejects.toMatchObject({ exitCode: 6 });
+          const serialized = warn.mock.calls.map(([, value]) => String(value));
+          expect(serialized.map((value) => JSON.parse(value))).toEqual([
+            { ...resolveEvent, desktop_upload_resolve_hint_v1: "upload_host" },
+            {
+              level: "warn",
+              event: "sandbox_file_upload_network_diagnostic",
+              diagnostic_version: 1,
+              sandbox_type: "desktop",
+              platform: "windows",
+              shell: "windows-bash",
+              upload_exit_code: 6,
+              command_exit_code: 6,
+              probe_status: "invalid_response",
+              curl_version: null,
+              tls_backend: null,
+              probes: [],
+            },
+          ]);
+          expect(serialized.join()).not.toMatch(
+            /private|secret|example|qa-bucket|amazonaws|Could not/,
+          );
+        } finally {
+          warn.mockRestore();
+        }
       });
 
       const forbidden = "curl: (22) The requested URL returned error: 403\r\n";
@@ -15437,10 +15864,10 @@ describe("CentrifugoSandbox", () => {
           { ...forbiddenEvent, platform: "posix" },
         ],
         [
-          "exit 26",
+          "exit 56",
           forbidden,
-          { exitCode: 26 },
-          { ...forbiddenEvent, exit_code: 26 },
+          { exitCode: 56 },
+          { ...forbiddenEvent, exit_code: 56 },
         ],
         [
           "status 404",
@@ -15461,6 +15888,55 @@ describe("CentrifugoSandbox", () => {
         });
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      const readFailed =
+        "curl: (26) Failed to open/read local data from file/application\r\n";
+      const readEvent = { ...curlEvent, exit_code: 26 };
+
+      it.each([
+        ["bash", false, "windows_bash_curl"],
+        ["cmd", true, "windows_cmd_curl"],
+      ])(
+        "labels a Desktop Windows %s curl exit 26 and keeps the failure",
+        async (_, cmd, route) => {
+          const options = { cmd, exitCode: 26 };
+          const { error, serialized, event } = await failUpload(
+            readFailed,
+            options,
+          );
+          const local = await failUpload(readFailed, {
+            ...options,
+            desktop: false,
+          });
+
+          expect(event).toEqual({
+            ...readEvent,
+            desktop_upload_exit_route_v1: route,
+          });
+          expect(local.event).toEqual({ ...readEvent, sandbox_type: "local" });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 26,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|Amz|Failed|local data/,
+          );
+        },
+      );
+
+      it("adds no exit route for PowerShell exit 26", async () => {
+        const { error, event } = await failUpload(readFailed, {
+          client: "powershell",
+          exitCode: 26,
+        });
+        expect(event).toEqual({
+          ...commandFailed,
+          http_client: "powershell",
+          exit_code: 26,
+        });
+        expect(error).toMatchObject({ exitCode: 26 });
       });
 
       const illegalMessage =
@@ -15865,6 +16341,18 @@ describe("CentrifugoSandbox", () => {
               "text/plain",
             ),
           ).rejects.toThrow("Failed to upload file: read failed");
+          // POSIX exit 26 keeps its input probe and gains no route label.
+          const commandFailed = JSON.parse(
+            warn.mock.calls.at(-2)![1] as string,
+          );
+          expect(commandFailed).toMatchObject({
+            event: "sandbox_file_upload_command_failed",
+            platform: "posix",
+            exit_code: 26,
+          });
+          expect(commandFailed).not.toHaveProperty(
+            "desktop_upload_exit_route_v1",
+          );
           const diagnostic = JSON.parse(warn.mock.calls.at(-1)![1] as string);
           expect(diagnostic).toEqual({
             level: "warn",
