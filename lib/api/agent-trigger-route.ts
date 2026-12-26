@@ -57,7 +57,11 @@ import {
   unavailableAgentChat,
   type AgentStartGuardBoundary,
 } from "@/lib/api/agent-route-errors";
-import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
+import {
+  getRegionalExecutionContextForVercelRequest,
+  type TriggerRunRegion,
+} from "@/lib/api/trigger-region";
+import { isFeatureEnabled } from "@/lib/auth/feature-flags";
 import {
   coerceAgentPermissionMode,
   coerceSelectedModel,
@@ -143,6 +147,27 @@ import {
 // setup for one admission shares this budget from handler entry, leaving room
 // for an in-flight setup command's bounded Stop and the response.
 const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
+
+/** Share of people whose own-computer runs leave us-west-2. 0 undoes it. */
+const OWN_COMPUTER_US_EAST_PERCENTAGE = 50;
+
+/**
+ * A run on the person's own computer has nothing in the worker's region, but
+ * calls the database, Redis and the relay near us-east-1 on every step. A
+ * Cloud run stays in its workspace's region.
+ */
+const ownComputerRunRegion = (
+  userId: string,
+  requestRegion: TriggerRunRegion,
+): TriggerRunRegion =>
+  requestRegion === "us-west-2" &&
+  isFeatureEnabled(
+    userId,
+    "own-computer-us-east",
+    OWN_COMPUTER_US_EAST_PERCENTAGE,
+  )
+    ? "us-east-1"
+    : requestRegion;
 
 /** agentGoals.control uses this refusal for both active and achieved goals. */
 const GOAL_RESUME_UNSETTLED =
@@ -772,7 +797,7 @@ export const createAgentTriggerPost = ({
               preferredRegion: requestTriggerRegion,
               signal: req.signal,
             })
-          : requestTriggerRegion;
+          : ownComputerRunRegion(userId, requestTriggerRegion);
 
       // Serialize cloud Agent admission with recovery before a run is queued.
       // The same activity/fence CAS protects acquisition and cached clients.
@@ -1334,6 +1359,7 @@ export const createAgentTriggerPost = ({
         autoReviewAssignment,
         userLocation,
         triggerRegion,
+        requestRegion: requestTriggerRegion,
         requestRegionClass,
         isAutoContinue,
         isAutomaticContinuation,

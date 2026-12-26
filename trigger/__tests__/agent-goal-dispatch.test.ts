@@ -117,6 +117,25 @@ describe("bounded goal continuation dispatch", () => {
     expect(successor.isAutomaticContinuation).toBe(true);
     expect(successor.resumeFromFinishReason).toBeUndefined();
   });
+  it.each([
+    ["desktop", "sessions.start"],
+    ["e2b", "tasks.trigger"],
+  ])(
+    "keeps a %s Goal in its run's region through %s",
+    async (sandboxPreference) => {
+      const regions = {
+        triggerRegion: "us-east-1",
+        requestRegion: "us-west-2",
+      } as const;
+      await run({ ...payload, sandboxPreference, ...regions });
+      const config = (sessions.start as jest.Mock).mock.calls[0]?.[0]
+        .triggerConfig;
+      const [, taskPayload, taskOptions] =
+        (tasks.trigger as jest.Mock).mock.calls[0] ?? [];
+      expect(config?.basePayload ?? taskPayload).toMatchObject(regions);
+      expect((config ?? taskOptions).region).toBe("us-east-1");
+    },
+  );
   it.each(["desktop", "remote-connection-1", "desktop-environment:computer-1"])(
     "opens an approval session for a full_access Goal on %s so the host command guard can ask",
     async (sandboxPreference) => {

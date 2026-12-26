@@ -1648,6 +1648,8 @@ export type AgentLongPayload = {
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
   triggerRegion?: TriggerRunRegion;
+  /** The region geography chose, for analytics only. Absent in old payloads. */
+  requestRegion?: TriggerRunRegion;
   /** Request geography kept separate from Trigger's execution placement. */
   requestRegionClass?: RequestRegionClass;
   isAutoContinue?: boolean;
@@ -2153,6 +2155,10 @@ export const agentLongTask = task({
       subscription,
       endpoint,
       isAutoContinue: !!isAutoContinue,
+      regions: {
+        workerRegion: triggerRegion,
+        requestRegion: payload.requestRegion,
+      },
       resumeFromFinishReason,
       resumeTrigger,
       getFailureSignalContext: (error) =>
