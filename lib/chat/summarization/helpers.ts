@@ -21,6 +21,7 @@ import {
   truncateContent,
   safeCountTokens,
 } from "@/lib/token-utils";
+import { countTokensOnce } from "@/lib/token-count-cache";
 import { attachChatSummaryTranscript, saveChatSummary } from "@/lib/db/actions";
 import { SubscriptionTier, ChatMode, Todo } from "@/types";
 import type { Id } from "@/convex/_generated/dataModel";
@@ -499,8 +500,39 @@ const stringifySummaryMessages = (messages: ModelMessage[]): string => {
   }
 };
 
-export const estimateSummaryInputTokens = (messages: ModelMessage[]): number =>
-  safeCountTokens(stringifySummaryMessages(messages));
+/** The tokenizer always splits `,{"` from a letter that follows it. */
+const STARTS_WITH_LETTER_KEY = /^\{"[A-Za-z]/;
+
+/**
+ * Tokens in the JSON of all messages. Counts each message once: cut after
+ * `,{"`, where the tokenizer splits anyway, the parts add up to exactly the
+ * count of the whole text. Cut before the brace, they would not.
+ */
+export const estimateSummaryInputTokens = (
+  messages: ModelMessage[],
+): number => {
+  let parts: string[] = [];
+  try {
+    parts = Array.from(messages, (message) => JSON.stringify(message));
+  } catch {
+    // The whole text below has its own fallback for unserializable messages.
+  }
+  if (
+    parts.length === 0 ||
+    !parts.every((json) => STARTS_WITH_LETTER_KEY.test(json))
+  ) {
+    return safeCountTokens(stringifySummaryMessages(messages));
+  }
+  return parts.reduce(
+    (tokens, json, index) =>
+      tokens +
+      countTokensOnce(
+        (index === 0 ? `[${json}` : json.slice(2)) +
+          (index === parts.length - 1 ? "]" : ',{"'),
+      ),
+    0,
+  );
+};
 
 const isContextSummaryModelMessage = (message: ModelMessage): boolean => {
   if (message.role !== "user") return false;

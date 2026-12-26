@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { countTokensOnce } from "@/lib/token-count-cache";
 import { safeCountTokens } from "@/lib/token-utils";
 import {
   PROTECTED_TOOLS,
@@ -264,8 +265,8 @@ export const createModelPruneCheckpointState =
 
 const countOutputTokens = (output: unknown): number => {
   if (output == null) return 0;
-  if (typeof output === "string") return safeCountTokens(output);
-  return safeCountTokens(JSON.stringify(output));
+  if (typeof output === "string") return countTokensOnce(output);
+  return countTokensOnce(JSON.stringify(output));
 };
 
 // ---------------------------------------------------------------------------
@@ -292,7 +293,7 @@ export function pruneToolOutputs(
     messages,
     budget,
     minimumSavings,
-    safeCountTokens,
+    countTokensOnce,
   );
 }
 
@@ -626,7 +627,7 @@ export function pruneModelMessages(
         args,
         entry.output,
       );
-      saved += entry.outputTokens - safeCountTokens(placeholder);
+      saved += entry.outputTokens - countTokensOnce(placeholder);
     }
     return saved;
   };

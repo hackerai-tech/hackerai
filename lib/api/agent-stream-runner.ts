@@ -221,6 +221,7 @@ import {
   getMaxTokensForSubscription,
   safeCountTokens,
 } from "@/lib/token-utils";
+import { countTokensOnce } from "@/lib/token-count-cache";
 import { isValidTokenCount } from "@/lib/token-usage";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
@@ -2091,7 +2092,7 @@ export async function createAgentStream(
       preparedMessageTokens = estimateSummaryInputTokens(prepared);
       preparedSystemTokens = Math.max(
         ctx.systemPromptTokens + runtimePromptTokens,
-        safeCountTokens(
+        countTokensOnce(
           JSON.stringify(requestSystemPrompt(effectiveModelName)),
         ),
       );
