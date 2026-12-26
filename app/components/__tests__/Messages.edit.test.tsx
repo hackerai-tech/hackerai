@@ -1067,6 +1067,122 @@ describe("Messages virtualized row invalidation", () => {
   });
 });
 
+describe("Messages reserved space below the sent message", () => {
+  // LegendList draws every row below the message while it has this space, so a
+  // long answer must give it up. jsdom has no layout: the view jump and blank
+  // rows that the replacement settings prevent only show in a real browser.
+  const userMessage = (id: string): ChatMessage => ({ ...messages[0], id });
+  // A running answer draws a header, one row per part below, and its card.
+  const runningAnswer = (id: string, rows: number) =>
+    ({
+      id,
+      role: "assistant",
+      metadata: { mode: "agent" },
+      parts: Array.from({ length: rows - 2 }, (_, index) =>
+        index % 2 === 0
+          ? { type: "reasoning", text: `Thought ${index}`, state: "done" }
+          : {
+              type: "tool-shell",
+              toolCallId: `${id}-${index}`,
+              state: "output-available",
+            },
+      ),
+    }) as ChatMessage;
+  const conversation = (anchorMessageId: string, chat: ChatMessage[]) => (
+    <DataStreamProvider>
+      <Messages
+        chatId="long-run"
+        messages={chat}
+        anchorMessageId={anchorMessageId}
+        setMessages={jest.fn()}
+        onRegenerate={jest.fn()}
+        onRetry={jest.fn()}
+        onEditMessage={jest.fn()}
+        status="streaming"
+        error={null}
+        scrollRef={createRef<HTMLElement>()}
+        contentRef={createRef<HTMLElement>()}
+        mode="agent"
+        isMobile
+      />
+    </DataStreamProvider>
+  );
+  const list = () => mockLegendListRender.mock.lastCall?.[0];
+  const reportSpace = (size: number) =>
+    act(() => {
+      const { anchorIndex, onSizeChanged, onReady } = list().anchoredEndSpace;
+      onSizeChanged(size);
+      onReady({ anchorIndex, anchorKey: undefined, size });
+    });
+  const rowsBelow = (messageId: string) => {
+    const rows = [...document.querySelectorAll("[data-timeline-row-kind]")];
+    return (
+      rows.length -
+      1 -
+      rows.findIndex(
+        (row) => row.getAttribute("data-timeline-message-id") === messageId,
+      )
+    );
+  };
+
+  it("drops the used-up space after 100 rows and keeps nearby rows drawn", () => {
+    const first = userMessage("first");
+    const { rerender } = render(
+      conversation("first", [first, runningAnswer("answer", 100)]),
+    );
+    reportSpace(0);
+    expect(rowsBelow("first")).toBe(100);
+    expect(list().anchoredEndSpace).toBeDefined();
+    expect(list().alwaysRender).toBeUndefined();
+
+    rerender(conversation("first", [first, runningAnswer("answer", 101)]));
+    expect(rowsBelow("first")).toBe(101);
+    expect(list().anchoredEndSpace).toBeUndefined();
+    expect(list().alwaysRender.bottom).toBeGreaterThan(0);
+    expect(list().drawDistance).toBeGreaterThan(250);
+    // Following the bottom reads this marker.
+    expect(screen.getByTestId("messages-container")).toHaveAttribute(
+      "data-timeline-anchored-end-space",
+      "false",
+    );
+  });
+
+  it("keeps the space in a long answer until the list reports it is used up", () => {
+    const chat = [userMessage("first"), runningAnswer("answer", 150)];
+    const { rerender } = render(conversation("first", chat));
+    expect(list().anchoredEndSpace).toBeDefined();
+    reportSpace(40);
+    expect(list().anchoredEndSpace).toBeDefined();
+    reportSpace(0);
+    expect(list().anchoredEndSpace).toBeUndefined();
+
+    // Folding work can shorten the answer again before it grows once more.
+    rerender(conversation("first", [chat[0], runningAnswer("answer", 20)]));
+    reportSpace(40);
+    rerender(conversation("first", chat));
+    expect(list().anchoredEndSpace).toBeDefined();
+  });
+
+  it("reserves space again for the next message", () => {
+    const chat = [userMessage("first"), runningAnswer("answer", 150)];
+    const { rerender } = render(conversation("first", chat));
+    reportSpace(0);
+    expect(list().anchoredEndSpace).toBeUndefined();
+
+    const next = [...chat, userMessage("second")];
+    rerender(conversation("second", next));
+    expect(list().anchoredEndSpace.anchorIndex).toBe(151);
+    expect(rowsBelow("second")).toBe(0);
+    expect(list().alwaysRender).toBeUndefined();
+
+    // A long answer that arrives at once is not measured yet.
+    rerender(
+      conversation("second", [...next, runningAnswer("next-answer", 150)]),
+    );
+    expect(list().anchoredEndSpace.anchorIndex).toBe(151);
+  });
+});
+
 test("offers Resume when the local connection is lost before an assistant message exists", () => {
   const onContinue = jest.fn();
   render(
