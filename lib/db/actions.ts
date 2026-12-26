@@ -392,7 +392,8 @@ const getRetryableDatabaseErrorReason = (
   ) {
     return "transient_service_unavailable";
   }
-  if (/TooManyRequests|rate.?limit|429/i.test(errorText)) {
+  // Whole number only: request IDs and document sizes can contain 429.
+  if (/TooManyRequests|rate.?limit|\b429\b/i.test(errorText)) {
     return "convex_rate_limited";
   }
   return undefined;
