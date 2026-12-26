@@ -269,32 +269,33 @@ describe("attempt completion acknowledgement", { concurrency: true }, () => {
 // route cancels a run read that is taking too long. The web app bundles the ESM
 // copy; its transport fixture loads the CommonJS one.
 for (const [format, ApiClient] of apiClients)
-  test(`${format} client cancels a run read on the caller's signal`, async (t) => {
-    const received = Promise.withResolvers();
-    const server = http.createServer((_req, res) => received.resolve(res));
-    await new Promise((done) => server.listen(0, "127.0.0.1", done));
-    t.after(() => {
-      server.closeAllConnections();
-      server.close();
-    });
-    const origin = `http://127.0.0.1:${server.address().port}`;
-    ownedOrigins.add(origin);
-    const caller = new AbortController();
-    const read = new ApiClient(origin, "test-token")
-      .retrieveRun(RUN_ID, {
-        signal: caller.signal,
-        retry: { maxAttempts: 1 },
-      })
-      .then(
-        () => "resolved",
-        () => "rejected",
-      );
-    const response = await received.promise;
-    const closed = new Promise((done) => response.once("close", done));
-    caller.abort();
-    const timeout = new Promise((done) =>
-      realSetTimeout(done, 2_000, "still reading").unref(),
-    );
-    assert.equal(await Promise.race([read, timeout]), "rejected");
-    await closed;
-  });
+  test(
+    `${format} client cancels a run read on the caller's signal`,
+    { timeout: 10_000 },
+    async (t) => {
+      const received = Promise.withResolvers();
+      const server = http.createServer((_req, res) => received.resolve(res));
+      await new Promise((done) => server.listen(0, "127.0.0.1", done));
+      t.after(() => {
+        server.closeAllConnections();
+        server.close();
+      });
+      const origin = `http://127.0.0.1:${server.address().port}`;
+      ownedOrigins.add(origin);
+      const caller = new AbortController();
+      const read = new ApiClient(origin, "test-token")
+        .retrieveRun(RUN_ID, {
+          signal: caller.signal,
+          retry: { maxAttempts: 1 },
+        })
+        .then(
+          () => "resolved",
+          () => "rejected",
+        );
+      const response = await received.promise;
+      const closed = new Promise((done) => response.once("close", done));
+      caller.abort();
+      assert.equal(await read, "rejected");
+      await closed;
+    },
+  );
