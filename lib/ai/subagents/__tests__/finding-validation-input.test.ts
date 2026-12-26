@@ -68,6 +68,9 @@ describe("buildFindingValidationInput", () => {
     ["/search?q=' OR 1=1 -- &page=2", "/search?q&page"],
     ["/run?cmd=x&&LEAK", "/run?cmd"],
     ["/search?<script>LEAK</script>", "/search"],
+    ["/api/orders?filter%5Bowner%5D=123", "/api/orders?filter[owner]"],
+    ["/api/orders?filter[owner]=123", "/api/orders?filter[owner]"],
+    ["/api/orders?%3Cscript%3E=LEAK&ok=1", "/api/orders?ok"],
     ["https://a.example.com/x?u=http://b/?LEAK=1", "https://a.example.com/x?u"],
     ["/plain/path", "/plain/path"],
   ])("removes payload values from %s", (endpoint, expected) => {
@@ -77,6 +80,31 @@ describe("buildFindingValidationInput", () => {
     });
     expect(objective).toContain(`"endpoint": ${JSON.stringify(expected)}`);
     expect(objective).not.toContain("LEAK");
+  });
+
+  it("redacts query values from embedded URLs in title-derived claim and weakness_class", () => {
+    const { objective } = buildFindingValidationInput({
+      report: {
+        ...report,
+        cwe: undefined,
+        title:
+          "Unexpected response at https://shop.example.com/x?token=CANARY123&filter%5Bowner%5D=SECRET456, confirmed on retry.",
+        target: "https://shop.example.com/x?filter%5Bowner%5D=SECRET789",
+      },
+      userScope,
+    });
+    expect(objective).not.toContain("CANARY123");
+    expect(objective).not.toContain("SECRET456");
+    expect(objective).not.toContain("SECRET789");
+    expect(objective).toContain(
+      `"claim": "Unexpected response at https://shop.example.com/x?token&filter[owner], confirmed on retry."`,
+    );
+    expect(objective).toContain(
+      `"weakness_class": "unexpected response at https://shop.example.com/x?token&filter[owner], confirmed on retry."`,
+    );
+    expect(objective).toContain(
+      `"target": "https://shop.example.com/x?filter[owner]"`,
+    );
   });
 
   it.each([

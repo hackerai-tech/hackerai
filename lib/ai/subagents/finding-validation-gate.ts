@@ -39,6 +39,15 @@ const urlHost = (value: string): string | undefined => {
   }
 };
 
+const canonicalizeBareAuthority = (authority: string): string => {
+  const portMatch = authority.match(/^(\[[^\]]+\]|[^:]+):(\d+)$/);
+  if (!portMatch) return authority;
+  const port = String(Number(portMatch[2]));
+  return port === "80" || port === "443"
+    ? portMatch[1]
+    : `${portMatch[1]}:${port}`;
+};
+
 /** An absolute endpoint names the real host; otherwise read it from the target. */
 const findingHost = ({
   target,
@@ -51,7 +60,9 @@ const findingHost = ({
     ? normalizeNoteTarget(authority)
     : undefined;
   // Local paths and descriptions have no host, so compare them whole.
-  return bare?.ok ? bare.target : normalizeText(target);
+  return bare?.ok
+    ? canonicalizeBareAuthority(bare.target)
+    : normalizeText(target);
 };
 
 /** One automatic check covers the same weakness across a host's endpoints. */

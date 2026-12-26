@@ -21,15 +21,35 @@ const PRIVILEGES = {
   H: "an account with elevated privileges",
 } as const;
 
+const decodeSafeParamName = (part: string): string[] => {
+  const eqIndex = part.indexOf("=");
+  if (eqIndex <= 0) return [];
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(part.slice(0, eqIndex));
+  } catch {
+    return [];
+  }
+  return /^[\w.[\]-]+$/.test(decoded) ? [decoded] : [];
+};
+
 /** Keep parameter names but drop their values, which often hold the payload. */
 const withoutPayloadValues = (location: string): string => {
   const [path, ...query] = location.split("#")[0].split("?");
-  const names = query
-    .join("?")
-    .split("&")
-    .flatMap((part) => part.match(/^([\w.[\]-]+)=/)?.[1] ?? []);
+  const names = query.join("?").split("&").flatMap(decodeSafeParamName);
   return names.length > 0 ? `${path}?${names.join("&")}` : path;
 };
+
+const EMBEDDED_URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`)]+/gi;
+const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
+
+/** Strip query values from URLs inside free-text titles without truncating prose. */
+const redactEmbeddedUrls = (text: string): string =>
+  text.replace(EMBEDDED_URL_PATTERN, (match) => {
+    const trailing = match.match(TRAILING_PUNCTUATION)?.[0] ?? "";
+    const rawUrl = trailing ? match.slice(0, -trailing.length) : match;
+    return `${withoutPayloadValues(rawUrl)}${trailing}`;
+  });
 
 /**
  * Build the validator's whole input from a saved report. Fields are copied one
@@ -43,9 +63,13 @@ export const buildFindingValidationInput = ({
   /** The user's own request text, never the Agent's summary of it. */
   userScope: string;
 }) => {
+  const sanitizedTitle = redactEmbeddedUrls(report.title);
   const claim = {
-    claim: report.title,
-    weakness_class: findingWeaknessClass(report),
+    claim: sanitizedTitle,
+    weakness_class: findingWeaknessClass({
+      cwe: report.cwe,
+      title: sanitizedTitle,
+    }),
     target: withoutPayloadValues(report.target),
     ...(report.endpoint
       ? { endpoint: withoutPayloadValues(report.endpoint) }

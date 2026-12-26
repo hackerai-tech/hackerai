@@ -96,12 +96,37 @@ describe("automatic finding check gate", () => {
   it.each([
     "shop.example.com",
     "Shop.Example.com/store",
+    "shop.example.com:443",
+    "shop.example.com:00443",
+    "shop.example.com:80",
     "https://shop.example.com/store?a=1",
     "https://shop.example.com:443",
   ])("reads the host from target %s", (target) => {
     expect(findingCheckKey({ ...finding, target })).toBe(
       findingCheckKey(finding),
     );
+  });
+
+  it("canonicalizes bare-host ports the same way as URL ports", () => {
+    const urlKey = findingCheckKey({
+      ...finding,
+      target: "https://shop.example.com:8443",
+    });
+    expect(
+      findingCheckKey({ ...finding, target: "shop.example.com:08443" }),
+    ).toBe(urlKey);
+    expect(
+      findingCheckKey({ ...finding, target: "shop.example.com:8443" }),
+    ).toBe(urlKey);
+    expect(
+      findingCheckKey({ ...finding, target: "shop.example.com:8080" }),
+    ).not.toBe(urlKey);
+    expect(
+      decide({
+        finding: { ...finding, target: "shop.example.com:08443" },
+        startedCheckKeys: [urlKey],
+      }),
+    ).toEqual({ eligible: false, reason: "same_weakness_on_host" });
   });
 
   it("ignores CWE case and surrounding spaces", () => {
