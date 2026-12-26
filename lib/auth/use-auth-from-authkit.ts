@@ -8,6 +8,7 @@ import {
   useMemo,
   useState,
 } from "react";
+import { usePathname } from "next/navigation";
 import { useAuth, useAccessToken } from "@workos-inc/authkit-nextjs/components";
 import { beginServerActionDiagnostic } from "@/lib/analytics/server-action-diagnostics";
 import { classifyServerActionUnavailable } from "@/lib/analytics/server-action-privacy";
@@ -37,6 +38,11 @@ const refreshMutex = new CrossTabMutex({
 });
 
 const REFRESH_COOLDOWN_MS = 10_000;
+// A refresh still rejected after a minute rarely recovers in this document (its
+// Server Action or session is gone), so a visible window then asks less often.
+// It never stops: a deployment rollback can bring the old action back.
+const PROMPT_RECOVERY_ATTEMPTS = 6;
+const SLOW_RECOVERY_RETRY_MS = 60_000;
 const DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS = [
   10_000, 20_000, 40_000, 60_000,
 ] as const;
@@ -131,6 +137,8 @@ export function useAuthFromAuthKit(
     refreshAuth,
   } = deps.useAuth();
   const { getAccessToken, accessToken, refresh } = deps.useAccessToken();
+  const pathname = usePathname();
+  const retryPromptlyRef = useRef<(() => void) | undefined>(undefined);
   const accessTokenRef = useRef<string | undefined>(undefined);
   const lastRefreshErrorAt = useRef<number>(0);
   const resolvedOrgIdRef = useRef<string | undefined>(undefined);
@@ -306,6 +314,7 @@ export function useAuthFromAuthKit(
     let clearPendingStep: (() => void) | undefined;
     let refreshMismatchedToken = false;
     let hiddenDesktopFailureCount = 0;
+    let visibleRejectionCount = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
 
@@ -360,6 +369,9 @@ export function useAuthFromAuthKit(
           () => setStale(true),
           tokenDecisions.staleServerActionContext === requestContext,
         );
+        // Any answer ends the streak. One without a usable token may mean the
+        // session ended, so its session check keeps the prompt cadence.
+        visibleRejectionCount = 0;
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
           return;
@@ -386,6 +398,7 @@ export function useAuthFromAuthKit(
         }
         settle("null");
       } catch {
+        visibleRejectionCount += 1;
         // A transport/provider failure is not evidence of sign-out.
         settle(
           cancelled || authContextRef.current !== recovery?.context
@@ -419,30 +432,44 @@ export function useAuthFromAuthKit(
               )
             ];
           hiddenDesktopFailureCount += 1;
+          visibleRejectionCount = 0;
         } else {
           hiddenDesktopFailureCount = 0;
+          if (visibleRejectionCount >= PROMPT_RECOVERY_ATTEMPTS)
+            delayMs = SLOW_RECOVERY_RETRY_MS;
         }
         nextAttemptAt = now + delayMs;
         timer = setTimeout(retry, delayMs);
       }
     };
 
+    // Leave the slow cadence, but keep the cooldown since the last failure and
+    // the hidden Desktop steps.
+    const retryPromptly = () => {
+      if (visibleRejectionCount >= PROMPT_RECOVERY_ATTEMPTS)
+        nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
+      visibleRejectionCount = 0;
+      void retry();
+    };
+
     // The SDK may have already recovered in the background during cooldown.
     if (accessToken && accessToken !== recovery?.failedToken) nextAttemptAt = 0;
     void retry();
-    window.addEventListener("online", retry);
-    window.addEventListener("focus", retry);
-    window.addEventListener("pageshow", retry);
-    document.addEventListener("visibilitychange", retry);
+    window.addEventListener("online", retryPromptly);
+    window.addEventListener("focus", retryPromptly);
+    window.addEventListener("pageshow", retryPromptly);
+    document.addEventListener("visibilitychange", retryPromptly);
+    retryPromptlyRef.current = retryPromptly;
     return () => {
       cancelled = true;
       // The SDK call may outlive this effect without a newer token attempt.
       clearPendingStep?.();
       clearTimeout(timer);
-      window.removeEventListener("online", retry);
-      window.removeEventListener("focus", retry);
-      window.removeEventListener("pageshow", retry);
-      document.removeEventListener("visibilitychange", retry);
+      window.removeEventListener("online", retryPromptly);
+      window.removeEventListener("focus", retryPromptly);
+      window.removeEventListener("pageshow", retryPromptly);
+      document.removeEventListener("visibilitychange", retryPromptly);
+      retryPromptlyRef.current = undefined;
     };
   }, [
     isRecovering,
@@ -454,6 +481,11 @@ export function useAuthFromAuthKit(
     reconcileMissingToken,
     tokenDecisions,
   ]);
+
+  // Token calls post to the current URL, and the proxy lets an ended session's
+  // call reach AuthKit only on public pages. A navigation can therefore turn a
+  // rejected refresh into a confirmed sign-out.
+  useEffect(() => retryPromptlyRef.current?.(), [pathname]);
 
   const fetchAccessToken = useCallback(
     async ({
