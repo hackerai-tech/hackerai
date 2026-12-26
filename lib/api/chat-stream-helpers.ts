@@ -73,6 +73,7 @@ import { generateNotesSection } from "@/lib/system-prompt/notes";
 import {
   buildRelevantNotesSection,
   recordRelevantRecallExposure,
+  type RelevantNotesSection,
   type RelevantRecallScope,
 } from "@/lib/notes/recall";
 import { logger } from "@/lib/logger";
@@ -1589,6 +1590,8 @@ export async function injectNotesIntoMessages(
      * call. Falls back to fetching here when absent. Ignored by recall.
      */
     preloadedNotes?: Promise<Awaited<ReturnType<typeof getNotes>>>;
+    /** The same for relevant recall, from `preloadRelevantNotesSection`. */
+    preloadedRecall?: Promise<RelevantNotesSection | undefined>;
   },
 ): Promise<UIMessage[]> {
   if (!opts.shouldIncludeNotes) return messages;
@@ -1596,10 +1599,12 @@ export async function injectNotesIntoMessages(
   try {
     let notesContent: string;
     if (opts.relevantRecall) {
-      const recalled = await buildRelevantNotesSection({
-        userId: opts.userId,
-        scope: opts.relevantRecall,
-      });
+      const recalled =
+        (await opts.preloadedRecall) ??
+        (await buildRelevantNotesSection({
+          userId: opts.userId,
+          scope: opts.relevantRecall,
+        }));
       recordRelevantRecallExposure(opts.userId, recalled);
       notesContent = recalled.section;
     } else {

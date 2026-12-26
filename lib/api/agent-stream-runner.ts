@@ -3080,6 +3080,11 @@ export async function createAgentStream(
         finishInputTokens,
         forecastCost,
       );
+      // Read alongside the notes and steers, but only once the gates above pass.
+      // The await below still reports a failure; the empty handler covers a
+      // notes failure that leaves this step before reaching it.
+      const cloudNetworkRead = cloudNetworkPrompt();
+      cloudNetworkRead.catch(() => undefined);
       // Saved handoff notes can change the user's instructions. If the read
       // fails, retry/fail this step rather than act with silently missing context.
       // Steers are user messages too, replayed at the step where they were read.
@@ -3097,7 +3102,7 @@ export async function createAgentStream(
         historyEnabled = false;
         historyReplay.reset();
       }
-      const nextCloudNetwork = await cloudNetworkPrompt();
+      const nextCloudNetwork = await cloudNetworkRead;
       if (nextCloudNetwork !== cloudNetworkSection && historyEnabled) {
         historyEnabled = false;
         historyReplay.reset();
