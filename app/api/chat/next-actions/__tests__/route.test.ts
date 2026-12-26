@@ -503,15 +503,25 @@ describe("remembering an enabled flag", () => {
   const offered = { offered: true, reason: null };
   const notOffered = { offered: false, reason: "not_offered" };
 
-  test("20 users within a minute share one lookup, then the route asks again", async () => {
-    for (let user = 0; user < 20; user++) {
-      signIn(`user-${user}`);
-      expect(await ask()).toEqual(offered);
-      jest.advanceTimersByTime(3_000);
-    }
+  test("one user within a minute shares one lookup, while users stay isolated", async () => {
+    signIn("user-1");
+    expect(await ask()).toEqual(offered);
+    expect(await ask()).toEqual(offered);
     expect(flag).toHaveBeenCalledTimes(1);
+
+    signIn("user-2");
     expect(await ask()).toEqual(offered);
     expect(flag).toHaveBeenCalledTimes(2);
+  });
+
+  test("does not reuse one user's enabled flag for another user", async () => {
+    signIn("enabled-user");
+    flag.mockResolvedValueOnce(true);
+    expect(await ask()).toEqual(offered);
+
+    signIn("control-user");
+    flag.mockResolvedValueOnce(false);
+    expect(await ask()).toEqual(notOffered);
   });
 
   test("turning the flag off stops suggestions within a minute", async () => {
@@ -611,7 +621,11 @@ describe("remembering an enabled flag", () => {
       deny();
       expect(await ask()).toEqual({ offered: false, reason });
       expect(generateNextActions).toHaveBeenCalledTimes(1);
-      expect(flag).toHaveBeenCalledTimes(1);
+      expect(flag).toHaveBeenCalledTimes(
+        _name === "a missing PostHog client" || _name === "a signed-out request"
+          ? 1
+          : 2,
+      );
     },
   );
 
