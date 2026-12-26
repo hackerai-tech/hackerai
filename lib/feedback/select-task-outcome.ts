@@ -4,7 +4,6 @@ import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "../db/convex-client";
 import { taskOutcomeProperties } from "../analytics/task-outcome";
 import {
-  PAID_TASK_OUTCOME_FLAG,
   EXPERIMENT_TASK_OUTCOME_FLAG,
   experimentTaskOutcomePhase,
 } from "./task-outcome";
@@ -47,9 +46,6 @@ export async function selectTaskOutcomeSurvey(args: {
   };
   let stage: "flag" | "reserve" = "flag";
   try {
-    const paidEligible = ["pro", "pro-plus", "ultra"].includes(
-      args.subscription,
-    );
     const context = {
       serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY,
       user_id: args.userId,
@@ -86,47 +82,37 @@ export async function selectTaskOutcomeSurvey(args: {
         selector === "hackerai-pro" ||
         selector === "hackerai-max") &&
       ["pro", "pro-plus", "ultra", "team"].includes(args.subscription);
-    // Never fall through to a different cohort for an assigned trial request.
-    if (assignment && !experimentEligible) return;
-    if (!experimentEligible && !paidEligible) return;
+    if (!experimentEligible || !assignment || !feedbackPhase) return;
     if (
       (await getPostHogFlagWithoutExposure(
         posthog,
-        experimentEligible
-          ? EXPERIMENT_TASK_OUTCOME_FLAG
-          : PAID_TASK_OUTCOME_FLAG,
+        EXPERIMENT_TASK_OUTCOME_FLAG,
         args.userId,
         { subscription_tier: args.subscription },
       )) !== true
     )
       return;
     stage = "reserve";
-    const row =
-      experimentEligible && assignment && feedbackPhase
-        ? await getConvexClient().mutation(
-            api.taskOutcomeSurveys.reserveExperiment,
-            {
-              ...context,
-              survey_kind: "current_experiment",
-              experiment_key: assignment.key as
-                | typeof ABLITERATED_MAX_EXPERIMENT_KEY
-                | typeof ABLITERATED_PAID_FIRST_STEP_KEY
-                | typeof ABLITERATED_PAID_MODERATED_DEFAULT_KEY
-                | typeof ABLITERATED_PRO_THREE_STEPS_KEY,
-              experiment_variant: assignment.variant,
-              // Abliteration telemetry uses the original assistant ID as request ID.
-              experiment_request_id: args.messageId,
-              selected_model_override: selector as
-                "auto" | "hackerai-fast" | "hackerai-pro" | "hackerai-max",
-              assigned_model: assignment.modelKey,
-              baseline_model: assignment.baselineModel,
-              feedback_phase: feedbackPhase,
-            },
-          )
-        : await getConvexClient().mutation(api.taskOutcomeSurveys.reserve, {
-            ...context,
-            survey_kind: "new_paid",
-          });
+    const row = await getConvexClient().mutation(
+      api.taskOutcomeSurveys.reserveExperiment,
+      {
+        ...context,
+        survey_kind: "current_experiment",
+        experiment_key: assignment.key as
+          | typeof ABLITERATED_MAX_EXPERIMENT_KEY
+          | typeof ABLITERATED_PAID_FIRST_STEP_KEY
+          | typeof ABLITERATED_PAID_MODERATED_DEFAULT_KEY
+          | typeof ABLITERATED_PRO_THREE_STEPS_KEY,
+        experiment_variant: assignment.variant,
+        // Abliteration telemetry uses the original assistant ID as request ID.
+        experiment_request_id: args.messageId,
+        selected_model_override: selector as
+          "auto" | "hackerai-fast" | "hackerai-pro" | "hackerai-max",
+        assigned_model: assignment.modelKey,
+        baseline_model: assignment.baselineModel,
+        feedback_phase: feedbackPhase,
+      },
+    );
     if (!row) return;
     try {
       posthog.capture({
