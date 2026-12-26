@@ -1303,6 +1303,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("approval decisions are owner-checked, signed, and appended server-side", () => {
     expect(agentApprovalClientSrc).toMatch(/AGENT_APPROVAL_ENDPOINT/);
+    expect(agentApprovalClientSrc).not.toMatch(/sendTriggerSessionInput/);
     expect(agentApprovalRouteSrc).toMatch(/getUserIDAndPro\(req\)/);
     expect(agentApprovalRouteSrc).toMatch(/active_agent_approval_request/);
     expect(agentApprovalRouteSrc).toMatch(/chat\.user_id\s*!==\s*userId/);
@@ -1495,6 +1496,9 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(
       /const triggerMachine = getAgentTriggerMachine\(subscription\)/,
     );
+    expect(routeSrc).not.toMatch(
+      /machineRouting|agent_machine_routing_exposed/,
+    );
     expect(routeSrc).toMatch(
       /AGENT_TRIGGER_PRIORITY_BY_SUBSCRIPTION:\s*Record<\s*SubscriptionTier,\s*number\s*>/,
     );
@@ -1509,6 +1513,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(routeSrc).toMatch(/triggerPriority/);
     expect(routeSrc).toMatch(/triggerConfig:\s*approvalTriggerConfig/);
     expect(routeSrc).toMatch(/getAgentApprovalDeploymentPin/);
+    expect(routeSrc).not.toMatch(/AGENT_APPROVAL_TRIGGER_VERSION/);
     expect(routeSrc).toMatch(/\.\.\.approvalDeploymentPin/);
     expect(routeSrc).toMatch(/machine:\s*triggerMachine/);
     expect(routeSrc).toMatch(
