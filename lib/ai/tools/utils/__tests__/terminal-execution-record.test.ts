@@ -769,6 +769,12 @@ describe("terminal execution records", () => {
       await commandEachMinute(sandbox, scope, 10);
       expect(sandbox.commands.run).toHaveBeenCalledTimes(10);
       expect(sandbox.files.read).toHaveBeenCalledTimes(reads);
+
+      // The clock now sits on the next deadline; one millisecond earlier waits.
+      jest.setSystemTime(Date.now() - 1);
+      await createTerminalRecordStore(sandbox, "u", scope).prune();
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(10);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(reads);
     });
 
     it("does not wait 30 minutes for the first Windows scan when the platform is detected late", async () => {
