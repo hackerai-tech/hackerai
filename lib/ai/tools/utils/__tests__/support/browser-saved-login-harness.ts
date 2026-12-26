@@ -11,8 +11,12 @@ import {
 import {
   brokerBrowserCommand,
   browserSessionCommand,
+  savedLoginCommand,
 } from "../../browser-session-program";
 import type { ProtectedBrowserAction } from "../../browser-sessions";
+
+/** The program needs /dev/shm and flock, so its tests run only on Linux. */
+export const linux = process.platform === "linux" ? it : it.skip;
 
 // A fake CLI records each call, the transfer file it was handed and the
 // modes it saw, so the Python actions can be checked without a browser.
@@ -30,10 +34,7 @@ if (process.env.FAKE_NAVIGATION) {
   const { spawnSync } = require('node:child_process');
   const root = path.dirname(process.env.AGENT_BROWSER_SOCKET_DIR);
   fs.closeSync(fs.openSync(path.join(process.env.AGENT_BROWSER_SOCKET_DIR,args[1]+'.sock'),'a'));
-  // flock(1) takes the same lock as fcntl.flock and starts far faster than
-  // Python. It exits 1 only when another process holds the lock.
-  const lock = spawnSync('flock',['-n',path.join(root,'gate.lock'),'true']);
-  if (lock.error || ![0,1].includes(lock.status)) throw lock.error ?? new Error('flock failed');
+  const lock = spawnSync('flock',['-n','-x',path.join(root,'gate.lock'),'true']);
   record.locked = lock.status === 1;
   const current = path.join(bin,'current-url');
   const readyLoads = path.join(bin,'ready-loads');
@@ -479,4 +480,53 @@ export function broker(
   return JSON.parse(result.stdout);
 }
 
-export const linux = process.platform === "linux" ? it : it.skip;
+// A site that can stop accepting the saved login while the Agent uses it.
+export const app = "https://app.example.test";
+export const login = app + "/login";
+export const dashboard = app + "/dashboard";
+type ExpirySite = {
+  redirects?: Record<string, string>;
+  passwords?: string[];
+  cookies?: string[];
+  statuses?: Record<string, number>;
+  text?: string;
+  unreadable?: boolean;
+};
+export const saved = { url: accountUrl, marker: "", cookies: ["sid"] };
+export const signedIn: ExpirySite = { cookies: ["sid"] };
+export const scenario = (
+  run: (tools: {
+    h: Harness;
+    site: (site: ExpirySite) => void;
+    act: (action: object, login?: object | null) => any;
+    load: () => any;
+    rechecks: () => number;
+  }) => void,
+) =>
+  withHarness((h) => {
+    const site = (value: ExpirySite) =>
+      writeFileSync(h.bin + "/expiry-site.json", JSON.stringify(value));
+    site(signedIn);
+    run({
+      h,
+      site,
+      act: (action, watched = saved) =>
+        broker(h, {
+          ...action,
+          ...(watched && { login: watched }),
+        } as ProtectedBrowserAction),
+      /** The check the worker runs right after it loads the login. */
+      load: () =>
+        JSON.parse(
+          h.shell(
+            savedLoginCommand("check-login", h.root, "saved-admin", saved),
+            {
+              HACKERAI_BROWSER_ALLOWED_ORIGINS: JSON.stringify(allowedOrigins),
+              FAKE_NAVIGATION: accountUrl,
+            },
+          ).stdout,
+        ),
+      rechecks: () =>
+        h.calls().filter((c) => c.args.slice(2).join(" ") === "tab new").length,
+    });
+  });

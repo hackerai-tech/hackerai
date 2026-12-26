@@ -50,7 +50,7 @@ const customJestConfig = {
     "/.next/",
     "/e2e/",
     "/dist/",
-    // Shared harnesses that several test files import.
+    // Fixtures shared by several test files, not tests themselves.
     "/__tests__/support/",
   ],
   collectCoverageFrom: [

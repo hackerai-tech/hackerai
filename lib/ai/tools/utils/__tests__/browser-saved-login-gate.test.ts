@@ -4,7 +4,11 @@ import {
   browserSessionCommand,
   savedLoginCommand,
 } from "../browser-session-program";
-import { withHarness, linux, SEALED } from "./support/saved-login-harness";
+import {
+  SEALED,
+  linux,
+  withHarness,
+} from "./support/browser-saved-login-harness";
 
 // Every way the audit found to read, export, redirect or hand out a protected
 // session, plus commands and flags the gate has never heard of. The gate is an

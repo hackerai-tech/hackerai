@@ -8,10 +8,10 @@ import {
 import {
   accountUrl,
   broker,
-  withHarness,
   linux,
+  withHarness,
   type FakeSite,
-} from "./support/saved-login-harness";
+} from "./support/browser-saved-login-harness";
 
 describe("values a site changes during the run", () => {
   const COOKIE = "synthetic-rotated-cookie-4d7e";

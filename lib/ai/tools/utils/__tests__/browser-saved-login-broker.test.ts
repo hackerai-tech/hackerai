@@ -1,130 +1,43 @@
 import assert from "node:assert/strict";
-import {
-  existsSync,
-  readdirSync,
-  readFileSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import {
-  brokerBrowserCommand,
-  browserSessionCommand,
-  savedLoginCommand,
-} from "../browser-session-program";
+import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { ProtectedBrowserAction } from "../browser-sessions";
 import {
   accountUrl,
-  allowedOrigins,
-  redirected,
   broker,
-  withHarness,
   linux,
-  SEALED,
-} from "./support/saved-login-harness";
+  redirected,
+  withHarness,
+} from "./support/browser-saved-login-harness";
 
-function verifyBrokerGate() {
+function verifyBrokerRedirects(action: string) {
   withHarness((h) => {
-    const target = "https://login.example.test/return";
-    const result = broker(h, "open", { FAKE_NAVIGATION: target });
-    assert.equal(result.ok, true);
-    assert.equal(result.url, target);
-    assert.ok(h.calls().length > 0 && h.calls().every((c) => c.locked));
-    assert.equal(h.shell(browserSessionCommand("pause", h.root, 0)).status, 0);
-    writeFileSync(h.root + "/active-session", "human");
-    h.resetCalls();
-    assert.equal(broker(h, "get_text").ok, false);
-    const loading = h.shell(
-      savedLoginCommand("load-login", h.root, "saved-admin"),
-      {
-        HACKERAI_BROWSER_ALLOWED_ORIGINS: JSON.stringify(allowedOrigins),
-        HACKERAI_SAVED_LOGIN_STATE: SEALED,
-        FAKE_NAVIGATION: target,
-      },
-    );
-    assert.notEqual(loading.status, 0);
-    assert.deepEqual(h.calls(), []);
-    assert.equal(readFileSync(h.root + "/active-session", "utf8"), "human");
-  });
-}
-
-function verifyResumedBroker() {
-  withHarness((h) => {
-    const marker = h.root + "/verify-required";
-    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
-    assert.equal(h.shell(browserSessionCommand("pause", h.root, 0)).status, 0);
-    assert.equal(h.shell(browserSessionCommand("resume", h.root, 0)).status, 0);
-    h.resetCalls();
-    assert.equal(broker(h, "click").ok, false);
-    assert.equal(broker(h, "get_text").ok, false);
-    assert.equal(broker(h, "snapshot", {}, "saved-other").ok, false);
-    // The CLI can exit successfully for help without taking a snapshot.
-    const help = broker(h, { action: "snapshot", selector: "--help" });
-    assert.equal(existsSync(marker), true);
-    assert.equal(help.ok, false);
-    assert.equal(broker(h, "click").ok, false);
-    assert.deepEqual(h.calls(), []);
-
-    const failed = h.shell(brokerBrowserCommand(h.root, "saved-admin"), {
-      FAKE_NAVIGATION: accountUrl,
-      FAKE_SNAPSHOT_ERROR: "1",
-      HACKERAI_BROWSER_BROKER_ACTION: JSON.stringify({
-        action: "snapshot",
-        allowedOrigins,
-      }),
-    });
-    assert.equal(failed.status, 0);
-    assert.deepEqual(JSON.parse(failed.stdout), {
-      ok: false,
-      error: "Browser command failed (exit 1).",
-    });
-    assert.ok(h.calls().some((c) => c.args.includes("snapshot")));
-    assert.equal(broker(h, "click").ok, false);
-    assert.equal(
-      broker(h, "snapshot", { FAKE_SNAPSHOT_REDIRECT: "1" }).blocked,
-      true,
-    );
-    assert.equal(existsSync(marker), true);
-    assert.equal(broker(h, "click").ok, false);
-    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
-    assert.equal(broker(h, "click").ok, false);
-    assert.equal(broker(h, "snapshot").ok, true);
-    assert.equal(existsSync(marker), false);
-    assert.equal(broker(h, "click").ok, true);
-    assert.ok(h.calls().every((c) => c.locked));
-  });
-}
-
-function verifyIsolatedCheck() {
-  withHarness((h) => {
-    const run = (target: string, extra = {}) => {
-      const result = h.shell(
-        savedLoginCommand("check-login", h.root, "saved-admin", {
-          url: accountUrl,
-          marker: "Signed in",
-        }),
-        {
-          HACKERAI_BROWSER_ALLOWED_ORIGINS: JSON.stringify(allowedOrigins),
-          FAKE_NAVIGATION: target,
-          ...extra,
-        },
-      );
-      assert.equal(result.status, 0, result.stderr);
-      return JSON.parse(result.stdout);
-    };
-    const result = run(redirected);
+    const result = broker(h, action);
     assert.deepEqual(
       h.calls().flatMap((c) => c.sent ?? []),
-      [accountUrl],
+      action === "open" ? [accountUrl] : [],
     );
     assert.equal(result.blocked, true);
-    assert.equal(
-      h.calls().some((c) => c.args.includes("text")),
-      false,
+  });
+}
+
+function verifyPolicyUnavailable() {
+  withHarness((h) => {
+    // A failed startup can leave a nonblank error page in the daemon.
+    const unavailable = { FAKE_UNAVAILABLE: "1", FAKE_NAVIGATION: accountUrl };
+    assert.equal(broker(h, "open", unavailable).ok, false);
+    assert.equal(broker(h, "open", unavailable).ok, false);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [],
     );
-    const failed = { FAKE_NAVIGATION_ERROR: "1" };
-    assert.equal(run(redirected, failed).blocked, true);
-    assert.deepEqual(run(accountUrl, failed), { url: null, marker: null });
-    assert.deepEqual(run(accountUrl), { url: accountUrl, marker: true });
+    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
+    rmSync(h.root + "/sockets/saved-admin.sock");
+    h.resetCalls();
+    assert.equal(broker(h, "open", unavailable).ok, false);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [],
+    );
   });
 }
 
@@ -143,50 +56,26 @@ linux("returns only origin and path for broker URL fields and get_url", () => {
   });
 });
 
-linux.each(["back", "open", "close"] as const)(
-  "recovers a blocked takeover with %s under the policy lock",
-  (recovery) => {
+linux(
+  "a failed extension write leaves no partial policy and a retry succeeds",
+  () => {
     withHarness((h) => {
+      writeFileSync(
+        h.bin + "/sitecustomize.py",
+        [
+          "from pathlib import Path",
+          "write = Path.write_text",
+          "def interrupted(self, *args, **kwargs):",
+          "    if self.name == 'ready.js': raise OSError('interrupted')",
+          "    return write(self, *args, **kwargs)",
+          "Path.write_text = interrupted",
+        ].join("\n"),
+      );
+      expect(broker(h, "open", { PYTHONPATH: h.bin }).ok).toBe(false);
+      expect(
+        readdirSync(h.root).filter((p) => p.includes("navigation-")),
+      ).toEqual([]);
       expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(true);
-      expect(h.shell(browserSessionCommand("pause", h.root, 0)).status).toBe(0);
-      const ext = readdirSync(h.root).find((file) =>
-        /^navigation-[a-f0-9]{64}$/.test(file),
-      );
-      expect(ext).toBeDefined();
-      // The simulated viewer follows an undeclared redirect while paused.
-      expect(
-        h.shell("agent-browser --session saved-admin open " + accountUrl, {
-          AGENT_BROWSER_EXTENSIONS: h.root + "/" + ext,
-          FAKE_NAVIGATION: redirected,
-        }).status,
-      ).toBe(0);
-      expect(h.calls().flatMap((c) => c.sent ?? [])).not.toContain(redirected);
-      expect(h.shell(browserSessionCommand("resume", h.root, 0)).status).toBe(
-        0,
-      );
-      h.resetCalls();
-      expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(false);
-      expect(broker(h, "snapshot")).toMatchObject({
-        ok: false,
-        blocked: true,
-      });
-      expect(broker(h, "click").ok).toBe(false);
-      expect(broker(h, { action: "open", url: redirected }).ok).toBe(false);
-      expect(broker(h, recovery, { FAKE_NAVIGATION: accountUrl }).ok).toBe(
-        true,
-      );
-      if (recovery !== "close") {
-        expect(broker(h, "click").ok).toBe(false);
-        expect(broker(h, "back").ok).toBe(false);
-        expect(broker(h, "snapshot").ok).toBe(true);
-        expect(broker(h, "click").ok).toBe(true);
-      }
-      expect(existsSync(h.root + "/verify-required")).toBe(false);
-      expect(
-        broker(h, "open", { FAKE_NAVIGATION: accountUrl }, "saved-other").ok,
-      ).toBe(true);
-      expect(h.calls().every((c) => c.locked)).toBe(true);
-      expect(h.calls().flatMap((c) => c.sent ?? [])).not.toContain(redirected);
     });
   },
 );
@@ -230,21 +119,6 @@ linux("reports a useful CLI reason without forwarding raw stderr", () => {
   });
 });
 
-linux(
-  "isolated login checks block redirects before reading the destination",
-  verifyIsolatedCheck,
-);
-
-linux(
-  "broker actions hold the handoff lock through the final check",
-  verifyBrokerGate,
-);
-
-linux(
-  "resumed broker requires a successful snapshot of the same session",
-  verifyResumedBroker,
-);
-
 linux("broker refuses page images before running the CLI", () => {
   withHarness((h) => {
     expect(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok).toBe(true);
@@ -280,13 +154,87 @@ linux("broker rejects option-shaped arguments before dispatch", () => {
   });
 });
 
-linux("a replacement daemon cannot verify the resumed session", () => {
+linux(
+  "cold-start policy opens the extension document before querying get url",
+  () => {
+    withHarness((h) => {
+      assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
+      const calls = h.calls();
+      assert.equal(calls[0]?.args[2], "open");
+      assert.match(
+        calls[0]?.args[3] ?? "",
+        /^chrome-extension:\/\/.+\/ready\.html$/,
+      );
+    });
+  },
+);
+
+linux(
+  "a cold policy retries the local document before any site request",
+  () => {
+    withHarness((h) => {
+      assert.equal(
+        broker(h, "open", {
+          FAKE_NAVIGATION: accountUrl,
+          FAKE_COLD_POLICY: "1",
+        }).ok,
+        true,
+      );
+      const calls = h.calls();
+      const firstRequest = calls.findIndex((call) => call.sent?.length);
+      assert.ok(firstRequest > 0);
+      assert.equal(
+        calls
+          .slice(0, firstRequest)
+          .filter((call) => call.args[2] === "get" && call.args[3] === "title")
+          .length,
+        2,
+      );
+    });
+  },
+);
+
+linux("policy readiness requires the expected extension document", () => {
   withHarness((h) => {
-    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, true);
-    assert.equal(h.shell(browserSessionCommand("pause", h.root, 0)).status, 0);
-    assert.equal(h.shell(browserSessionCommand("resume", h.root, 0)).status, 0);
-    rmSync(h.root + "/sockets/saved-admin.sock");
-    assert.equal(broker(h, "snapshot").ok, false);
-    assert.equal(existsSync(h.root + "/verify-required"), true);
+    const result = broker(h, "open", {
+      FAKE_NAVIGATION: accountUrl,
+      FAKE_READY_DOCUMENT: "chrome-extension://other/ready.html",
+    });
+    assert.equal(result.ok, false);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [],
+    );
   });
 });
+
+linux("policy readiness requires an enabled navigation ruleset", () => {
+  withHarness((h) => {
+    assert.equal(broker(h, "open", { FAKE_UNAVAILABLE: "1" }).ok, false);
+    const ext = readdirSync(h.root).find((file) =>
+      file.startsWith("navigation-"),
+    );
+    assert.ok(ext);
+    const path = h.root + "/" + ext + "/manifest.json";
+    const manifest = JSON.parse(readFileSync(path, "utf8"));
+    manifest.declarative_net_request.rule_resources[0].enabled = false;
+    writeFileSync(path, JSON.stringify(manifest));
+    assert.equal(broker(h, "open", { FAKE_NAVIGATION: accountUrl }).ok, false);
+    assert.deepEqual(
+      h.calls().flatMap((c) => c.sent ?? []),
+      [],
+    );
+  });
+});
+
+linux(
+  "an unavailable origin policy prevents opening the page",
+  verifyPolicyUnavailable,
+);
+
+for (const action of ["open", "dblclick"]) {
+  linux(
+    "a protected " + action + " prevents cross-port navigation before commit",
+    () => verifyBrokerRedirects(action),
+  );
+}

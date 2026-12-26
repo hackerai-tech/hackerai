@@ -2407,6 +2407,29 @@ export const createFile = (
     canViewMultimodalFiles();
   const auxiliaryDescriptionCache = new Map<string, Promise<string>>();
   const previewUrlCache = new Map<string, string>();
+  // The AI SDK converts each tool result twice: once to record the step and
+  // once for the next model request. Only the first success counts as a view.
+  const capturedViewCallIds = new Set<string>();
+  const captureViewSuccess = (
+    toolCallId: string,
+    usage: Omit<
+      Parameters<typeof captureFileViewImageUsage>[0],
+      "context" | "stage" | "outcome"
+    >,
+  ) => {
+    if (capturedViewCallIds.has(toolCallId)) return;
+    try {
+      captureFileViewImageUsage({
+        ...usage,
+        context,
+        stage: "model_output",
+        outcome: "success",
+      });
+      capturedViewCallIds.add(toolCallId);
+    } catch {
+      // Telemetry must never break a successful image handoff.
+    }
+  };
   const describeViewPayload = (
     viewPayload: SandboxViewPayload,
     filename: string,
@@ -3179,7 +3202,7 @@ export const createFile = (
       };
     },
     // Control what the model sees (exclude large diff content)
-    async toModelOutput({ output }) {
+    async toModelOutput({ toolCallId, output }) {
       // If output is a string (write action), pass through
       if (typeof output === "string") {
         return { type: "text" as const, value: output };
@@ -3280,20 +3303,13 @@ export const createFile = (
                 if (!previewUrlResolver) {
                   previewUrlCache.set(previewFileId, imageUrl);
                 }
-                try {
-                  captureFileViewImageUsage({
-                    context,
-                    path: viewOutput.path,
-                    stage: "model_output",
-                    outcome: "success",
-                    durationMs: Date.now() - viewStartedAt,
-                    mediaType: viewOutput.mediaType,
-                    sizeBytes: viewOutput.sizeBytes,
-                    previewUploadSucceeded: viewOutput.previewUploadSucceeded,
-                  });
-                } catch {
-                  // Telemetry must never break a successful image handoff.
-                }
+                captureViewSuccess(toolCallId, {
+                  path: viewOutput.path,
+                  durationMs: Date.now() - viewStartedAt,
+                  mediaType: viewOutput.mediaType,
+                  sizeBytes: viewOutput.sizeBytes,
+                  previewUploadSucceeded: viewOutput.previewUploadSucceeded,
+                });
 
                 return {
                   type: "content" as const,
@@ -3318,21 +3334,14 @@ export const createFile = (
               true,
             );
 
-            try {
-              captureFileViewImageUsage({
-                context,
-                sandbox,
-                path: viewOutput.path,
-                stage: "model_output",
-                outcome: "success",
-                durationMs: Date.now() - viewStartedAt,
-                mediaType: viewPayload.mediaType,
-                sizeBytes: viewPayload.sizeBytes,
-                previewUploadSucceeded: viewOutput.previewUploadSucceeded,
-              });
-            } catch {
-              // Telemetry must never break a successful image handoff.
-            }
+            captureViewSuccess(toolCallId, {
+              sandbox,
+              path: viewOutput.path,
+              durationMs: Date.now() - viewStartedAt,
+              mediaType: viewPayload.mediaType,
+              sizeBytes: viewPayload.sizeBytes,
+              previewUploadSucceeded: viewOutput.previewUploadSucceeded,
+            });
 
             return {
               type: "content" as const,

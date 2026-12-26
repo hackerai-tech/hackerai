@@ -374,3 +374,19 @@ export async function buildRelevantNotesSection({
   recordRelevantRecallResult(userId, startedAt, result);
   return result;
 }
+
+/**
+ * Starts a run's first lookup before the result is needed, or resolves to
+ * undefined when recall is off. The run can end before anything awaits it, so
+ * a failure is marked handled here; awaiting the returned promise still rejects.
+ */
+export function preloadRelevantNotesSection(
+  enabled: Promise<boolean>,
+  lookup: Parameters<typeof buildRelevantNotesSection>[0],
+): Promise<RelevantNotesSection | undefined> {
+  const section = enabled.then((on) =>
+    on ? buildRelevantNotesSection(lookup) : undefined,
+  );
+  section.catch(() => {});
+  return section;
+}

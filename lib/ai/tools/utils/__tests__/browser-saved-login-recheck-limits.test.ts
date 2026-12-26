@@ -5,15 +5,31 @@ import {
 } from "../browser-session-program";
 import type { ProtectedBrowserAction } from "../browser-sessions";
 import {
+  accountUrl,
   app,
+  broker,
   dashboard,
+  linux,
   login,
   saved,
   scenario,
-} from "./support/saved-login-expiry";
-import { accountUrl, broker, linux } from "./support/saved-login-harness";
+} from "./support/browser-saved-login-harness";
 
-describe("a saved login that is not mistaken for signed out", () => {
+describe("a saved login the site stops accepting during the run", () => {
+  linux("returns a snapshot whose refs still work after the recheck", () =>
+    scenario(({ h, site, act }) => {
+      act({ action: "open", url: dashboard });
+      site({ cookies: ["sid"], passwords: [dashboard] });
+      const result = act({ action: "snapshot" });
+      expect(result.ok).toBe(true);
+      expect(Object.keys(result.signIn)).not.toContain("output");
+      // The CLI forgets every ref when it opens or switches tabs.
+      const ops = h.calls().map((c) => c.args[2]);
+      expect(ops.lastIndexOf("snapshot")).toBeGreaterThan(
+        ops.lastIndexOf("tab"),
+      );
+    }),
+  );
   linux("ignores cookies the browser never listed, even after loading", () =>
     scenario(({ site, act, load, rechecks }) => {
       site({ cookies: ["theme"] });

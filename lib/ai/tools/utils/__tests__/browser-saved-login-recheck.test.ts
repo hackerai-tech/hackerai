@@ -1,12 +1,13 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import {
+  accountUrl,
   dashboard,
+  linux,
   login,
   saved,
   scenario,
   signedIn,
-} from "./support/saved-login-expiry";
-import { accountUrl, linux } from "./support/saved-login-harness";
+} from "./support/browser-saved-login-harness";
 
 describe("a saved login the site stops accepting during the run", () => {
   linux.each(["reload", "open", "snapshot"])(
@@ -65,20 +66,6 @@ describe("a saved login the site stops accepting during the run", () => {
       site({ cookies: ["theme"] });
       expect(act({ action: "get_text" }).signIn.cookiesGone).toBe(true);
       expect(rechecks()).toBe(1);
-    }),
-  );
-  linux("returns a snapshot whose refs still work after the recheck", () =>
-    scenario(({ h, site, act }) => {
-      act({ action: "open", url: dashboard });
-      site({ cookies: ["sid"], passwords: [dashboard] });
-      const result = act({ action: "snapshot" });
-      expect(result.ok).toBe(true);
-      expect(Object.keys(result.signIn)).not.toContain("output");
-      // The CLI forgets every ref when it opens or switches tabs.
-      const ops = h.calls().map((c) => c.args[2]);
-      expect(ops.lastIndexOf("snapshot")).toBeGreaterThan(
-        ops.lastIndexOf("tab"),
-      );
     }),
   );
   linux("notices cookies that are already gone at the first action", () =>
