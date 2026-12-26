@@ -326,6 +326,9 @@ describe("agent approval grants", () => {
     ["privilege dispatcher", "sudo npm test"],
     ["timeout", "timeout 30 npm test"],
     ["GNU timeout", "gtimeout 30 npm test"],
+    ["time program", "/usr/bin/time -l npm test"],
+    ["GNU time", "gtime -v npm test"],
+    ["Windows time", "time.exe npm test"],
     ["macOS arch", "arch -arm64 npm test"],
     ["absolute macOS arch", "/usr/bin/arch -arm64 npm test"],
     ["nohup", "nohup npm test"],
@@ -365,6 +368,20 @@ describe("agent approval grants", () => {
           executable: "timeout",
           argv: ["timeout", "30"],
           targetPrefix: '["agent-command-prefix-v2",["timeout","30"]]',
+        },
+      ),
+    ).toBe(false);
+  });
+
+  it("does not let a stored time prefix approve the command it runs", () => {
+    expect(
+      matchesAgentApprovalTargetGrant(
+        request("terminal_execute", "/usr/bin/time -l npm publish"),
+        {
+          kind: "terminal_command",
+          executable: "/usr/bin/time",
+          argv: ["/usr/bin/time", "-l"],
+          targetPrefix: '["agent-command-prefix-v2",["/usr/bin/time","-l"]]',
         },
       ),
     ).toBe(false);
