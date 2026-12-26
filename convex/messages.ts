@@ -2358,17 +2358,27 @@ export const getNextActionsContextForBackend = query({
       .order("desc")
       .take(1);
     const unfilteredLatest = newestRaw[0] ?? null;
+    // Convex charges again for a document the query already read, and the newest
+    // answer can be large, so start after it.
+    const withFiveOlder = async (newest: Doc<"messages">) => [
+      newest,
+      ...(await ctx.db
+        .query("messages")
+        .withIndex("by_chat_id", (q) =>
+          q
+            .eq("chat_id", args.chatId)
+            .lt("_creationTime", newest._creationTime),
+        )
+        .order("desc")
+        .take(5)),
+    ];
     let recentSixRaw: Doc<"messages">[] | null = null;
     let visibleLatest: Doc<"messages"> | null =
       unfilteredLatest && isBackendVisibleMessage(unfilteredLatest)
         ? unfilteredLatest
         : null;
     if (unfilteredLatest && !visibleLatest) {
-      recentSixRaw = await ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
-        .order("desc")
-        .take(6);
+      recentSixRaw = await withFiveOlder(unfilteredLatest);
       visibleLatest = recentSixRaw.find(isBackendVisibleMessage) ?? null;
     }
 
@@ -2477,13 +2487,7 @@ export const getNextActionsContextForBackend = query({
       };
     }
 
-    const recentRaw =
-      recentSixRaw ??
-      (await ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
-        .order("desc")
-        .take(6));
+    const recentRaw = recentSixRaw ?? (await withFiveOlder(visibleLatest));
     const visibleRecent = recentRaw.filter(isBackendVisibleMessage);
     const sources = buildPredictionSources(
       visibleRecent.map((message) => ({
