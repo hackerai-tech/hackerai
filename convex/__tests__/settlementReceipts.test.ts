@@ -29,7 +29,11 @@ const {
   getForBackend,
 } = require("../settlementReceipts");
 const { recordWalletDebit } = require("../lib/settlementReceipts");
-const { deductPoints, refundPoints } = require("../extraUsage");
+const {
+  deductPoints,
+  refundPoints,
+  settleWithoutTopUp,
+} = require("../extraUsage");
 const { refundTeamPoints } = require("../teamExtraUsage");
 const { runWalletSettlement } = require("../lib/settlementAction");
 
@@ -355,6 +359,203 @@ describe("action-level financial fences", () => {
       runWalletSettlement(ctx, { ...args, amountPoints: 21 }, execute),
     ).rejects.toThrow("input mismatch");
     expect(execute).not.toHaveBeenCalled();
+  });
+});
+
+describe("one-transaction settlement", () => {
+  const args = {
+    userId: identity.user_id,
+    amountPoints: identity.amount_points,
+    usageSettlementId: identity.usage_settlement_id,
+    settlementOperationId: identity.operation_id,
+  };
+  const settle = (ctx: any, overrides = {}) =>
+    settleWithoutTopUp.handler(ctx, { ...args, ...overrides });
+  const setWallet = (ctx: any, patch: Record<string, unknown>) =>
+    Object.assign(ctx.tables.get("extra_usage")[0], patch);
+
+  beforeEach(() => {
+    jest.useFakeTimers().setSystemTime(new Date("2026-12-10T00:00:00Z"));
+  });
+
+  afterEach(() => jest.useRealTimers());
+
+  it("charges once and leaves a completed receipt that a refund can use", async () => {
+    const ctx = database();
+    setWallet(ctx, { monthly_spent_points: 5, monthly_reset_date: "2026-12" });
+    const settled = await settle(ctx);
+    expect(settled).toMatchObject({
+      needsTopUp: false,
+      debitAttempted: true,
+      result: { success: true, autoReloadTriggered: false },
+    });
+    // The lost-reply check accepts only this exact shape.
+    expect(await read(ctx)).toMatchObject({
+      status: "completed",
+      result: settled.result,
+      debits: [
+        {
+          sequence: 0,
+          outcome: "applied",
+          previous_balance_points: 100,
+          new_balance_points: 80,
+          result: { success: true },
+        },
+      ],
+    });
+    expect(await settle(ctx)).toEqual({
+      needsTopUp: false,
+      debitAttempted: false,
+      result: settled.result,
+    });
+    const [wallet] = ctx.tables.get("extra_usage")!;
+    expect(wallet).toMatchObject({
+      balance_points: 80,
+      monthly_spent_points: 25,
+    });
+
+    await refundPoints.handler(ctx, {
+      serviceKey: "test-key",
+      userId: identity.user_id,
+      amountPoints: 20,
+      debits: [
+        {
+          operationId: identity.operation_id,
+          amountPoints: 20,
+          remainingPoints: 0,
+        },
+      ],
+    });
+    expect(wallet).toMatchObject({
+      balance_points: 100,
+      monthly_spent_points: 5,
+    });
+  });
+
+  it.each([
+    ["the balance is too low", { balance_points: 19 }, false],
+    [
+      "the monthly cap is reached",
+      {
+        monthly_cap_points: 30,
+        monthly_spent_points: 11,
+        monthly_reset_date: "2026-12",
+      },
+      true,
+    ],
+  ])(
+    "refuses with its own reason when %s",
+    async (_, patch, monthlyCapExceeded) => {
+      const ctx = database();
+      setWallet(ctx, patch);
+      const before = { ...ctx.tables.get("extra_usage")![0] };
+      expect((await settle(ctx)).result).toMatchObject({
+        success: false,
+        insufficientFunds: true,
+        monthlyCapExceeded,
+      });
+      expect(ctx.tables.get("extra_usage")![0]).toEqual(before);
+      expect(await read(ctx)).toMatchObject({
+        status: "completed",
+        debits: [{ sequence: 0, outcome: "not_applied" }],
+      });
+    },
+  );
+
+  it("starts a new month at zero before it checks the cap", async () => {
+    const ctx = database();
+    setWallet(ctx, {
+      monthly_cap_points: 30,
+      monthly_spent_points: 30,
+      monthly_reset_date: "2026-11",
+    });
+    expect((await settle(ctx)).result.success).toBe(true);
+    expect(ctx.tables.get("extra_usage")![0]).toMatchObject({
+      monthly_spent_points: 20,
+      monthly_reset_date: "2026-12",
+    });
+  });
+
+  it.each([
+    [
+      "lands exactly on the threshold",
+      { auto_reload_enabled: true, auto_reload_threshold_points: 80 },
+    ],
+    [
+      "empties a wallet with no threshold",
+      { auto_reload_enabled: true, balance_points: 20 },
+    ],
+    [
+      "costs more than the balance",
+      { auto_reload_enabled: true, balance_points: 19 },
+    ],
+    [
+      "finds a pending top-up after top-ups were turned off",
+      { auto_reload_enabled: false, auto_reload_operation_id: "reload-1" },
+    ],
+  ])("writes nothing when the charge %s", async (_, patch) => {
+    const ctx = database();
+    setWallet(ctx, patch);
+    const before = JSON.stringify([...ctx.tables]);
+    expect(await settle(ctx)).toEqual({ needsTopUp: true });
+    expect(JSON.stringify([...ctx.tables])).toBe(before);
+    // The top-up path can still claim the same operation.
+    expect(await start(ctx)).toEqual({ claimed: true, result: null });
+  });
+
+  it.each([
+    [
+      "stays above the threshold",
+      { auto_reload_enabled: true, auto_reload_threshold_points: 79 },
+    ],
+    [
+      "crosses a threshold with top-ups turned off",
+      { auto_reload_enabled: false, auto_reload_threshold_points: 80 },
+    ],
+  ])("charges directly when the charge %s", async (_, patch) => {
+    const ctx = database();
+    setWallet(ctx, patch);
+    expect((await settle(ctx)).result.success).toBe(true);
+  });
+
+  it("refuses a suspended account with a receipt and no debit or top-up", async () => {
+    const ctx = database();
+    setWallet(ctx, { auto_reload_operation_id: "reload-1" });
+    ctx.tables.set("user_suspensions", [
+      { user_id: identity.user_id, status: "active" },
+    ]);
+    expect(await settle(ctx)).toMatchObject({
+      needsTopUp: false,
+      debitAttempted: false,
+      result: {
+        success: false,
+        autoReloadResult: { success: false, reason: "account_suspended" },
+      },
+    });
+    expect(ctx.tables.get("extra_usage")![0].balance_points).toBe(100);
+    expect(await read(ctx)).toMatchObject({ status: "completed", debits: [] });
+  });
+
+  it("rejects an account that is being deleted without a receipt or debit", async () => {
+    const ctx = database();
+    // A suspended account skips the debit, which has its own deletion check.
+    ctx.tables.set("user_suspensions", [
+      { user_id: identity.user_id, status: "active" },
+    ]);
+    ctx.tables.set("user_deletion_fences", [{ user_id: identity.user_id }]);
+    await expect(settle(ctx)).rejects.toThrow("deletion is in progress");
+    expect(await read(ctx)).toBeNull();
+  });
+
+  it("never charges an operation that is still open or has different input", async () => {
+    const ctx = database();
+    await start(ctx);
+    await expect(settle(ctx)).rejects.toThrow("outcome unknown");
+    await expect(settle(ctx, { amountPoints: 21 })).rejects.toThrow(
+      "input mismatch",
+    );
+    expect(ctx.tables.get("extra_usage")![0].balance_points).toBe(100);
+    expect(await read(ctx)).toMatchObject({ status: "pending", debits: [] });
   });
 });
 

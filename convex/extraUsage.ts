@@ -1,9 +1,14 @@
 import {
+  assertSettlementIdentity,
   getWalletUsageMonth,
   recordWalletDebit,
   recordWalletRefund,
+  validateSettlementIdentity,
   walletRefundAllocations,
+  type SettlementIdentity,
 } from "./lib/settlementReceipts";
+import { walletActionResult } from "./lib/settlementReceiptValidators";
+import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { getExtraUsageBundle } from "../lib/billing/extra-usage-bundles";
 import {
   internalMutation,
@@ -12,7 +17,7 @@ import {
   type MutationCtx,
 } from "./lib/serviceFunctions";
 import type { Doc } from "./_generated/dataModel";
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
 import { convexLogger } from "./lib/logger";
 import { recordRevenueEventInternal } from "./unitEconomicsLib";
@@ -987,6 +992,137 @@ export const addCredits = mutation({
   },
 });
 
+/** The one personal wallet debit, shared by every transaction that charges it. */
+async function debitPersonalWallet(
+  ctx: MutationCtx,
+  args: {
+    userId: string;
+    amountPoints: number;
+    usageSettlementId?: string;
+    settlementOperationId?: string;
+    settlementDebitSequence?: number;
+  },
+) {
+  return recordWalletDebit(
+    ctx,
+    args.settlementOperationId
+      ? {
+          operation_id: args.settlementOperationId,
+          user_id: args.userId,
+          usage_settlement_id: args.usageSettlementId,
+          amount_points: args.amountPoints,
+        }
+      : undefined,
+    args.settlementDebitSequence,
+    async (currentMonth) => {
+      // Get current settings
+      const settings = await ctx.db
+        .query("extra_usage")
+        .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+        .first();
+
+      if (!settings) {
+        convexLogger.warn("deduct_points_failed", {
+          user_id: args.userId,
+          amount_points: args.amountPoints,
+          usage_settlement_id: args.usageSettlementId,
+          reason: "no_settings",
+          insufficient_funds: true,
+        });
+        return {
+          success: false,
+          newBalancePoints: 0,
+          newBalanceDollars: 0,
+          insufficientFunds: true,
+          monthlyCapExceeded: false,
+        };
+      }
+
+      const currentBalancePoints = settings.balance_points ?? 0;
+
+      // Check if user has enough balance
+      if (currentBalancePoints < args.amountPoints) {
+        convexLogger.warn("deduct_points_failed", {
+          user_id: args.userId,
+          amount_points: args.amountPoints,
+          usage_settlement_id: args.usageSettlementId,
+          current_balance_points: currentBalancePoints,
+          reason: "insufficient_balance",
+          insufficient_funds: true,
+        });
+        return {
+          success: false,
+          newBalancePoints: currentBalancePoints,
+          newBalanceDollars: pointsToDollars(currentBalancePoints),
+          insufficientFunds: true,
+          monthlyCapExceeded: false,
+        };
+      }
+
+      // Reset monthly spending if month changed
+      let monthlySpentPoints = settings.monthly_spent_points ?? 0;
+      const shouldResetMonthly = settings.monthly_reset_date !== currentMonth;
+      if (shouldResetMonthly) {
+        monthlySpentPoints = 0;
+      }
+
+      // Check monthly spending cap before deducting
+      const monthlyCapPoints = settings.monthly_cap_points;
+      if (monthlyCapPoints !== undefined) {
+        const newMonthlySpent = monthlySpentPoints + args.amountPoints;
+        if (newMonthlySpent > monthlyCapPoints) {
+          convexLogger.warn("deduct_points_failed", {
+            user_id: args.userId,
+            amount_points: args.amountPoints,
+            usage_settlement_id: args.usageSettlementId,
+            monthly_spent_points: monthlySpentPoints,
+            monthly_cap_points: monthlyCapPoints,
+            reason: "monthly_cap_exceeded",
+            monthly_cap_exceeded: true,
+          });
+          return {
+            success: false,
+            newBalancePoints: currentBalancePoints,
+            newBalanceDollars: pointsToDollars(currentBalancePoints),
+            insufficientFunds: true,
+            monthlyCapExceeded: true,
+          };
+        }
+      }
+
+      // Add to monthly spending
+      monthlySpentPoints += args.amountPoints;
+
+      // Deduct balance and update monthly tracking
+      const newBalancePoints = currentBalancePoints - args.amountPoints;
+      await ctx.db.patch(settings._id, {
+        balance_points: newBalancePoints,
+        monthly_spent_points: monthlySpentPoints,
+        monthly_reset_date: currentMonth,
+        updated_at: Date.now(),
+      });
+
+      convexLogger.info("points_deducted", {
+        user_id: args.userId,
+        amount_points: args.amountPoints,
+        usage_settlement_id: args.usageSettlementId,
+        previous_balance_points: currentBalancePoints,
+        new_balance_points: newBalancePoints,
+        monthly_spent_points: monthlySpentPoints,
+        monthly_cap_points: monthlyCapPoints,
+      });
+
+      return {
+        success: true,
+        newBalancePoints,
+        newBalanceDollars: pointsToDollars(newBalancePoints),
+        insufficientFunds: false,
+        monthlyCapExceeded: false,
+      };
+    },
+  );
+}
+
 /**
  * Deduct points from user balance for usage (points-based API).
  * Accepts points directly, avoiding precision loss from dollar conversion.
@@ -1010,124 +1146,128 @@ export const deductPoints = mutation({
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    return recordWalletDebit(
-      ctx,
-      args.settlementOperationId
-        ? {
-            operation_id: args.settlementOperationId,
-            user_id: args.userId,
-            usage_settlement_id: args.usageSettlementId,
-            amount_points: args.amountPoints,
-          }
-        : undefined,
-      args.settlementDebitSequence,
-      async (currentMonth) => {
-        // Get current settings
-        const settings = await ctx.db
-          .query("extra_usage")
-          .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
-          .first();
+    return debitPersonalWallet(ctx, args);
+  },
+});
 
-        if (!settings) {
-          convexLogger.warn("deduct_points_failed", {
-            user_id: args.userId,
-            amount_points: args.amountPoints,
-            usage_settlement_id: args.usageSettlementId,
-            reason: "no_settings",
-            insufficient_funds: true,
-          });
-          return {
-            success: false,
-            newBalancePoints: 0,
-            newBalanceDollars: 0,
-            insufficientFunds: true,
-            monthlyCapExceeded: false,
-          };
-        }
+/**
+ * Settle one personal charge in a single transaction. The receipt, the debit
+ * and the closed receipt commit together or not at all.
+ *
+ * Reports `needsTopUp`, having written nothing, when the charge could start or
+ * resume a top-up. The caller then runs the Stripe-capable steps with the same
+ * operation ID.
+ *
+ * Nothing is visible until this commits, so a missing receipt can also mean
+ * "still running". Never read it as "not charged".
+ */
+export const settleWithoutTopUp = internalMutation({
+  args: {
+    userId: v.string(),
+    amountPoints: v.number(),
+    usageSettlementId: v.optional(v.string()),
+    settlementOperationId: v.string(),
+  },
+  returns: v.union(
+    v.object({ needsTopUp: v.literal(true) }),
+    v.object({
+      needsTopUp: v.literal(false),
+      // False for a repeated operation and for a suspended account.
+      debitAttempted: v.boolean(),
+      result: walletActionResult,
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const identity: SettlementIdentity = {
+      operation_id: args.settlementOperationId,
+      user_id: args.userId,
+      ...(args.usageSettlementId && {
+        usage_settlement_id: args.usageSettlementId,
+      }),
+      amount_points: args.amountPoints,
+    };
+    validateSettlementIdentity(identity);
+    const existing = await ctx.db
+      .query("usage_settlement_operations")
+      .withIndex("by_operation_id", (q) =>
+        q.eq("operation_id", identity.operation_id),
+      )
+      .unique();
+    if (existing) {
+      assertSettlementIdentity(existing, identity);
+      if (!existing.result)
+        throw new Error("Settlement outcome unknown; reconciliation required");
+      return {
+        needsTopUp: false as const,
+        debitAttempted: false,
+        result: existing.result,
+      };
+    }
+    if (await isUserDeletionFenced(ctx.db, args.userId))
+      throw new Error("User deletion is in progress");
 
-        const currentBalancePoints = settings.balance_points ?? 0;
+    const suspension = await ctx.db
+      .query("user_suspensions")
+      .withIndex("by_user_status_source_created", (q) =>
+        q.eq("user_id", args.userId).eq("status", "active"),
+      )
+      .first();
+    if (!suspension) {
+      const settings = await ctx.db
+        .query("extra_usage")
+        .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
+        .first();
+      const balanceAfterPoints =
+        (settings?.balance_points ?? 0) - args.amountPoints;
+      // Decide before the first write. Reporting a top-up that turns out not
+      // to be needed is safe; missing one is not.
+      if (
+        settings?.auto_reload_operation_id ||
+        (settings?.auto_reload_enabled &&
+          balanceAfterPoints <= (settings.auto_reload_threshold_points ?? 0))
+      ) {
+        return { needsTopUp: true as const };
+      }
+    }
 
-        // Check if user has enough balance
-        if (currentBalancePoints < args.amountPoints) {
-          convexLogger.warn("deduct_points_failed", {
-            user_id: args.userId,
-            amount_points: args.amountPoints,
-            usage_settlement_id: args.usageSettlementId,
-            current_balance_points: currentBalancePoints,
-            reason: "insufficient_balance",
-            insufficient_funds: true,
-          });
-          return {
-            success: false,
-            newBalancePoints: currentBalancePoints,
-            newBalanceDollars: pointsToDollars(currentBalancePoints),
-            insufficientFunds: true,
-            monthlyCapExceeded: false,
-          };
-        }
-
-        // Reset monthly spending if month changed
-        let monthlySpentPoints = settings.monthly_spent_points ?? 0;
-        const shouldResetMonthly = settings.monthly_reset_date !== currentMonth;
-        if (shouldResetMonthly) {
-          monthlySpentPoints = 0;
-        }
-
-        // Check monthly spending cap before deducting
-        const monthlyCapPoints = settings.monthly_cap_points;
-        if (monthlyCapPoints !== undefined) {
-          const newMonthlySpent = monthlySpentPoints + args.amountPoints;
-          if (newMonthlySpent > monthlyCapPoints) {
-            convexLogger.warn("deduct_points_failed", {
-              user_id: args.userId,
-              amount_points: args.amountPoints,
-              usage_settlement_id: args.usageSettlementId,
-              monthly_spent_points: monthlySpentPoints,
-              monthly_cap_points: monthlyCapPoints,
-              reason: "monthly_cap_exceeded",
-              monthly_cap_exceeded: true,
-            });
-            return {
-              success: false,
-              newBalancePoints: currentBalancePoints,
-              newBalanceDollars: pointsToDollars(currentBalancePoints),
-              insufficientFunds: true,
-              monthlyCapExceeded: true,
-            };
-          }
-        }
-
-        // Add to monthly spending
-        monthlySpentPoints += args.amountPoints;
-
-        // Deduct balance and update monthly tracking
-        const newBalancePoints = currentBalancePoints - args.amountPoints;
-        await ctx.db.patch(settings._id, {
-          balance_points: newBalancePoints,
-          monthly_spent_points: monthlySpentPoints,
-          monthly_reset_date: currentMonth,
-          updated_at: Date.now(),
-        });
-
-        convexLogger.info("points_deducted", {
-          user_id: args.userId,
-          amount_points: args.amountPoints,
-          usage_settlement_id: args.usageSettlementId,
-          previous_balance_points: currentBalancePoints,
-          new_balance_points: newBalancePoints,
-          monthly_spent_points: monthlySpentPoints,
-          monthly_cap_points: monthlyCapPoints,
-        });
-
-        return {
-          success: true,
-          newBalancePoints,
-          newBalanceDollars: pointsToDollars(newBalancePoints),
-          insufficientFunds: false,
-          monthlyCapExceeded: false,
-        };
-      },
-    );
+    const operationDocId = await ctx.db.insert("usage_settlement_operations", {
+      ...identity,
+      status: "pending",
+      created_at: Date.now(),
+    });
+    let result: Infer<typeof walletActionResult>;
+    if (suspension) {
+      result = {
+        success: false,
+        newBalanceDollars: 0,
+        insufficientFunds: true,
+        monthlyCapExceeded: false,
+        autoReloadTriggered: false,
+        autoReloadResult: { success: false, reason: "account_suspended" },
+      };
+    } else {
+      const debit = await debitPersonalWallet(ctx, {
+        ...args,
+        settlementDebitSequence: 0,
+      });
+      result = {
+        success: debit.success,
+        newBalanceDollars: debit.newBalanceDollars,
+        insufficientFunds: debit.insufficientFunds,
+        monthlyCapExceeded: debit.monthlyCapExceeded,
+        autoReloadTriggered: false,
+      };
+    }
+    await ctx.db.patch(operationDocId, {
+      status: "completed",
+      result,
+      completed_at: Date.now(),
+    });
+    return {
+      needsTopUp: false as const,
+      debitAttempted: !suspension,
+      result,
+    };
   },
 });
 
