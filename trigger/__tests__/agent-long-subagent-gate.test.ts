@@ -1,0 +1,525 @@
+/** @jest-environment node */
+/**
+ * The worker's own subagent wiring (flag, tools, gate, stream factory and
+ * settlement) driven through the real runner, AI SDK and subagent tools. Only
+ * the provider, Convex rows and Trigger calls are fakes.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { jsonSchema, type LanguageModel, type UIMessage } from "ai";
+import { MockLanguageModelV3 } from "ai/test";
+import ts from "typescript";
+import type { PersistedSubagent } from "@/lib/db/subagents";
+
+jest.mock("server-only", () => ({}));
+jest.mock("@/lib/db/actions", () => ({}));
+jest.mock("@/lib/ai/tools/utils/pty-session-manager", () => ({
+  ptySessionManager: { closeAll: jest.fn(async () => undefined) },
+}));
+jest.mock("@/lib/posthog/server", () => ({
+  getPostHogBooleanFlagDecisionForUser: jest.fn(async () => false),
+  phLogger: {
+    event: jest.fn(),
+    info: jest.fn(),
+    warn: jest.fn(),
+    error: jest.fn(),
+    flush: jest.fn(async () => undefined),
+  },
+}));
+jest.mock("@/lib/ai/tools/utils/sandbox-fallback", () => ({
+  getSandboxWithFallbackGuard: async () => ({ sandbox: {} }),
+}));
+jest.mock("@/lib/ai/subagents/sandbox-identity", () => ({
+  getSubagentSandboxIdentity: () => "e2b:sbx",
+}));
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexUrl: () => "https://convex.test",
+}));
+let mockMaxSteps = 500;
+jest.mock("@/lib/chat/chat-processor", () => ({
+  ...jest.requireActual("@/lib/chat/chat-processor"),
+  getMaxStepsForUser: () => mockMaxSteps,
+}));
+jest.mock("@trigger.dev/sdk", () => ({
+  idempotencyKeys: { create: async () => "key" },
+  logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn() },
+  tasks: {
+    trigger: async (_id: string, { subagentId }: { subagentId: string }) => {
+      const row = mockRows.find((child) => child.subagent_id === subagentId)!;
+      Object.assign(row, { status: "running", trigger_run_id: "run_child" });
+    },
+  },
+  wait: {
+    for: async () => {
+      throw new Error("The parent waited without a child to report");
+    },
+  },
+}));
+
+// The persisted rows, with the transitions Convex makes on them.
+const mockRows: PersistedSubagent[] = [];
+/** How many waits each child answers with progress before it finishes. */
+let mockProgressBeforeFinish = 0;
+let mockProgressLeft = 0;
+let mockLoseReservationReply = false;
+const mockLookups = jest.fn();
+const mockActive = (row: PersistedSubagent) =>
+  row.status === "queued" || row.status === "running";
+jest.mock("@/lib/db/subagents", () => ({
+  reserveSubagent: async (args: { subagentId: string; name: string }) => {
+    mockProgressLeft = mockProgressBeforeFinish;
+    mockRows.push({
+      subagent_id: args.subagentId,
+      name: args.name,
+      profile: "general",
+      status: "queued",
+      parent_message_id: "run_parent",
+    } as PersistedSubagent);
+    if (mockLoseReservationReply) throw new Error("fetch failed");
+    return { outcome: "created", subagentId: args.subagentId };
+  },
+  resumeSubagentForParent: async () => {
+    mockProgressLeft = mockProgressBeforeFinish;
+    const [row] = mockRows;
+    Object.assign(row, {
+      status: "queued",
+      summary: undefined,
+      parent_result_consumed_at: undefined,
+    });
+    return { outcome: "resumed", subagentId: row.subagent_id };
+  },
+  getSubagent: async (id: string) =>
+    mockRows.find((row) => row.subagent_id === id) ?? null,
+  listSubagentsForParent: async () => {
+    mockLookups();
+    return mockRows;
+  },
+  consumeSubagentEventsForParent: async () => {
+    const row = mockRows.find(mockActive);
+    if (!row) return [];
+    if (mockProgressLeft-- > 0)
+      return [
+        {
+          agentId: row.subagent_id,
+          agentName: row.name,
+          eventType: "progress",
+          message: "Still working",
+          refs: [],
+          createdAt: 1,
+        },
+      ];
+    Object.assign(row, { status: "completed", summary: "CHILD RESULT" });
+    return [];
+  },
+  claimNextTerminalSubagentForParent: async (args: {
+    deliveryClaimId: string;
+  }) => {
+    const pending = mockRows.filter(
+      (row) => !mockActive(row) && !row.parent_result_consumed_at,
+    );
+    return {
+      terminal: pending[0] ?? null,
+      active: mockRows.filter(mockActive),
+      unmatchedTargetAgentIds: [],
+      pendingDeliveryCount: pending.length,
+      deliveryClaimId: pending[0] && args.deliveryClaimId,
+    };
+  },
+}));
+
+import {
+  createAgentStream,
+  initAgentStreamState,
+  recordExplicitModelFallback,
+  resetAgentStreamStateForRetry,
+  retryUsesDifferentModel,
+  type AgentStreamContext,
+} from "@/lib/api/agent-stream-runner";
+import { SUBAGENT_ACTIVE_STATUSES } from "@/lib/ai/subagents/contracts";
+import {
+  settleParentSubagents,
+  summarizeParentSubagentSettlement,
+} from "@/lib/ai/subagents/parent-settlement";
+import {
+  createContinueAgentTool,
+  createDelegateTaskTool,
+  createWaitForAgentsTool,
+} from "@/lib/ai/tools/subagent-tools";
+import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
+import { UsageTracker } from "@/lib/usage-tracker";
+
+const source = ts.createSourceFile(
+  "agent-long.ts",
+  fs.readFileSync(path.resolve(__dirname, "../agent-long.ts"), "utf8"),
+  ts.ScriptTarget.Latest,
+  true,
+);
+/** Source text of the only node that matches. */
+function find(label: string, matches: (node: ts.Node) => boolean): string {
+  const found: string[] = [];
+  const visit = (node: ts.Node) => {
+    if (matches(node)) found.push(node.getText(source));
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  if (found.length !== 1) throw new Error(`agent-long: ${label} not found`);
+  return found[0];
+}
+const declaration = (name: string) =>
+  find(
+    name,
+    (node) =>
+      ts.isVariableStatement(node) &&
+      node.declarationList.declarations[0].name.getText(source) === name,
+  );
+const property = (name: string) =>
+  find(
+    name,
+    (node) =>
+      ts.isPropertyAssignment(node) &&
+      node.name.getText(source) === name &&
+      ts.isCallExpression(node.initializer),
+  );
+const settlement = (reason: string) =>
+  find(
+    reason,
+    (node) =>
+      ts.isIfStatement(node) &&
+      ts.isBlock(node.thenStatement) &&
+      node.thenStatement.statements.length === 1 &&
+      node.thenStatement.getText(source).includes(`"${reason}"`),
+  );
+const body = ts.transpileModule(
+  `let activeModelName, terminalRequestedModelSlug;
+  ${declaration("settleSubagentsForParentRun")}
+  ${declaration("subagentMayExist")}
+  const tools = {
+    ...otherTools,
+    ${property("delegate_task")},
+    ${property("continue_agent")},
+  };
+  const getToolsForModel = () => tools;
+  ${declaration("parentFinishBlockedObserved")}
+  ${declaration("retryParentDeliveryTransition")}
+  ${declaration("subagentCompletionGate")}
+  streamCtx.subagentCompletionGate = subagentCompletionGate;
+  ${declaration("lastStreamModel")}
+  ${declaration("createStream")}
+  return {
+    createStream,
+    endRun: async () => { ${settlement("parent_run_ended")} },
+    cancelRun: async () => { ${settlement("parent_canceled")} },
+  };`,
+  { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
+).outputText;
+
+type Call = { tool: string; input: Record<string, unknown> };
+const work = (n: number): Call => ({ tool: "work", input: { n } });
+const delegate: Call = {
+  tool: "delegate_task",
+  input: { name: "Recon", task: "Check headers" },
+};
+const continueAgent: Call = {
+  tool: "continue_agent",
+  input: { target_agent_id: "sa", follow_up: "Check cookies" },
+};
+
+/**
+ * One Agent run. The model makes the scripted calls, then answers, but always
+ * obeys a forced tool like a provider does. `requests` is what it was asked.
+ */
+function startRun(script: Call[], failRequest?: number) {
+  const requests: Array<{ forced?: string; sawResult: boolean }> = [];
+  const models: string[] = [];
+  const pending = [...script];
+  const model = (modelId: string) =>
+    new MockLanguageModelV3({
+      modelId,
+      doStream: async ({ prompt, toolChoice }) => {
+        const forced =
+          toolChoice?.type === "tool" ? toolChoice.toolName : undefined;
+        models.push(modelId);
+        requests.push({
+          forced,
+          sawResult: JSON.stringify(prompt).includes("CHILD RESULT"),
+        });
+        const failed = requests.length === failRequest;
+        const next = forced ? { tool: forced, input: {} } : pending.shift();
+        const parts = next
+          ? [
+              {
+                type: "tool-call",
+                toolCallId: `call-${requests.length}`,
+                toolName: next.tool,
+                input: JSON.stringify(next.input),
+              },
+            ]
+          : [
+              { type: "text-start", id: "text" },
+              { type: "text-delta", id: "text", delta: "Finished." },
+              { type: "text-end", id: "text" },
+            ];
+        const reason = next ? "tool-calls" : "stop";
+        return {
+          stream: new ReadableStream({
+            start(controller) {
+              if (failed) return controller.error(new Error("terminated"));
+              for (const part of parts) controller.enqueue(part as never);
+              controller.enqueue({
+                type: "finish",
+                finishReason: { unified: reason, raw: reason },
+                usage: {
+                  inputTokens: {
+                    total: 10,
+                    noCache: 10,
+                    cacheRead: 0,
+                    cacheWrite: 0,
+                  },
+                  outputTokens: { total: 1, text: 1, reasoning: 0 },
+                },
+              });
+              controller.close();
+            },
+          }),
+        };
+      },
+    });
+
+  const history: UIMessage[] = [
+    { id: "user-1", role: "user", parts: [{ type: "text", text: "Go" }] },
+  ];
+  const state = initAgentStreamState(history, {
+    usedTokens: 0,
+    maxTokens: 480_000,
+  });
+  const writer = { write: jest.fn() };
+  const sandboxManager = {
+    getSandboxType: () => undefined,
+    supportsInteractivePty: async () => true,
+  };
+  const toolContext = {
+    userID: "user",
+    chatId: "chat",
+    triggerRunId: "run_parent",
+    assistantMessageId: "run_parent",
+    writer,
+    sandboxManager,
+  } as never;
+  const trackedProvider = {
+    languageModel: (name: string) => model(name) as LanguageModel,
+  };
+  const streamCtx = {
+    trackedProvider,
+    currentSystemPrompt: "You are a security agent.",
+    tools: {},
+    mode: "agent",
+    endpoint: "/api/agent-long",
+    userId: "user",
+    subscription: "pro",
+    selectedModelOverride: "auto",
+    chatId: "chat",
+    fileTokens: {},
+    noteInjectionOpts: {
+      userId: "user",
+      subscription: "pro",
+      shouldIncludeNotes: false,
+    },
+    systemPromptTokens: 10,
+    ctxSystemTokens: 10,
+    ctxMaxTokens: 480_000,
+    streamStartTime: Date.now(),
+    contextUsageOn: false,
+    isReasoningModel: false,
+    platformAuthorized: false,
+    maxDurationMs: 600_000,
+    writer,
+    abortController: new AbortController(),
+    summarizationTracker: new SummarizationTracker(),
+    usageTracker: new UsageTracker(),
+    budgetMonitor: null,
+    sandboxManager,
+    getTodoManager: () => ({ getAllTodos: () => [] }),
+    ensureSandbox: jest.fn(),
+    usageRefundTracker: { refund: jest.fn(async () => undefined) },
+    getHardTimeoutReason: () => null,
+  } as unknown as AgentStreamContext;
+  const settled = {
+    cancelSubagentsForParent: jest.fn(async () => 1),
+    cancelAgentTriggerRun: jest.fn(async () => undefined),
+  };
+  const dependencies: Record<string, unknown> = {
+    ...settled,
+    ctx: { run: { id: "run_parent" }, deployment: undefined },
+    userId: "user",
+    chatId: "chat",
+    subagentsEnabled: true,
+    cleanup: { subagentsEnabled: true, userId: "user", chatId: "chat" },
+    selectedModel: MODEL,
+    state,
+    streamCtx,
+    trackedProvider,
+    toolContext,
+    otherTools: {
+      work: {
+        inputSchema: jsonSchema({ type: "object", properties: {} }),
+        execute: async () => "done",
+      },
+      wait_for_agents: createWaitForAgentsTool(toolContext),
+    },
+    createDelegateTaskTool,
+    createContinueAgentTool,
+    createAgentStream,
+    recordExplicitModelFallback,
+    retryUsesDifferentModel,
+    setCurrentModelName: jest.fn(),
+    retry: { onThrow: (transition: () => unknown) => transition() },
+    triggerLogger: { info: jest.fn(), warn: jest.fn() },
+    phLogger: { flush: async () => undefined },
+    SUBAGENT_ACTIVE_STATUSES,
+    settleParentSubagents,
+    summarizeParentSubagentSettlement,
+    listActiveSubagentsForParent: async () => mockRows.filter(mockActive),
+    listSubagentsForParent:
+      jest.requireMock("@/lib/db/subagents").listSubagentsForParent,
+    markSubagentResultInjectedForParent: async () => "updated",
+    markSubagentResultConsumedForParent: async (args: {
+      subagentId: string;
+    }) => {
+      const row = mockRows.find((r) => r.subagent_id === args.subagentId)!;
+      row.parent_result_consumed_at = 1;
+      return "updated";
+    },
+    captureSubagentLifecycleEvent: jest.fn(),
+    subagentResultInjectedEventUuid: () => "uuid",
+    subagentResultDeliveredEventUuid: () => "uuid",
+    subagentParentFinishBlockedEventUuid: () => "uuid",
+    subagentParentSettlementEventUuid: () => "uuid",
+    // Child configuration the parent only forwards.
+    organizationId: undefined,
+    sandboxPreference: "e2b",
+    localConnectionPin: undefined,
+    agentPermissionMode: "full_access",
+    subscription: "pro",
+    parentSubagentModel: MODEL,
+    parentSubagentSelectedModel: "auto",
+    subagentBillingPolicyFromParent: () => "included_or_extra",
+    extraUsageConfig: undefined,
+    freeQuotaSubject: undefined,
+    freeAllowance: undefined,
+    triggerRegion: "us-east-1",
+    approvalSessionId: undefined,
+    autoReviewAssignment: undefined,
+    extractAgentAutoReviewAuthorizationContext: () => undefined,
+    extractAgentAutoReviewConversationContext: () => undefined,
+    messagesForProcessing: history,
+  };
+  const worker = new Function(...Object.keys(dependencies), body)(
+    ...Object.values(dependencies),
+  ) as {
+    createStream: (
+      model: string,
+    ) => Promise<Awaited<ReturnType<typeof createAgentStream>>>;
+    endRun: () => Promise<void>;
+    cancelRun: () => Promise<void>;
+  };
+  const stream = async (modelName = MODEL) => {
+    const result = await worker.createStream(modelName);
+    await result.consumeStream({ onError: () => undefined });
+  };
+  return { ...worker, ...settled, stream, state, requests, models };
+}
+
+const MODEL = "model-deepseek-v4.1-flash-1214-pro";
+const FALLBACK_MODEL = "model-grok-4.6";
+const WAIT = "wait_for_agents";
+const forced = (run: ReturnType<typeof startRun>) =>
+  run.requests.map((request) => request.forced);
+
+beforeEach(() => {
+  mockRows.length = 0;
+  mockLookups.mockClear();
+  mockMaxSteps = 500;
+  mockProgressBeforeFinish = 0;
+  mockLoseReservationReply = false;
+  jest.spyOn(console, "error").mockImplementation(() => {});
+});
+afterEach(() => jest.restoreAllMocks());
+
+it("never looks up subagents in a run that did not try to create one", async () => {
+  const run = startRun(Array.from({ length: 9 }, (_, n) => work(n)));
+  await run.stream();
+  expect(run.requests).toHaveLength(10);
+  expect(mockLookups).not.toHaveBeenCalled();
+});
+
+describe("the parent waits for its subagent", () => {
+  it("after a normal start", async () => {
+    const run = startRun([work(1), delegate]);
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, undefined, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("when the reservation was saved but its reply was lost", async () => {
+    mockLoseReservationReply = true;
+    const run = startRun([delegate]);
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("when the child is still running at the step limit", async () => {
+    mockMaxSteps = 2;
+    mockProgressBeforeFinish = 1;
+    const run = startRun([delegate]);
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("when a fallback model takes over", async () => {
+    const run = startRun([delegate], 2);
+    await run.stream();
+    resetAgentStreamStateForRetry(run.state);
+    await run.stream(FALLBACK_MODEL);
+    expect(run.models).toEqual([
+      MODEL,
+      MODEL,
+      ...Array(2).fill(FALLBACK_MODEL),
+    ]);
+    expect(forced(run)).toEqual([undefined, WAIT, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("again after continue_agent resumes a finished child", async () => {
+    const run = startRun([delegate, continueAgent]);
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, undefined, WAIT, undefined]);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+});
+
+// Settlement is the net under the flag: it must not depend on it.
+describe.each(["endRun", "cancelRun"] as const)("%s", (ending) => {
+  it.each([true, false])(
+    "cancels a running child when this run tried to create one = %s",
+    async (attempted) => {
+      const run = startRun([delegate]);
+      if (attempted) {
+        await run.stream();
+        expect(mockLookups).toHaveBeenCalled();
+      }
+      mockRows.splice(0, Infinity, {
+        subagent_id: "sa_running",
+        status: "running",
+        trigger_run_id: "run_child",
+      } as PersistedSubagent);
+      await run[ending]();
+      expect(run.cancelSubagentsForParent).toHaveBeenCalledWith(
+        "run_parent",
+        ending === "endRun" ? "parent_run_ended" : "parent_canceled",
+      );
+      expect(run.cancelAgentTriggerRun).toHaveBeenCalledWith("run_child");
+    },
+  );
+});

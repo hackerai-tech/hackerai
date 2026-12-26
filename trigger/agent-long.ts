@@ -1881,6 +1881,9 @@ export const agentLongTask = task({
       genericDelegationEnabled = false,
     } = payload;
     const subagentsEnabled = genericDelegationEnabled;
+    // Only this run can create its subagents. Set before the first reservation,
+    // so a lost reply still counts, and never cleared.
+    let subagentMayExist = false;
 
     // Goal continuations and runs queued before a tier rename can still carry
     // a legacy id; the routes coerce, but those payloads never pass back
@@ -3725,6 +3728,9 @@ export const agentLongTask = task({
                               extractAgentAutoReviewConversationContext(
                                 messagesForProcessing,
                               ),
+                            onBeforeReserve: () => {
+                              subagentMayExist = true;
+                            },
                           }),
                           continue_agent: createContinueAgentTool(toolContext, {
                             organizationId,
@@ -4393,6 +4399,8 @@ export const agentLongTask = task({
               subagentsEnabled
                 ? {
                     getState: async () => {
+                      if (!subagentMayExist)
+                        return { activeCount: 0, unconsumedSubagentIds: [] };
                       const rows = await listSubagentsForParent({
                         userId,
                         chatId,
