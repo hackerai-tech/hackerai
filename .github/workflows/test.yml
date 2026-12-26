@@ -44,15 +44,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
+          # Comparing against the base needs commit history but not file contents.
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Verify planning and failure propagation
         run: node --test scripts/testing/ci.test.mjs
       - name: Select affected checks
         id: plan
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: node scripts/testing/ci.mjs plan
 
   lint:

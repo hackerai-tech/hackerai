@@ -406,6 +406,46 @@ test("the actual aggregate command accepts intentional skips and fails closed fo
   assert.doesNotMatch(malformed.stderr, /invalid-private-sentinel/);
 });
 
+test("main pushes scan only the languages they changed; the nightly run scans every language", (t) => {
+  const fixture = repository(t);
+  fixture.put("lib/view.ts");
+  let before = fixture.commit();
+  const languagesFor = (path, event = "push") => {
+    fixture.put(path, `changed ${Math.random()}`);
+    const head = fixture.commit();
+    const plan = planForEvent(
+      { GITHUB_EVENT_NAME: event, CI_BASE_SHA: before },
+      fixture.cwd,
+    );
+    before = head;
+    // Narrowing CodeQL must not narrow anything else on main.
+    assert.deepEqual(
+      { ...plan, languages: [] },
+      {
+        ...all,
+        coverage: true,
+        languages: [],
+      },
+    );
+    return plan.languages;
+  };
+  assert.deepEqual(languagesFor("lib/view.ts"), ["javascript-typescript"]);
+  assert.deepEqual(languagesFor("packages/desktop/src-tauri/src/lib.rs"), [
+    "rust",
+  ]);
+  assert.deepEqual(languagesFor("docs/guide.md"), []);
+  assert.deepEqual(languagesFor(".github/workflows/test.yml"), all.languages);
+  assert.deepEqual(languagesFor("docs/guide.md", "schedule"), all.languages);
+  // A new branch or a force push has no usable previous commit.
+  assert.deepEqual(
+    planForEvent(
+      { GITHUB_EVENT_NAME: "push", CI_BASE_SHA: "0".repeat(40) },
+      fixture.cwd,
+    ).languages,
+    all.languages,
+  );
+});
+
 test("workflow fetch-depth expressions use truthy string '0' instead of falsy numeric 0", () => {
   const workflow = readFileSync(
     resolve(root, ".github/workflows/test.yml"),

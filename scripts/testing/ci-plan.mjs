@@ -231,17 +231,22 @@ export function selectPlan(
 }
 
 export function planForEvent(env = process.env, root = process.cwd()) {
-  const full = env.GITHUB_EVENT_NAME !== "pull_request";
-  const coverage = ["push", "schedule"].includes(env.GITHUB_EVENT_NAME);
+  const event = env.GITHUB_EVENT_NAME;
+  const full = event !== "pull_request";
+  const coverage = ["push", "schedule"].includes(event);
   let paths = null;
-  if (!full) {
+  if (["pull_request", "push"].includes(event)) {
     try {
       paths = changedSince(env.CI_BASE_SHA, root);
     } catch {
       /* Missing history never skips checks. */
     }
   }
-  return selectPlan(paths, { full, coverage, root });
+  const plan = selectPlan(full ? null : paths, { full, coverage, root });
+  // Alerts persist per language, so a main push rescans only the languages it
+  // changed. The nightly run rescans all of them with current queries.
+  if (event === "push") plan.languages = selectPlan(paths, { root }).languages;
+  return plan;
 }
 
 export function planOutputs(plan) {
