@@ -55,6 +55,10 @@ import {
   InvalidCompactionSummaryError,
   type StartupCompactionContext,
 } from "./startup-compaction";
+import {
+  STARTUP_PRIMARY_HARD_STOP_MS,
+  StartupSummaryAttempt,
+} from "./startup-overlap";
 import type { ProviderPromptPressure } from "./provider-pressure";
 import type { PreparedPromptVariant } from "./prepared-compaction";
 
@@ -732,6 +736,27 @@ const generateSummaryTextWithRetry = async ({
       );
       let servedModel: string | undefined;
       let grokTimeoutRecovery = false;
+      // Agent startup only: the user is waiting, so the first attempt keeps
+      // running past its limit while the next model starts.
+      const primary =
+        startupCompaction && mode === "agent" && deepSeekPrimary
+          ? new StartupSummaryAttempt(abortSignal)
+          : undefined;
+      const finishTelemetry = (outcome: "completed" | "error" | "aborted") => {
+        const late = primary?.lateReceipt();
+        telemetry.finish(outcome, servedModel, ...(late ? [late] : []));
+      };
+      const finishWithPrimary = (
+        summary: Awaited<ReturnType<typeof generateSummaryText>>,
+      ) => {
+        servedModel = models[0];
+        finishTelemetry("completed");
+        return {
+          ...summary,
+          languageModel: myProvider.languageModel(models[0]),
+          attempt: "primary" as const,
+        };
+      };
       try {
         // The array iterator is live, so the one appended recovery model runs.
         for (const [index, modelName] of models.entries()) {
@@ -782,12 +807,16 @@ const generateSummaryTextWithRetry = async ({
               ? foregroundVariant
               : undefined;
           let discardedUsage: SummarizationUsage | undefined;
+          const overlappingPrimary = index === 0 ? primary : undefined;
+          const startupAttempt =
+            overlappingPrimary ??
+            (primary?.late && new StartupSummaryAttempt(abortSignal));
           startupCompaction?.onAttempt?.({
             variant: assignment.policy,
             fallbackUsed: index > 0,
           });
           try {
-            const result = await generateSummaryText(
+            const request = generateSummaryText(
               useCacheAlignedPrefix ? [] : messagesToSummarize,
               languageModel,
               mode,
@@ -797,7 +826,7 @@ const generateSummaryTextWithRetry = async ({
               hasExistingSummary,
               useCacheAlignedPrefix ? cacheAlignedPrefix!.tools : undefined,
               attemptProviderOptions,
-              abortSignal,
+              startupAttempt?.signal ?? abortSignal,
               useCacheAlignedPrefix
                 ? cacheAlignedPrefix!.messages
                 : modelMessages,
@@ -812,18 +841,21 @@ const generateSummaryTextWithRetry = async ({
                 },
                 // Direct providers must finish the full checkpoint before
                 // returning; retain bounded recovery and cancellation.
-                timeout: isInferenceCyberModel(modelName)
-                  ? 120_000
-                  : grokTimeoutRecovery
-                    ? 60_000
-                    : isStructuredRecovery
-                      ? 75_000
-                      : 60_000,
+                timeout: overlappingPrimary
+                  ? STARTUP_PRIMARY_HARD_STOP_MS
+                  : isInferenceCyberModel(modelName)
+                    ? 120_000
+                    : grokTimeoutRecovery
+                      ? 60_000
+                      : isStructuredRecovery
+                        ? 75_000
+                        : 60_000,
                 maxOutputTokens: COMPACTION_SUMMARY_MAX_OUTPUT_TOKENS,
                 structuredSummary: isStructuredRecovery,
                 validateText: (text) =>
                   hasStructuredCompactionSummary(text, mode),
                 onDiscardedUsage: (usage) => {
+                  if (startupAttempt?.chargeable === false) return;
                   discardedUsage = usage;
                   telemetry.onDiscardedUsage(usage);
                 },
@@ -834,8 +866,33 @@ const generateSummaryTextWithRetry = async ({
                     summarizationPrompt: AGENT_CONCISE_CHECKPOINT_PROMPT,
                   }),
                 }),
+                ...(overlappingPrimary && {
+                  onDispatch: overlappingPrimary.startLimit,
+                }),
               },
             );
+            const lateSummary =
+              primary?.late &&
+              (await Promise.race([
+                primary.late,
+                request.then(() => undefined),
+              ]));
+            if (lateSummary) {
+              startupAttempt?.cancel();
+              telemetry.attempt(
+                modelName,
+                "aborted",
+                Date.now() - attemptStartedAt,
+                undefined,
+                "superseded",
+                undefined,
+                attemptOptions,
+              );
+              return finishWithPrimary(lateSummary);
+            }
+            const result = await (overlappingPrimary
+              ? overlappingPrimary.untilLimit(request)
+              : request);
             servedModel = modelName;
             telemetry.attempt(
               modelName,
@@ -846,7 +903,7 @@ const generateSummaryTextWithRetry = async ({
               undefined,
               attemptOptions,
             );
-            telemetry.finish("completed", modelName);
+            finishTelemetry("completed");
             return {
               ...result,
               languageModel,
@@ -874,6 +931,11 @@ const generateSummaryTextWithRetry = async ({
               index === 0 ? "primary" : "fallback",
               modelName,
             );
+            if (index > 0 && primary?.late && !abortSignal?.aborted) {
+              const lateSummary = await primary.late;
+              if (lateSummary) return finishWithPrimary(lateSummary);
+              abortSignal?.throwIfAborted();
+            }
             if (
               !abortSignal?.aborted &&
               // Both Max experiment arms keep the same compaction recovery.
@@ -908,11 +970,10 @@ const generateSummaryTextWithRetry = async ({
         }
         throw new Error("Compaction model chain was empty");
       } catch (error) {
-        telemetry.finish(
-          abortSignal?.aborted ? "aborted" : "error",
-          servedModel,
-        );
+        finishTelemetry(abortSignal?.aborted ? "aborted" : "error");
         throw error;
+      } finally {
+        primary?.cancel();
       }
     }
     if (!startupCompaction || mode !== "agent") {
