@@ -187,6 +187,7 @@ async function callDeductWithAutoReload(
   args: {
     userId: string;
     amountPoints: number;
+    usageSettlementId?: string;
     settlementOperationId?: string;
   },
 ) {
@@ -216,6 +217,9 @@ it("redacts credentials in balance lookup diagnostics without changing the failu
   expect(JSON.stringify(entry)).toContain("HTTP 503");
   expect(ctx.runMutation).not.toHaveBeenCalled();
 });
+
+const isOneTransactionSettlement = (args: object) =>
+  "settlementOperationId" in args && !("settlementDebitSequence" in args);
 
 const claimedAutoReload = (amountDollars: number) => ({
   status: "operation",
@@ -670,6 +674,179 @@ describe("deductWithAutoReload", () => {
     } as never);
   });
 
+  describe("with an operation ID", () => {
+    const charge = {
+      userId: "user_member",
+      amountPoints: 10,
+      usageSettlementId: "settlement",
+      settlementOperationId: "settlement:step:1",
+    };
+    const charged = {
+      success: true,
+      newBalanceDollars: 3,
+      insufficientFunds: false,
+      monthlyCapExceeded: false,
+      autoReloadTriggered: false,
+    };
+
+    it("settles with a single database call and keeps the support log line", async () => {
+      const { convexLogger } = await import("../lib/logger");
+      const ctx: any = {
+        runQuery: jest.fn(),
+        runMutation: jest.fn(async () => ({
+          needsTopUp: false,
+          debitAttempted: true,
+          result: charged,
+        })),
+      };
+      expect(await callDeductWithAutoReload(ctx, charge)).toEqual(charged);
+      expect(ctx.runQuery).not.toHaveBeenCalled();
+      expect(ctx.runMutation.mock.calls).toEqual([[expect.anything(), charge]]);
+      expect(convexLogger.info).toHaveBeenCalledWith(
+        "deduct_with_auto_reload",
+        {
+          user_id: "user_member",
+          settlement_operation_id: "settlement:step:1",
+          amount_points: 10,
+          usage_settlement_id: "settlement",
+          success: true,
+          new_balance_dollars: 3,
+          insufficient_funds: false,
+          monthly_cap_exceeded: false,
+          auto_reload_triggered: false,
+          duration_ms: expect.any(Number),
+        },
+      );
+    });
+
+    it("does not log a second charge for a repeated operation", async () => {
+      const { convexLogger } = await import("../lib/logger");
+      const ctx: any = {
+        runQuery: jest.fn(),
+        runMutation: jest.fn(async () => ({
+          needsTopUp: false,
+          debitAttempted: false,
+          result: charged,
+        })),
+      };
+      expect(await callDeductWithAutoReload(ctx, charge)).toEqual(charged);
+      expect(convexLogger.info).not.toHaveBeenCalled();
+    });
+
+    it("never tries another debit when the settlement outcome is unknown", async () => {
+      const failure = new Error("connection lost");
+      const ctx: any = {
+        runQuery: jest.fn(),
+        runMutation: jest.fn(async () => {
+          throw failure;
+        }),
+      };
+      await expect(callDeductWithAutoReload(ctx, charge)).rejects.toBe(failure);
+      expect(ctx.runMutation).toHaveBeenCalledTimes(1);
+      expect(ctx.runQuery).not.toHaveBeenCalled();
+    });
+
+    it("keeps the operation ID when a possible top-up is not needed", async () => {
+      const calls: any[] = [];
+      const ctx: any = {
+        runQuery: jest.fn().mockResolvedValueOnce(null).mockResolvedValue({
+          balanceDollars: 3,
+          balancePoints: 20_000,
+          enabled: true,
+          autoReloadEnabled: false,
+          autoReloadOperationPending: false,
+        }),
+        runMutation: jest.fn(async (_ref: unknown, args: any) => {
+          calls.push(args);
+          if (isOneTransactionSettlement(args)) return { needsTopUp: true };
+          if ("result" in args) return null;
+          if ("operation_id" in args) return { claimed: true, result: null };
+          return { ...charged, newBalancePoints: 20_000 };
+        }),
+      };
+      expect(await callDeductWithAutoReload(ctx, charge)).toMatchObject({
+        success: true,
+      });
+      expect(calls).toEqual([
+        charge,
+        expect.objectContaining({ operation_id: "settlement:step:1" }),
+        expect.objectContaining({
+          settlementOperationId: "settlement:step:1",
+          settlementDebitSequence: 0,
+        }),
+        expect.objectContaining({
+          operation_id: "settlement:step:1",
+          result: expect.objectContaining({ success: true }),
+        }),
+      ]);
+    });
+
+    it("debits again after a top-up under the same operation ID", async () => {
+      mockListOrganizationMemberships.mockResolvedValue({
+        data: [
+          {
+            organizationId: "org_team",
+            status: "active",
+            role: { slug: "admin" },
+          },
+        ],
+      } as never);
+      mockGetOrganization.mockResolvedValue({
+        stripeCustomerId: "cus_team",
+      } as never);
+      const topUp = makeAutoReloadMutationMock({
+        amountDollars: 15,
+        initialDeduct: {
+          ...charged,
+          success: false,
+          newBalancePoints: 0,
+          newBalanceDollars: 0,
+          insufficientFunds: true,
+        },
+        finalDeduct: { ...charged, newBalancePoints: 20_000 },
+      });
+      const calls: any[] = [];
+      const ctx: any = {
+        runQuery: jest.fn().mockResolvedValueOnce(null).mockResolvedValue({
+          balanceDollars: 0,
+          balancePoints: 0,
+          enabled: true,
+          autoReloadEnabled: true,
+          autoReloadThresholdPoints: 0,
+          autoReloadAmountDollars: 15,
+          autoReloadOperationPending: false,
+        }),
+        runMutation: jest.fn(async (ref: unknown, args: any) => {
+          calls.push(args);
+          if (isOneTransactionSettlement(args)) return { needsTopUp: true };
+          if ("operation_id" in args)
+            return "result" in args || "auto_reload_operation_id" in args
+              ? null
+              : { claimed: true, result: null };
+          return topUp(ref, args);
+        }),
+      };
+      expect(await callDeductWithAutoReload(ctx, charge)).toMatchObject({
+        success: true,
+        autoReloadTriggered: true,
+        autoReloadResult: { success: true, chargedAmountDollars: 15 },
+      });
+      expect(mockInvoicesPay).toHaveBeenCalledTimes(1);
+      const debits = calls.slice(1).filter((args) => "amountPoints" in args);
+      expect(debits).toEqual(
+        [0, 1].map((settlementDebitSequence) => ({
+          ...charge,
+          serviceKey: SERVICE_KEY,
+          settlementDebitSequence,
+        })),
+      );
+      expect(calls.at(-1)).toMatchObject({
+        operation_id: charge.settlementOperationId,
+        result: { success: true },
+      });
+    });
+  });
+
   it("releases the reload executor if receipt linkage fails before Stripe", async () => {
     const failure = new Error("deletion fence started");
     const ctx: any = {
@@ -683,6 +860,7 @@ describe("deductWithAutoReload", () => {
         monthlyRemainingDollars: 100,
       }),
       runMutation: jest.fn(async (_ref: unknown, args: any) => {
+        if (isOneTransactionSettlement(args)) return { needsTopUp: true };
         if ("auto_reload_operation_id" in args) throw failure;
         if ("operation_id" in args) return { claimed: true, result: null };
         if ("candidateOperationId" in args)
