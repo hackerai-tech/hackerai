@@ -82,6 +82,8 @@ describe("proxy matcher", () => {
     `${SELF_CHECKED_ROUTE}%2F`,
     "/api/desktop/authorized%2Doperation",
     "/api/desktop%2Fauthorized-operation",
+    // Next compares letter case here, but Vercel's router ignores it and skips the
+    // proxy for these two as well. No route has these names, so they are not found.
     "/API/desktop/authorized-operation",
     "/api/desktop/Authorized-Operation",
     "/api//desktop/authorized-operation",
