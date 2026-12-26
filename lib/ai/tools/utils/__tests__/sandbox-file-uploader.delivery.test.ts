@@ -3,16 +3,18 @@ jest.mock("server-only", () => ({}), { virtual: true });
 jest.mock("@/convex/s3Utils", () => ({ generateS3UploadUrl: jest.fn() }));
 jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
 
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
 import {
   appendFileSync,
+  existsSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   readdirSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type IncomingMessage } from "node:http";
@@ -104,6 +106,7 @@ posixDescribe(
     let endpoint: string;
     let accepted: Buffer[];
     let statuses: number[];
+    let contentTypes: unknown[];
     let server: ReturnType<typeof createServer>;
     let warnings: jest.SpyInstance;
     let errors: jest.SpyInstance;
@@ -118,6 +121,7 @@ posixDescribe(
       mkdirSync(temporaryDirectory);
       accepted = [];
       statuses = [];
+      contentTypes = [];
       warnings = jest
         .spyOn(console, "warn")
         .mockImplementation(() => undefined);
@@ -128,6 +132,7 @@ posixDescribe(
         request.on("end", () => {
           const valid = validSignature(request);
           statuses.push(valid ? 200 : 403);
+          contentTypes.push(request.headers["content-type"]);
           if (valid) accepted.push(Buffer.concat(chunks));
           response.writeHead(valid ? 200 : 403, {
             "Content-Type": "application/xml",
@@ -202,7 +207,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       jest.clearAllMocks();
     });
 
-    function adapter(isDesktop = true) {
+    function adapter(isDesktop = true, path = process.env.PATH) {
       const sandbox = new CentrifugoSandbox(
         "fixture",
         {
@@ -239,7 +244,11 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
               {
                 cwd: directory,
                 timeout: 5000,
-                env: { ...process.env, TMPDIR: temporaryDirectory },
+                env: {
+                  ...process.env,
+                  PATH: path,
+                  TMPDIR: temporaryDirectory,
+                },
               },
               (error, stdout, stderr) =>
                 resolve({
@@ -498,6 +507,234 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       expect(accepted).toEqual([updated]);
       expect(saved.sizeBytes).toBe(updated.length);
       expect(readdirSync(temporaryDirectory)).toEqual([]);
+    });
+
+    describe("when Desktop curl cannot load libcurl", () => {
+      const LOADER =
+        "curl: symbol lookup error: /opt/PRIVATE/libcurl.so.4: undefined symbol: PRIVATE_symbol";
+      const GNU = "GNU Wget 1.21.3 built on linux-gnu.";
+      // Also run the real client where the host has it, as Linux CI does.
+      const realWget = ["/usr/bin/wget", "/opt/homebrew/bin/wget"].find(
+        (file) =>
+          existsSync(file) &&
+          spawnSync(
+            file,
+            [
+              "--no-config",
+              "--no-netrc",
+              "--no-hsts",
+              "--max-redirect=0",
+              "--tries=1",
+              "--connect-timeout=15",
+              "--method=PUT",
+              "--version",
+            ],
+            {
+              encoding: "utf8",
+            },
+          ).stdout?.startsWith("GNU Wget 1."),
+      );
+      const clients = realWget ? ["modeled", "real"] : ["modeled"];
+      let bin: string;
+      let path: string;
+      const invocations = (tool: string) => {
+        const log = join(directory, `${tool}.log`);
+        return existsSync(log)
+          ? readFileSync(log, "utf8").trimEnd().split("\n")
+          : [];
+      };
+      const program = (name: string, body: string) =>
+        writeFileSync(
+          join(bin, name),
+          `#!/bin/sh\nprintf '%s ' "$@" | tr '\\n' ' ' >> '${directory}/${name}.log'\necho >> '${directory}/${name}.log'\n${body}\n`,
+          { mode: 0o700 },
+        );
+      // GNU wget's observable contract: version text, then one PUT that prints
+      // the URL on failure and exits 8 for an HTTP error.
+      const wget = (version: string) =>
+        program(
+          "wget",
+          `for arg in "$@"; do
+  case "$arg" in
+    --version) ${version}; exit ;;
+    --header=*) header=\${arg#--header=} ;;
+    --body-file=*) body=\${arg#--body-file=} ;;
+    http*) url=$arg ;;
+  esac
+done
+/usr/bin/curl -fsS -X PUT -H "$header" --data-binary "@$body" -o /dev/null "$url" 2>/dev/null && exit 0
+echo "$url: ERROR 403: Forbidden."
+echo "$url: ERROR 403: Forbidden." >&2
+exit 8`,
+        );
+      const install = (client: string) => {
+        if (client === "real") symlinkSync(realWget!, join(bin, "wget"));
+        else wget(`echo '${GNU}'`);
+      };
+
+      beforeEach(() => {
+        bin = join(directory, "bin");
+        mkdirSync(bin);
+        path = `${bin}:/usr/bin:/bin`;
+        program("curl", `echo '${LOADER}' >&2\nexit 127`);
+      });
+
+      function brokenCurlAdapter(isDesktop = true, receipt = "exit") {
+        const sandbox = adapter(isDesktop, path);
+        const run = jest.mocked(sandbox.commands.run).getMockImplementation()!;
+        jest
+          .mocked(sandbox.commands.run)
+          .mockImplementation(async (...args) => {
+            const result = await run(...args);
+            // The receipt only the real relay records for its own result.
+            (sandbox as any).commandReceipts.set(result, {
+              terminal: { type: receipt },
+            });
+            return result;
+          });
+        return sandbox;
+      }
+      const uploads = (sandbox: CentrifugoSandbox) =>
+        jest
+          .mocked(sandbox.commands.run)
+          .mock.calls.filter(([command]) => command.includes("X-Amz-"));
+
+      it.each(clients)(
+        "delivers the exact file with one %s GNU wget PUT",
+        async (client) => {
+          install(client);
+          const file = join(
+            directory,
+            "a'\\b $(echo no) `echo no` $HOME é.txt",
+          );
+          const bytes = Buffer.from([0, 13, 10, 255, 39, 92]);
+          writeFileSync(file, bytes);
+          const sandbox = brokenCurlAdapter();
+          const saved = await uploadSandboxFileToConvex({
+            sandbox,
+            userId: "fixture",
+            fullPath: file,
+            mediaType: "text/x-it's",
+          });
+          expect(accepted).toEqual([bytes]);
+          expect(statuses).toEqual([200]);
+          expect(contentTypes).toEqual(["text/x-it's"]);
+          expect(saved.sizeBytes).toBe(bytes.length);
+          expect(getConvexClient().action).toHaveBeenCalledWith(
+            expect.anything(),
+            expect.objectContaining({ size: bytes.length }),
+          );
+          // The native attempt and the existing fallback; nothing added.
+          expect(uploads(sandbox)).toHaveLength(2);
+          expect(uploads(sandbox)[1][1]).toMatchObject({ timeoutMs: 300_000 });
+          expect(generateS3UploadUrl).toHaveBeenCalledTimes(1);
+          expect(invocations("curl")).toHaveLength(1);
+          if (client === "modeled") {
+            const [probe, put, ...rest] = invocations("wget");
+            expect(rest).toEqual([]);
+            expect(probe).toContain("--version");
+            for (const flag of [
+              "--no-config",
+              "--no-netrc",
+              "--no-hsts",
+              "--max-redirect=0",
+              "--tries=1",
+            ])
+              expect(put).toContain(flag);
+          }
+        },
+      );
+
+      it.each(clients)(
+        "ends after a rejected %s GNU wget PUT without exposing its output",
+        async (client) => {
+          install(client);
+          const file = join(directory, "report.txt");
+          writeFileSync(file, "expected");
+          const sandbox = brokenCurlAdapter();
+          jest.mocked(sandbox.files.stat).mockResolvedValue({
+            type: "file_stat_result",
+            requestId: "fixture",
+            path: file,
+            kind: "file",
+            sizeBytes: 1,
+          });
+          const failures: unknown[] = [];
+          await expect(
+            uploadSandboxFileToConvex({
+              sandbox,
+              userId: "fixture",
+              fullPath: file,
+              onTransferAttemptFailure: (failure) => {
+                failures.push(failure);
+              },
+            }),
+          ).rejects.toThrow(
+            `Failed to upload file ${file}: GNU wget upload failed`,
+          );
+          expect(statuses).toEqual([403]);
+          expect(invocations("curl")).toHaveLength(1);
+          expect(failures).toEqual([
+            expect.objectContaining({
+              transfer_attempt_kind: "native",
+              transfer_exit_code: 127,
+            }),
+            expect.objectContaining({
+              transfer_attempt_kind: "command",
+              transfer_exit_code: 8,
+            }),
+          ]);
+          expect(getConvexClient().action).not.toHaveBeenCalled();
+          expect(JSON.stringify(errors.mock.calls)).not.toMatch(
+            /X-Amz-|Forbidden|PRIVATE/,
+          );
+        },
+      );
+
+      it.each([
+        ["BusyBox wget", "echo 'BusyBox v1.36.1 multi-call binary' >&2; false"],
+        ["GNU Wget2", "echo 'GNU Wget2 2.1.0 - multithreaded downloader'"],
+        ["an unusable wget", "exit 127"],
+        ["a failed version probe", `echo '${GNU}'; exit 1`],
+      ])("keeps the curl fallback with %s", async (_, version) => {
+        wget(version);
+        const file = join(directory, "report.txt");
+        writeFileSync(file, "expected");
+        await expect(
+          uploadSandboxFileToConvex({
+            sandbox: brokenCurlAdapter(),
+            userId: "fixture",
+            fullPath: file,
+          }),
+        ).rejects.toThrow("curl: symbol lookup error");
+        expect(invocations("curl")).toHaveLength(2);
+        expect(invocations("wget")).toEqual([
+          expect.stringContaining("--version"),
+        ]);
+        expect(statuses).toEqual([]);
+      });
+
+      it.each([
+        ["a remote connection", false, "exit"],
+        ["an undelivered exit", true, "error"],
+      ])(
+        "never selects wget from the same text for %s",
+        async (_, isDesktop, receipt) => {
+          wget(`echo '${GNU}'`);
+          const file = join(directory, "report.txt");
+          writeFileSync(file, "expected");
+          await expect(
+            uploadSandboxFileToConvex({
+              sandbox: brokenCurlAdapter(isDesktop, receipt),
+              userId: "fixture",
+              fullPath: file,
+            }),
+          ).rejects.toThrow("curl: symbol lookup error");
+          expect(invocations("curl")).toHaveLength(2);
+          expect(invocations("wget")).toEqual([]);
+          expect(statuses).toEqual([]);
+        },
+      );
     });
 
     it.each(["copy", "write"])(
