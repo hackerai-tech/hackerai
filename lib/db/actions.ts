@@ -2995,6 +2995,18 @@ export async function getFindingDedupeContext(args: {
   );
 }
 
+export async function getEarlierChatMatch(args: {
+  userId: string;
+  chatId: string;
+  target: string;
+  cwe?: string;
+}) {
+  return getConvexClient().query(api.findings.getEarlierChatMatchForBackend, {
+    serviceKey,
+    ...args,
+  });
+}
+
 export async function createFinding({
   userId,
   chatId,

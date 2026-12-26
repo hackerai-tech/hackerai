@@ -2677,8 +2677,11 @@ export const agentLongTask = task({
       const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
       const findingBountyReportAssignment =
         isFindingBountyReportEnabled(userId);
-      const projectFindingsAssignment =
-        isFindingProjectOccurrencesEnabled(userId);
+      // Outside a project the wider scope reaches nothing, and its tool wording
+      // would point the Agent at reports it cannot open.
+      const projectFindingsAssignment = projectContext.projectId
+        ? isFindingProjectOccurrencesEnabled(userId)
+        : Promise.resolve(false);
       const scheduleToolsEnabled = canUseSchedules(subscription);
       const notesEnabled = userCustomization?.include_notes ?? true;
       // Evaluated once per task run and shared by the tools and recall.

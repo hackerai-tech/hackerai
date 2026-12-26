@@ -7,10 +7,12 @@ const mockCreateFinding = jest.fn<any>();
 const mockListReports = jest.fn<any>();
 const mockGetReport = jest.fn<any>();
 const mockUpdateFinding = jest.fn<any>();
+const mockEarlierChatMatch = jest.fn<any>(async () => "none");
 const mockEvent = jest.fn();
 
 jest.mock("@/lib/db/actions", () => ({
   createFinding: mockCreateFinding,
+  getEarlierChatMatch: mockEarlierChatMatch,
   listReports: mockListReports,
   getReport: mockGetReport,
   updateFinding: mockUpdateFinding,
@@ -56,6 +58,7 @@ describe("create_vulnerability_report execution", () => {
       cvss_score: 7.1,
     };
     mockCreateFinding.mockResolvedValue(compact);
+    mockEarlierChatMatch.mockResolvedValueOnce("same_site");
     const { createCreateVulnerabilityReport } = await import("../findings");
     const tool = createCreateVulnerabilityReport({
       userID: "user-1",
@@ -75,11 +78,43 @@ describe("create_vulnerability_report execution", () => {
     });
     expect(mockEvent).toHaveBeenCalledWith("finding_created", {
       userId: "user-1",
+      earlier_chat_match: "same_site",
     });
     expect(JSON.stringify(mockEvent.mock.calls)).not.toMatch(
       /Confirmed IDOR|app\.example|HTTP 200|curl/,
     );
   });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("backend unavailable"))],
+    ["never answers", () => new Promise(() => {})],
+  ])(
+    "returns the saved finding when the earlier-chat lookup %s",
+    async (_case, lookup) => {
+      jest.useFakeTimers();
+      try {
+        mockCreateFinding.mockResolvedValue({ success: true });
+        mockEarlierChatMatch.mockImplementationOnce(lookup);
+        const { createCreateVulnerabilityReport } = await import("../findings");
+        const saved = (
+          createCreateVulnerabilityReport({
+            userID: "user-1",
+            chatId: "chat-1",
+            assistantMessageId: "message-1",
+          } as any) as any
+        ).execute(input, { toolCallId: "tool-lookup" });
+        await jest.advanceTimersByTimeAsync(1_000);
+
+        await expect(saved).resolves.toEqual({ success: true });
+        expect(mockEvent).toHaveBeenCalledWith("finding_created", {
+          userId: "user-1",
+          earlier_chat_match: "unknown",
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
 
   it("reports deterministic duplicate rejection without retrying", async () => {
     mockCreateFinding.mockResolvedValue({

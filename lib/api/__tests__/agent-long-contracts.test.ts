@@ -437,6 +437,10 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       expect(source).toMatch(
         /projectFindingsEnabled:\s*await projectFindingsAssignment/,
       );
+      // The project tool wording must not reach chats outside a project.
+      expect(source).toMatch(
+        /projectContext\.projectId\s*\? isFindingProjectOccurrencesEnabled\(/,
+      );
     }
   });
 });
