@@ -5939,6 +5939,69 @@ describe("createAgentStream repeated compaction", () => {
     expect(next.messages[3]).toEqual(screenshot(1));
   });
 
+  it("reads network settings alongside notes and steers, but only after the handoff and budget gates", async () => {
+    const started: string[] = [];
+    const release: Record<string, () => void> = {};
+    const held =
+      <T>(name: string, value: T) =>
+      () =>
+        new Promise<T>((resolve) => {
+          started.push(name);
+          release[name] = () => resolve(value);
+        });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        waitForBrowserHandoff: held("handoff", true),
+        checkBudgetBeforeStep: held("budget", undefined),
+        getBrowserHandoffNotes: held("notes", [
+          { id: "note", text: "I signed in." },
+        ]),
+        steerInbox: createAgentSteerInbox({
+          claim: held("steers", [{ id: "steer", text: "Use staging" }]),
+        }),
+        cloudNetworkPrompt: jest
+          .fn()
+          .mockResolvedValueOnce("\nSaved access: Internet access")
+          .mockImplementation(held("network", "\nSaved access: No internet")),
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer: jest.fn(),
+        },
+      }) as any,
+      initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      }),
+    )) as any;
+    const pending = stream.prepareStep({
+      steps: [],
+      messages: [{ role: "user", content: "Inspect" }],
+    });
+    await settle();
+    expect(started).toEqual(["handoff"]);
+    release.handoff();
+    await settle();
+    expect(started).toEqual(["handoff", "budget"]);
+    release.budget();
+    await settle();
+    // Steers wait for the notes read; the network read waits for neither.
+    expect(started.slice(2).sort()).toEqual(["network", "notes"]);
+    release.notes();
+    await settle();
+    expect(started.slice(4)).toEqual(["steers"]);
+    release.steers();
+    release.network();
+    const prepared = await pending;
+    expect(prepared.system).toContain("Saved access: No internet");
+    expect(
+      prepared.messages.map((message: ModelMessage) => message.content),
+    ).toEqual(["Inspect", "I signed in.", "Use staging"]);
+  });
+
   it("does not continue without handoff context when its lookup fails", async () => {
     const unavailable = new Error("Handoff context temporarily unavailable");
     const getBrowserHandoffNotes = jest
@@ -5947,6 +6010,8 @@ describe("createAgentStream repeated compaction", () => {
       .mockResolvedValueOnce([
         { id: "handoff", text: "Use my selected account." },
       ]);
+    const claim = jest.fn(async () => [{ id: "steer", text: "Use staging" }]);
+    let networkUnavailable = false;
     const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
       usedTokens: 1000,
       maxTokens: 128000,
@@ -5955,8 +6020,17 @@ describe("createAgentStream repeated compaction", () => {
       "test-model",
       createTestStreamContext({
         getBrowserHandoffNotes,
+        steerInbox: createAgentSteerInbox({ claim }),
+        cloudNetworkPrompt: async () => {
+          if (networkUnavailable) throw new Error("Settings unavailable");
+          return "";
+        },
         usageTracker: {},
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer: jest.fn(),
+        },
       }) as any,
       state,
     )) as any;
@@ -5964,11 +6038,18 @@ describe("createAgentStream repeated compaction", () => {
       steps: [],
       messages: [{ role: "user", content: "Inspect" }],
     };
+    networkUnavailable = true;
     await expect(stream.prepareStep(step)).rejects.toBe(unavailable);
+    // Jest fails this test if the abandoned settings read is reported as an
+    // unhandled rejection, which Node does on the next event loop turn.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(claim).not.toHaveBeenCalled();
+    networkUnavailable = false;
     const retried = await stream.prepareStep(step);
     expect(JSON.stringify(retried.messages)).toContain(
       "Use my selected account.",
     );
+    expect(JSON.stringify(retried.messages)).toContain("Use staging");
   });
 
   it("refreshes cloud network settings after compacted history without retaining the previous access mode", async () => {
@@ -6009,6 +6090,41 @@ describe("createAgentStream repeated compaction", () => {
     });
     expect(later.system).toContain("Allowed destinations only; example.test");
     expect(later.system).not.toContain("Saved access: No internet");
+  });
+
+  it("replaces the frozen history prompt when network settings change", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    const cloudNetworkPrompt = jest
+      .fn()
+      .mockResolvedValueOnce("\nSaved access: Internet access")
+      .mockResolvedValue("\nSaved access: No internet");
+    const state = initAgentStreamState([uiMessage("initial", "Continue")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        cloudNetworkPrompt,
+        trackedProvider: {
+          languageModel: () => ({
+            modelId: "deepseek/deepseek-v4.1-flash-1017",
+          }),
+        },
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+    expect(state.cacheHistoryTelemetry?.assignment).toBe("treatment");
+    expect(stream.system).toContain("Saved access: Internet access");
+    const next = await stream.prepareStep({
+      steps: [],
+      stepNumber: 0,
+      messages: stream.messages,
+    });
+    expect(next.system).toContain("Saved access: No internet");
+    expect(next.system).not.toContain("Saved access: Internet access");
   });
 
   it("rechecks shared capacity before each generation and fails closed after another run exhausts it", async () => {
