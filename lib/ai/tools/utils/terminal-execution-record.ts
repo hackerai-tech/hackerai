@@ -106,7 +106,10 @@ function desktopPathFailureId(sandbox: AnySandbox, error: unknown) {
 export const TERMINAL_RECORD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_RECORDS = 64;
 const RETENTION_IO_CONCURRENCY = 4;
-const lastPrunedAt = new Map<string, number>();
+const PRUNE_INTERVAL_MS = 60_000;
+// Windows has no in-sandbox scan, so each pass downloads every record in full.
+const WINDOWS_PRUNE_INTERVAL_MS = 30 * 60_000;
+const nextPruneAt = new Map<string, number>();
 const pruningDirectories = new Set<string>();
 let activeRetentionOperations = 0;
 const retentionWaiters: Array<() => void> = [];
@@ -527,7 +530,7 @@ export function createTerminalRecordStore(
       // bounds only retention work; it is never used for record retrieval.
       if (
         pruningDirectories.has(directory) ||
-        Date.now() - (lastPrunedAt.get(directory) ?? 0) < 60_000
+        Date.now() < (nextPruneAt.get(directory) ?? 0)
       ) {
         recordTerminalMaintenance(sandbox, {
           operation: "prune_route",
@@ -536,9 +539,10 @@ export function createTerminalRecordStore(
         });
         return;
       }
-      lastPrunedAt.set(directory, Date.now());
-      if (lastPrunedAt.size > 256)
-        lastPrunedAt.delete(lastPrunedAt.keys().next().value!);
+      const startedAt = Date.now();
+      nextPruneAt.set(directory, startedAt + PRUNE_INTERVAL_MS);
+      if (nextPruneAt.size > 256)
+        nextPruneAt.delete(nextPruneAt.keys().next().value!);
       pruningDirectories.add(directory);
       const scan: RetentionScan = {
         stopReads: new AbortController(),
@@ -619,6 +623,10 @@ export function createTerminalRecordStore(
           signal,
         );
         fallbackOutcome = "success";
+        // Decide here, not at the gate: isWindows() can turn true only after a
+        // shell probe, and an unfinished scan should still retry in a minute.
+        if (isCentrifugoSandbox(sandbox) && sandbox.isWindows())
+          nextPruneAt.set(directory, startedAt + WINDOWS_PRUNE_INTERVAL_MS);
       } catch {
         // Retention is best effort when the sandbox disconnects.
         if (scan.stopReads.signal.aborted) fallbackOutcome = "incomplete";
