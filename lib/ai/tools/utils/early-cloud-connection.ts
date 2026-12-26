@@ -54,10 +54,10 @@ export class EarlyCloudConnection {
     for (const effect of this.held.splice(0)) effect();
   }
 
-  /** The run ended without a tool taking it; `release` runs once it connects. */
-  drop(release: () => Promise<void>): Promise<void> {
+  /** The run ended without a tool taking it; `end` runs once it settles. */
+  drop(end: (failed: boolean) => Promise<void>): Promise<void> {
     this.dropped ??= this.settled.then((failure) =>
-      failure || this.taken ? undefined : release(),
+      this.taken ? undefined : end(failure !== undefined),
     );
     return this.dropped;
   }

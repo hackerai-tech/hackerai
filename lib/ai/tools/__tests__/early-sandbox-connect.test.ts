@@ -65,6 +65,7 @@ jest.mock("@e2b/code-interpreter", () => ({
 import { streamText, type ToolSet } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { generateSummaryText } from "@/lib/chat/summarization/helpers";
+import { phLogger } from "@/lib/posthog/server";
 import { createTools } from "..";
 import { E2BAcquisitionError } from "../utils/sandbox";
 import {
@@ -268,8 +269,16 @@ const settle = async <T>(promise: Promise<T>, ms = 10_000): Promise<T> => {
   return promise;
 };
 
+/** What the rollout data would say about each early connect. */
+const reportedOutcomes = () =>
+  jest
+    .mocked(phLogger.event)
+    .mock.calls.filter(([event]) => event === "cloud_sandbox_early_connection")
+    .map(([, properties]) => properties?.outcome);
+
 describe("connecting the cloud workspace while the first sandbox call is written", () => {
   beforeEach(() => {
+    jest.mocked(phLogger.event).mockClear();
     jest.useFakeTimers({
       doNotFake: ["nextTick", "queueMicrotask", "setImmediate"],
     });
@@ -421,6 +430,7 @@ describe("connecting the cloud workspace while the first sandbox call is written
           data: { code: "unavailable", workspacePreserved: true },
         },
       ]);
+      expect(reportedOutcomes()).toEqual(["failed"]);
       await expect(run.sandboxManager.getSandbox()).rejects.toMatchObject({
         name: "CloudAcquisitionBudgetExhaustedError",
       });
@@ -475,6 +485,7 @@ describe("connecting the cloud workspace while the first sandbox call is written
     await jest.advanceTimersByTimeAsync(1_001);
     await step.done;
     expect(atCommandStart).toBe(0);
+    expect(reportedOutcomes()).toEqual(["used"]);
     expect((await run.getSandboxSessionUsage()).e2bRuntimeMs).toBe(1_000);
   });
 
@@ -513,8 +524,22 @@ describe("connecting the cloud workspace while the first sandbox call is written
         expect(sandbox.setTimeout.mock.calls.map(([ms]) => ms)).toEqual([
           E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
         ]);
+        expect(reportedOutcomes()).toEqual(["unused"]);
       },
     );
+
+    it("is still reported when it failed, without showing an error", async () => {
+      failsAfter(connectMs, new Error("busy"));
+      const run = startRun();
+      const step = streamStep(run.tools, [writeCall], { finish: "length" });
+      await jest.advanceTimersByTimeAsync(ARGUMENT_MS);
+      await step.done;
+      await run.end();
+
+      expect(reportedOutcomes()).toEqual(["failed"]);
+      expect(run.connectionErrors()).toEqual([]);
+      expect((await run.getSandboxSessionUsage()).e2bRuntimeMs).toBe(0);
+    });
   });
 
   it("does not hold up run cleanup for a connect that never finishes", async () => {
@@ -561,5 +586,7 @@ describe("connecting the cloud workspace while the first sandbox call is written
     const later = await settle(run.sandboxManager.getSandbox());
     expect(later.sandbox).toBe(resumed);
     expect(run.getSandbox()).toBe(resumed);
+    await run.end();
+    expect(reportedOutcomes()).toEqual(["replaced"]);
   });
 });

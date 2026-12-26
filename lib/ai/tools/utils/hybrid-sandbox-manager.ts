@@ -1175,11 +1175,12 @@ export class HybridSandboxManager implements SandboxManager {
     this.mayConnectEarly = false;
     const early = this.earlyConnection;
     if (!early) return;
-    const released = early.drop(async () => {
+    const released = early.drop(async (failed) => {
       this.earlyConnection = null;
+      this.reportEarlyConnection(early, failed ? "failed" : "unused");
+      if (failed) return;
       const sandbox = this.sandbox;
       this.sandbox = null;
-      this.reportEarlyConnection(early, "unused");
       if (isE2BSandbox(sandbox))
         await releaseE2BSandboxIdleLeaseBestEffort(sandbox);
     });
@@ -1195,7 +1196,7 @@ export class HybridSandboxManager implements SandboxManager {
 
   private reportEarlyConnection(
     early: EarlyCloudConnection,
-    outcome: "used" | "failed" | "unused",
+    outcome: "used" | "failed" | "unused" | "replaced",
   ): void {
     phLogger.event("cloud_sandbox_early_connection", {
       userId: this.userID,
@@ -1460,6 +1461,8 @@ export class HybridSandboxManager implements SandboxManager {
     }
 
     if (this.cloudAcquisition) return this.cloudAcquisition;
+    if (this.earlyConnection)
+      this.reportEarlyConnection(this.earlyConnection, "replaced");
     this.earlyConnection = null;
     return this.startCloudAcquisition();
   }
