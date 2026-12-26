@@ -43,9 +43,16 @@ if (process.env.FAKE_NAVIGATION) {
   const current = path.join(bin,'current-url');
   const readyLoads = path.join(bin,'ready-loads');
   const [op, arg] = args.slice(2);
+  // A browser that dies during an action fails that command and every later one.
+  const crashed = path.join(bin,'crashed');
+  if (op === 'hover' && process.env.FAKE_CRASH) fs.writeFileSync(crashed,'');
+  if (fs.existsSync(crashed)) {
+    fs.appendFileSync(path.join(bin, 'calls'), JSON.stringify(record)+'\n');
+    process.exit(1);
+  }
   if(op==="batch") record.batch=JSON.parse(fs.readFileSync(0,"utf8"));
   if(op==="click" && process.env.FAKE_ACTION_ERROR){
-    process.stderr.write("Element not found: private-fixture");
+    process.stderr.write(process.env.FAKE_ACTION_ERROR);
     process.exit(1);
   }
   // The site answers this command by changing its cookies, storage and page.
@@ -55,19 +62,41 @@ if (process.env.FAKE_NAVIGATION) {
   }
   const page = fs.existsSync(path.join(bin,'page-text'))
     ? fs.readFileSync(path.join(bin,'page-text'),'utf8') : '';
-  const target = process.env.FAKE_NAVIGATION;
+  // expiry-site.json describes a site that signs the user out between two actions.
+  const siteFile = path.join(bin,'expiry-site.json');
+  const site = fs.existsSync(siteFile) ? JSON.parse(fs.readFileSync(siteFile,'utf8')) : null;
+  const requested = op === 'reload' && site ? fs.readFileSync(current,'utf8') : arg;
+  const target = site ? site.redirects?.[requested] ?? requested : process.env.FAKE_NAVIGATION;
+  const otherTab = path.join(bin,'other-tab-url');
+  if (op === 'tab' && arg === 'list')
+    process.stdout.write(site?.unreadable ? 'unknown' : '  [t1] Popup - about:blank\n→ [t3] Page - ' + fs.readFileSync(current,'utf8') + '\n');
+  if (op === 'tab' && arg === 'new') {
+    fs.copyFileSync(current,otherTab);
+    fs.writeFileSync(current,'about:blank');
+  }
+  // Closing a tab does not return to the page that was active before it.
+  if (op === 'tab' && arg === 'close') fs.writeFileSync(current,'about:blank');
+  if (op === 'tab' && arg === 't3') fs.renameSync(otherTab,current);
+  if (op === 'get' && arg === 'count')
+    process.stdout.write(site?.unreadable ? 'unknown' : site?.passwords?.includes(fs.readFileSync(current,'utf8')) ? '1' : '0');
+  if (op === 'cookies')
+    process.stdout.write(site?.unreadable ? 'unknown' : JSON.stringify({ success:true, data:{ cookies:(site?.cookies ?? []).map(name => ({ name })) } }));
+  if (op === 'eval' && site?.statuses) {
+    const code = site.statuses[fs.readFileSync(current,'utf8')];
+    if (code !== undefined) process.stdout.write(String(code));
+  }
   const ext = process.env.AGENT_BROWSER_EXTENSIONS;
   const previous = path.join(bin,'previous-url');
   if (op === 'back' && fs.existsSync(previous))
     fs.copyFileSync(previous,current);
   if (op === 'open' && arg.startsWith('http') && fs.existsSync(current))
     fs.copyFileSync(current,previous);
-  if (op === 'open' || op === 'dblclick') {
+  if (op === 'open' || op === 'dblclick' || (op === 'reload' && site)) {
     // Simulate Chromium evaluating the installed static rules at each document
     // request. The ledger records only requests that would reach the server.
     const rules = ext ? JSON.parse(fs.readFileSync(path.join(ext,'rules.json'),'utf8')) : [];
-    const requests = op === 'open' ? [arg] : [];
-    if (op === 'dblclick' || arg.startsWith('http')) requests.push(target);
+    const requests = op === 'dblclick' ? [] : [requested];
+    if (op === 'dblclick' || requested.startsWith('http')) requests.push(target);
     record.sent = [];
     for (const url of requests) {
       if (url.startsWith('http')) {
@@ -99,7 +128,7 @@ if (process.env.FAKE_NAVIGATION) {
   }
   if (op === 'get' && arg === 'url')
     process.stdout.write(fs.existsSync(current) ? fs.readFileSync(current) : 'about:blank');
-  if (op === 'get' && arg === 'text') process.stdout.write(page || 'Signed in');
+  if (op === 'get' && arg === 'text') process.stdout.write(page || (site?.text ?? 'Signed in'));
   if (op === 'get' && arg === 'cdp-url' && !process.env.FAKE_NO_DEVTOOLS)
     process.stdout.write(fs.readFileSync(path.join(bin,'cdp-url'),'utf8')
       .replace('127.0.0.1', process.env.FAKE_DEVTOOLS_HOST || '127.0.0.1'));
@@ -1346,13 +1375,15 @@ if (typeof it !== "undefined") {
   );
   linux("reports a useful CLI reason without forwarding raw stderr", () => {
     withHarness((h) => {
-      const result = broker(h, "click", {
-        FAKE_ACTION_ERROR: "1",
-        FAKE_NAVIGATION: accountUrl,
-      });
-      expect(result.ok).toBe(false);
-      expect(result.error).toMatch(/element not found/i);
-      expect(JSON.stringify(result)).not.toContain("private-fixture");
+      for (const reason of ["Element not found", "Unknown ref"]) {
+        const result = broker(h, "click", {
+          FAKE_ACTION_ERROR: reason + ": private-fixture",
+          FAKE_NAVIGATION: accountUrl,
+        });
+        expect(result.ok).toBe(false);
+        expect(result.error).toMatch(/element not found.*new snapshot/i);
+        expect(JSON.stringify(result)).not.toContain("private-fixture");
+      }
     });
   });
   linux(
@@ -1367,6 +1398,274 @@ if (typeof it !== "undefined") {
     "resumed broker requires a successful snapshot of the same session",
     verifyResumedBroker,
   );
+  describe("a saved login the site stops accepting during the run", () => {
+    const app = "https://app.example.test";
+    const login = app + "/login";
+    const dashboard = app + "/dashboard";
+    type Site = {
+      redirects?: Record<string, string>;
+      passwords?: string[];
+      cookies?: string[];
+      statuses?: Record<string, number>;
+      text?: string;
+      unreadable?: boolean;
+    };
+    const saved = { url: accountUrl, marker: "", cookies: ["sid"] };
+    const signedIn: Site = { cookies: ["sid"] };
+    const scenario = (
+      run: (tools: {
+        h: Harness;
+        site: (site: Site) => void;
+        act: (action: object, login?: object | null) => any;
+        load: () => any;
+        rechecks: () => number;
+      }) => void,
+    ) =>
+      withHarness((h) => {
+        const site = (value: Site) =>
+          writeFileSync(h.bin + "/expiry-site.json", JSON.stringify(value));
+        site(signedIn);
+        run({
+          h,
+          site,
+          act: (action, watched = saved) =>
+            broker(h, {
+              ...action,
+              ...(watched && { login: watched }),
+            } as ProtectedBrowserAction),
+          /** The check the worker runs right after it loads the login. */
+          load: () =>
+            JSON.parse(
+              h.shell(
+                savedLoginCommand("check-login", h.root, "saved-admin", saved),
+                {
+                  HACKERAI_BROWSER_ALLOWED_ORIGINS:
+                    JSON.stringify(allowedOrigins),
+                  FAKE_NAVIGATION: accountUrl,
+                },
+              ).stdout,
+            ),
+          rechecks: () =>
+            h.calls().filter((c) => c.args.slice(2).join(" ") === "tab new")
+              .length,
+        });
+      });
+
+    linux.each(["reload", "open", "snapshot"])(
+      "asks the check page again when %s lands on the sign-in page",
+      (action) =>
+        scenario(({ h, site, act }) => {
+          expect(
+            act({ action: "open", url: dashboard }).signIn,
+          ).toBeUndefined();
+          site({ redirects: { [accountUrl]: login, [dashboard]: login } });
+          // The page can also redirect by itself while the Agent is idle.
+          if (action === "snapshot")
+            writeFileSync(h.bin + "/current-url", login);
+          const result = act({ action, url: dashboard });
+          expect(result.signIn.check).toEqual({ url: login, marker: null });
+          // The check ran elsewhere: the Agent's page is still in front.
+          expect(readFileSync(h.bin + "/current-url", "utf8")).toBe(login);
+          expect(existsSync(h.bin + "/other-tab-url")).toBe(false);
+          expect(h.calls().every((c) => c.locked)).toBe(true);
+        }),
+    );
+    linux("notices a sign-in form shown in place and a lost marker", () =>
+      scenario(({ site, act }) => {
+        const marked = { ...saved, marker: "Signed in" };
+        expect(act({ action: "open", url: dashboard }, marked).ok).toBe(true);
+        site({ cookies: ["sid"], passwords: [dashboard], text: "Welcome" });
+        expect(act({ action: "reload" }, marked).signIn.check).toEqual({
+          url: accountUrl,
+          marker: false,
+        });
+      }),
+    );
+    linux("notices a redirect to a sign-in service outside the site", () =>
+      scenario(({ site, act }) => {
+        act({ action: "open", url: dashboard });
+        const service = "https://id.example.net/authorize";
+        site({ redirects: { [accountUrl]: service, [dashboard]: service } });
+        const result = act({ action: "reload" });
+        expect(result).toMatchObject({ ok: false, blocked: true });
+        expect(result.signIn.check.blocked).toBe(true);
+      }),
+    );
+    linux("opens the last good page again when the check page is public", () =>
+      scenario(({ site, act }) => {
+        act({ action: "open", url: dashboard + "?tab=1" });
+        site({ redirects: { [dashboard + "?tab=1"]: login } });
+        const { signIn } = act({ action: "reload" });
+        expect(signIn.check).toEqual({ url: accountUrl, marker: null });
+        expect(signIn.previous).toBe(true);
+      }),
+    );
+    linux("notices that the site removed the sign-in cookies", () =>
+      scenario(({ site, act, rechecks }) => {
+        // Never seen in the browser: nothing was removed.
+        site({ cookies: ["theme"] });
+        expect(act({ action: "open", url: dashboard }).signIn).toBeUndefined();
+        site(signedIn);
+        expect(act({ action: "get_text" }).signIn).toBeUndefined();
+        site({ cookies: ["theme"] });
+        expect(act({ action: "get_text" }).signIn.cookiesGone).toBe(true);
+        expect(rechecks()).toBe(1);
+      }),
+    );
+    linux("returns a snapshot whose refs still work after the recheck", () =>
+      scenario(({ h, site, act }) => {
+        act({ action: "open", url: dashboard });
+        site({ cookies: ["sid"], passwords: [dashboard] });
+        const result = act({ action: "snapshot" });
+        expect(result.ok).toBe(true);
+        expect(Object.keys(result.signIn)).not.toContain("output");
+        // The CLI forgets every ref when it opens or switches tabs.
+        const ops = h.calls().map((c) => c.args[2]);
+        expect(ops.lastIndexOf("snapshot")).toBeGreaterThan(
+          ops.lastIndexOf("tab"),
+        );
+      }),
+    );
+    linux("notices cookies that are already gone at the first action", () =>
+      scenario(({ site, act, load, rechecks }) => {
+        expect(load()).toEqual({ url: accountUrl, marker: null });
+        site({ cookies: ["theme"] });
+        const { signIn } = act({ action: "open", url: dashboard });
+        expect(signIn.check).toEqual({ url: accountUrl, marker: null });
+        expect(signIn.cookiesGone).toBe(true);
+        expect(rechecks()).toBe(1);
+      }),
+    );
+    linux("ignores cookies the browser never listed, even after loading", () =>
+      scenario(({ site, act, load, rechecks }) => {
+        site({ cookies: ["theme"] });
+        expect(load()).toEqual({ url: accountUrl, marker: null });
+        for (const action of ["open", "get_text", "reload"])
+          expect(act({ action, url: dashboard }).signIn).toBeUndefined();
+        expect(rechecks()).toBe(0);
+      }),
+    );
+    linux("answers once when the browser dies during an action", () =>
+      scenario(({ h, act }) => {
+        act({ action: "open", url: dashboard });
+        h.resetCalls();
+        const result = broker(
+          h,
+          {
+            action: "hover",
+            target: "@e1",
+            login: saved,
+          } as ProtectedBrowserAction,
+          { FAKE_CRASH: "1" },
+        );
+        expect(result).toEqual({
+          ok: false,
+          error: "Browser command failed (exit 1).",
+        });
+        expect(h.calls().length).toBeLessThan(10);
+      }),
+    );
+    linux("still warns about a sign-in page when it cannot be rechecked", () =>
+      scenario(({ site, act, rechecks }) => {
+        site({ redirects: { [dashboard]: login }, unreadable: true });
+        const result = act({ action: "open", url: dashboard });
+        expect(result.url).toBe(login);
+        expect(result.signIn.check).toEqual({ url: null, marker: null });
+        expect(rechecks()).toBe(0);
+      }),
+    );
+    linux("does not take a refused page for a sign-out", () =>
+      scenario(({ site, act, rechecks }) => {
+        act({ action: "open", url: dashboard });
+        site({
+          cookies: ["sid"],
+          redirects: { [app + "/users"]: app + "/unauthorized" },
+          text: "403 Forbidden",
+        });
+        for (const path of ["/admin", "/users"]) {
+          const result = act({ action: "open", url: app + path });
+          expect(result.ok).toBe(true);
+          expect(result.signIn).toBeUndefined();
+          expect(act({ action: "get_text" }).output).toBe("403 Forbidden");
+        }
+        expect(rechecks()).toBe(0);
+      }),
+    );
+    linux(
+      "reports a login that still works when one page asks to sign in",
+      () =>
+        scenario(({ site, act, rechecks }) => {
+          act({ action: "open", url: dashboard });
+          // Some apps send a user without permission to the sign-in page.
+          site({ cookies: ["sid"], redirects: { [app + "/admin"]: login } });
+          const { signIn } = act({ action: "open", url: app + "/admin" });
+          expect(signIn).toEqual({
+            check: { url: accountUrl, marker: null },
+            previous: false,
+            cookiesGone: false,
+          });
+          expect(act({ action: "snapshot" }).signIn).toBeUndefined();
+          expect(rechecks()).toBe(1);
+        }),
+    );
+    linux("leaves a sign-in session on its sign-in page alone", () =>
+      scenario(({ h, site, act }) => {
+        site({ passwords: [login] });
+        for (const action of ["open", "snapshot", "get_text", "reload"]) {
+          const result = act({ action, url: login }, null);
+          expect(result.ok).toBe(true);
+          expect(result.signIn).toBeUndefined();
+        }
+        const used = h.calls().map((c) => c.args[2]);
+        expect(used).not.toContain("tab");
+        expect(used).not.toContain("cookies");
+      }),
+    );
+    linux("closing the login releases a takeover nobody can verify", () =>
+      scenario(({ h, act }) => {
+        act({ action: "open", url: dashboard });
+        h.shell(browserSessionCommand("pause", h.root, 0));
+        h.shell(browserSessionCommand("resume", h.root, 0));
+        const close = (name: string) =>
+          h.shell(savedLoginCommand("close-login", h.root, name)).status;
+        expect(close("saved-other")).toBe(0);
+        expect(existsSync(h.root + "/verify-required")).toBe(true);
+        expect(close("saved-admin")).toBe(0);
+        expect(existsSync(h.root + "/verify-required")).toBe(false);
+      }),
+    );
+    linux(
+      "reports check-page HTTP 429, 503 and 403 statuses without marking cookies gone or re-opening previous",
+      () =>
+        scenario(({ site, act, load }) => {
+          const marked = { ...saved, marker: "Signed in as Alice" };
+          for (const statusCode of [429, 503, 403]) {
+            site({
+              cookies: ["sid"],
+              statuses: { [accountUrl]: statusCode },
+              text: "Temporarily blocked",
+            });
+            expect(load()).toEqual({
+              url: accountUrl,
+              marker: null,
+              status: statusCode,
+            });
+            site({
+              cookies: [],
+              passwords: [dashboard],
+              statuses: { [accountUrl]: statusCode },
+              text: "Temporarily blocked",
+            });
+            const { signIn } = act({ action: "open", url: dashboard }, marked);
+            expect(signIn).toEqual({
+              check: { url: accountUrl, marker: false, status: statusCode },
+              previous: false,
+              cookiesGone: false,
+            });
+          }
+        }),
+    );
+  });
   describe("values a site changes during the run", () => {
     const COOKIE = "synthetic-rotated-cookie-4d7e";
     const NESTED = "synthetic-rotated-nested-83bc";

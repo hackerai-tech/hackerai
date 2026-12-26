@@ -66,4 +66,41 @@ describe("saved login identity check", () => {
       }),
     ).toBe("unknown");
   });
+
+  it("treats 403, 429 and 5xx check responses as unknown even when marker is missing or redirected", () => {
+    for (const httpStatus of [403, 429, 500, 502, 503, 504]) {
+      expect(
+        classifySavedLoginCheck({
+          target: TARGET,
+          finalUrl: TARGET,
+          markerFound: false,
+          httpStatus,
+        }),
+      ).toBe("unknown");
+      expect(
+        classifySavedLoginCheck({
+          target: TARGET,
+          finalUrl: "https://app.example.test/waf-block",
+          markerFound: false,
+          httpStatus,
+        }),
+      ).toBe("unknown");
+    }
+    expect(
+      classifySavedLoginCheck({
+        target: TARGET,
+        finalUrl: "https://app.example.test/login",
+        markerFound: false,
+        httpStatus: 200,
+      }),
+    ).toBe("logged_out");
+    expect(
+      classifySavedLoginCheck({
+        target: TARGET,
+        finalUrl: TARGET,
+        markerFound: false,
+        httpStatus: 401,
+      }),
+    ).toBe("logged_out");
+  });
 });

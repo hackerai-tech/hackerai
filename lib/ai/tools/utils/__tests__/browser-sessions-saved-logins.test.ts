@@ -301,6 +301,24 @@ describe("saved logins in the browser owner", () => {
       marker: true,
     });
     expect(commands.run.mock.calls.at(-1)![0]).toContain("'Signed in'");
+    // Without the status, a rate-limited page with no marker reads as signed out.
+    reply = async () => ({
+      exitCode: 0,
+      stdout:
+        '{"url":"https://app.example.test/account","marker":false,"status":429}\n',
+    });
+    await expect(
+      owner.checkSession(
+        sandbox,
+        "saved-alice",
+        "https://app.example.test/account",
+        "Signed in",
+      ),
+    ).resolves.toEqual({
+      url: "https://app.example.test/account",
+      marker: false,
+      status: 429,
+    });
     reply = async () => Promise.reject(new Error("transport"));
     await expect(
       owner.checkSession(sandbox, "saved-alice", "https://app.example.test/"),
