@@ -12,6 +12,7 @@ import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
 import {
   getLatestUserTaskText,
   isNotesRelevantRecallEnabled,
+  preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
 import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
@@ -2518,6 +2519,21 @@ export const agentLongTask = task({
 
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
+      const notesEnabled = userCustomization?.include_notes ?? true;
+      // Evaluated once per task run and shared by the tools and recall.
+      const notesRecallAssignment = notesEnabled
+        ? isNotesRelevantRecallEnabled(userId)
+        : Promise.resolve(false);
+      const notesRecallScope = {
+        taskText: getLatestUserTaskText(truncatedMessages),
+        projectId: projectContext.projectId,
+      };
+      // Overlaps message preparation instead of delaying the first model call.
+      const preloadedRecall = preloadRelevantNotesSection(
+        notesRecallAssignment,
+        { userId, scope: notesRecallScope },
+      );
+
       let {
         processedMessages,
         selectedModel,
@@ -2680,11 +2696,6 @@ export const agentLongTask = task({
       const projectFindingsAssignment =
         isFindingProjectOccurrencesEnabled(userId);
       const scheduleToolsEnabled = canUseSchedules(subscription);
-      const notesEnabled = userCustomization?.include_notes ?? true;
-      // Evaluated once per task run and shared by the tools and recall.
-      const notesRecallAssignment = notesEnabled
-        ? isNotesRelevantRecallEnabled(userId)
-        : Promise.resolve(false);
 
       const estimatedInputTokens = await estimatePreflightInputTokens({
         mode,
@@ -3967,10 +3978,7 @@ export const agentLongTask = task({
               subscription,
               shouldIncludeNotes: userCustomization?.include_notes ?? true,
               relevantRecall: (await notesRecallAssignment)
-                ? {
-                    taskText: getLatestUserTaskText(truncatedMessages),
-                    projectId: projectContext.projectId,
-                  }
+                ? notesRecallScope
                 : undefined,
             };
             const trackedProvider = createTrackedProvider();
@@ -3987,7 +3995,10 @@ export const agentLongTask = task({
                 cloudSandboxProvider,
                 selectedModelOverride,
               ),
-              injectNotesIntoMessages(finalMessages, noteInjectionOpts),
+              injectNotesIntoMessages(finalMessages, {
+                ...noteInjectionOpts,
+                preloadedRecall,
+              }),
             ]);
             // Keep system prompt immutable across goal continuation runs so
             // cross-run KV prompt caching and cache_stable_history_v1 stay
