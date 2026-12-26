@@ -11221,23 +11221,32 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
-    it("reports Desktop's own unconfirmed Stop before an ordinary path error", async () => {
-      const { sandbox, open, result } = openQuestions();
-      await jest.advanceTimersByTimeAsync(0);
-      // Desktop refuses new commands with this result until it is reopened.
-      const refused = { ...ok(), exitCode: -1 };
-      (sandbox as any).commandReceipts.set(refused, {
-        desktopStopUnconfirmed: true,
-      });
-      open.get(PATH_QUESTION)!.reject(new Error("path failed"));
-      open.get(CURL_QUESTION)!.resolve(refused);
-      open.get(OPTIONS_QUESTION)!.resolve(ok(CURL_OPTIONS));
-      const failure = await result;
-      expect(isDesktopStopUnconfirmed(failure)).toBe(true);
-      expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
-        attachment_download_phase: "http_client",
-      });
-    });
+    it.each([
+      [CURL_QUESTION, "http_client"],
+      [OPTIONS_QUESTION, "curl_capabilities"],
+    ])(
+      "reports Desktop's own unconfirmed Stop, from %s, before an ordinary path error",
+      async (refusedQuestion, phase) => {
+        const { sandbox, open, result } = openQuestions();
+        await jest.advanceTimersByTimeAsync(0);
+        // Desktop refuses new commands with this result until it is reopened.
+        const refused = { ...ok(), exitCode: -1 };
+        (sandbox as any).commandReceipts.set(refused, {
+          desktopStopUnconfirmed: true,
+        });
+        open.get(PATH_QUESTION)!.reject(new Error("path failed"));
+        for (const question of [CURL_QUESTION, OPTIONS_QUESTION])
+          open
+            .get(question)!
+            .resolve(question === refusedQuestion ? refused : ok("curl"));
+        const failure = await result;
+        expect(isDesktopStopUnconfirmed(failure)).toBe(true);
+        expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+          attachment_download_phase: phase,
+        });
+        expect((sandbox as any).curlCaps).toBeNull();
+      },
+    );
   });
 
   describe("Windows file download shell-context stage diagnostics", () => {

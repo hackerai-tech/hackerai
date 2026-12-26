@@ -3653,6 +3653,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         signal,
         displayName: "",
       });
+      this.throwIfAttachmentProbeStopUnconfirmed(probe);
       const help = probe.stdout || "";
       caps = {
         retryAllErrors: help.includes("--retry-all-errors"),
@@ -3661,6 +3662,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       };
     } catch (error) {
       throwIfAttachmentAborted(signal, error);
+      if (isDesktopStopUnconfirmed(error)) throw error;
       caps = {
         retryAllErrors: false,
         retryConnrefused: false,
