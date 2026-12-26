@@ -55,6 +55,15 @@ export function CloudWorkspaceRecovery({
   const checks = useRef(0);
   const exposed = useRef<string | null>(null);
   const statusReadGeneration = useRef(0);
+  // A manual check is answered by whichever read is current when it settles,
+  // so a newer poll or cross-tab read cannot swallow its announcement.
+  const manualCheckPending = useRef(false);
+  const settleManualCheck = useCallback((announce: boolean) => {
+    if (!manualCheckPending.current) return;
+    manualCheckPending.current = false;
+    setManualChecking(false);
+    setManualCheckAnnounced(announce);
+  }, []);
   const lastChatIdRef = useRef(chatId);
   useEffect(() => {
     if (lastChatIdRef.current === chatId) return;
@@ -90,11 +99,7 @@ export function CloudWorkspaceRecovery({
     view.status === "hidden" ||
     (view.status === "recovered" && !observedRecovery);
   const refresh = useCallback(
-    async (
-      signal?: AbortSignal,
-      reportError = true,
-      invalidate = false,
-    ): Promise<RecoveryView["status"] | null> => {
+    async (signal?: AbortSignal, reportError = true, invalidate = false) => {
       const generation = ++statusReadGeneration.current;
       const read = beginRead?.(invalidate);
       const isCurrent = () =>
@@ -114,7 +119,8 @@ export function CloudWorkspaceRecovery({
           setLastCheckedAt(Date.now());
           updateView(next);
           setError(false);
-          return next.status;
+          settleManualCheck(next.status === "support");
+          return;
         }
       } catch {
         if (isCurrent() && read !== undefined) finishRead?.(read);
@@ -125,9 +131,10 @@ export function CloudWorkspaceRecovery({
           setError(true);
         }
       }
-      return null;
+      // The latest read failed or was aborted: end any pending manual check.
+      if (generation === statusReadGeneration.current) settleManualCheck(false);
     },
-    [updateView, beginRead, finishRead],
+    [updateView, beginRead, finishRead, settleManualCheck],
   );
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
@@ -224,6 +231,7 @@ export function CloudWorkspaceRecovery({
     checks.current = 0;
     setChecksStopped(false);
     statusReadGeneration.current += 1;
+    settleManualCheck(false);
     setBusy(true);
     setError(false);
     try {
@@ -278,17 +286,14 @@ export function CloudWorkspaceRecovery({
       setContactingSupport(false);
     }
   }
-  async function checkStatus() {
+  function checkStatus() {
     checks.current = 0;
     setChecksStopped(false);
+    manualCheckPending.current = true;
     setManualChecking(true);
     setManualCheckAnnounced(false);
-    try {
-      // A GET only. It never submits consent or asks for another recovery.
-      setManualCheckAnnounced((await refresh()) === "support");
-    } finally {
-      setManualChecking(false);
-    }
+    // A GET only. It never submits consent or asks for another recovery.
+    void refresh();
   }
   const support = view.status === "support";
   if (hidden && !error && surface !== "workspace_dialog") return null;

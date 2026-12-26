@@ -630,6 +630,45 @@ it("makes a support-state status check a visible read, never a retry", async () 
   }
 });
 
+it("announces a manual support check answered by a newer background poll", async () => {
+  jest.useFakeTimers();
+  try {
+    const announced = "Status checked. Your workspace still needs support.";
+    let finishManual!: (response: ReturnType<typeof respond>) => void;
+    fetchMock
+      .mockResolvedValueOnce(respond({ status: "support", reference: "CR-1" }))
+      .mockImplementationOnce(
+        () => new Promise((resolve) => (finishManual = resolve)),
+      )
+      .mockResolvedValueOnce(respond({ status: "support", reference: "CR-1" }));
+    render(<CloudWorkspaceRecovery />);
+    await act(async () => {});
+    const check = screen.getByRole("button", { name: "Check status" });
+    fireEvent.click(check);
+    expect(screen.getByText("Checking status…")).toBeVisible();
+    // The 5s poll supersedes the delayed manual read and settles the check.
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole("status")).toHaveTextContent(announced);
+    expect(screen.getByText(/Still needs support · checked/)).toBeVisible();
+    expect(check).toBeEnabled();
+    // The stale manual response must not overwrite the newer support view.
+    await act(async () => {
+      finishManual(respond({ status: "offered", token }));
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(announced);
+    expect(screen.getByText("CR-1")).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Recover workspace" }),
+    ).not.toBeInTheDocument();
+    expect(fetchMock.mock.calls.every(([, opts]) => !opts?.method)).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
+});
+
 it("keeps one Check status in the support state after automatic checks stop", async () => {
   jest.useFakeTimers();
   try {
