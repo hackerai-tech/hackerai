@@ -171,7 +171,6 @@ describe("routine terminal log sampling", () => {
     { timedOut: true, exitCode: 0 },
     { recovered: true, exitCode: 0 },
     { recordPersistenceFailed: true, exitCode: 0 },
-    { recordPersistenceStatus: "pending", exitCode: 0 },
     { status: "unknown", session: "PRIVATE" },
     { success: false, exitCode: 0 },
     {},
@@ -300,19 +299,25 @@ test.each([
   },
 );
 
-// Pending saves must remain diagnosable without claiming lost evidence.
-test("run_terminal_cmd logs pending checkpoint state separately from failure", async () => {
-  const toolName = "run_terminal_cmd";
+// A slow save is routine on a user's own computer: sample it like any other call.
+test("samples a pending save and reports it separately from a failed one", async () => {
+  const pendingCall = () =>
+    withTerminalCallTiming(context, "run_terminal_cmd", async () => ({
+      result: { exitCode: 0, recordPersistenceStatus: "pending" },
+    }))({}, options);
 
-  await withTerminalCallTiming(context, toolName, async () => ({
-    result: { exitCode: 0, recordPersistenceStatus: "pending" },
-  }))({}, options);
+  jest.mocked(sampleDiagnosticOperation).mockReturnValue(false);
+  await pendingCall();
+  expect(phLogger.info).not.toHaveBeenCalled();
+
+  jest.mocked(sampleDiagnosticOperation).mockReturnValue(true);
+  await pendingCall();
   expect(phLogger.info).toHaveBeenCalledWith(
     "terminal_call_finished",
     expect.objectContaining({
       record_persistence_status: "pending",
       record_persistence_failed: false,
-      telemetry_selection: "diagnostic",
+      telemetry_selection: "sampled",
     }),
   );
 });

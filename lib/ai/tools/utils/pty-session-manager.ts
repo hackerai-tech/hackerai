@@ -40,6 +40,8 @@ const FAILED_COMMAND_CLEANUP_RETRY_MAX_MS = 30_000;
 const MAX_FAILED_COMMAND_CLEANUP_ATTEMPTS = 6;
 const RECORD_CHECKPOINT_INTERVAL_MS = 10_000;
 const RECORD_CHECKPOINT_WAIT_MS = 2_000;
+/** How long a slow save may hold back a request to the user. */
+const RECORD_SUSPEND_WAIT_MS = 4_000;
 export const START_CHECKPOINT_DELAY_MS = 3_000;
 
 type RecordCheckpointIssueReason =
@@ -239,22 +241,58 @@ export class PtySessionManager {
     chatId: string,
     sessionId: string,
   ): Promise<boolean> {
-    const groups = [...(this.recordWork.get(chatId) ?? [])].filter(
-      (work) => work.sessionId === sessionId,
+    return this.waitForCheckpoints(
+      [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.sessionId === sessionId,
+      ),
+      RECORD_CHECKPOINT_WAIT_MS,
     );
+  }
+
+  /**
+   * Let the open record writes land before the run suspends. A suspension
+   * cuts their connections, which leaves a finished command without a record
+   * or recorded as "running". Stop ends the wait; closeAll still drains.
+   */
+  async finishRecordsBeforeSuspend(
+    chatId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const deadline = Date.now() + RECORD_SUSPEND_WAIT_MS;
+    // A parallel command can open its save while earlier ones are landing.
+    for (;;) {
+      const open = [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.checkpoints.size > 0,
+      );
+      if (!open.length) return;
+      if (await this.waitForCheckpoints(open, deadline - Date.now(), signal))
+        return;
+    }
+  }
+
+  /** Resolves true if a write is still open at the deadline or on abort. */
+  private async waitForCheckpoints(
+    groups: RecordWork[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const pending = () => groups.some((work) => work.checkpoints.size > 0);
     if (!pending()) return false;
+    if (signal?.aborted) return true;
     return new Promise<boolean>((resolve) => {
       const finish = (stillPending: boolean) => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", giveUp);
         for (const work of groups) work.checkpointWaiters.delete(notify);
         resolve(stillPending);
       };
+      const giveUp = () => finish(true);
       const notify = () => {
         // Coalesced writes stay owned by the same group until its final save.
         if (!pending()) finish(false);
       };
-      const timer = setTimeout(() => finish(true), RECORD_CHECKPOINT_WAIT_MS);
+      const timer = setTimeout(giveUp, timeoutMs);
+      signal?.addEventListener("abort", giveUp, { once: true });
       for (const work of groups) work.checkpointWaiters.add(notify);
       // Timeout removes observers even if the underlying transport never settles.
       notify();
@@ -716,20 +754,25 @@ export class PtySessionManager {
    * Remove a completed, unexposed session without sending a redundant kill.
    * Used for ordinary non-interactive commands that finish inside the initial
    * run_terminal_cmd wait window.
+   *
+   * `waitForRecord: false` returns while the final save is still open. It stays
+   * owned here: closeAll, finishRecordsBeforeSuspend and a later read of this
+   * session wait for it.
    */
   async forget(
     chatId: string,
     sessionId: string,
-    options?: { skipCheckpoint?: boolean },
+    options?: { skipCheckpoint?: boolean; waitForRecord?: boolean },
   ): Promise<void> {
     const session = this.chats.get(chatId)?.get(sessionId);
     if (!session) return;
     if (!options?.skipCheckpoint) {
       // create() records an exit one microtask after the handle reports it.
-      // Snapshot after that, or a finished command is saved as "running" and
-      // the wait below also covers the write that corrects it.
+      // Snapshot after that, or a finished command is saved as "running", and
+      // removing the session below would drop the write that corrects it.
       await Promise.resolve();
-      await this.checkpoint(session);
+      const saved = this.checkpoint(session);
+      if (options?.waitForRecord !== false) await saved;
     }
     this.removeSession(session);
   }

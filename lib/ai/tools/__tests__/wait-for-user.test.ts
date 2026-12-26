@@ -487,6 +487,23 @@ describe("wait_for_user", () => {
     expect(onWaitResume).toHaveBeenCalledTimes(1);
   });
 
+  it("does not start the wait before the suspend hook has finished", async () => {
+    let finishHook!: () => void;
+    const onWaitSuspend = jest.fn(
+      () => new Promise<void>((resolve) => (finishHook = resolve)),
+    );
+    const running = execute({}, { onWaitSuspend });
+    while (!onWaitSuspend.mock.calls.length)
+      await new Promise((resolve) => setImmediate(resolve));
+
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(forToken).not.toHaveBeenCalled();
+
+    finishHook();
+    await running;
+    expect(forToken).toHaveBeenCalledTimes(1);
+  });
+
   it("does not suspend the E2B lease when beforeSuspend fails", async () => {
     const onWaitSuspend = jest.fn(async () => {});
     const onWaitResume = jest.fn();
