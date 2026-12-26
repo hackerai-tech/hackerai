@@ -129,10 +129,41 @@ describe("automatic finding check gate", () => {
     ).toEqual({ eligible: false, reason: "same_weakness_on_host" });
   });
 
-  it("ignores CWE case and surrounding spaces", () => {
+  it("ignores CWE case, leading zeros, and surrounding spaces", () => {
     const key = (cwe: string) => findingCheckKey({ ...finding, cwe });
     expect(key(" cwe-89 ")).toBe(key("CWE-89"));
+    expect(key("CWE-089")).toBe(key("CWE-89"));
+    expect(key("CWE-089")).not.toBe(key("CWE-890"));
+    expect(
+      decide({
+        finding: { ...finding, cwe: "CWE-089" },
+        startedCheckKeys: [key("CWE-89")],
+      }),
+    ).toEqual({ eligible: false, reason: "same_weakness_on_host" });
     expect(key(" ")).toBe(findingCheckKey({ ...finding, cwe: undefined }));
+  });
+
+  it("ignores embedded URL query values when classifying titles without a CWE", () => {
+    const xssKey = findingCheckKey({
+      ...finding,
+      cwe: undefined,
+      title: "Reflected XSS in search",
+    });
+    const ssrfWithQueryValue = {
+      ...finding,
+      cwe: undefined,
+      title: "SSRF at https://shop.example.com/fetch?url=xss",
+    };
+    expect(findingCheckKey(ssrfWithQueryValue)).not.toBe(xssKey);
+    expect(
+      decide({
+        finding: ssrfWithQueryValue,
+        startedCheckKeys: [xssKey],
+      }),
+    ).toEqual({
+      eligible: true,
+      key: findingCheckKey(ssrfWithQueryValue),
+    });
   });
 
   it("groups by category without a CWE, but never groups uncategorized findings", () => {
@@ -142,6 +173,21 @@ describe("automatic finding check gate", () => {
       key("SQL injection in filters"),
     );
     expect(key("Odd behavior A")).not.toBe(key("Odd behavior B"));
+  });
+
+  it("keeps unsupported URL schemes apart and normalizes localhost with paths", () => {
+    const key = (target: string) =>
+      findingCheckKey({ ...finding, endpoint: undefined, target });
+    expect(key("ftp://files-a.example.test")).not.toBe(
+      key("ftp://files-b.example.test"),
+    );
+    expect(key("ssh://bastion-a.example.test")).not.toBe(
+      key("ssh://bastion-b.example.test"),
+    );
+    expect(key("localhost/api/orders")).toBe(
+      key("http://localhost/api/orders"),
+    );
+    expect(key("localhost/api/orders")).toBe(key("localhost/api/invoices"));
   });
 
   it("keeps targets without a host apart", () => {

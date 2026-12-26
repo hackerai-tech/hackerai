@@ -48,6 +48,15 @@ describe("buildFindingValidationInput", () => {
     expect(objective).toContain(JSON.stringify(userScope));
   });
 
+  it("omits invalid method text that could carry query values", () => {
+    const { objective } = buildFindingValidationInput({
+      report: { ...report, method: "GET /x?token=CANARY123" },
+      userScope,
+    });
+    expect(objective).not.toContain("CANARY123");
+    expect(objective).not.toContain('"method"');
+  });
+
   it("never carries the first Agent's proof, evidence, analysis, confidence or severity", () => {
     const input = buildFindingValidationInput({ report, userScope });
     const prompt = getSubagentProfileDefinition(

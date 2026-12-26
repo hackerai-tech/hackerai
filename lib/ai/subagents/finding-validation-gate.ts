@@ -17,15 +17,48 @@ type CheckedFinding = Pick<
 const normalizeText = (value: string): string =>
   value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 
+const decodeSafeParamName = (part: string): string[] => {
+  const eqIndex = part.indexOf("=");
+  if (eqIndex <= 0) return [];
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(part.slice(0, eqIndex));
+  } catch {
+    return [];
+  }
+  return /^[\w.[\]-]+$/.test(decoded) ? [decoded] : [];
+};
+
+/** Keep parameter names but drop their values, which often hold the payload. */
+export const withoutPayloadValues = (location: string): string => {
+  const [path, ...query] = location.split("#")[0].split("?");
+  const names = query.join("?").split("&").flatMap(decodeSafeParamName);
+  return names.length > 0 ? `${path}?${names.join("&")}` : path;
+};
+
+const EMBEDDED_URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`)]+/gi;
+const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
+
+/** Strip query values from URLs inside free-text titles without truncating prose. */
+export const redactEmbeddedUrls = (text: string): string =>
+  text.replace(EMBEDDED_URL_PATTERN, (match) => {
+    const trailing = match.match(TRAILING_PUNCTUATION)?.[0] ?? "";
+    const rawUrl = trailing ? match.slice(0, -trailing.length) : match;
+    return `${withoutPayloadValues(rawUrl)}${trailing}`;
+  });
+
 /** Without a CWE or known category, the title keeps unrelated findings apart. */
 export const findingWeaknessClass = ({
   cwe,
   title,
 }: Pick<CheckedFinding, "cwe" | "title">): string => {
-  const normalizedCwe = cwe ? normalizeText(cwe) : "";
+  const normalizedCwe = cwe
+    ? normalizeText(cwe).replace(/^cwe-0*(\d+)$/, "cwe-$1")
+    : "";
   if (normalizedCwe) return normalizedCwe;
-  const category = deriveFindingCategory({ title });
-  return category === "other" ? normalizeText(title) : category;
+  const sanitizedTitle = redactEmbeddedUrls(title);
+  const category = deriveFindingCategory({ title: sanitizedTitle });
+  return category === "other" ? normalizeText(sanitizedTitle) : category;
 };
 
 const urlHost = (value: string): string | undefined => {
@@ -55,10 +88,15 @@ const findingHost = ({
 }: Pick<CheckedFinding, "target" | "endpoint">): string => {
   const host = urlHost(endpoint ?? "") ?? urlHost(target);
   if (host) return host;
-  const authority = target.trim().split(/[/?#]/)[0];
-  const bare = /[.:]/.test(authority)
-    ? normalizeNoteTarget(authority)
-    : undefined;
+  const trimmedTarget = target.trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedTarget)) {
+    return normalizeText(trimmedTarget);
+  }
+  const authority = trimmedTarget.split(/[/?#]/)[0];
+  const bare =
+    /[.:]/.test(authority) || authority.toLowerCase() === "localhost"
+      ? normalizeNoteTarget(authority)
+      : undefined;
   // Local paths and descriptions have no host, so compare them whole.
   return bare?.ok
     ? canonicalizeBareAuthority(bare.target)
