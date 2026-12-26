@@ -100,6 +100,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
+        with:
+          save: "true"
       - name: Restore TypeScript incremental cache
         id: tsbuildinfo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -308,6 +310,10 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
           output: codeql-results
+          # Zipping and uploading the database adds about a minute (sometimes
+          # six) to every main scan. Alerts come from the SARIF upload, so the
+          # nightly run keeps a downloadable copy and main pushes skip it.
+          upload-database: ${{ github.event_name == 'schedule' }}
           # During migration, default setup stays active while this replacement
           # is verified. Remove the temporary repository variable after handoff.
           upload: ${{ vars.HACKERAI_CODEQL_UPLOAD == 'false' && 'never' || 'always' }}

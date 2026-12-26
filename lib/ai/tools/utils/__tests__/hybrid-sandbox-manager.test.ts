@@ -2195,52 +2195,153 @@ describe("Agent connection interruption", () => {
     if (priorSecret === undefined) delete process.env.CENTRIFUGO_TOKEN_SECRET;
     else process.env.CENTRIFUGO_TOKEN_SECRET = priorSecret;
   });
-  it("never sweeps or drops the connection its own run is waiting for", async () => {
-    const manager = new HybridSandboxManager(
-      "u",
-      jest.fn(),
-      "desktop-environment:machine",
-      "key",
-      null,
-      "pro",
-    );
-    const stop = manager.stopOnLocalDisconnect(jest.fn());
+  describe("relay presence lookups", () => {
+    const WATCHED = "1d2e3f4a-5b6c-4d7e-8f9a-0b1c2d3e4f5a";
+    const OTHER = "2e3f4a5b-6c7d-4e8f-9a0b-1c2d3e4f5a6b";
     const watched = makeConnection({
-      connectionId: "conn-watched",
+      connectionId: WATCHED,
       environmentId: "machine",
       isDesktop: true,
       capabilities: { commands: true, pty: true, files: true },
     });
-    const list = jest
-      .spyOn(manager, "listConnections")
-      .mockResolvedValue([watched]);
-    await manager.getSandboxContextForPrompt();
-    list.mockRestore();
-
-    // The host has been silent past the retirement age and is absent from presence.
-    const sub = Object.assign(new EventEmitter(), {
-      subscribe() {
-        queueMicrotask(() => sub.emit("subscribed"));
-      },
-      unsubscribe: jest.fn(),
-      presence: jest.fn(async () => ({ clients: {} })),
+    const other = makeConnection({
+      connectionId: OTHER,
+      environmentId: "other-machine",
+      isDesktop: true,
+      capabilities: { commands: true, pty: true, files: true },
     });
-    jest
-      .spyOn(Centrifuge.prototype, "newSubscription")
-      .mockReturnValue(sub as any);
-    jest.spyOn(Centrifuge.prototype, "connect").mockImplementation(() => {});
-    jest.spyOn(Centrifuge.prototype, "disconnect").mockImplementation(() => {});
-    mockConvexQuery.mockResolvedValue([
-      { ...watched, lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1 },
-    ]);
-    mockConvexMutation.mockClear();
+    /** Silent past the retirement age, so only presence or the watch keeps it. */
+    const silent = (connection: ConnectionInfo) => ({
+      ...connection,
+      lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 1,
+    });
 
-    const connections = await manager.listConnections();
+    /** One relay lookup is one client connection, however many it asks about. */
+    let relayLookups: jest.SpyInstance;
+    let manager: HybridSandboxManager;
+    let onLost: jest.Mock;
+    let dispose: () => void;
 
-    expect(sub.presence).toHaveBeenCalledTimes(1);
-    expect(connections.map((c) => c.connectionId)).toEqual(["conn-watched"]);
-    expect(mockConvexMutation).not.toHaveBeenCalled();
-    stop();
+    beforeEach(() => {
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      // The relay answers every lookup and reports that nobody is online.
+      jest
+        .spyOn(Centrifuge.prototype, "newSubscription")
+        .mockImplementation(() => {
+          const sub = Object.assign(new EventEmitter(), {
+            subscribe() {
+              queueMicrotask(() => sub.emit("subscribed"));
+            },
+            unsubscribe: jest.fn(),
+            presence: jest.fn(async () => ({ clients: {} })),
+          });
+          return sub as any;
+        });
+      relayLookups = jest
+        .spyOn(Centrifuge.prototype, "connect")
+        .mockImplementation(() => {});
+      jest
+        .spyOn(Centrifuge.prototype, "disconnect")
+        .mockImplementation(() => {});
+      mockConvexQuery.mockReset();
+      mockConvexMutation.mockReset().mockResolvedValue({ success: true });
+      manager = new HybridSandboxManager(
+        "u",
+        jest.fn(),
+        "desktop-environment:machine",
+        "key",
+        null,
+        "pro",
+      );
+      onLost = jest.fn();
+      dispose = manager.stopOnLocalDisconnect(onLost);
+    });
+    afterEach(() => dispose());
+
+    /** The first tool call selects the computer and starts the run's watch. */
+    async function startWatch() {
+      mockConvexQuery.mockResolvedValue([{ ...watched, lastSeen: Date.now() }]);
+      const { sandbox } = await manager.getSandbox();
+      relayLookups.mockClear();
+      mockConvexQuery.mockClear();
+      return sandbox;
+    }
+
+    const connectionIds = async () =>
+      (await manager.listConnections()).map((c) => c.connectionId);
+
+    it("reads the registry on all ten tool calls but asks the relay only before the watch exists", async () => {
+      mockConvexQuery.mockResolvedValue([{ ...watched, lastSeen: Date.now() }]);
+
+      const chosen = new Set<string>();
+      for (let call = 0; call < 10; call++) {
+        const { sandbox } = await manager.getSandbox();
+        chosen.add((sandbox as CentrifugoSandbox).getConnectionId());
+      }
+
+      expect([...chosen]).toEqual([WATCHED]);
+      expect(mockConvexQuery).toHaveBeenCalledTimes(10);
+      expect(relayLookups).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps a silent watched connection for its watcher to recover or end", async () => {
+      await startWatch();
+      mockConvexQuery.mockResolvedValue([silent(watched)]);
+
+      await expect(connectionIds()).resolves.toEqual([WATCHED]);
+      expect(mockConvexMutation).not.toHaveBeenCalled();
+      expect(onLost).not.toHaveBeenCalled();
+    });
+
+    it("still sweeps another stale connection, never the watched one", async () => {
+      await startWatch();
+      mockConvexQuery.mockResolvedValue([silent(watched), silent(other)]);
+
+      await expect(connectionIds()).resolves.toEqual([WATCHED]);
+      expect(relayLookups).toHaveBeenCalledTimes(1);
+      expect(mockConvexMutation.mock.calls.map(([, args]) => args)).toEqual([
+        { serviceKey: "key", connectionId: OTHER },
+      ]);
+    });
+
+    it("still asks the relay about a lone connection the run does not watch", async () => {
+      await startWatch();
+      mockConvexQuery.mockResolvedValue([silent(other)]);
+
+      await expect(connectionIds()).resolves.toEqual([]);
+      expect(relayLookups).toHaveBeenCalledTimes(1);
+    });
+
+    it("stops the run on the next tool call after its computer is revoked", async () => {
+      await startWatch();
+      mockConvexQuery.mockResolvedValue([]);
+
+      const error = await manager.getSandbox().catch((error) => error);
+      expect(getLocalStopDiagnostic(error)).toEqual({
+        reason: "selected_connection_unavailable",
+        connectionId: WATCHED,
+      });
+      expect(onLost.mock.calls).toEqual([[error]]);
+    });
+
+    it("stops the run when the preference no longer matches the watched computer", async () => {
+      await startWatch();
+      await manager.setSandboxPreference("desktop-environment:other-machine");
+
+      const error = await manager.getSandbox().catch((error) => error);
+      expect(getLocalStopDiagnostic(error)).toEqual({
+        reason: "selected_connection_unavailable",
+        connectionId: WATCHED,
+      });
+      expect(onLost.mock.calls).toEqual([[error]]);
+    });
+
+    it("excludes the watched connection once it is quarantined", async () => {
+      await startWatch();
+      await manager.quarantineLocalConnection(WATCHED, "command_unresponsive");
+
+      await expect(connectionIds()).resolves.toEqual([]);
+    });
   });
 
   it.each(["prompt", "acquisition"])(

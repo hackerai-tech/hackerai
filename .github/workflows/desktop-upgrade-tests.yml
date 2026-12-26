@@ -9,6 +9,7 @@ on:
       - ".github/scripts/prepare-desktop-release.sh"
       - ".github/workflows/desktop-build.yml"
       - ".github/workflows/desktop-upgrade-tests.yml"
+      - ".github/actions/setup-desktop-tools/**"
   workflow_dispatch:
 
 permissions:
@@ -33,11 +34,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22.23.4
-          cache: pnpm
+      - uses: ./.github/actions/setup-desktop-tools
       - uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
@@ -50,10 +47,5 @@ jobs:
           bash .github/scripts/prefer-ubuntu-apt-mirror.sh
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf xdg-utils file
-      - name: Install desktop tooling
-        working-directory: packages/desktop
-        env:
-          HUSKY: "0"
-        run: pnpm install --frozen-lockfile --prefer-offline
       - name: Upgrade signed Debian and AppImage packages
         run: python3 .github/scripts/test-linux-packaged-upgrade.py

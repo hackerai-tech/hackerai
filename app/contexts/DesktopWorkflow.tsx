@@ -44,12 +44,22 @@ const disabled = { enabled: false, taskWindows: false, dockBadge: false };
 const DesktopWorkflow = createContext(disabled);
 export const useDesktopWorkflow = () => useContext(DesktopWorkflow);
 
+const CHECK_INTERVAL_MS = 5 * 60_000;
+const CONFIRMED_OFF_INTERVAL_MS = 60 * 60_000;
+
+/** Undefined when nobody answered, so the last confirmed value stands. */
 async function getWorkflow(signal: AbortSignal) {
   const response = await fetch("/api/desktop/workflow", {
     signal,
     cache: "no-store",
   });
-  if (!response.ok || (await response.json()).enabled !== true) return disabled;
+  if (!response.ok) return undefined;
+  const { enabled, status } = await response.json();
+  if (status === "error") return undefined;
+  // Only an explicit "off" slows the checks down. An older route sends no
+  // status and cannot tell a failure from "off".
+  if (enabled !== true)
+    return { value: disabled, confirmedOff: status === "off" };
   // Older Desktop builds and secondary windows can still use the UI shortcuts.
   if (isTauriEnvironment()) {
     try {
@@ -58,15 +68,18 @@ async function getWorkflow(signal: AbortSignal) {
         "desktop_workflow_capabilities",
       );
       return {
-        enabled: true,
-        taskWindows: result.taskWindows === true,
-        dockBadge: result.dockBadge === true,
+        value: {
+          enabled: true,
+          taskWindows: result.taskWindows === true,
+          dockBadge: result.dockBadge === true,
+        },
+        confirmedOff: false,
       };
     } catch {
       // These commands ship separately in the native update.
     }
   }
-  return { ...disabled, enabled: true };
+  return { value: { ...disabled, enabled: true }, confirmedOff: false };
 }
 
 export function DesktopWorkflowProvider({
@@ -86,17 +99,40 @@ export function DesktopWorkflowProvider({
       return;
     const controller = new AbortController();
     let latestRequest = 0;
+    // Set only while the latest check ended in a confirmed "off". A pending or
+    // failed check clears it, which resumes the five-minute checks.
+    let confirmedOffAt: number | undefined;
     const refresh = async () => {
       const request = ++latestRequest;
-      const value = await getWorkflow(controller.signal).catch(() => disabled);
-      if (!controller.signal.aborted && request === latestRequest)
-        setAssignment({ owner, value });
+      confirmedOffAt = undefined;
+      const answer = await getWorkflow(controller.signal).catch(
+        () => undefined,
+      );
+      if (!answer || controller.signal.aborted || request !== latestRequest)
+        return;
+      if (answer.confirmedOff) confirmedOffAt = Date.now();
+      setAssignment({ owner, value: answer.value });
     };
     void refresh();
-    const timer = window.setInterval(refresh, 5 * 60_000);
+    const timer = window.setInterval(() => {
+      if (confirmedOffAt === undefined) void refresh();
+    }, CHECK_INTERVAL_MS);
+    const refreshOnReturn = () => {
+      if (
+        document.visibilityState === "visible" &&
+        confirmedOffAt !== undefined &&
+        Date.now() - confirmedOffAt >= CONFIRMED_OFF_INTERVAL_MS
+      )
+        void refresh();
+    };
+    document.addEventListener("visibilitychange", refreshOnReturn);
+    // Restoring a minimized window on Windows may not change page visibility.
+    window.addEventListener("focus", refreshOnReturn);
     return () => {
       controller.abort();
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshOnReturn);
+      window.removeEventListener("focus", refreshOnReturn);
     };
   }, [owner]);
   const value =

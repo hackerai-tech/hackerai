@@ -656,6 +656,7 @@ export const createChatHandler = () => {
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: truncatedMessages,
         mode,
@@ -774,9 +775,12 @@ export const createChatHandler = () => {
       const findingBountyReportAssignment = isAgentMode(mode)
         ? isFindingBountyReportEnabled(userId)
         : Promise.resolve(false);
-      const projectFindingsAssignment = isAgentMode(mode)
-        ? isFindingProjectOccurrencesEnabled(userId)
-        : Promise.resolve(false);
+      // Outside a project the wider scope reaches nothing, and its tool wording
+      // would point the Agent at reports it cannot open.
+      const projectFindingsAssignment =
+        isAgentMode(mode) && projectContext.projectId
+          ? isFindingProjectOccurrencesEnabled(userId)
+          : Promise.resolve(false);
       const scheduleToolsEnabled =
         isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
@@ -1528,6 +1532,7 @@ export const createChatHandler = () => {
                     }
                     captureUsageCost({
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                      moderationTiming,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
                       usageSettlementId: usageTracker.usageSettlementId,
