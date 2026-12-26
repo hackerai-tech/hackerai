@@ -4082,7 +4082,13 @@ it.each([
   ["ask", "success", false, "stop", false, false],
   ["agent", "error", false, "error", false, false],
   ["agent", "aborted", true, "stop", false, false],
+  ["agent", "success", true, "length", false, false],
+  ["agent", "success", true, "doom-loop", false, false],
+  ["agent", "success", true, "compaction-incomplete", false, false],
+  ["agent", "success", true, "context-limit", false, false],
+  ["agent", "success", true, "budget-exhausted", false, false],
   ["agent", "success", true, "tool-calls", false, false],
+  ["agent", "success", true, "content-filter", false, false],
   ["agent", "success", true, undefined, false, false],
   ["agent", "success", true, "stop", true, false],
 ] as const)(
