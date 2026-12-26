@@ -30,6 +30,7 @@ import {
   paidFunnelProperties,
 } from "@/lib/analytics/paid-funnel";
 import { formatPlanPrice } from "@/lib/billing/plan-price";
+import { recoveryProperties } from "@/lib/billing/recovery-analytics";
 import { openRenewalSwitch } from "@/lib/billing/renewal-switch-dialog";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
 import recoverCanceledRenewal from "@/lib/actions/recover-canceled-renewal";
@@ -172,15 +173,9 @@ export function BillingRecoveryPanel({
         subscription_tier: subscription,
         subscription_status: status.subscriptionStatus,
         recovery_state: recoveryState,
-        // Safe category only; Stripe codes and messages never leave the server.
-        ...(recoveryState === "renewal" &&
-          status.renewalPaymentRequired && {
-            recovery_reason: status.renewalPaymentFailure ?? "unknown",
-          }),
         ...(planTier && { notice_plan_tier: planTier }),
-        ...(status.latestInvoiceId && {
-          stripe_invoice_id: status.latestInvoiceId,
-        }),
+        // Verified IDs and a safe reason only; Stripe codes never leave the server.
+        ...recoveryProperties(status),
       },
       encounter,
     );
@@ -190,10 +185,7 @@ export function BillingRecoveryPanel({
     visible,
     review,
     planTier,
-    status.latestInvoiceId,
-    status.renewalPaymentFailure,
-    status.renewalPaymentRequired,
-    status.subscriptionStatus,
+    status,
     subscription,
     surface,
   ]);
@@ -242,6 +234,8 @@ export function BillingRecoveryPanel({
     status.renewalPaymentFailure === "authentication_required";
   const insufficientFunds =
     recovery && status.renewalPaymentFailure === "insufficient_funds";
+  // The method on file was refused, so another method is the first action.
+  const declined = recovery && status.renewalPaymentFailure === "declined";
   // Only a retry still ahead is worth waiting for; cached status can be stale.
   const retryDate =
     insufficientFunds &&
@@ -297,9 +291,7 @@ export function BillingRecoveryPanel({
       subscription_tier: subscription,
       handoff_action: action,
       handoff_attempt_id: attemptId,
-      ...(status.latestInvoiceId && {
-        stripe_invoice_id: status.latestInvoiceId,
-      }),
+      ...recoveryProperties(status),
     };
     // Unmounted or switched to another account/organization while waiting:
     // never navigate, capture, or report for the new owner.
@@ -480,9 +472,12 @@ export function BillingRecoveryPanel({
     // satisfy it. Every other failure updates the payment method.
     const action =
       authentication && status.renewalInvoicePayable ? "invoice" : "card";
-    // A funded card can pay the same invoice now instead of waiting for retry.
+    // A funded or different card can pay the same invoice now instead of
+    // waiting for retry. Offered only when the server verified it payable.
     const alternative =
-      action === "card" && insufficientFunds && status.renewalInvoicePayable
+      action === "card" &&
+      (insufficientFunds || declined) &&
+      status.renewalInvoicePayable
         ? "invoice"
         : null;
     const plan = planName ? `${planName} ` : "";
@@ -501,10 +496,10 @@ export function BillingRecoveryPanel({
                 ? `We’ll retry on ${retryDate}. Add funds or update your card.`
                 : `Add funds or update your card to keep ${keep}.`,
             ]
-          : status.renewalPaymentFailure === "declined"
+          : declined
             ? [
                 `Your ${plan}renewal payment was declined.`,
-                `Update your card to keep ${keep}.`,
+                `Try a different payment method to keep ${keep}.`,
               ]
             : [
                 `Your ${plan}renewal payment failed.`,
@@ -519,7 +514,11 @@ export function BillingRecoveryPanel({
       ) : message && failedAction === target ? (
         "Try again"
       ) : target === "card" ? (
-        "Update payment"
+        declined ? (
+          "Use another method"
+        ) : (
+          "Update payment"
+        )
       ) : action === "invoice" ? (
         "Complete payment"
       ) : (
@@ -532,13 +531,13 @@ export function BillingRecoveryPanel({
       <section
         aria-label="Renewal payment"
         data-testid="renewal-payment-notice"
-        className="mb-2 flex items-start gap-2.5 rounded-[22px] border border-black/8 bg-input-chat py-3 pr-1.5 pl-3.5 text-sm sm:items-center sm:py-2 sm:pr-2 dark:border-border"
+        className="@container mb-2 flex items-start gap-2.5 rounded-[22px] border border-black/8 bg-input-chat py-3 pr-1.5 pl-3.5 text-sm sm:py-2 sm:pr-2 dark:border-border"
       >
         <AlertTriangle
           aria-hidden="true"
-          className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 sm:mt-0 dark:text-amber-400"
+          className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 @xl:mt-0 @xl:self-center dark:text-amber-400"
         />
-        <div className="grid min-w-0 flex-1 justify-items-start gap-2 sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center sm:gap-x-2.5 sm:gap-y-0">
+        <div className="grid min-w-0 flex-1 justify-items-start gap-2 @xl:grid-cols-[minmax(0,1fr)_auto] @xl:items-center @xl:gap-x-2.5 @xl:gap-y-0">
           <p className="flex min-w-0 flex-wrap gap-x-1 leading-5">
             <span className="text-foreground">{title}</span>
             {message ? (
@@ -552,17 +551,18 @@ export function BillingRecoveryPanel({
                 className={
                   retryDate
                     ? "text-muted-foreground"
-                    : "hidden text-muted-foreground sm:inline"
+                    : "hidden text-muted-foreground @xl:inline"
                 }
               >
                 {detail}
               </span>
             )}
           </p>
-          <div className="flex shrink-0 items-center gap-1.5 sm:row-span-2">
+          {/* Two actions wrap rather than overflow on the narrowest phones. */}
+          <div className="flex flex-wrap items-center gap-1.5 @xl:row-span-2 @xl:flex-nowrap">
             <Button
               size="sm"
-              className="h-8 shrink-0 px-3.5 text-[13px] sm:h-7 sm:px-3 sm:text-xs"
+              className="h-8 shrink-0 px-3.5 text-[13px] @xl:h-7 @xl:px-3 @xl:text-xs"
               disabled={!!opening || actionDisabled}
               title={busyTitle}
               onClick={() => void open(action)}
@@ -573,7 +573,7 @@ export function BillingRecoveryPanel({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-8 shrink-0 px-3 text-[13px] sm:h-7 sm:px-2.5 sm:text-xs"
+                className="h-8 shrink-0 px-3 text-[13px] @xl:h-7 @xl:px-2.5 @xl:text-xs"
                 disabled={!!opening || actionDisabled}
                 title={busyTitle}
                 onClick={() => void open(alternative)}
@@ -588,7 +588,7 @@ export function BillingRecoveryPanel({
               disabled={!!opening || actionDisabled}
               title={busyTitle}
               onClick={openSwitch}
-              className="-my-1 cursor-pointer rounded-sm py-1 text-left leading-5 text-muted-foreground underline underline-offset-3 transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 sm:-mb-1 sm:mt-0 sm:pt-0"
+              className="-my-1 cursor-pointer rounded-sm py-1 text-left leading-5 text-muted-foreground underline underline-offset-3 transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-50 @xl:-mb-1 @xl:mt-0 @xl:pt-0"
             >
               {`Or switch to Pro+ for ${switchPrice}/month`}
             </button>
@@ -599,7 +599,7 @@ export function BillingRecoveryPanel({
             type="button"
             onClick={onDismiss}
             aria-label="Hide renewal payment notice"
-            className="flex h-8 w-8 shrink-0 -translate-y-1.5 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:h-7 sm:w-7 sm:translate-y-0"
+            className="flex h-8 w-8 shrink-0 -translate-y-1.5 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @xl:h-7 @xl:w-7 @xl:translate-y-0 @xl:self-center"
           >
             <X aria-hidden="true" className="h-4 w-4" />
           </button>
@@ -607,6 +607,28 @@ export function BillingRecoveryPanel({
       </section>
     );
   }
+
+  const cardButton = (
+    <Button
+      size="sm"
+      variant={declined ? "default" : "outline"}
+      disabled={!!opening || checking || recovering}
+      onClick={() => void open("card")}
+    >
+      {opening === "card" ? (
+        <>
+          <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
+          Opening…
+        </>
+      ) : declined ? (
+        "Use another method"
+      ) : review || recovery ? (
+        "Update card"
+      ) : (
+        "Manage billing"
+      )}
+    </Button>
+  );
 
   return (
     <section
@@ -626,9 +648,11 @@ export function BillingRecoveryPanel({
                 : "Your previous subscription has ended"
               : authentication
                 ? "Confirm your renewal payment"
-                : recovery
-                  ? "Your renewal payment didn’t go through"
-                  : "Your subscription needs billing attention"}
+                : declined
+                  ? "Your renewal payment was declined"
+                  : recovery
+                    ? "Your renewal payment didn’t go through"
+                    : "Your subscription needs billing attention"}
           </h3>
           <p className="text-muted-foreground">
             {review
@@ -640,7 +664,11 @@ export function BillingRecoveryPanel({
                 : recovery
                   ? insufficientFunds
                     ? `Your bank declined the renewal for insufficient funds. Pay the invoice after adding funds, or update your card.${retryDate ? ` We’ll retry automatically on ${retryDate}.` : ""}`
-                    : "Pay your outstanding renewal or update your card to continue your subscription."
+                    : declined
+                      ? status.renewalInvoicePayable
+                        ? "Use a different payment method or pay the invoice directly."
+                        : "Use a different payment method to continue your subscription."
+                      : "Pay your outstanding renewal or update your card to continue your subscription."
                   : "Review your payment status in billing before changing plans."}
           </p>
         </div>
@@ -652,6 +680,8 @@ export function BillingRecoveryPanel({
         </div>
       )}
       <div className="mt-4 flex flex-wrap gap-2">
+        {/* A refused method leads with another method; the invoice follows. */}
+        {declined && cardButton}
         {review && !status.billingReviewUnavailable && (
           <Button
             size="sm"
@@ -672,6 +702,7 @@ export function BillingRecoveryPanel({
           status.renewalInvoicePayable && (
             <Button
               size="sm"
+              variant={declined ? "outline" : "default"}
               disabled={!!opening || checking || recovering}
               onClick={() => void open("invoice")}
             >
@@ -691,23 +722,7 @@ export function BillingRecoveryPanel({
             </Button>
           )
         )}
-        <Button
-          size="sm"
-          variant="outline"
-          disabled={!!opening || checking || recovering}
-          onClick={() => void open("card")}
-        >
-          {opening === "card" ? (
-            <>
-              <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />
-              Opening…
-            </>
-          ) : review || recovery ? (
-            "Update card"
-          ) : (
-            "Manage billing"
-          )}
-        </Button>
+        {!declined && cardButton}
         <Button
           size="sm"
           variant="ghost"
@@ -719,8 +734,8 @@ export function BillingRecoveryPanel({
       </div>
       {recovery && (
         <p className="mt-3 text-xs text-muted-foreground">
-          Access returns after payment succeeds. Updating your card may trigger
-          a retry of this renewal.
+          Access returns after payment succeeds. Changing your payment method
+          may trigger a retry of this renewal.
         </p>
       )}
       {renewalSwitch && (
