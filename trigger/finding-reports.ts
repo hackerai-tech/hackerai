@@ -64,7 +64,8 @@ export const dispatchFindingReports = schedules.task({
   cron: {
     pattern: "* * * * *",
     window: "0m",
-    environments: ["DEVELOPMENT", "PREVIEW", "STAGING", "PRODUCTION"],
+    // To test the clock on Preview, add "PREVIEW" on that branch and set its NEXT_PUBLIC_CONVEX_URL in Trigger.
+    environments: ["DEVELOPMENT", "STAGING", "PRODUCTION"],
   },
   maxDuration: 60,
   run: async () => {
