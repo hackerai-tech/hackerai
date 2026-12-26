@@ -57,8 +57,9 @@ beforeEach(() => {
 });
 
 it.each(["{Escape}", "Save"])(
-  "returns to the row's actions after editing (%s)",
+  "returns to the edited row's actions when it is not the first (%s)",
   async (way) => {
+    mockSchedules = [{ ...schedule, id: "first", name: "First" }, schedule];
     const user = userEvent.setup();
     render(<SchedulesPage />);
     await chooseAction(user, "Edit");
