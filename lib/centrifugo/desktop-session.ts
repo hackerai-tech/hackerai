@@ -121,6 +121,11 @@ export type UncertainExecution = Readonly<{
 export interface DesktopDispatchGate {
   /** True only while the selected session is verified and not recovering. */
   isReady(): boolean;
+  /**
+   * Changes each time readiness is lost, so an answer taken earlier can be
+   * recognized as stale even if the host is ready again.
+   */
+  readinessEpoch(): number;
   /** Settles when ready, or rejects on loss, monitoring stop or abort. */
   waitUntilReady(signal?: AbortSignal): Promise<void>;
   /**

@@ -493,6 +493,7 @@ test("a host-only relay drop recovers the same session: the run continues, outpu
       ({ channel, host }) => channel === receiverChannel && !host,
     ).length;
   expect(receiverSubscribes()).toBe(1);
+  const epoch = run.watch.readinessEpoch();
 
   // Only the host's transport fails. It finishes the command meanwhile and
   // retains the output it cannot deliver.
@@ -528,6 +529,10 @@ test("a host-only relay drop recovers the same session: the run continues, outpu
       .some(({ data }) => data.commandId === commandId),
   ).toBe(true);
   expect(relay.published("desktop_session_proof")).toHaveLength(2);
+
+  // Ready again, yet checks started before the drop are still recognized.
+  expect(run.watch.isReady()).toBe(true);
+  expect(run.watch.readinessEpoch()).not.toBe(epoch);
 
   // Readiness reopened: the waiting command is published once and runs once.
   await until(() => run.host.executions.length === 2);
