@@ -15,6 +15,7 @@ on:
       - "packages/desktop/**"
       - "!packages/desktop/README.md"
       - ".github/workflows/desktop-pr-build.yml"
+      - ".github/actions/setup-desktop-tools/**"
   workflow_dispatch:
 
 permissions:
@@ -51,6 +52,7 @@ jobs:
             ':(glob)packages/*/package.json' \
             package.json pnpm-lock.yaml pnpm-workspace.yaml .npmrc \
             '.github/workflows/desktop-*.yml' \
+            .github/actions/setup-desktop-tools \
             .github/scripts/prepare-desktop-release.sh \
             '.github/scripts/*universal-dmg.sh' \
             .github/scripts/redact-notary-output.py \
@@ -102,13 +104,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
-        with:
-          run_install: false
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
-        with:
-          node-version: 22.23.4
-          cache: pnpm
+      - uses: ./.github/actions/setup-desktop-tools
       - name: Install Rust stable (Linux, Windows)
         if: runner.os != 'macOS'
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
@@ -177,11 +173,6 @@ jobs:
           bash .github/scripts/prefer-ubuntu-apt-mirror.sh
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev librsvg2-dev libayatana-appindicator3-dev xdg-utils patchelf
-      - name: Install Desktop dependencies
-        working-directory: packages/desktop
-        env:
-          HUSKY: "0"
-        run: pnpm install --frozen-lockfile --prefer-offline
       # Build the production binary and installers without release credentials.
       # These artifacts are for build validation, never updater publication.
       - name: Compile and package HackerAI Desktop
