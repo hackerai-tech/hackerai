@@ -59,7 +59,11 @@ const request = (body = { chatId, messageId: "answer" }) =>
     text: async () => JSON.stringify(body),
   }) as NextRequest;
 
+// The route remembers an enabled flag for a minute, across tests too. Start each
+// test an hour after the last one so that it asks again.
+let testStart = Date.now();
 beforeEach(() => {
+  jest.useFakeTimers({ now: (testStart += 3_600_000) });
   jest.clearAllMocks();
   shutdown.mockResolvedValue(undefined);
   saved = null;
@@ -207,6 +211,8 @@ beforeEach(() => {
     reason: "generated",
   });
 });
+
+afterEach(() => jest.useRealTimers());
 
 test("generates from owned bounded persisted context and emits no content in analytics", async () => {
   const result = await POST(request());
@@ -474,6 +480,176 @@ test("ineligible control users are not enrolled", async () => {
   await POST(request());
   expect(capture).not.toHaveBeenCalled();
   expect(generateNextActions).not.toHaveBeenCalled();
+});
+
+describe("remembering an enabled flag", () => {
+  const flag = jest.mocked(getPostHogFlagWithoutExposure);
+  const signIn = (userId: string) => {
+    jest.mocked(getUserIDAndPro).mockResolvedValue({
+      userId,
+      subscription: "free",
+      emailVerified: true,
+      analyticsAccountCohort: "non_internal",
+    });
+    chat.user_id = userId;
+  };
+  const ask = async () => {
+    const response = await POST(request());
+    return {
+      offered: (await response.json()).suggestions.length > 0,
+      reason: response.headers.get("X-HackerAI-Next-Actions-Reason"),
+    };
+  };
+  const offered = { offered: true, reason: null };
+  const notOffered = { offered: false, reason: "not_offered" };
+
+  test("20 users within a minute share one lookup, then the route asks again", async () => {
+    for (let user = 0; user < 20; user++) {
+      signIn(`user-${user}`);
+      expect(await ask()).toEqual(offered);
+      jest.advanceTimersByTime(3_000);
+    }
+    expect(flag).toHaveBeenCalledTimes(1);
+    expect(await ask()).toEqual(offered);
+    expect(flag).toHaveBeenCalledTimes(2);
+  });
+
+  test("turning the flag off stops suggestions within a minute", async () => {
+    // The minute starts when PostHog is asked, not when it answers.
+    flag.mockImplementationOnce(async () => {
+      jest.advanceTimersByTime(700);
+      return "test";
+    });
+    expect(await ask()).toEqual(offered);
+    flag.mockResolvedValue(false);
+    jest.advanceTimersByTime(59_299);
+    expect(await ask()).toEqual(offered);
+    jest.advanceTimersByTime(1);
+    expect(await ask()).toEqual(notOffered);
+    expect(generateNextActions).toHaveBeenCalledTimes(2);
+  });
+
+  test.each([
+    ["off", async () => false, "not_offered"],
+    ["the control arm", async () => "control", "not_offered"],
+    ["a missing answer or timeout", async () => undefined, "not_offered"],
+    [
+      "a failed lookup",
+      async () => {
+        throw new Error("PostHog unavailable");
+      },
+      "server_error",
+    ],
+  ])(
+    "%s is never remembered or replaced by an expired yes",
+    async (_name, answer, reason) => {
+      expect(await ask()).toEqual(offered);
+      jest.advanceTimersByTime(60_000);
+      flag.mockImplementationOnce(answer).mockImplementationOnce(answer);
+      expect(await ask()).toEqual({ offered: false, reason });
+      expect(await ask()).toEqual({ offered: false, reason });
+      expect(await ask()).toEqual(offered);
+      expect(flag).toHaveBeenCalledTimes(4);
+    },
+  );
+
+  test.each<[string, () => void, string]>([
+    [
+      "a missing PostHog client",
+      () => jest.mocked(PostHogClient).mockReturnValueOnce(null),
+      "analytics_unavailable",
+    ],
+    [
+      "a signed-out request",
+      () =>
+        jest
+          .mocked(getUserIDAndPro)
+          .mockRejectedValueOnce(new ChatSDKError("unauthorized:auth")),
+      "auth_required",
+    ],
+    [
+      "another user's chat",
+      () => {
+        chat.user_id = "first";
+      },
+      "chat_unavailable",
+    ],
+    [
+      "a user who opted out",
+      () => {
+        predictionsEnabled = false;
+      },
+      "preference_disabled",
+    ],
+    [
+      "a suspended user",
+      () =>
+        jest
+          .mocked(assertUserCanMakeCostIncurringRequest)
+          .mockRejectedValueOnce(new ChatSDKError("forbidden:chat")),
+      "access_denied",
+    ],
+    [
+      "a user in a subscription-first region",
+      () =>
+        jest
+          .mocked(enforceRegionalSubscriptionFirst)
+          .mockRejectedValueOnce(new ChatSDKError("forbidden:chat")),
+      "access_denied",
+    ],
+    [
+      "a user over the hourly budget",
+      () => reserve.mockResolvedValueOnce(0),
+      "generation_reserved_or_budgeted",
+    ],
+  ])(
+    "another user's remembered yes does not admit %s",
+    async (_name, deny, reason) => {
+      signIn("first");
+      expect(await ask()).toEqual(offered);
+      signIn("second");
+      deny();
+      expect(await ask()).toEqual({ offered: false, reason });
+      expect(generateNextActions).toHaveBeenCalledTimes(1);
+      expect(flag).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  test("a remembered yes skips only the lookup and sends the same event", async () => {
+    const steps = {
+      signIn: getUserIDAndPro,
+      flag,
+      convex: query,
+      suspension: assertUserCanMakeCostIncurringRequest,
+      region: enforceRegionalSubscriptionFirst,
+      budget: reserve,
+      generate: generateNextActions,
+      event: capture,
+      save: mutation,
+    } as unknown as Record<string, jest.Mock>;
+    const run = async () => {
+      jest.clearAllMocks();
+      expect(await ask()).toEqual(offered);
+      const { batch_id, ...properties } = capture.mock.calls[0][0].properties;
+      expect(batch_id).toEqual(expect.any(String));
+      return {
+        properties,
+        order: Object.entries(steps)
+          .flatMap(([name, { mock }]) =>
+            mock.invocationCallOrder.map((at) => ({ name, at })),
+          )
+          .sort((a, b) => a.at - b.at)
+          .map(({ name }) => name),
+      };
+    };
+    const first = await run();
+    const remembered = await run();
+    expect(first.order).toContain("flag");
+    expect(remembered.order).toEqual(
+      first.order.filter((name) => name !== "flag"),
+    );
+    expect(remembered.properties).toEqual(first.properties);
+  });
 });
 
 test("restores an older saved batch without model work or a second enrollment event", async () => {

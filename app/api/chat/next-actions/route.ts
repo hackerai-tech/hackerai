@@ -27,6 +27,13 @@ import {
 } from "@/lib/chat/next-actions/delivery";
 
 export const maxDuration = 20;
+/**
+ * Until when this server skips the flag lookup, after PostHog last said "on".
+ * All users share this value, so it is only valid while the flag gives everyone
+ * the same answer: remove it before any partial rollout or new test. The flag
+ * stays the off switch, so nothing but "on" may be remembered.
+ */
+let flagOnUntil = 0;
 const empty = (status = 200, reason?: NextActionsDeliveryReason) =>
   NextResponse.json(
     { suggestions: [] },
@@ -156,15 +163,21 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
     const { chatId, messageId } = parsed.data;
     if (!posthog) return empty(200, "analytics_unavailable");
     progress.stage = "eligibility";
-    const assignment = await getPostHogFlagWithoutExposure(
-      posthog,
-      NEXT_ACTIONS_FLAG,
-      userId,
-      { subscription_tier: subscription },
-    );
-    const enabled = assignment === true || assignment === "test";
-    // A disabled flag is not a randomized control assignment.
-    if (!enabled && assignment !== "control") return empty(200, "not_offered");
+    let enabled = Date.now() < flagOnUntil;
+    if (!enabled) {
+      const askedAt = Date.now();
+      const assignment = await getPostHogFlagWithoutExposure(
+        posthog,
+        NEXT_ACTIONS_FLAG,
+        userId,
+        { subscription_tier: subscription },
+      );
+      enabled = assignment === true || assignment === "test";
+      // A disabled flag is not a randomized control assignment.
+      if (!enabled && assignment !== "control")
+        return empty(200, "not_offered");
+      if (enabled) flagOnUntil = askedAt + 60_000;
+    }
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
     const convex = getConvexClient(signal);
     const restoreOnly = parsed.data.restoreOnly === true;
