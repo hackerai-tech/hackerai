@@ -285,6 +285,7 @@ import {
   finishAgentBudgetTurn,
 } from "@/lib/chat/agent-budget-handoff";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
+import { AGENT_PRUNE_REPLAY_FLAG } from "@/lib/chat/compaction/prune-replay";
 import {
   evaluateFlashRouting,
   getActiveFlashRoutingAssignment,
@@ -2714,6 +2715,7 @@ export const agentLongTask = task({
                 ? [SAVED_TEST_LOGINS_FLAG]
                 : []),
               FINDING_BOUNTY_REPORT_FLAG,
+              AGENT_PRUNE_REPLAY_FLAG,
               // Outside a project the wider scope reaches nothing, and its tool
               // wording would point the Agent at reports it cannot open.
               ...(projectContext.projectId
@@ -2732,6 +2734,9 @@ export const agentLongTask = task({
       );
       const projectFindingsAssignment = lateRunFlags.then(
         (flags) => flags?.[FINDING_PROJECT_OCCURRENCES_FLAG] === true,
+      );
+      const pruneReplayAssignment = lateRunFlags.then(
+        (flags) => flags?.[AGENT_PRUNE_REPLAY_FLAG] ?? null,
       );
       const scheduleToolsEnabled = canUseSchedules(subscription);
 
@@ -4069,6 +4074,7 @@ export const agentLongTask = task({
                 ? truncatedMessages
                 : processedMessages;
             terminalAgentState = state;
+            state.pruneReplay = { assignment: await pruneReplayAssignment };
 
             const budgetSnapshot = captureBudgetSnapshot({
               rateLimitInfo,
@@ -5215,6 +5221,7 @@ export const agentLongTask = task({
                 });
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
                 responseMessageId: retryMessageId,
+                pruneReplay: state.pruneReplay,
                 budgetFinishAssignment,
                 budgetFinishResult,
                 // The synthesized empty answer and other failures can both
@@ -6866,6 +6873,7 @@ export const agentLongTask = task({
                         captureAgentCompletionAnalytics,
                         {
                           responseMessageId: assistantMessageId,
+                          pruneReplay: state.pruneReplay,
                           budgetFinishAssignment,
                           budgetFinishResult,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,

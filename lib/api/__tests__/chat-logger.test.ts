@@ -3,6 +3,7 @@ import {
   agentRunEventUuid,
   createAgentRunReporting,
 } from "@/lib/analytics/agent-run-reporting";
+import type { PruneReplay } from "@/lib/chat/compaction/prune-replay";
 import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import { describe, expect, it, jest } from "@jest/globals";
 import fs from "fs";
@@ -1184,6 +1185,50 @@ describe("captureAgentBudgetAbort", () => {
 });
 
 describe("captureAgentCompletionAnalytics", () => {
+  it("reports the prune replay and tells an unknown flag from control", () => {
+    const captured = (pruneReplay?: PruneReplay) => {
+      const capture = jest.fn();
+      captureAgentCompletionAnalytics({
+        posthog: { capture } as any,
+        userId: "synthetic",
+        chatId: "synthetic",
+        endpoint: "/api/agent-long",
+        mode: "agent",
+        subscription: "pro",
+        sandboxInfo: null,
+        outcome: "success",
+        hasResponseContent: true,
+        chatLogger: undefined,
+        selectedModel: "auto",
+        configuredModelId: "synthetic",
+        abliteratedProviderSummary: undefined,
+        pruneReplay,
+      });
+      return capture.mock.calls.find(
+        ([entry]) => entry.event === "hackerai-agent_run",
+      )![0].properties;
+    };
+    expect(
+      captured({
+        assignment: true,
+        result: "applied",
+        firstStepInputTokens: 60_000,
+        firstStepCacheReadTokens: 58_000,
+      }),
+    ).toMatchObject({
+      prune_replay_assignment: true,
+      prune_replay_result: "applied",
+      first_step_input_tokens: 60_000,
+      first_step_cache_read_tokens: 58_000,
+    });
+    expect(captured({ assignment: false }).prune_replay_assignment).toBe(false);
+    expect(captured({ assignment: null }).prune_replay_assignment).toBe(
+      "unknown",
+    );
+    // Ask and the in-request Agent route never read the flag.
+    expect(captured()).not.toHaveProperty("prune_replay_assignment");
+  });
+
   it.each(["success", "aborted", "error"] as const)(
     "keeps unknown termination explicit for %s without inventing a natural finish",
     (outcome) => {

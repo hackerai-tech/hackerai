@@ -93,6 +93,10 @@ import {
   usageLogProperties,
 } from "@/lib/analytics/serving-cost";
 import { cacheHistoryProperties } from "@/lib/analytics/cache-history";
+import {
+  pruneReplayProperties,
+  type PruneReplay,
+} from "@/lib/chat/compaction/prune-replay";
 import type { SandboxSessionUsage } from "@/lib/ai/tools";
 import type { TriggerRunCostBreakdown } from "@/lib/billing/trigger-run-cost";
 import type { UsageDeductionResult } from "@/lib/rate-limit";
@@ -1594,6 +1598,7 @@ type AgentCompletionAnalyticsArgs = {
   hadSummarization?: boolean;
   isAutoContinue?: boolean;
   stepLimitTelemetry?: AgentStepLimitTelemetry;
+  pruneReplay?: PruneReplay;
   budgetFinishAssignment?: boolean | null;
   budgetFinishResult?: "model" | "fallback";
   experiment?: ExperimentAnalyticsContext;
@@ -1678,6 +1683,7 @@ export function captureAgentRun({
   hadSummarization,
   isAutoContinue,
   stepLimitTelemetry,
+  pruneReplay,
   budgetFinishAssignment,
   budgetFinishResult,
   experiment,
@@ -1999,6 +2005,7 @@ export function captureAgentRun({
       ...(providerRecoveryServedModel && {
         provider_recovery_served_model: providerRecoveryServedModel,
       }),
+      ...pruneReplayProperties(pruneReplay),
       ...(budgetFinishAssignment !== undefined && {
         budget_finish_assignment: budgetFinishAssignment ?? "unknown",
         budget_finish_result: budgetFinishResult,
@@ -2272,6 +2279,7 @@ export function captureAgentCompletionAnalytics(
     hadSummarization: args.hadSummarization,
     isAutoContinue: args.isAutoContinue,
     stepLimitTelemetry: args.stepLimitTelemetry,
+    pruneReplay: args.pruneReplay,
     budgetFinishAssignment: args.budgetFinishAssignment,
     budgetFinishResult: args.budgetFinishResult,
     experiment: args.experiment,
