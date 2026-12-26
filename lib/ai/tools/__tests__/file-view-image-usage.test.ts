@@ -91,6 +91,25 @@ function createViewTool() {
   return { tool, readImage };
 }
 
+/** Converts one saved view result, as the AI SDK does for each model step. */
+const convertView = (tool: ReturnType<typeof createFile>) =>
+  tool.toModelOutput!({
+    toolCallId: "view-1",
+    input: VIEW_INPUT as never,
+    output: {
+      action: "view",
+      content: TEXT_BLOCK.text,
+      path: "/tmp/shot.png",
+      filename: "shot.png",
+      mediaType: "image/png",
+      sizeBytes: 68,
+      kind: "image",
+      previewFiles: [
+        { fileId: "file-1", name: "shot.png", mediaType: "image/png" },
+      ],
+    } as never,
+  });
+
 const usage = {
   inputTokens: { total: 1, noCache: 1, cacheRead: 0, cacheWrite: 0 },
   outputTokens: { total: 1, text: 1, reasoning: 0 },
@@ -193,25 +212,36 @@ describe("file view success event", () => {
     },
   );
 
+  test.each([
+    { site: "preview URL", refresh: true, image: PREVIEW_IMAGE },
+    { site: "inline fallback", refresh: false, image: INLINE_IMAGE },
+  ])(
+    "still sends the $site image when its capture throws, then retries the capture",
+    async ({ refresh, image }) => {
+      if (refresh) mockPreviewUrl.mockResolvedValue(PREVIEW_URL);
+      else mockPreviewUrl.mockRejectedValue(new Error("refresh unavailable"));
+      const { tool } = createViewTool();
+      const event = jest.mocked(phLogger.event);
+      event.mockImplementationOnce(() => {
+        throw new Error("PostHog unavailable");
+      });
+
+      const captures: number[] = [];
+      for (let conversion = 0; conversion < 3; conversion++) {
+        await expect(convertView(tool)).resolves.toMatchObject({
+          value: [TEXT_BLOCK, image],
+        });
+        captures.push(event.mock.calls.length);
+      }
+
+      // The thrown capture is attempted again once, then never repeated.
+      expect(captures).toEqual([1, 2, 2]);
+    },
+  );
+
   test("keeps every failure and shares one success across both image sources", async () => {
     const { tool, readImage } = createViewTool();
-    const convert = () =>
-      tool.toModelOutput!({
-        toolCallId: "view-1",
-        input: VIEW_INPUT as never,
-        output: {
-          action: "view",
-          content: TEXT_BLOCK.text,
-          path: "/tmp/shot.png",
-          filename: "shot.png",
-          mediaType: "image/png",
-          sizeBytes: 68,
-          kind: "image",
-          previewFiles: [
-            { fileId: "file-1", name: "shot.png", mediaType: "image/png" },
-          ],
-        } as never,
-      });
+    const convert = () => convertView(tool);
     mockPreviewUrl.mockRejectedValue(new Error("URL refresh unavailable"));
     readImage
       .mockRejectedValueOnce(new Error("read failed"))
