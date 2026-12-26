@@ -40,8 +40,10 @@ jobs:
               | map(sort_by(.created_at) | reverse | .[2:][])
               | .[] | "\(.id)\t\(.key)"' > stale.tsv
           while IFS=$'\t' read -r id key; do
-            echo "Deleting $key"
             # Another cleanup or GitHub's own eviction may have removed it.
-            gh api -X DELETE "repos/$GH_REPO/actions/caches/$id" || echo "::warning::Could not delete $key"
+            if gh api -X DELETE "repos/$GH_REPO/actions/caches/$id"; then
+              echo "Deleted $key"
+            else
+              echo "::warning::Could not delete $key"
+            fi
           done < stale.tsv
-          echo "Deleted $(wc -l < stale.tsv) stale databases"
