@@ -99,4 +99,78 @@ windowsDescribe("native Windows curl through Git Bash", () => {
       }
     },
   );
+
+  // Git's curl decodes names through the ANSI code page. System curl already
+  // opened these files and must keep working once Bash opens them instead.
+  describe.each(["git", "system"] as const)("%s curl", (client) => {
+    it.each([
+      ["ASCII", "report's copy.txt", true],
+      ["non-ASCII", "測試.txt", true],
+      ["quoted non-ASCII", "測 試's $(echo x) file.txt", true],
+      ["missing non-ASCII", "測試.txt", false],
+    ])("uploads or rejects a %s file name", async (_case, name, exists) => {
+      const shell = findGitBash();
+      if (!shell)
+        throw new Error("Windows upload acceptance requires Git Bash");
+      const directory = await mkdtemp(join(tmpdir(), "hackerai-upload-"));
+      const source = join(directory, name);
+      const payload = Buffer.from([0, 13, 10, 26, 255, 10, 0]);
+      const requests: Buffer[] = [];
+      const server = createServer(async (req, res) => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) chunks.push(Buffer.from(chunk));
+        requests.push(Buffer.concat(chunks));
+        res.end();
+      });
+      try {
+        // MSYS resolves a missing name to its .exe sibling; that must not be
+        // uploaded in the requested file's place.
+        await writeFile(exists ? source : `${source}.exe`, payload);
+        await new Promise<void>((resolve) =>
+          server.listen(0, "127.0.0.1", resolve),
+        );
+        const upload = buildPosixCurlUploadCommand(
+          source.replaceAll("\\", "/"),
+          `http://127.0.0.1:${(server.address() as { port: number }).port}/upload`,
+          "text/plain",
+          { desktopWindowsBash: true },
+        );
+        const systemCurl = windowsSystemExecutable("curl.exe").replaceAll(
+          "\\",
+          "/",
+        );
+        // Git for Windows 2.56 moved x64 tools from mingw64 to ucrt64.
+        const select =
+          client === "system"
+            ? `curl() { ${quote(systemCurl)} "$@"; }`
+            : `export PATH="/ucrt64/bin:/mingw64/bin:/clangarm64/bin:$PATH"
+case "$(command -v curl)" in /ucrt64/bin/*|/mingw64/bin/*|/clangarm64/bin/*|/usr/bin/*) ;; *) exit 97 ;; esac`;
+        // Shell redirection must also work without MSYS argument conversion.
+        const conversion = name.includes("$(")
+          ? "export MSYS2_ARG_CONV_EXCL='*' MSYS_NO_PATHCONV=1"
+          : "";
+        const spec = buildShellSpawn(
+          shell,
+          "-c",
+          `${select}\n${conversion}\n${upload}`,
+        );
+        const result = await run(shell, spec.args, {
+          ...spec.options,
+          timeout: 10_000,
+        }).then(
+          (value) => ({ ...value, code: 0 }),
+          (error: { stdout: string; stderr: string; code: number }) => error,
+        );
+        expect(result).toMatchObject({
+          code: exists ? 0 : 26,
+          stdout: "",
+          stderr: exists ? "" : "Failed to open upload file\n",
+        });
+        expect(requests).toEqual(exists ? [payload] : []);
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await rm(directory, { recursive: true, force: true });
+      }
+    });
+  });
 });

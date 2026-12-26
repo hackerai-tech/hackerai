@@ -8391,6 +8391,29 @@ describe("CentrifugoSandbox", () => {
     );
 
     it.each([
+      ["Desktop Git Bash", windows, "bash", true, "C:\\測試\\a.txt", true],
+      ["an ASCII path", windows, "bash", true, "C:\\test\\a.txt", false],
+      ["cmd", windows, "cmd", true, "C:\\測試\\a.txt", false],
+      ["a non-Desktop host", windows, "bash", false, "C:\\測試\\a.txt", false],
+      ["Unix Desktop", linux, "bash", true, "/測試/a.txt", false],
+    ] as const)(
+      "lets the shell open a Windows file only for non-ASCII Git Bash paths: %s",
+      async (_case, osInfo, shellKind, isDesktop, path, shellOpens) => {
+        const { sandbox, commands } = createReceiptSandbox(
+          osInfo,
+          shellKind,
+          "curl",
+          { isDesktop },
+        );
+        await sandbox.files.uploadToUrl(path, UPLOAD_URL, "text/plain", 12);
+        const uploads = commands.filter((cmd) => cmd.includes("--data-binary"));
+        expect(uploads).toHaveLength(1);
+        expect(uploads[0].includes("--data-binary @- ")).toBe(shellOpens);
+        expect(uploads[0].includes("<'C:/測試/a.txt'")).toBe(shellOpens);
+      },
+    );
+
+    it.each([
       ["a result without a receipt", { receipt: "none" as const }],
       ["an error-frame receipt", { receipt: "error" as const }],
       ["a non-Desktop host's receipt", { isDesktop: false }],
