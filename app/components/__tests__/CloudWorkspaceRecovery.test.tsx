@@ -566,31 +566,68 @@ it("ignores cancelled support opens without triggering the help-center fallback"
 });
 
 it("makes a support-state status check a visible read, never a retry", async () => {
-  const announced = "Status checked. Your workspace still needs support.";
-  fetchMock
-    .mockResolvedValueOnce(
-      respond({ status: "support", reference: "CR-example" }),
-    )
-    .mockResolvedValueOnce(
-      respond({ status: "support", reference: "CR-example" }),
-    )
-    .mockRejectedValueOnce(new Error("offline"));
-  render(<CloudWorkspaceRecovery />);
-  expect(
-    await screen.findByText(/Still needs support · checked/),
-  ).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Check status" }));
-  expect(await screen.findByText(announced)).toBeInTheDocument();
-  // A failed read must not claim the workspace was checked.
-  fireEvent.click(screen.getByRole("button", { name: "Check status" }));
-  expect(
-    await screen.findByText(/We couldn’t check recovery status/),
-  ).toBeInTheDocument();
-  expect(screen.queryByText(announced)).not.toBeInTheDocument();
-  expect(screen.getAllByRole("button", { name: "Check status" })).toHaveLength(
-    1,
-  );
-  expect(fetchMock.mock.calls.every(([, opts]) => !opts?.method)).toBe(true);
+  jest.useFakeTimers();
+  try {
+    const announced = "Status checked. Your workspace still needs support.";
+    const supportView = respond({ status: "support", reference: "CR-example" });
+    fetchMock
+      .mockResolvedValueOnce(supportView) // mount
+      .mockResolvedValueOnce(supportView) // manual check
+      .mockRejectedValueOnce(new Error("offline")) // background poll
+      .mockRejectedValueOnce(new Error("offline")) // manual check
+      .mockResolvedValueOnce(supportView); // manual check
+    render(<CloudWorkspaceRecovery />);
+    await act(async () => {});
+    expect(screen.getByText(/Still needs support · checked/)).toBeVisible();
+    const check = screen.getByRole("button", { name: "Check status" });
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(screen.getByText(announced)).toBeInTheDocument();
+    // Each failed read, background or manual, must report the failure without
+    // a stale receipt, announcement, consent claim or second action.
+    const expectTruthfulReadError = () => {
+      expect(
+        screen.getByText("Couldn’t check status. Try again."),
+      ).toHaveAttribute("role", "alert");
+      expect(screen.queryByText(announced)).not.toBeInTheDocument();
+      expect(screen.queryByText(/Still needs support/)).not.toBeInTheDocument();
+      expect(screen.queryByText(/confirmation/i)).not.toBeInTheDocument();
+      expect(screen.getAllByRole("button", { name: "Check status" })).toEqual([
+        check,
+      ]);
+      expect(check).toBeEnabled();
+      expect(screen.getByText("CR-example")).toBeVisible();
+      expect(
+        screen.getByRole("button", { name: "Contact support" }),
+      ).toBeEnabled();
+    };
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(5000);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expectTruthfulReadError();
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    expectTruthfulReadError();
+    // The next successful read restores the receipt footer.
+    await act(async () => {
+      fireEvent.click(check);
+    });
+    expect(screen.getByText(/Still needs support · checked/)).toBeVisible();
+    expect(screen.getByText(announced)).toBeInTheDocument();
+    expect(
+      screen.queryByText("Couldn’t check status. Try again."),
+    ).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Check status" })).toEqual([
+      check,
+    ]);
+    expect(fetchMock.mock.calls.every(([, opts]) => !opts?.method)).toBe(true);
+  } finally {
+    jest.useRealTimers();
+  }
 });
 
 it("keeps one Check status in the support state after automatic checks stop", async () => {

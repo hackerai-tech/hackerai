@@ -118,6 +118,8 @@ export function CloudWorkspaceRecovery({
         }
       } catch {
         if (isCurrent() && read !== undefined) finishRead?.(read);
+        // A failed read must not leave an earlier "Status checked" announcement.
+        if (isCurrent()) setManualCheckAnnounced(false);
         if (isCurrent() && reportError) {
           setChecked(true);
           setError(true);
@@ -420,30 +422,43 @@ export function CloudWorkspaceRecovery({
               </p>
             )}
             <div className="mt-3.5 flex flex-wrap items-center justify-between gap-x-3 border-t border-amber-500/20 pt-1.5">
-              <p className="py-3 text-[13px] text-muted-foreground">
-                {manualChecking
-                  ? "Checking status…"
-                  : lastCheckedAt
-                    ? `Still needs support · checked ${formatCheckedAt(lastCheckedAt)}`
-                    : "Still needs support"}
-              </p>
+              {/* Keyed so a failed read mounts a fresh alert that is announced. */}
+              {error && !manualChecking ? (
+                <p
+                  key="read-error"
+                  className="py-3 text-[13px] text-amber-700 dark:text-amber-300"
+                  role="alert"
+                >
+                  Couldn’t check status. Try again.
+                </p>
+              ) : (
+                <p
+                  key="receipt"
+                  className="py-3 text-[13px] text-muted-foreground"
+                >
+                  {manualChecking
+                    ? "Checking status…"
+                    : lastCheckedAt
+                      ? `Still needs support · checked ${formatCheckedAt(lastCheckedAt)}`
+                      : "Still needs support"}
+                </p>
+              )}
               {/* Announce only manual checks; background polls stay silent. */}
               <span className="sr-only" role="status">
-                {manualCheckAnnounced
+                {manualCheckAnnounced && !error
                   ? "Status checked. Your workspace still needs support."
                   : ""}
               </span>
-              {!error && (
-                <Button
-                  className="-mr-2.5 ml-auto min-h-11 text-muted-foreground"
-                  size="sm"
-                  variant="ghost"
-                  disabled={manualChecking}
-                  onClick={() => void checkStatus()}
-                >
-                  Check status
-                </Button>
-              )}
+              {/* The one Check status for support, kept stable through failures. */}
+              <Button
+                className="-mr-2.5 ml-auto min-h-11 text-muted-foreground"
+                size="sm"
+                variant="ghost"
+                disabled={manualChecking}
+                onClick={() => void checkStatus()}
+              >
+                Check status
+              </Button>
             </div>
           </div>
         </>
@@ -475,7 +490,8 @@ export function CloudWorkspaceRecovery({
             Check status
           </Button>
         )}
-      {error && (
+      {/* Support reports read errors in its footer, with no consent claim. */}
+      {error && !support && (
         <p className="mt-2" role="alert">
           {hidden
             ? "Workspace status couldn’t be checked. Try again when your connection returns."
