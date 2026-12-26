@@ -78,7 +78,7 @@ describe("Agent Auto review", () => {
     expect(AGENT_AUTO_REVIEW_MODEL).toBe(reviewModel);
     expect(AGENT_AUTO_REVIEW_PROVIDER_OPTIONS).toEqual({
       openrouter: {
-        reasoning: { enabled: false },
+        reasoning: { effort: "low" },
         models: getFallbackSlugs(reviewModel, "agent"),
         usage: { include: true },
       },

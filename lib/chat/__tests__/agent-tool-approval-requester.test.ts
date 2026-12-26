@@ -6,7 +6,9 @@ import type { UIMessageStreamWriter } from "ai";
 import { logger as triggerLogger } from "@trigger.dev/sdk";
 
 import { ChatSDKError } from "@/lib/errors";
+import { phLogger } from "@/lib/posthog/server";
 import {
+  AgentApprovalAuthorizationError,
   signAgentToolApprovalInput,
   verifyAgentToolApprovalInputAuthorization,
 } from "@/lib/chat/agent-approval-authorization";
@@ -142,13 +144,8 @@ const buildRequester = ({
   onApprovalExpired = jest.fn(),
   onWaitSuspend,
   onWaitResume,
-}: {
-  approvalSessionWaits?: ReturnType<typeof createAgentApprovalSessionWaits>;
-  signal?: AbortSignal;
-  onApprovalExpired?: () => void;
-  onWaitSuspend?: () => Promise<void>;
-  onWaitResume?: () => void;
-} = {}) => {
+  ...overrides
+}: Partial<Parameters<typeof buildAgentToolApprovalRequester>[0]> = {}) => {
   const onPostWaitAuthorizationDenied = jest.fn();
   const writer = {
     write: jest.fn(),
@@ -192,6 +189,7 @@ const buildRequester = ({
     onApprovalExpired,
     onWaitSuspend,
     onWaitResume,
+    ...overrides,
   });
   if (!requester) throw new Error("Expected an approval requester");
   return {
@@ -1112,6 +1110,118 @@ describe("buildAgentToolApprovalRequester approval expiry", () => {
     expect(mockSessionWait).not.toHaveBeenCalled();
     expect(approvalRequestsWritten(writer)).toBe(0);
   });
+});
+
+describe("buildAgentToolApprovalRequester Auto review verdicts", () => {
+  const autoReview = {
+    agentPermissionMode: "auto_review",
+    autoReviewAssignment: { phase: "enforce" },
+  } as const;
+  const approval = {
+    verdict: "approve",
+    riskCategory: "routine",
+    rationale: "The exact action matches the request.",
+    source: "model",
+    latencyMs: 900,
+    modelCostDollars: 0.002,
+  };
+
+  it("runs an approved action without asking and records its cost once", async () => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    const revalidateAfterAutoReview = jest.fn(async () => undefined);
+    const onAutoReviewCost = jest.fn();
+    const { requester } = buildRequester({
+      ...autoReview,
+      revalidateAfterAutoReview,
+      onAutoReviewCost,
+    });
+
+    await expect(requester(request)).resolves.toMatchObject({
+      approved: true,
+      approvalSource: "auto_review",
+      sandboxIdentity: "e2b",
+    });
+    expect(revalidateAfterAutoReview).toHaveBeenCalledTimes(1);
+    expect(onAutoReviewCost.mock.calls).toEqual([[0.002]]);
+    expect(slotClaims()).toBe(0);
+  });
+
+  it("withholds an approval when the sandbox changed during review", async () => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    const { requester } = buildRequester({
+      ...autoReview,
+      resolveSandboxIdentity: jest
+        .fn<Promise<"e2b" | "connection:desktop-b">, []>()
+        .mockResolvedValueOnce("e2b")
+        .mockResolvedValue("connection:desktop-b"),
+    });
+
+    await expect(requester(request)).resolves.toMatchObject({
+      approved: false,
+      reason: expect.stringContaining("changed during automatic review"),
+    });
+  });
+
+  it("withholds an approval when the run is no longer authorized", async () => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    const { requester } = buildRequester({
+      ...autoReview,
+      revalidateAfterAutoReview: async () => {
+        throw new AgentApprovalAuthorizationError(
+          "authorization_mismatch",
+          "The entitlement changed.",
+        );
+      },
+    });
+
+    await expect(requester(request)).resolves.toMatchObject({
+      approved: false,
+    });
+  });
+
+  it.each([
+    [
+      "a reviewer denial",
+      { ...approval, verdict: "deny", riskCategory: "data_egress" },
+      undefined,
+    ],
+    [
+      "a rejected review request",
+      {
+        verdict: "ask_user",
+        riskCategory: "unknown",
+        rationale: "Automatic review was unavailable.",
+        source: "failure",
+        latencyMs: 80,
+        failureClass: "provider_error",
+        providerStatusCode: 400,
+      },
+      400,
+    ],
+  ])(
+    "leaves %s to the user and logs its status",
+    async (_name, decision, status) => {
+      mockReviewAgentToolAction.mockResolvedValue(decision);
+      const { requester } = buildRequester(autoReview);
+
+      const result = track(requester(request));
+      await flush();
+      expect(slotClaims()).toBe(1);
+      expect(result.settled).toBe(false);
+      const [, event] = jest
+        .mocked(phLogger.event)
+        .mock.calls.find(([name]) => name === "agent_auto_review_decision")!;
+      expect(event).toMatchObject({ verdict: decision.verdict });
+      expect(event?.provider_status_code).toBe(status);
+
+      mockSessionWaits[0].resolve({
+        ok: true,
+        output: signedDecision(pendingApprovalId(), "approve"),
+      });
+      await flush();
+      expect(result.value).toMatchObject({ approved: true });
+    },
+  );
 });
 
 describe("host command guard approvals", () => {

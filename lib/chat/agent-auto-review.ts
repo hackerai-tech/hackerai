@@ -1,4 +1,4 @@
-import { generateText, Output, type UIMessage } from "ai";
+import { APICallError, generateText, Output, type UIMessage } from "ai";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
@@ -35,7 +35,9 @@ export const AGENT_AUTO_REVIEW_TIMEOUT_MS = 15_000;
 export const AGENT_AUTO_REVIEW_MODEL = "model-glm-5.3-flash-agent";
 export const AGENT_AUTO_REVIEW_PROVIDER_OPTIONS = {
   openrouter: {
-    reasoning: { enabled: false },
+    // GLM Flash rejects requests that turn reasoning off, and every fallback
+    // model shares this setting. Low fits the output and time limits below.
+    reasoning: { effort: "low" },
     models: getFallbackSlugs(AGENT_AUTO_REVIEW_MODEL, "agent"),
     usage: { include: true },
   },
@@ -64,6 +66,7 @@ export type AgentAutoReviewDecision = z.infer<
   source: "rule" | "model" | "failure";
   latencyMs: number;
   failureClass?: AgentAutoReviewFailureClass;
+  providerStatusCode?: number;
   modelCostDollars?: number;
 };
 
@@ -558,10 +561,12 @@ const failureDecision = ({
   failureClass,
   latencyMs,
   rationale,
+  providerStatusCode,
 }: {
   failureClass: AgentAutoReviewFailureClass;
   latencyMs: number;
   rationale: string;
+  providerStatusCode?: number;
 }): AgentAutoReviewDecision => ({
   verdict: "ask_user",
   riskCategory: "unknown",
@@ -569,6 +574,7 @@ const failureDecision = ({
   source: "failure",
   latencyMs,
   failureClass,
+  ...(providerStatusCode !== undefined && { providerStatusCode }),
 });
 
 export async function reviewAgentToolAction({
@@ -702,10 +708,16 @@ export async function reviewAgentToolAction({
       latencyMs: Date.now() - startedAt,
       ...(result.costDollars ? { modelCostDollars: result.costDollars } : {}),
     };
-  } catch {
+  } catch (error) {
     return failureDecision({
       failureClass: timedOut ? "timeout" : "provider_error",
       latencyMs: Date.now() - startedAt,
+      // SDK errors can contain prompts and provider responses. Keep only the
+      // HTTP status, so a permanent rejection stands out from an outage.
+      ...(!timedOut &&
+        APICallError.isInstance(error) && {
+          providerStatusCode: error.statusCode,
+        }),
       rationale: timedOut
         ? "Automatic review timed out, so the user must decide."
         : "Automatic review was unavailable, so the user must decide.",
