@@ -33,7 +33,7 @@ timing definitions are preserved. `delivery_version=1` adds:
 | Property        | Meaning                                                                                                     |
 | --------------- | ----------------------------------------------------------------------------------------------------------- |
 | `http_attempts` | Fetches started in this lifecycle, including bounded retries of a retryable 409.                            |
-| `retry_count`   | Fetches beyond the initial request, at most three.                                                          |
+| `retry_count`   | Fetches beyond the initial request, at most three, or five for Agent while the reason is `source_active`.   |
 | `http_status`   | Last attempt's HTTP response status, only when one was received. Cleared before each retry.                 |
 | `server_reason` | Exact allowlisted reason from the response header, when available.                                          |
 | `failure_phase` | `http`, `decode`, `schema`, `network`, `deadline` or `lifecycle`, for failed/aborted/timed-out settlements. |
