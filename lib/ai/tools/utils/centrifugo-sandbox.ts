@@ -107,6 +107,7 @@ import {
   wrapDesktopPosixUpload,
   desktopUploadConnectEvidence,
   desktopUploadEvidence,
+  desktopUploadResolveEvidence,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
@@ -4902,6 +4903,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 }),
               ...(result.exitCode === 7 && desktopWindowsCurl
                 ? desktopUploadConnectEvidence(uploadUrl, result.stderr)
+                : {}),
+              // The failed PUT's own stderr, not the later HEAD probe's.
+              ...(result.exitCode === 6 && desktopWindowsCurl
+                ? desktopUploadResolveEvidence(uploadUrl, result.stderr)
                 : {}),
               // The failed PUT's own TLS wording, not the later HEAD probe's.
               ...(result.exitCode === 35 &&

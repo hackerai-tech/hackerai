@@ -15684,6 +15684,136 @@ describe("CentrifugoSandbox", () => {
         expect(error).toMatchObject({ exitCode: expected.exit_code });
       });
 
+      const unresolved =
+        "curl: (6) Could not resolve host: storage.example.com\r\n";
+      const resolveEvent = { ...curlEvent, exit_code: 6 };
+
+      it.each<[string, boolean, string, string]>([
+        ["Git Bash, upload host", false, unresolved, "upload_host"],
+        ["cmd, upload host", true, unresolved, "upload_host"],
+        [
+          "Git Bash, another host",
+          false,
+          "curl: (6) Could not resolve host: proxy.private.example\r\n",
+          "other_host",
+        ],
+        [
+          "cmd, another host",
+          true,
+          "curl: (6) Could not resolve host: proxy.private.example\r\n",
+          "other_host",
+        ],
+        ["multiple lines", false, unresolved + unresolved, "unclassified"],
+        [
+          "unparseable",
+          true,
+          `private stderr C:\\private\\report-secret.txt ${url}`,
+          "unclassified",
+        ],
+      ])(
+        "reports only the Desktop Windows curl 6 hint (%s)",
+        async (_, cmd, stderr, hint) => {
+          const options = { cmd, exitCode: 6 };
+          const { error, serialized, event } = await failUpload(
+            stderr,
+            options,
+          );
+          const local = await failUpload(stderr, {
+            ...options,
+            desktop: false,
+          });
+          expect(event).toEqual({
+            ...resolveEvent,
+            desktop_upload_resolve_hint_v1: hint,
+          });
+          expect(local.event).toEqual({
+            ...resolveEvent,
+            sandbox_type: "local",
+          });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 6,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|proxy|Amz|Could not/,
+          );
+        },
+      );
+
+      it.each([
+        [
+          "POSIX",
+          { platform: "linux" },
+          { ...resolveEvent, platform: "posix" },
+        ],
+        [
+          "PowerShell",
+          { client: "powershell" },
+          { ...commandFailed, http_client: "powershell", exit_code: 6 },
+        ],
+        ["exit 56", { exitCode: 56 }, { ...resolveEvent, exit_code: 56 }],
+      ])("adds no resolve hint for %s", async (_, options, expected) => {
+        const { error, event } = await failUpload(unresolved, {
+          exitCode: 6,
+          ...options,
+        });
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      it("takes the resolve hint from the PUT and still runs the separate probe", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const { sandbox } = createWindowsBashSandbox();
+        (sandbox as any).connectionInfo.isDesktop = true;
+        const host = "qa-bucket.s3.us-east-1.amazonaws.com";
+        (sandbox as any).commands.run = jest.fn(async (command: string) =>
+          command.includes("--head")
+            ? {
+                stdout: "private invalid probe output",
+                stderr: "curl: (6) Could not resolve host: other.example\n",
+                exitCode: 6,
+              }
+            : {
+                stdout: "",
+                stderr: `curl: (6) Could not resolve host: ${host}\r\n`,
+                exitCode: 6,
+              },
+        );
+        try {
+          await expect(
+            sandbox.files.uploadToUrl(
+              "C:/private/file.txt",
+              `https://${host}/private-key?X-Amz-Signature=secret`,
+              "text/plain",
+            ),
+          ).rejects.toMatchObject({ exitCode: 6 });
+          const serialized = warn.mock.calls.map(([, value]) => String(value));
+          expect(serialized.map((value) => JSON.parse(value))).toEqual([
+            { ...resolveEvent, desktop_upload_resolve_hint_v1: "upload_host" },
+            {
+              level: "warn",
+              event: "sandbox_file_upload_network_diagnostic",
+              diagnostic_version: 1,
+              sandbox_type: "desktop",
+              platform: "windows",
+              shell: "windows-bash",
+              upload_exit_code: 6,
+              command_exit_code: 6,
+              probe_status: "invalid_response",
+              curl_version: null,
+              tls_backend: null,
+              probes: [],
+            },
+          ]);
+          expect(serialized.join()).not.toMatch(
+            /private|secret|example|qa-bucket|amazonaws|Could not/,
+          );
+        } finally {
+          warn.mockRestore();
+        }
+      });
+
       const forbidden = "curl: (22) The requested URL returned error: 403\r\n";
       const forbiddenEvent = {
         ...curlEvent,
