@@ -15,6 +15,32 @@ Source for the proxy-side half of per-workspace SOCKS attribution.
 - `tests/`: unit tests and an isolated Dante + PAM integration run. Everything
   in `tests/credentials.json` is synthetic.
 
+## Cloud HTTP admission guard
+
+The guard limits requests that a trusted Envoy supervisor can already
+inspect. It has no destination discovery, forwarding, retry, or probe path.
+It is exercised in isolation. The existing cloud shell and SOCKS collector
+do not use these filters.
+
+A supervisor owns one controller, its private socket directory, and the
+mapping from each listener to a run and a fixed destination. Keep all
+listeners sharing a target on that controller. A client must have access
+only to its assigned listener. The controller socket, routing configuration,
+container runtime, and any independent network path must stay outside the
+workload. Never count a CONNECT tunnel as an inspected HTTPS request.
+
+Each grant spends both budgets. An upstream 429 or 503 holds the destination
+across runs. A numeric Retry-After sets a minimum delay. Missing, malformed
+or date-based delays require manual release. A pause blocks new admissions
+and does not revoke a request already in flight. Only one request per
+destination can await response headers. Lost feedback leaves the destination
+blocked until the supervisor is reconciled.
+
+State lives in one process. Replacing the controller invalidates old
+listeners. Do not rebind them to empty state during recovery. Restart-safe
+state and independent enforcement outside privileged workspaces are
+required before live use.
+
 ## Test
 
 ```sh
@@ -22,7 +48,11 @@ docker build --file scripts/egress/tests/Dockerfile --tag hackerai-egress-test s
 docker run --rm --network none hackerai-egress-test
 ```
 
-The run uses distro Dante and Linux-PAM on Ubuntu 24.04, a loopback HTTP
+The Envoy test sends requests to a private TLS fixture through Unix
+sockets and checks which ones reach the fixture. It exercises shared
+limits, pauses, missing feedback, and controller replacement.
+
+The attribution test uses distro Dante and Linux-PAM on Ubuntu 24.04, a loopback HTTP
 target and no network. It covers attributed, forged, cross-region and
 malformed credentials, local accounts inside and outside the reserved
 namespace, the legacy login, an incompletely configured service, invalid key
