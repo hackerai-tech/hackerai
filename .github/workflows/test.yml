@@ -310,6 +310,10 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
           output: codeql-results
+          # Zipping and uploading the database adds about a minute (sometimes
+          # six) to every main scan. Alerts come from the SARIF upload, so the
+          # nightly run keeps a downloadable copy and main pushes skip it.
+          upload-database: ${{ github.event_name == 'schedule' }}
           # During migration, default setup stays active while this replacement
           # is verified. Remove the temporary repository variable after handoff.
           upload: ${{ vars.HACKERAI_CODEQL_UPLOAD == 'false' && 'never' || 'always' }}
