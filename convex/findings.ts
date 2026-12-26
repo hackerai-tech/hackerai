@@ -13,6 +13,7 @@ import {
   sameFindingIdentity,
   type FindingIdentitySource,
 } from "../lib/findings/dedupe-context";
+import { classifyEarlierChatMatch } from "../lib/findings/earlier-chat-match";
 import {
   findingRevisionValidator,
   findingFeedbackValidator,
@@ -58,6 +59,8 @@ const REATTACH_CHILD_BATCH_SIZE = 10;
 const MAX_FINDING_COUNT_ROWS = 1_000;
 const MAX_FINDING_COUNT_BYTES = 8_000_000;
 const SEVERITY_SORT_MAX_BYTES = 4_000_000;
+const EARLIER_CHAT_MATCH_ROWS = 200;
+const EARLIER_CHAT_MATCH_MAX_BYTES = 4_000_000;
 
 // Higher is more severe, so one descending index read lists critical first and
 // the newest finding first within a severity.
@@ -972,6 +975,41 @@ export const getFindingDedupeContextForBackend = query({
         summary: findingComparisonSummary(finding),
       })),
     };
+  },
+});
+
+/** Analytics only. Returns a category, never the matching finding or site. */
+export const getEarlierChatMatchForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    target: v.string(),
+    cwe: v.optional(v.string()),
+  },
+  returns: v.union(
+    v.literal("none"),
+    v.literal("same_site"),
+    v.literal("same_weakness"),
+    v.literal("unknown"),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    await assertUserCanAccessChatHistory(ctx, args.userId);
+    const { page, isDone } = await ctx.db
+      .query("findings")
+      .withIndex("by_user_and_created", (q) => q.eq("user_id", args.userId))
+      .order("desc")
+      .paginate({
+        numItems: EARLIER_CHAT_MATCH_ROWS,
+        cursor: null,
+        maximumBytesRead: EARLIER_CHAT_MATCH_MAX_BYTES,
+      });
+    return classifyEarlierChatMatch(
+      args,
+      page.filter((finding) => finding.chat_id !== args.chatId),
+      isDone,
+    );
   },
 });
 

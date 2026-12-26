@@ -44,6 +44,32 @@ export async function getPostHogBooleanFlagDecisionForUser(
 }
 
 /**
+ * Several boolean flags in one `/flags` request, without exposure events. A
+ * flag PostHog could not evaluate is null, never false.
+ */
+export async function getPostHogBooleanFlagDecisionsForUser(
+  flagKeys: readonly string[],
+  userId: string,
+): Promise<Record<string, boolean | null>> {
+  let values: Record<string, unknown> = {};
+  // An empty key list would evaluate every flag, and an empty id would
+  // evaluate for a shared anonymous identity.
+  const client = flagKeys.length > 0 && userId.trim() ? getClient() : null;
+  try {
+    values =
+      (await client?.getAllFlags(userId, { flagKeys: [...flagKeys] })) ?? {};
+  } catch {
+    // Every flag stays unknown.
+  }
+  return Object.fromEntries(
+    flagKeys.map((key) => {
+      const value = values[key];
+      return [key, typeof value === "boolean" ? value : null];
+    }),
+  );
+}
+
+/**
  * Raw flag value: `true`/`false` for boolean flags, the variant key for
  * multivariate flags, `null` when the client is missing or the lookup fails.
  */

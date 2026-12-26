@@ -1,0 +1,49 @@
+name: Prune CodeQL caches
+
+# Each main scan saves a new CodeQL base database (about 285 MB for JavaScript)
+# and scans restore only the newest one. Without this, a day of merges fills the
+# repository's 10 GB cache quota and GitHub evicts the Rust and package caches
+# that Desktop builds and CI jobs rely on.
+on:
+  workflow_run:
+    workflows: [Run Tests]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: prune-codeql-caches
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.event != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Keep the two newest databases per language
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          # Keys are codeql-overlay-base-database-<v>-<config>-<language>-<cli>-<sha>-<run>-<attempt>.
+          # Keep two so a scan that already chose the previous one can finish.
+          gh api --paginate --slurp \
+            "repos/$GH_REPO/actions/caches?per_page=100&ref=refs/heads/main&key=codeql-overlay-base-database-" |
+            jq -r '
+              [.[].actions_caches[]]
+              | group_by(.key | sub("-[0-9a-f]{40}-.*$"; "") | split("-")[6])
+              | map(sort_by(.created_at) | reverse | .[2:][])
+              | .[] | "\(.id)\t\(.key)"' > stale.tsv
+          while IFS=$'\t' read -r id key; do
+            # Another cleanup or GitHub's own eviction may have removed it.
+            if gh api -X DELETE "repos/$GH_REPO/actions/caches/$id"; then
+              echo "Deleted $key"
+            else
+              echo "::warning::Could not delete $key"
+            fi
+          done < stale.tsv
