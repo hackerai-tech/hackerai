@@ -379,6 +379,11 @@ it("rejects browser-origin, malformed, and unavailable requests without decision
   expect(
     (await post({ id, digest }, { "Sec-Fetch-Site": "same-origin" })).status,
   ).toBe(403);
+  // The proxy skips this route, so its malformed-Origin check never runs here.
+  expect(
+    (await post({ id, digest }, { Origin: "not a url", "Next-Action": "x" }))
+      .status,
+  ).toBe(403);
   expect((await post({ id: id.toUpperCase(), digest })).status).toBe(400);
   expect((await post({ id, digest: digest.slice(1) })).status).toBe(400);
   expect(mockRedis.getdelCount).toBe(0);
