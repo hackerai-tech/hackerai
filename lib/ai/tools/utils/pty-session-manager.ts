@@ -724,7 +724,13 @@ export class PtySessionManager {
   ): Promise<void> {
     const session = this.chats.get(chatId)?.get(sessionId);
     if (!session) return;
-    if (!options?.skipCheckpoint) await this.checkpoint(session);
+    if (!options?.skipCheckpoint) {
+      // create() records an exit one microtask after the handle reports it.
+      // Snapshot after that, or a finished command is saved as "running" and
+      // the wait below also covers the write that corrects it.
+      await Promise.resolve();
+      await this.checkpoint(session);
+    }
     this.removeSession(session);
   }
 
