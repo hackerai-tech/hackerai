@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import * as React from "react";
 import ts from "typescript";
+import { readConvexAuthProviderState } from "../convex-auth-diagnostics";
 import { CrossTabMutex } from "../cross-tab-mutex";
 import { setSharedToken } from "../shared-token";
 import { useAuthFromAuthKit, type AuthKitDeps } from "../use-auth-from-authkit";
@@ -14,6 +15,9 @@ const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const user = { id: "user-1" };
 const sessionId = "session-1";
+
+/** The session's access token, undefined once signed out, or a rejection. */
+type Answer = () => string | undefined | Promise<string | undefined>;
 
 /**
  * Jest maps AuthKit to an app mock. Load the shipped client modules instead, so
@@ -82,9 +86,8 @@ const endedSession = () =>
 
 describe("sign-in refresh that keeps failing", () => {
   const originalTauri = window.__TAURI_INTERNALS__;
-  /** The session's access token, undefined once signed out, or a rejection. */
-  let answer: () => string | undefined;
-  let sessionCheck: () => string | undefined;
+  let answer: Answer;
+  let sessionCheck: Answer;
   let requests: number[];
   let measuredFrom: number;
   let visibility: jest.SpyInstance;
@@ -128,11 +131,11 @@ describe("sign-in refresh that keeps failing", () => {
 
   /** Open a tab whose expiring token fails to refresh when Convex asks. */
   async function openFailingTab(
-    failure: () => string | undefined,
+    failure: Answer,
     { tokenFromAnotherTab = false } = {},
   ) {
     answer = failure;
-    const post = async (reply: () => string | undefined) => {
+    const post = async (reply: Answer) => {
       requests.push(Date.now());
       return reply();
     };
@@ -193,7 +196,7 @@ describe("sign-in refresh that keeps failing", () => {
   }
 
   /** The last attempt was 30s ago and the next is 30s away. */
-  async function openBackedOffTab(failure: () => string | undefined) {
+  async function openBackedOffTab(failure: Answer) {
     const tab = await openFailingTab(failure);
     await elapse(10.5 * MINUTE);
     measureFromNow();
@@ -204,7 +207,7 @@ describe("sign-in refresh that keeps failing", () => {
   const recovering = { isLoading: true, isAuthenticated: true };
   const signedOut = { isLoading: false, isAuthenticated: false };
 
-  it.each<[string, () => string | undefined, boolean]>([
+  it.each<[string, Answer, boolean]>([
     ["a stale Server Action (409)", staleAction, false],
     ["a stale Server Action (409) on Desktop", staleAction, true],
     ["a signed-out Desktop window (405)", notAnActionResponse, true],
@@ -226,6 +229,24 @@ describe("sign-in refresh that keeps failing", () => {
     // AuthKit's own token differs from the failed one, so recovery also makes
     // an immediate attempt. It must not use up one of the six.
     await openFailingTab(staleAction, { tokenFromAnotherTab: true });
+    await elapse(3 * MINUTE);
+    expect(requestSeconds()).toEqual([10, 20, 30, 40, 50, 60, 120, 180]);
+  });
+
+  it("keeps the whole first minute at 10s when a focus event arrives during that immediate attempt", async () => {
+    let settleAttempt!: () => void;
+    const pendingAttempt = new Promise<void>((resolve) => {
+      settleAttempt = resolve;
+    });
+    await openFailingTab(
+      () =>
+        readConvexAuthProviderState() === "token_recovery"
+          ? pendingAttempt.then(staleAction)
+          : staleAction(),
+      { tokenFromAnotherTab: true },
+    );
+    await fire("focus");
+    await act(async () => settleAttempt());
     await elapse(3 * MINUTE);
     expect(requestSeconds()).toEqual([10, 20, 30, 40, 50, 60, 120, 180]);
   });

@@ -448,7 +448,8 @@ export function useAuthFromAuthKit(
     const retryPromptly = () => {
       if (visibleRejectionCount >= PROMPT_RECOVERY_ATTEMPTS)
         nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
-      visibleRejectionCount = 0;
+      // Keep -1: the extra first attempt may still be pending.
+      visibleRejectionCount = Math.min(visibleRejectionCount, 0);
       void retry();
     };
 
