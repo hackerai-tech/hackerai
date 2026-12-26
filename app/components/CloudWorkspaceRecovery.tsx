@@ -1,6 +1,8 @@
 "use client";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
+import { ExternalLink, LifeBuoy } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { cn } from "@/lib/utils";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { openIntercomSupportMessage } from "@/lib/intercom/client";
 import type { RecoveryView } from "@/lib/cloud-recovery/service";
@@ -15,6 +17,8 @@ const steps: Record<string, string> = {
   final_state_paused: "Restoring access…",
   reconnecting: "Reconnecting your workspace…",
 };
+const formatCheckedAt = (at: number) =>
+  new Date(at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
 export function CloudWorkspaceRecovery({
   surface = "cloud_connection_error",
   chatId,
@@ -44,6 +48,10 @@ export function CloudWorkspaceRecovery({
   const [error, setError] = useState(false);
   const [checked, setChecked] = useState(false);
   const [checksStopped, setChecksStopped] = useState(false);
+  // Server state receipt, so a status read that changes nothing is still visible.
+  const [lastCheckedAt, setLastCheckedAt] = useState<number | null>(null);
+  const [manualChecking, setManualChecking] = useState(false);
+  const [manualCheckAnnounced, setManualCheckAnnounced] = useState(false);
   const checks = useRef(0);
   const exposed = useRef<string | null>(null);
   const statusReadGeneration = useRef(0);
@@ -64,6 +72,7 @@ export function CloudWorkspaceRecovery({
         next.status === "recovering"
       )
         setObservedRecovery(true);
+      if (next.status !== "support") setManualCheckAnnounced(false);
       setView(next);
       const recovering = next.status === "recovering";
       if (wasRecovering.current !== recovering) {
@@ -81,7 +90,11 @@ export function CloudWorkspaceRecovery({
     view.status === "hidden" ||
     (view.status === "recovered" && !observedRecovery);
   const refresh = useCallback(
-    async (signal?: AbortSignal, reportError = true, invalidate = false) => {
+    async (
+      signal?: AbortSignal,
+      reportError = true,
+      invalidate = false,
+    ): Promise<RecoveryView["status"] | null> => {
       const generation = ++statusReadGeneration.current;
       const read = beginRead?.(invalidate);
       const isCurrent = () =>
@@ -98,8 +111,10 @@ export function CloudWorkspaceRecovery({
         if (isCurrent()) {
           if (read !== undefined) finishRead?.(read, next.status);
           setChecked(true);
+          setLastCheckedAt(Date.now());
           updateView(next);
           setError(false);
+          return next.status;
         }
       } catch {
         if (isCurrent() && read !== undefined) finishRead?.(read);
@@ -108,6 +123,7 @@ export function CloudWorkspaceRecovery({
           setError(true);
         }
       }
+      return null;
     },
     [updateView, beginRead, finishRead],
   );
@@ -222,6 +238,7 @@ export function CloudWorkspaceRecovery({
       const next = await response.json();
       if (finishConfirmation) finishConfirmation(next.status);
       else admission?.recordDecision(next.status);
+      setLastCheckedAt(Date.now());
       updateView(next);
     } catch {
       finishConfirmation?.("recovering");
@@ -262,16 +279,27 @@ export function CloudWorkspaceRecovery({
   async function checkStatus() {
     checks.current = 0;
     setChecksStopped(false);
-    await refresh();
+    setManualChecking(true);
+    setManualCheckAnnounced(false);
+    try {
+      // A GET only. It never submits consent or asks for another recovery.
+      setManualCheckAnnounced((await refresh()) === "support");
+    } finally {
+      setManualChecking(false);
+    }
   }
+  const support = view.status === "support";
   if (hidden && !error && surface !== "workspace_dialog") return null;
   return (
     <div
-      className="mt-3 rounded-lg border p-4 text-sm"
+      className={cn(
+        "mt-3 rounded-lg border p-4 text-sm",
+        support && "border-amber-500/30 bg-amber-500/5",
+      )}
       role="group"
       aria-label="Cloud workspace recovery"
     >
-      <p className="font-medium mb-2">Cloud workspace</p>
+      {!support && <p className="font-medium mb-2">Cloud workspace</p>}
       {hidden ? (
         surface === "workspace_dialog" && !error ? (
           <p role="status">
@@ -329,47 +357,95 @@ export function CloudWorkspaceRecovery({
           Workspace ready. You can start a new request now. Previous tasks will
           not restart automatically.
         </p>
-      ) : view.status === "support" ? (
+      ) : support ? (
         <>
-          <p role="alert">
-            Your cloud workspace needs support to recover safely. Contact
-            support to review its status before trying recovery again.
-          </p>
-          {view.reference && (
-            <p className="mt-2 text-muted-foreground">
-              Reference: {view.reference}
-            </p>
-          )}
-          <Button
-            className="mt-3"
-            size="sm"
-            disabled={contactingSupport}
-            onClick={() => void contactSupport()}
-          >
-            Contact support
-          </Button>
-          <a
-            className="ml-3 underline"
-            href="https://help.hackerai.co/"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Help center
-          </a>
-          {supportFallbackVisible && (
-            <p className="mt-2 text-muted-foreground" role="status">
-              Couldn&apos;t open support chat.{" "}
-              <a
-                className="underline text-foreground"
-                href="https://help.hackerai.co/"
-                target="_blank"
-                rel="noopener noreferrer"
+          <div className="flex items-start gap-2.5">
+            <LifeBuoy
+              aria-hidden="true"
+              className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400"
+            />
+            <div className="min-w-0 flex-1" role="alert">
+              <p className="font-medium">Your cloud workspace needs support</p>
+              <p className="mt-1 text-muted-foreground">
+                It couldn’t resume and can’t be recovered from here. Contact
+                support{view.reference && " with this reference"} so we can
+                review it safely.
+              </p>
+            </div>
+          </div>
+          {/* Indented to the title, past the 16px icon and its 10px gap. */}
+          <div className="pl-[26px]">
+            {view.reference && (
+              <p className="mt-3 text-muted-foreground">
+                Reference{" "}
+                <span className="ml-1 select-all rounded bg-muted px-1.5 py-0.5 font-mono text-[13px] text-foreground">
+                  {view.reference}
+                </span>
+              </p>
+            )}
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button
+                className="min-h-11"
+                disabled={contactingSupport}
+                onClick={() => void contactSupport()}
               >
-                Open help center
-              </a>{" "}
-              if it didn&apos;t open in a new tab.
-            </p>
-          )}
+                Contact support
+              </Button>
+              <Button asChild variant="ghost" className="min-h-11">
+                <a
+                  href="https://help.hackerai.co/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Help center
+                  <ExternalLink
+                    aria-hidden="true"
+                    className="text-muted-foreground"
+                  />
+                </a>
+              </Button>
+            </div>
+            {supportFallbackVisible && (
+              <p className="mt-2 text-muted-foreground" role="status">
+                Couldn&apos;t open support chat.{" "}
+                <a
+                  className="underline text-foreground"
+                  href="https://help.hackerai.co/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Open help center
+                </a>{" "}
+                if it didn&apos;t open in a new tab.
+              </p>
+            )}
+            <div className="mt-3.5 flex flex-wrap items-center justify-between gap-x-3 border-t border-amber-500/20 pt-1.5">
+              <p className="py-3 text-[13px] text-muted-foreground">
+                {manualChecking
+                  ? "Checking status…"
+                  : lastCheckedAt
+                    ? `Still needs support · checked ${formatCheckedAt(lastCheckedAt)}`
+                    : "Still needs support"}
+              </p>
+              {/* Announce only manual checks; background polls stay silent. */}
+              <span className="sr-only" role="status">
+                {manualCheckAnnounced
+                  ? "Status checked. Your workspace still needs support."
+                  : ""}
+              </span>
+              {!error && (
+                <Button
+                  className="-mr-2.5 ml-auto min-h-11 text-muted-foreground"
+                  size="sm"
+                  variant="ghost"
+                  disabled={manualChecking}
+                  onClick={() => void checkStatus()}
+                >
+                  Check status
+                </Button>
+              )}
+            </div>
+          </div>
         </>
       ) : (
         <p role="status">
@@ -380,15 +456,15 @@ export function CloudWorkspaceRecovery({
           You can leave this page and return to check progress.
         </p>
       )}
-      {checksStopped && (
+      {/* The support footer carries its own receipt and Check status. */}
+      {checksStopped && !support && (
         <p className="mt-2 text-muted-foreground" role="status">
           Automatic checks have stopped. Check status for the latest update.
         </p>
       )}
       {!error &&
-        (surface === "workspace_dialog" ||
-          checksStopped ||
-          view.status === "support") && (
+        !support &&
+        (surface === "workspace_dialog" || checksStopped) && (
           <Button
             className="mt-3 min-h-11"
             size="sm"
