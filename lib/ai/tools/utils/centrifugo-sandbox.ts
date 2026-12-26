@@ -44,6 +44,7 @@ import {
 import { sandboxOperationChannel } from "@/packages/local/src/operation-channels";
 import {
   dispatchIsolatedOperation,
+  startEarlyDispatchChecks,
   RelayOperationReadinessTimeout,
   type IsolatedOperationPhase,
 } from "@/lib/centrifugo/dispatch-operation";
@@ -2199,6 +2200,40 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           }
         }, maxWaitTime);
 
+        // Fixed here because the permission below covers exactly this command.
+        const commandMessage: CommandMessage = {
+          type: "command",
+          commandId,
+          command,
+          env: opts?.envVars && { ...opts.envVars },
+          cwd: opts?.cwd ?? this.workingDirectory,
+          timeout,
+          background: opts?.background,
+          displayName: opts?.displayName,
+          ...(opts?.stdin !== undefined && {
+            stdin:
+              typeof opts.stdin === "string"
+                ? opts.stdin
+                : opts.stdin.toString("base64"),
+            stdinEncoding: typeof opts.stdin === "string" ? "utf8" : "base64",
+          }),
+          chatId: this.chatId,
+          triggerRunId: this.triggerRunId,
+          targetConnectionId: this.connectionInfo.connectionId,
+          ...(requestsAcknowledgedOutput
+            ? { outputProtocol: "ack-v1" as const }
+            : {}),
+        };
+        const early =
+          isolated && this.connectionInfo.isDesktop === true
+            ? startEarlyDispatchChecks(
+                this.userId,
+                this.connectionInfo.connectionId,
+                commandMessage as unknown as Record<string, unknown>,
+                { gate, signal: dispatchAbort.signal },
+              )
+            : undefined;
+
         // Subscribe to the sandbox channel
         subscription = client.newSubscription(channel);
 
@@ -2676,31 +2711,6 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             }
 
             if (settled) return;
-            const commandMessage: CommandMessage = {
-              type: "command",
-              commandId,
-              command,
-              env: opts?.envVars,
-              cwd: opts?.cwd ?? this.workingDirectory,
-              timeout,
-              background: opts?.background,
-              displayName: opts?.displayName,
-              ...(opts?.stdin !== undefined && {
-                stdin:
-                  typeof opts.stdin === "string"
-                    ? opts.stdin
-                    : opts.stdin.toString("base64"),
-                stdinEncoding:
-                  typeof opts.stdin === "string" ? "utf8" : "base64",
-              }),
-              chatId: this.chatId,
-              triggerRunId: this.triggerRunId,
-              targetConnectionId: this.connectionInfo.connectionId,
-              ...(requestsAcknowledgedOutput
-                ? { outputProtocol: "ack-v1" as const }
-                : {}),
-            };
-
             commandPublishInFlight = true;
 
             (async () => {
@@ -2715,7 +2725,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                   markPublicationStarted,
                   diagnostics.dispatchPhase,
                   this.connectionInfo.isDesktop === true,
-                  { gate, signal: dispatchAbort.signal },
+                  { gate, signal: dispatchAbort.signal, early },
                 );
                 return;
               }
