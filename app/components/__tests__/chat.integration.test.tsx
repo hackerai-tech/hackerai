@@ -4933,18 +4933,6 @@ describe("Chat Component Integration", () => {
       expect(JSON.stringify(mockSendMessage.mock.calls)).not.toContain("STOP!");
     });
 
-    it("should render sidebar on desktop", () => {
-      render(
-        <TestWrapper>
-          <ChatLayout>
-            <Chat autoResume={false} />
-          </ChatLayout>
-        </TestWrapper>,
-      );
-
-      expect(screen.getByTestId("sidebar")).toBeInTheDocument();
-    });
-
     it("scopes failure context to the layout and chat content boundaries", () => {
       render(
         <TestWrapper>

@@ -150,12 +150,16 @@ describe("development entry-point dependency isolation", () => {
     "%s cannot start with missing worktree dependencies",
     (command) => {
       const { readFileSync, existsSync } = require("node:fs");
-      const scripts = JSON.parse(readFileSync("package.json", "utf8")).scripts;
+      const { scripts, packageManager } = JSON.parse(
+        readFileSync("package.json", "utf8"),
+      );
       const root = createProject({ createNodeModules: false });
       try {
         writeFileSync(
           path.join(root, "package.json"),
           JSON.stringify({
+            // Without a pin, corepack downloads the latest pnpm.
+            packageManager,
             dependencies: { next: "test" },
             scripts: {
               "check:local-dependencies": `node ${JSON.stringify(scriptPath)}`,
@@ -164,7 +168,7 @@ describe("development entry-point dependency isolation", () => {
             },
           }),
         );
-        const result = spawnSync("corepack", ["pnpm", "run", command], {
+        const result = spawnSync("pnpm", ["run", command], {
           cwd: root,
           encoding: "utf8",
           timeout: 10000,

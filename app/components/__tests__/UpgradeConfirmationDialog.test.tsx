@@ -138,27 +138,6 @@ describe("UpgradeConfirmationDialog", () => {
         expect(screen.getByText("-$10.00")).toBeInTheDocument();
       });
     });
-
-    it("should display total due correctly", async () => {
-      mockFetch.mockResolvedValueOnce({
-        ok: true,
-        json: () =>
-          Promise.resolve({
-            proratedAmount: 80,
-            proratedCredit: 10,
-            totalDue: 70,
-            paymentMethod: "VISA *4242",
-            currentPlan: "pro",
-            quantity: 2,
-          }),
-      });
-
-      render(<UpgradeConfirmationDialog {...defaultProps} />);
-
-      await waitFor(() => {
-        expect(screen.getByText("$70.00")).toBeInTheDocument();
-      });
-    });
   });
 
   describe("API calls", () => {

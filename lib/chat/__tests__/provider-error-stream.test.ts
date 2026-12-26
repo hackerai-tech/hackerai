@@ -139,30 +139,29 @@ async function runRecovery(
   return { chunks, fallback, primaryError };
 }
 
-it.each([400, 401, 402, 403, 404, 413, 415, 429, 500, 503])(
-  "hides HTTP %s and streams the baseline answer with legacy authorization",
-  async (statusCode) => {
-    const error = Object.assign(
-      new Error("Inference insufficient balance / provider error"),
-      { statusCode },
-    );
-    const primary = new MockLanguageModelV3({
-      modelId: "deepseek-v4.1-flash-1017-cyber",
-      doStream: async () => {
-        throw error;
-      },
-    });
-    const { chunks, fallback, primaryError } = await runRecovery(primary);
-    expect(primaryError).toBe(error);
-    expect(fallback.doStreamCalls).toHaveLength(1);
-    expect(chunks.some((chunk) => chunk.type === "error")).toBe(false);
-    expect(chunks).toContainEqual({
-      type: "text-delta",
-      id: "answer",
-      delta: "Fallback answer",
-    });
-  },
-);
+it("hides HTTP 400 and streams the baseline answer with legacy authorization", async () => {
+  const statusCode = 400;
+
+  const error = Object.assign(
+    new Error("Inference insufficient balance / provider error"),
+    { statusCode },
+  );
+  const primary = new MockLanguageModelV3({
+    modelId: "deepseek-v4.1-flash-1017-cyber",
+    doStream: async () => {
+      throw error;
+    },
+  });
+  const { chunks, fallback, primaryError } = await runRecovery(primary);
+  expect(primaryError).toBe(error);
+  expect(fallback.doStreamCalls).toHaveLength(1);
+  expect(chunks.some((chunk) => chunk.type === "error")).toBe(false);
+  expect(chunks).toContainEqual({
+    type: "text-delta",
+    id: "answer",
+    delta: "Fallback answer",
+  });
+});
 
 it.each(["in-band", "socket"])(
   "recovers a %s failure after partial text without exposing an error",

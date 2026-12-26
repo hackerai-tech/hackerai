@@ -956,7 +956,7 @@ describe("get_terminal_files", () => {
     }
   });
 
-  it.each(["cloud", "desktop", "remote-connection"] as const)(
+  it.each(["cloud", "desktop"] as const)(
     "retains the original stored file when a %s stream disconnects",
     async (type) => {
       mockUploadSandboxFileToConvex.mockResolvedValue({

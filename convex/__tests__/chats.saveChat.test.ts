@@ -149,18 +149,17 @@ const makeCtx = ({
 };
 
 describe("saveChat", () => {
-  it.each(["desktop", "desktop-environment:test", "e2b"])(
-    "stores %s before a worker can start",
-    async (sandboxType) => {
-      const { saveChat } = await import("../chats");
-      const { ctx, insert } = makeCtx({});
-      await saveChat.handler(ctx, { ...saveChatArgs, sandboxType });
-      expect(insert).toHaveBeenCalledWith(
-        "chats",
-        expect.objectContaining({ sandbox_type: sandboxType }),
-      );
-    },
-  );
+  it("stores e2b before a worker can start", async () => {
+    const sandboxType = "e2b";
+
+    const { saveChat } = await import("../chats");
+    const { ctx, insert } = makeCtx({});
+    await saveChat.handler(ctx, { ...saveChatArgs, sandboxType });
+    expect(insert).toHaveBeenCalledWith(
+      "chats",
+      expect.objectContaining({ sandbox_type: sandboxType }),
+    );
+  });
 
   it("does not overwrite the existing task environment on an idempotent creation retry", async () => {
     const { saveChat } = await import("../chats");

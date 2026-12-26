@@ -196,21 +196,15 @@ describe("ComputerSidebar reconnect behavior", () => {
     expect(mockCloseSidebar).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
   });
-  it.each([
-    [false, "deleted"],
-    [true, "deleted"],
-    [false, "achieved"],
-    [true, "achieved"],
-  ] as const)(
-    "closes the viewed goal editor (overlay=%s, outcome=%s)",
-    (overlay, outcome) => {
+  it.each(["deleted", "achieved"] as const)(
+    "closes the viewed goal editor (outcome=%s)",
+    (outcome) => {
       const workspace = {
         activeTab: "files",
         filesSource: "workspace",
         workspacePath: "reports",
       } as const;
       writeChatComputerSidebarState("chat", workspace);
-      mockComputerSidebarOverlay = overlay;
       mockSidebarContent = { kind: "goal", chatId: "chat" };
       const goal = {
         _id: "goal",

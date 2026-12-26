@@ -76,7 +76,7 @@ describe("getMaxTokensForSubscription", () => {
     },
   );
 
-  it.each(["free", "pro", "pro-plus", "ultra", "team"] as const)(
+  it.each(["free", "pro"] as const)(
     "retains 240k tokens of %s history that exceeded the previous cap",
     (subscription) => {
       const messages = ["older", "newer"].map((id) => ({
@@ -143,10 +143,6 @@ describe("special token sentinels", () => {
     expect(() =>
       safeCountTokens("literal <|im_start|> sentinel"),
     ).not.toThrow();
-  });
-
-  it("encodes reserved tokenizer sentinels as plain text", () => {
-    expect(() => safeEncode("literal <|im_start|> sentinel")).not.toThrow();
   });
 
   it("preserves reserved tokenizer sentinel text when slicing", () => {

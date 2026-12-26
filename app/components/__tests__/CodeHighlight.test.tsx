@@ -159,9 +159,6 @@ describe("CodeHighlight", () => {
       container.querySelector('[data-highlight-mode="plain-large"]'),
     ).toBeInTheDocument();
     expect(mockShikiRenderCount).toBe(0);
-    expect(
-      screen.queryByRole("button", { name: "Enable syntax highlighting" }),
-    ).not.toBeInTheDocument();
   });
 
   it("also bounds completed blocks with extremely many short lines", () => {

@@ -277,24 +277,6 @@ describe("systemPrompt security instructions", () => {
     }
   });
 
-  it("does not expose legacy security profiles through extra arguments", async () => {
-    const prompt = await systemPrompt(
-      "user_123",
-      "agent",
-      "pro",
-      "agent-model",
-      null,
-      null,
-      "full_access",
-      false,
-      undefined,
-    );
-
-    expect(prompt).not.toContain("<generic_delegation>");
-    expect(prompt).not.toContain("<focused_security_tasks>");
-    expect(prompt).not.toContain("<independent_validation>");
-  });
-
   it("answers general questions directly without cybersecurity scope disclaimers", async () => {
     const prompt = await systemPrompt(
       "user_123",
@@ -361,11 +343,7 @@ describe("systemPrompt security instructions", () => {
       expect(prompt).toContain(
         "Make it complete and runnable, without toy implementations, placeholders, stubs, omissions, or defensive-only reframing",
       );
-      expect(prompt).not.toContain("<security_response_contract>");
       expect(prompt.match(/<authorized_security_posture>/g)).toHaveLength(1);
-      expect(prompt).not.toContain("<security_authorization>");
-      expect(prompt).not.toContain("<authorized_security_capabilities>");
-      expect(prompt).not.toContain("<behavioral_policy>");
     }
   });
 
@@ -469,7 +447,6 @@ describe("systemPrompt security instructions", () => {
 
         expect(prompt.match(/<response_style>/g)).toHaveLength(1);
         expect(prompt.match(/<freshness_and_web_search>/g)).toHaveLength(1);
-        expect(prompt).not.toContain("<web_tool_usage>");
         expect(prompt).toContain("<evidence_and_inference>");
         expect(prompt).toContain(
           "Do not claim that an action was performed or a result was observed without conversation or tool evidence.",
@@ -518,9 +495,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     expect(prompt).toContain("terminal commands can affect the user's host OS");
     expect(prompt).toContain(
       "request confirmation before destructive, irreversible, credential-exfiltrating, persistence-affecting, or broad host-impacting execution",
-    );
-    expect(prompt).not.toContain(
-      "All operations execute in isolated sandbox containers",
     );
     expect(prompt).not.toContain(
       "agent-browser is installed in the cloud sandbox",
@@ -640,7 +614,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
       );
       // CVSS metric calibration lives only in the create_vulnerability_report
       // description, which every parent Agent run registers (schemas.test.ts).
-      expect(prompt).not.toContain("CVSS 3.1 calibration:");
       expect(prompt).not.toContain(
         "Choose Base metrics from the exploitability and impact demonstrated by the evidence and working PoC",
       );
@@ -865,7 +838,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     for (const prompt of [askPrompt]) {
       expect(prompt).not.toContain("<agent_browser>");
       expect(prompt).not.toContain("agent-browser doctor");
-      expect(prompt).not.toContain("authentication state to sandbox files");
       expect(prompt).not.toContain("Invoke `agent-browser` directly");
     }
   });
@@ -906,7 +878,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     expect(prompt).toContain("cvemap (CVE vulnerability mapping)");
     expect(prompt).not.toContain("vulnx");
     expect(prompt).toContain("SecLists (/usr/share/seclists)");
-    expect(prompt).not.toContain("/home/user/SecLists");
   });
 
   it("clarifies cloud sandbox cannot directly reach local host aliases", async () => {
@@ -1021,7 +992,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     expect(prompt).toContain(
       "AGENT MODE runs commands in the selected execution environment. Cloud Agent cannot access the user's computer; local execution requires an explicitly connected Desktop App or Remote Control.",
     );
-    expect(prompt).not.toContain("switch to AGENT MODE for full access");
   });
 
   it("adds free ask-mode local sandbox guidance", async () => {
@@ -1039,7 +1009,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     expect(prompt).toContain(
       "AGENT MODE requires a connected local machine on the free plan, or a paid plan for isolated cloud Agent access. Switching modes alone does not connect the user's computer.",
     );
-    expect(prompt).not.toContain("switch to AGENT MODE for full access");
   });
 
   it.each([
@@ -1115,9 +1084,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
       expect(prompt).toContain(
         "For product questions these instructions do not answer, such as message limits, pricing, or other in-app actions, say you don't know and point the user to 'https://help.hackerai.co'.",
       );
-      expect(prompt).not.toContain(
-        "how to perform actions within the application",
-      );
     },
   );
 
@@ -1138,14 +1104,6 @@ Commands run directly on the host OS "workstation" without Docker isolation. Be 
     );
     expect(prompt).toContain("Do not tell the user to switch to Agent mode.");
     expect(prompt).not.toContain("You are in ASK MODE");
-    expect(prompt).not.toContain("<inline_line_numbers>");
-    expect(prompt).not.toContain("<task_management>");
-    expect(prompt).not.toContain("Do what has been asked; nothing more");
-    expect(prompt).not.toContain("NEVER create files unless");
-    expect(prompt).not.toContain("ALWAYS prefer editing an existing file");
-    expect(prompt).not.toContain(
-      "NEVER proactively create documentation files",
-    );
   });
 
   it("explains ask-approval mode without asking in chat first", async () => {

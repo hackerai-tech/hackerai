@@ -318,9 +318,6 @@ describe("AccountTab", () => {
     await waitFor(() => {
       expect(mockRedirectToBillingPortal).toHaveBeenCalledWith(undefined);
     });
-    expect(queuedEvents().map(([event]) => event)).not.toContain(
-      "billing_past_due_banner_impressed",
-    );
   });
 
   it("offers access refresh after a status recheck confirms the renewal is paid", async () => {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -11,10 +12,7 @@ const Sequencer = require("./jest-sequencer.cjs");
 
 test("BalancedTestSequencer partitions every test losslessly, deterministically, and balances heavy suites", () => {
   const sizes = new Map([
-    [
-      "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
-      50_000,
-    ],
+    ["lib/chat/summarization/__tests__/index.test.ts", 50_000],
     ["lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts", 45_000],
     ["app/services/__tests__/desktop-sandbox-bridge.test.ts", 674_000],
     ["app/components/__tests__/ChatInput.integration.test.tsx", 195_000],
@@ -64,7 +62,7 @@ test("BalancedTestSequencer partitions every test losslessly, deterministically,
   assert.deepEqual(
     new Set(shardTops),
     new Set([
-      "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+      "lib/chat/summarization/__tests__/index.test.ts",
       "lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts",
       "app/services/__tests__/desktop-sandbox-bridge.test.ts",
       "app/components/__tests__/ChatInput.integration.test.tsx",
@@ -76,11 +74,21 @@ test("BalancedTestSequencer partitions every test losslessly, deterministically,
   const sorted = seq.sort(reversed).map((t) => t.path.slice(root.length + 1));
   assert.equal(
     sorted[0],
-    "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+    "app/components/__tests__/ChatInput.integration.test.tsx",
   );
   assert.ok(
     sorted.indexOf(
       "lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts",
     ) < sorted.indexOf("lib/large-fast.test.ts"),
+  );
+});
+
+// A renamed or split suite silently loses its weight and unbalances the shards.
+test("every measured slow suite still exists", () => {
+  assert.deepEqual(
+    Object.keys(Sequencer.SLOW_SUITE_SECONDS).filter(
+      (file) => !existsSync(join(root, file)),
+    ),
+    [],
   );
 });

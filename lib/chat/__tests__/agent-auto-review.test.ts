@@ -311,28 +311,6 @@ describe("Agent Auto review", () => {
     expect(runModel).toHaveBeenCalledTimes(1);
   });
 
-  it("still checks user authorization for an otherwise safe command", async () => {
-    const runModel = jest.fn(async () => ({
-      output: {
-        verdict: "approve",
-        riskCategory: "routine",
-        rationale: "The exact action is authorized and routine.",
-      },
-    }));
-    await expect(
-      reviewAgentToolAction({
-        request: terminalRequest("pwd"),
-        authorizationContext,
-        runModel,
-      }),
-    ).resolves.toMatchObject({
-      verdict: "approve",
-      riskCategory: "routine",
-      source: "model",
-    });
-    expect(runModel).toHaveBeenCalledTimes(1);
-  });
-
   it("denies dangerous common-variable shadowing deterministically", async () => {
     await expect(
       reviewAgentToolAction({

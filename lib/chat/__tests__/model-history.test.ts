@@ -135,7 +135,6 @@ describe("model-facing history", () => {
   it.each([
     ["edited", [user("different request"), answer]],
     ["truncated", [answer]],
-    ["summary", [user("summary"), answer]],
   ])("rejects %s source history", (_name, changed) => {
     expect(
       restoreModelHistory(

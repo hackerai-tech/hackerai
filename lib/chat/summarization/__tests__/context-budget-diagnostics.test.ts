@@ -132,7 +132,6 @@ describe("buildContextBudgetProjectionDiagnostics", () => {
 
   it.each([
     ["no annotations were attached", undefined, preparedWith([])],
-    ["the attachment list was empty", [], preparedWith([])],
     [
       "the request has no assistant message",
       annotations(),

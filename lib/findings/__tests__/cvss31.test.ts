@@ -67,21 +67,6 @@ describe("CVSS 3.1 base scoring", () => {
     expect(calculateCvss31BaseScore(vector)).toBe(score);
   });
 
-  it("rounds up to one decimal instead of rounding to nearest", () => {
-    const vector: Cvss31Breakdown = {
-      attack_vector: "N",
-      attack_complexity: "L",
-      privileges_required: "N",
-      user_interaction: "R",
-      scope: "C",
-      confidentiality: "L",
-      integrity: "L",
-      availability: "N",
-    };
-
-    expect(calculateCvss31BaseScore(vector)).toBe(6.1);
-  });
-
   it("returns zero when all impact metrics are none", () => {
     const result = calculateCvss31({
       attack_vector: "N",

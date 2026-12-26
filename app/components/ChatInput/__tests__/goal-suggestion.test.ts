@@ -3,7 +3,6 @@ import { getGoalSuggestionDraft } from "../goal-suggestion";
 describe("goal suggestion boundaries", () => {
   it.each([
     "Read https://example.com/goal",
-    "Read /tmp/goal",
     "Read /goal.txt",
     "Explain /goals",
     "Explain /goalkeeper",

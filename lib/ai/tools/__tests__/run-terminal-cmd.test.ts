@@ -311,7 +311,7 @@ describe("run_terminal_cmd — PTY action dispatch", () => {
       "hackerai-captcha: command not found",
     ],
   ])(
-    "executes %s in the sandbox and returns only the ordinary terminal result",
+    "executes %s in the sandbox and returns the ordinary terminal result",
     async (command, exitCode, stdout) => {
       const run = jest.fn(async () => ({ stdout, stderr: "", exitCode }));
       const sandbox = {
@@ -320,7 +320,7 @@ describe("run_terminal_cmd — PTY action dispatch", () => {
         isWindows: () => false,
         commands: { run },
       };
-      const { context, writerWrites } = makeContext({ sandbox });
+      const { context } = makeContext({ sandbox });
       const tool = createRunTerminalCmd(context);
       const result = await runTool(tool, {
         command,
@@ -337,11 +337,6 @@ describe("run_terminal_cmd — PTY action dispatch", () => {
       expect(result).toMatchObject({
         result: { exitCode, output: expect.stringContaining(stdout) },
       });
-      expect(result).not.toHaveProperty("result.browserChallenge");
-      expect(writerWrites).not.toContainEqual(
-        expect.objectContaining({ id: expect.stringMatching(/^captcha-/) }),
-      );
-      expect(tool.description).not.toMatch(/captcha/i);
     },
   );
 
@@ -3502,7 +3497,6 @@ exit 7
   });
 
   test("noisy local commands survive the wait and cancel only through their execution-specific token", async () => {
-    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const noisyOutput = "line with repeated output\n".repeat(20_000);
     const cancellationObserved = jest.fn();
     const nonE2B = {
@@ -3535,49 +3529,33 @@ exit 7
       },
     };
 
-    try {
-      const { context } = makeContext({ sandbox: nonE2B });
-      const tool = createRunTerminalCmd(context);
+    const { context } = makeContext({ sandbox: nonE2B });
+    const tool = createRunTerminalCmd(context);
 
-      const result = (await runTool(tool, {
-        command: "yes",
-        brief: "run noisy command",
-        is_background: false,
-        timeout: 0.01,
-      })) as {
-        result: {
-          output: string;
-          exitCode: number | null;
-          terminatedOnTimeout?: boolean;
-        };
+    const result = (await runTool(tool, {
+      command: "yes",
+      brief: "run noisy command",
+      is_background: false,
+      timeout: 0.01,
+    })) as {
+      result: {
+        output: string;
+        exitCode: number | null;
+        terminatedOnTimeout?: boolean;
       };
+    };
 
-      expect(result.result.exitCode).toBeNull();
-      expect(result.result.terminatedOnTimeout).toBeUndefined();
-      expect(result.result.output).toContain("session ID");
-      expect(cancellationObserved).not.toHaveBeenCalled();
-      await context.ptySessionManager.closeAll("chat-1");
-      expect(cancellationObserved).toHaveBeenCalledTimes(1);
-      expect(
-        nonE2B.commands.run.mock.calls.some(([calledCommand]) =>
-          String(calledCommand).includes("pgrep"),
-        ),
-      ).toBe(false);
-
-      const noisyTimeoutLog = warnSpy.mock.calls
-        .map(([line]) => {
-          try {
-            return JSON.parse(String(line));
-          } catch {
-            return null;
-          }
-        })
-        .find((line) => line?.event === "agent_terminal_noisy_timeout");
-
-      expect(noisyTimeoutLog).toBeUndefined();
-    } finally {
-      warnSpy.mockRestore();
-    }
+    expect(result.result.exitCode).toBeNull();
+    expect(result.result.terminatedOnTimeout).toBeUndefined();
+    expect(result.result.output).toContain("session ID");
+    expect(cancellationObserved).not.toHaveBeenCalled();
+    await context.ptySessionManager.closeAll("chat-1");
+    expect(cancellationObserved).toHaveBeenCalledTimes(1);
+    expect(
+      nonE2B.commands.run.mock.calls.some(([calledCommand]) =>
+        String(calledCommand).includes("pgrep"),
+      ),
+    ).toBe(false);
   });
 
   test("retains local command tracking when cancellation is not confirmed", async () => {

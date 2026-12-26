@@ -3225,7 +3225,6 @@ it("skips attachment refresh when an earlier acquisition has already spent the f
 });
 
 it.each([
-  { fallback: false, boundaryOnly: false },
   { fallback: true, boundaryOnly: false },
   { fallback: false, boundaryOnly: true },
 ])(

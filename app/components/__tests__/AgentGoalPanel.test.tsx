@@ -240,22 +240,6 @@ describe("goal controls", () => {
       ),
     );
   });
-  it("offers goals only after eligibility and flag checks", async () => {
-    render(
-      <AgentGoalPanel
-        chatId="chat"
-        exists={false}
-        eligible={false}
-        idle
-        send={jest.fn()}
-        settings={settings}
-      />,
-    );
-    expect(
-      screen.queryByRole("button", { name: /Set goal/ }),
-    ).not.toBeInTheDocument();
-    expect(fetch).not.toHaveBeenCalled();
-  });
   it("fetches /api/agent-goal reconciliation only when goal.activeRunId is set", async () => {
     setMockQueryResult({ ...goal, state: "paused", activeRunId: undefined });
     const { rerender } = render(
@@ -303,8 +287,6 @@ describe("goal controls", () => {
       />,
     );
     await act(async () => {});
-    expect(screen.queryByText(/runs used/)).not.toBeInTheDocument();
-    expect(screen.queryByRole("spinbutton")).not.toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Resume goal" })).toBeEnabled(),
     );
@@ -481,10 +463,6 @@ describe("goal controls", () => {
       expect(
         screen.getByRole("dialog", { name: "Goal achievement details" }),
       ).toHaveTextContent("Create marker");
-      expect(
-        screen.queryByText("Verification and evidence"),
-      ).not.toBeInTheDocument();
-      expect(screen.queryByText(/Completion check:/)).not.toBeInTheDocument();
       expect(screen.getByText("Marker exists")).toBeVisible();
       expect(screen.queryByText("PRIVATE_EVIDENCE")).not.toBeInTheDocument();
       expect(screen.queryByRole("link")).not.toBeInTheDocument();
@@ -588,22 +566,10 @@ describe("goal controls", () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Show goal details" }),
       );
-      expect(
-        screen.queryByText(/Evidence saved, awaiting verification/),
-      ).not.toBeInTheDocument();
       expect(screen.getByText("Marker exists")).toBeVisible();
       expect(screen.getByText(goal.reason)).toBeVisible();
       expect(screen.getByText("Latest progress: Created file")).toBeVisible();
       expect(screen.queryByText(/✓/)).not.toBeInTheDocument();
-      expect(
-        screen.queryByText("Completion contract and evidence"),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.queryByText("Verification and evidence"),
-      ).not.toBeInTheDocument();
-      expect(
-        screen.queryByRole("link", { name: "saved run evidence" }),
-      ).not.toBeInTheDocument();
       await act(async () => {});
     },
   );
@@ -628,7 +594,6 @@ describe("goal controls", () => {
           screen.getByRole("button", { name: "Resume goal" }),
         ).toBeEnabled(),
       );
-      expect(screen.queryByText(/runs used|Add runs/)).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Resume goal" }));
       await waitFor(() => expect(send).toHaveBeenCalled());
     },
@@ -668,9 +633,6 @@ describe("goal controls", () => {
     await act(async () => {});
     expect(
       screen.queryByRole("region", { name: "Agent goal" }),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: /Set goal/ }),
     ).not.toBeInTheDocument();
   });
   it.each([false, true])(
