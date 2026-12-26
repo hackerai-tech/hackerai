@@ -453,7 +453,11 @@ export function useAuthFromAuthKit(
     };
 
     // The SDK may have already recovered in the background during cooldown.
-    if (accessToken && accessToken !== recovery?.failedToken) nextAttemptAt = 0;
+    if (accessToken && accessToken !== recovery?.failedToken) {
+      nextAttemptAt = 0;
+      // This attempt is extra: the prompt ones still cover the first minute.
+      visibleRejectionCount = -1;
+    }
     void retry();
     window.addEventListener("online", retryPromptly);
     window.addEventListener("focus", retryPromptly);

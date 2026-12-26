@@ -4,6 +4,7 @@ import path from "node:path";
 import * as React from "react";
 import ts from "typescript";
 import { CrossTabMutex } from "../cross-tab-mutex";
+import { setSharedToken } from "../shared-token";
 import { useAuthFromAuthKit, type AuthKitDeps } from "../use-auth-from-authkit";
 
 let mockPathname: string;
@@ -91,6 +92,7 @@ describe("sign-in refresh that keeps failing", () => {
   beforeEach(() => {
     jest.useFakeTimers();
     jest.spyOn(console, "log").mockImplementation(() => {});
+    localStorage.clear();
     visibility = jest
       .spyOn(document, "visibilityState", "get")
       .mockReturnValue("visible");
@@ -125,7 +127,10 @@ describe("sign-in refresh that keeps failing", () => {
     requests.map((at) => (at - measuredFrom) / SECOND);
 
   /** Open a tab whose expiring token fails to refresh when Convex asks. */
-  async function openFailingTab(failure: () => string | undefined) {
+  async function openFailingTab(
+    failure: () => string | undefined,
+    { tokenFromAnotherTab = false } = {},
+  ) {
     answer = failure;
     const post = async (reply: () => string | undefined) => {
       requests.push(Date.now());
@@ -144,7 +149,7 @@ describe("sign-in refresh that keeps failing", () => {
       useAuth: authKit.useAuth,
       useAccessToken: authKit.useAccessToken,
       mutex: new CrossTabMutex(),
-      isCrossTabEnabled: () => false,
+      isCrossTabEnabled: () => tokenFromAnotherTab,
     };
     measureFromNow();
     const view = renderHook(() => useAuthFromAuthKit(deps), {
@@ -162,6 +167,17 @@ describe("sign-in refresh that keeps failing", () => {
       expect(view.result.current.isLoading).toBe(true);
       measureFromNow();
     };
+    if (tokenFromAnotherTab) {
+      const shared = accessToken(25);
+      setSharedToken(shared);
+      await act(async () => {
+        expect(
+          await view.result.current.fetchAccessToken({
+            forceRefreshToken: true,
+          }),
+        ).toBe(shared);
+      });
+    }
     await failRefresh();
     return {
       failRefresh,
@@ -205,6 +221,14 @@ describe("sign-in refresh that keeps failing", () => {
       expect(requests).toHaveLength(34);
     },
   );
+
+  it("keeps the whole first minute at 10s when the failed token came from another tab", async () => {
+    // AuthKit's own token differs from the failed one, so recovery also makes
+    // an immediate attempt. It must not use up one of the six.
+    await openFailingTab(staleAction, { tokenFromAnotherTab: true });
+    await elapse(3 * MINUTE);
+    expect(requestSeconds()).toEqual([10, 20, 30, 40, 50, 60, 120, 180]);
+  });
 
   it("recovers without interaction once a refresh works, then starts the next failure at 10s", async () => {
     const tab = await openBackedOffTab(staleAction);
