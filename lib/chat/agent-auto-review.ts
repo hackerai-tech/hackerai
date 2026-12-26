@@ -188,6 +188,9 @@ const createModelRunner =
       maxRetries: 0,
       abortSignal,
     });
+    // The SDK also parses an answer that was cut off or filtered.
+    if (result.finishReason !== "stop")
+      throw new Error("The model did not finish its answer.");
     const rawCost = getProviderUsageRawModelCost(result.usage.raw);
     return {
       output: result.output,

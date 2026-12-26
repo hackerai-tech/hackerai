@@ -142,6 +142,8 @@ describe("Agent Auto review provider request", () => {
   it.each([
     ["cut off inside the verdict", verdict.slice(0, 60), "length"],
     ["cut off while reasoning", "", "length"],
+    ["a whole verdict that was still cut off", verdict, "length"],
+    ["a whole verdict that was filtered", verdict, "content_filter"],
     ["empty", "", "stop"],
     ["not a verdict", "Approved, go ahead.", "stop"],
   ])(
