@@ -2685,10 +2685,9 @@ export const uploadSandboxFiles = async (
           initial_failure_reason_counts:
             getSandboxUploadFailureReasonCounts(firstResult),
           retry_outcome: "refresh_failed",
-          retry_total_count: sandboxFiles.length,
-          retry_failed_count: firstResult.failedCount,
-          retry_failure_reason_counts:
-            getSandboxUploadFailureReasonCounts(firstResult),
+          retry_total_count: 0,
+          retry_failed_count: 0,
+          retry_failure_reason_counts: {},
           refresh_failure_reason: classifySandboxUploadReadinessFailure(error),
         },
         "warn",
