@@ -1566,6 +1566,108 @@ describe("get_terminal_files", () => {
     );
   });
 
+  it("times failed uploads but not the reconnect when a delivery partly fails and is stopped", async () => {
+    let now = 0;
+    const controller = new AbortController();
+    const machine = (id: string) => ({
+      sandbox: { sandboxKind: "centrifugo", getConnectionId: () => id },
+    });
+    const base = makeContext();
+    const context = makeContext({
+      sandboxManager: {
+        ...base.sandboxManager,
+        getSandbox: jest
+          .fn()
+          .mockResolvedValueOnce(machine("old"))
+          .mockResolvedValue(machine("new")),
+        recoverLocalConnection: jest.fn(async () => {
+          now += 4_000;
+          return machine("new");
+        }),
+      } as never,
+    });
+    const upload =
+      (uploadMs: number, failure?: () => Error) =>
+      async (args: Parameters<typeof uploadSandboxFileToConvex>[0]) => {
+        args.onPhase?.("file_metadata");
+        now += 500;
+        args.onPhase?.("transfer");
+        now += uploadMs;
+        if (failure) throw failure();
+        args.onPhase?.("file_registration");
+        now += 100;
+        return {
+          url: "https://files.example/private",
+          fileId: "stored" as never,
+          name: "stored.txt",
+          mediaType: "text/plain",
+          tokens: 0,
+          sizeBytes: 1024 * 1024,
+        };
+      };
+    mockUploadSandboxFileToConvex
+      .mockImplementationOnce(upload(1_000))
+      .mockImplementationOnce(
+        upload(2_000, () => new LocalCommandRelayUnsubscribedError("old")),
+      )
+      .mockImplementationOnce(
+        upload(3_000, () => {
+          controller.abort(new Error("Canceled"));
+          return new Error("PRIVATE");
+        }),
+      );
+    const clock = jest.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await runTool(
+        createGetTerminalFiles(context),
+        { files: ["/stored.txt", "/lost.txt", "/unattempted.txt"] },
+        controller.signal,
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(phLogger.event).toHaveBeenCalledTimes(1);
+    const [, fields] = jest.mocked(phLogger.event).mock.calls[0];
+    expect(fields).toMatchObject({
+      delivered_file_count: 1,
+      failed_file_count: 2,
+      duration_ms: 11_600,
+      upload_duration_ms: 1_000 + 2_000 + 3_000,
+      file_overhead_duration_ms: 3 * 500 + 100 + 4_000,
+      // Exactly 1 MiB, from the only delivered file.
+      largest_delivered_size_group: "gt_100_kib_lte_1_mib",
+      total_delivered_size_group: "gt_100_kib_lte_1_mib",
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\.txt|1048576/);
+  });
+
+  it("reports the wait and zero file time when setup fails", async () => {
+    let now = 0;
+    const context = makeContext();
+    jest
+      .mocked(context.sandboxManager.getSandbox)
+      .mockImplementationOnce(async () => {
+        now += 7_000;
+        throw new Error("Setup failed");
+      });
+    const clock = jest.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await runTool(createGetTerminalFiles(context), { files: ["/one.txt"] });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(phLogger.event).toHaveBeenLastCalledWith(
+      "agent_file_delivery_completed",
+      expect.objectContaining({
+        duration_ms: 7_000,
+        upload_duration_ms: 0,
+        file_overhead_duration_ms: 0,
+        largest_delivered_size_group: "none",
+        total_delivered_size_group: "none",
+      }),
+    );
+  });
+
   it("does not acquire a sandbox for a delivery canceled before execution", async () => {
     const controller = new AbortController();
     controller.abort(new Error("Canceled"));

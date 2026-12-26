@@ -57,6 +57,14 @@ const getCloudAvailabilityState = (
   }
 };
 
+/** Coarse on purpose: exact sizes stay out of analytics. */
+const getSizeGroup = (bytes: number) => {
+  if (bytes <= 100 * 1024) return "lte_100_kib";
+  if (bytes <= 1024 * 1024) return "gt_100_kib_lte_1_mib";
+  if (bytes <= 10 * 1024 * 1024) return "gt_1_mib_lte_10_mib";
+  return "gt_10_mib";
+};
+
 export const createGetTerminalFiles = (context: ToolContext) => {
   const { sandboxManager, backgroundProcessTracker } = context;
 
@@ -69,6 +77,17 @@ export const createGetTerminalFiles = (context: ToolContext) => {
       { files }: { files: string[] },
       { abortSignal, toolCallId },
     ) => {
+      const startedAt = performance.now();
+      let filesStartedAt: number | undefined;
+      let uploadStartedAt: number | undefined;
+      let uploadDurationMs = 0;
+      const deliveredSizes: number[] = [];
+      const timeUpload = (uploading: boolean) => {
+        const now = performance.now();
+        if (uploadStartedAt !== undefined)
+          uploadDurationMs += now - uploadStartedAt;
+        uploadStartedAt = uploading ? now : undefined;
+      };
       let relayRecoveryAttempted = false;
       let relayRecoverySucceeded = false;
       let streamNotificationFailures = 0;
@@ -180,6 +199,15 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           ).reduce((total, count) => total + count, 0);
           const unclassifiedMetadataFailures =
             (failurePhaseCounts.file_metadata ?? 0) - knownMetadataFailures;
+          const now = performance.now();
+          const filesDurationMs = now - (filesStartedAt ?? now);
+          const [largestSizeGroup, totalSizeGroup] =
+            deliveredSizes.length > 0
+              ? [
+                  getSizeGroup(Math.max(...deliveredSizes)),
+                  getSizeGroup(deliveredSizes.reduce((a, b) => a + b, 0)),
+                ]
+              : ["none", "none"];
           phLogger.event("agent_file_delivery_completed", {
             userId: context.userID,
             chat_id: context.chatId,
@@ -213,6 +241,16 @@ export const createGetTerminalFiles = (context: ToolContext) => {
             // These are acquired candidates, not per-file execution attribution.
             observed_sandbox_type_version: 1,
             observed_sandbox_types: [...observedSandboxTypes],
+            // The whole call. Beyond the two parts below it is waiting before
+            // the first file: setup, running commands and approval.
+            duration_ms: Math.round(now - startedAt),
+            // Failed attempts included; sizes are known only once delivered.
+            upload_duration_ms: Math.round(uploadDurationMs),
+            file_overhead_duration_ms: Math.round(
+              filesDurationMs - uploadDurationMs,
+            ),
+            largest_delivered_size_group: largestSizeGroup,
+            total_delivered_size_group: totalSizeGroup,
           });
         } catch {
           // Analytics cannot turn a stored artifact into a failed delivery.
@@ -301,6 +339,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               storageRegion: context.triggerRegion,
               onPhase: (phase) => {
                 currentPhase = phase;
+                timeUpload(phase === "transfer");
               },
               onNativeStatFailure: observeNativeStatFailure,
               onTransferAttemptFailure: recordTransferAttemptFailure,
@@ -325,6 +364,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
             // this call, including a failed reconnect.
             relayRecoveryAttempted = true;
             currentPhase = "relay_recovery";
+            timeUpload(false);
             await sandboxManager.recoverLocalConnection(
               sandbox.getConnectionId(),
               "command_relay_unsubscribed",
@@ -351,6 +391,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               storageRegion: context.triggerRegion,
               onPhase: (phase) => {
                 currentPhase = phase;
+                timeUpload(phase === "transfer");
               },
               onNativeStatFailure: observeNativeStatFailure,
               onTransferAttemptFailure: recordTransferAttemptFailure,
@@ -371,6 +412,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
         }> = [];
         const blockedFiles: Array<{ path: string; reason: string }> = [];
 
+        filesStartedAt = performance.now();
         for (let i = 0; i < files.length; i++) {
           if (abortSignal?.aborted) {
             const remainingFiles = files.slice(i);
@@ -501,9 +543,11 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                 validation: "not_performed_by_delivery_tool",
               });
               completedDeliveryCount += 1;
+              deliveredSizes.push(saved.sizeBytes);
               fileProcessed = true;
               break; // Success! No need to try other paths
             } catch (e) {
+              timeUpload(false);
               lastError = e instanceof Error ? e : String(e);
               // Upload observers update the phase across async callbacks.
               lastFailurePhase = abortSignal?.aborted
