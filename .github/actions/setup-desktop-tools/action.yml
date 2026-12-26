@@ -1,0 +1,27 @@
+name: Setup Desktop packaging tools
+description: Provide the pinned Node and pnpm, plus the Tauri CLI for packages/desktop.
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@0ebf47130e4866e96fce0953f49152a61190b271 # v6.0.9
+      with:
+        run_install: false
+    - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      with:
+        node-version: 22.23.4
+        package-manager-cache: false
+    # Packaging needs the Tauri CLI, not the web app's 1,300 packages. `deploy`
+    # installs only the Desktop package's own lockfile entries, in about a
+    # second. Run this before restoring target/, because deploy also copies the
+    # package directory. The link is a junction on Windows, and the packages stay
+    # where pnpm installed them because their own junctions are absolute.
+    - name: Install the Tauri CLI
+      shell: bash
+      env:
+        HUSKY: "0"
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/desktop-tools"
+        pnpm --filter @hackerai/desktop deploy --config.inject-workspace-packages=true "$tools"
+        node -e 'fs.symlinkSync(path.resolve(process.argv[1]), "packages/desktop/node_modules", "junction")' "$tools/node_modules"
+        node packages/desktop/scripts/check-tauri-versions.mjs

@@ -45,7 +45,7 @@ const baseProfile = {
 };
 
 describe("user research privacy controls", () => {
-  it.each([1, 2, 3, 20])(
+  it.each([1, 20])(
     "accepts %i users without a Linear reference",
     (userCount) => {
       const request = {

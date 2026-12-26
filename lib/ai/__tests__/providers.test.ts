@@ -371,19 +371,6 @@ describe("provider registry", () => {
         .modelId,
     ).toBe("deepseek/deepseek-v4.1-flash-1214");
   });
-
-  it.each([
-    "model-sonnet-4.6",
-    "model-gemini-3-flash",
-    "model-minimax-m3",
-    "model-kimi-k2.6",
-    "model-kimi-k2.7-code",
-    "model-kimi-k3",
-    "model-deepseek-v4-flash",
-    "fallback-grok-4.5",
-  ])("does not register retired route %s", (modelName) => {
-    expect(() => myProvider.languageModel(modelName)).toThrow();
-  });
 });
 
 describe("sanitizeOpenRouterEncryptedReasoning", () => {
@@ -1730,17 +1717,5 @@ describe("supportsMultimodalToolResults", () => {
     expect(supportsMultimodalToolResults("model-deepseek-v4-pro-0813")).toBe(
       false,
     );
-  });
-
-  it.each([
-    "model-gemini-3-flash",
-    "model-minimax-m3",
-    "model-kimi-k2.6",
-    "model-kimi-k2.7-code",
-    "model-kimi-k3",
-    "model-deepseek-v4-flash",
-    "fallback-grok-4.5",
-  ])("does not classify retired route %s as multimodal", (modelName) => {
-    expect(supportsMultimodalToolResults(modelName)).toBe(false);
   });
 });

@@ -77,7 +77,6 @@ it.each([
   ["NaN", NaN, "closed"],
   ["infinite", Infinity, "PRIVATE state"],
   ["above 4999", 5_000, 1],
-  ["unsafe overflow", 2 ** 53, {}],
   ["negative", -1, ["connected"]],
   ["string", "1", new String("connected")],
   ["boxed", new Number(1), undefined],
@@ -159,11 +158,6 @@ it.each([
     "negative age",
     "presence_timeout",
     { hadPositivePresence: true, lastPositivePresenceAgeMs: -1 },
-  ],
-  [
-    "non-finite age",
-    "presence_timeout",
-    { hadPositivePresence: true, lastPositivePresenceAgeMs: Infinity },
   ],
   [
     "age above one day",

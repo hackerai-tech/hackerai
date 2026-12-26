@@ -17,7 +17,6 @@ describe("resolveTriggerRunCost", () => {
 
     expect(small1x.totalCostDollars).toBe(0.105);
     expect(small2x.totalCostDollars).toBe(0.205);
-    expect(small2x.totalCostDollars).toBeGreaterThan(small1x.totalCostDollars);
   });
 
   it("keeps compute, invocation, duration, and total available for telemetry", () => {

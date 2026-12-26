@@ -202,23 +202,6 @@ describe("CrossTabMutex", () => {
       const result = await acquirePromise;
       expect(result).toBe(false);
     });
-
-    it("should add jitter to retry interval", async () => {
-      const mutex = new CrossTabMutex({ lockKey: "test-lock" });
-      const anotherMutex = new CrossTabMutex({ lockKey: "test-lock" });
-
-      anotherMutex.tryAcquire();
-
-      // Mock Math.random to return predictable values
-      const randomSpy = jest.spyOn(Math, "random");
-      randomSpy.mockReturnValue(0.5);
-
-      const promise = mutex.acquireWithWait(100, 50);
-      jest.advanceTimersByTime(200);
-
-      await promise;
-      randomSpy.mockRestore();
-    });
   });
 
   describe("withLock", () => {

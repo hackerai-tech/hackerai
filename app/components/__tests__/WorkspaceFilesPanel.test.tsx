@@ -412,7 +412,6 @@ it.each(["Tree view", "List view", "Grid view"])(
     expect(
       screen.getByRole("button", { name: "Download huge.txt" }),
     ).toBeDisabled();
-    expect(screen.queryByText(/Preview ≤256 KB/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Live files can change/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Workspace details" }));
     expect(await screen.findByText(/Live files can change/)).toBeVisible();

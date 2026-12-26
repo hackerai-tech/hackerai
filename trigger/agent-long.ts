@@ -8,15 +8,16 @@ import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
-import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   getLatestUserTaskText,
-  isNotesRelevantRecallEnabled,
+  NOTES_RELEVANT_RECALL_FLAG,
   preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
-import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
-import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
+import { FINDING_BOUNTY_REPORT_FLAG } from "@/lib/findings/bounty-policy";
+import { FINDING_PROJECT_OCCURRENCES_FLAG } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -272,12 +273,11 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   phLogger,
-  getPostHogBooleanFlagDecisionForUser,
+  getPostHogBooleanFlagDecisionsForUser,
 } from "@/lib/posthog/server";
 import {
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
-  resolveAgentRuntimeCheckpointEnabled,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
 import {
@@ -2520,10 +2520,23 @@ export const agentLongTask = task({
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
       const notesEnabled = userCustomization?.include_notes ?? true;
-      // Evaluated once per task run and shared by the tools and recall.
-      const notesRecallAssignment = notesEnabled
-        ? isNotesRelevantRecallEnabled(userId)
-        : Promise.resolve(false);
+      // Evaluated once per task run, in two requests: these flags overlap
+      // message preparation, and the rest wait for a run that gets past it.
+      const earlyRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(notesEnabled ? [NOTES_RELEVANT_RECALL_FLAG] : []),
+              ...(activeGoal ? [] : [AGENT_RUNTIME_CHECKPOINT_FLAG]),
+            ],
+            userId,
+          ),
+      });
+      // Shared by the tools and recall.
+      const notesRecallAssignment = earlyRunFlags.then(
+        (flags) => flags?.[NOTES_RELEVANT_RECALL_FLAG] === true,
+      );
       const notesRecallScope = {
         taskText: getLatestUserTaskText(truncatedMessages),
         projectId: projectContext.projectId,
@@ -2542,6 +2555,7 @@ export const agentLongTask = task({
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: messagesForProcessing,
         mode,
@@ -2690,11 +2704,35 @@ export const agentLongTask = task({
       const findingHuntAssignment = findingWorkflowToolsRelevant
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
-      const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
-      const findingBountyReportAssignment =
-        isFindingBountyReportEnabled(userId);
-      const projectFindingsAssignment =
-        isFindingProjectOccurrencesEnabled(userId);
+      const budgetFinishEligible = !activeGoal && !payload.scheduledRun;
+      const lateRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(hasSavedLoginRuntimeIsolation()
+                ? [SAVED_TEST_LOGINS_FLAG]
+                : []),
+              FINDING_BOUNTY_REPORT_FLAG,
+              // Outside a project the wider scope reaches nothing, and its tool
+              // wording would point the Agent at reports it cannot open.
+              ...(projectContext.projectId
+                ? [FINDING_PROJECT_OCCURRENCES_FLAG]
+                : []),
+              ...(budgetFinishEligible ? [AGENT_BUDGET_FINISH_FLAG] : []),
+            ],
+            userId,
+          ),
+      });
+      const savedLoginAssignment = lateRunFlags.then(
+        (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
+      );
+      const findingBountyReportAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_BOUNTY_REPORT_FLAG] === true,
+      );
+      const projectFindingsAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_PROJECT_OCCURRENCES_FLAG] === true,
+      );
       const scheduleToolsEnabled = canUseSchedules(subscription);
 
       const estimatedInputTokens = await estimatePreflightInputTokens({
@@ -2780,34 +2818,17 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
-      // Start alongside the independent runtime check. A missing flag or slow
-      // decision must preserve the old loop and remain distinct from control.
-      const budgetFinishDecision =
-        activeGoal || payload.scheduledRun
-          ? undefined
-          : resolveAgentRunFlag({
-              signal: userStopSignal.signal,
-              loadDecision: () =>
-                getPostHogBooleanFlagDecisionForUser(
-                  AGENT_BUDGET_FINISH_FLAG,
-                  userId,
-                  undefined,
-                  { sendFeatureFlagEvents: false },
-                ),
-            });
+      // A missing flag or slow decision must preserve the old loop and remain
+      // distinct from control.
+      const budgetFinishDecision = budgetFinishEligible
+        ? lateRunFlags.then(
+            (flags) => flags?.[AGENT_BUDGET_FINISH_FLAG] ?? null,
+          )
+        : undefined;
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
         enabled:
           !activeGoal &&
-          (await resolveAgentRuntimeCheckpointEnabled({
-            signal: userStopSignal.signal,
-            loadDecision: () =>
-              getPostHogBooleanFlagDecisionForUser(
-                AGENT_RUNTIME_CHECKPOINT_FLAG,
-                userId,
-                undefined,
-                { sendFeatureFlagEvents: false },
-              ),
-          })),
+          (await earlyRunFlags)?.[AGENT_RUNTIME_CHECKPOINT_FLAG] === true,
         maxDurationMs: agentLongMaxDurationMs,
         getElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
         onExposed: (timing) =>
@@ -4249,6 +4270,7 @@ export const agentLongTask = task({
                 }
                 runReporting.captureCost(captureUsageCost, {
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  moderationTiming,
                   usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
                   usageLog: settled.usageLog,

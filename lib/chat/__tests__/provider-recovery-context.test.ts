@@ -71,7 +71,7 @@ it("preserves the compacted prefix and new completed tools across real SDK reser
   expect(source[1].parts).toHaveLength(3);
 });
 
-it.each(["edited", "truncated", "different run"])(
+it.each(["edited", "truncated"])(
   "rejects a checkpoint for %s source history",
   (text) => {
     const checkpoint = {

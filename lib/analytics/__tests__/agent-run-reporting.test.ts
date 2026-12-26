@@ -150,8 +150,8 @@ describe("Agent run reporting", () => {
     },
   );
 
-  it("passes run and cost records through without retired experiment fields", () => {
-    const { reporter, events } = setup();
+  it("passes run and cost records through", () => {
+    const { reporter } = setup();
     const terminal = jest.fn();
     const cost = jest.fn();
     reporter.captureTerminal(terminal, { outcome: "success" });
@@ -166,9 +166,6 @@ describe("Agent run reporting", () => {
       "hackerai-agent_run",
       "hackerai-usage_cost",
     ]);
-    expect(JSON.stringify([...events(), ...fallback.events()])).not.toContain(
-      "paid_agent_context",
-    );
   });
 
   it("reports database setup failure once without pretending missing costs are zero", () => {

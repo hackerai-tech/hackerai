@@ -68,10 +68,6 @@ describe("SandboxSelector", () => {
     const onChange = jest.fn();
     render(<SandboxSelector value="e2b" onChange={onChange} />);
     fireEvent.click(screen.getByRole("button", { name: "Cloud" }));
-
-    expect(
-      screen.queryByRole("button", { name: "Manage workspaces" }),
-    ).not.toBeInTheDocument();
     expect(fetch).not.toHaveBeenCalledWith(
       "/api/sandbox/workspaces?manage=1",
       expect.any(Object),

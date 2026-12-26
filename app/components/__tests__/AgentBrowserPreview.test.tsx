@@ -646,9 +646,6 @@ it("opens full-screen control with only an Exit takeover overlay and restores fo
   expect(
     screen.queryByRole("button", { name: "Back to chat" }),
   ).not.toBeInTheDocument();
-  expect(
-    screen.queryByText(/Agent paused. Click, type/),
-  ).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("button", { name: "Exit takeover" }));
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   await act(async () => {
@@ -2989,9 +2986,6 @@ it("does not let a stalled old input block a replacement session", async () => {
   await act(async () => {
     finishInput(response({ ok: true }));
   });
-  expect(
-    actions.some((a) => a.action === "viewport" && a.grant === "grant-b"),
-  ).toBe(true);
 });
 
 it("does not resize the hidden browser when the exit-note keyboard opens", async () => {

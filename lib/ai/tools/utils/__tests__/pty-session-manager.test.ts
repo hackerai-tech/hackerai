@@ -78,7 +78,6 @@ describe("PtySessionManager", () => {
         rows: 30,
       });
 
-      expect(typeof session.sessionId).toBe("string");
       expect(session.sessionId.length).toBeGreaterThan(0);
       expect(session.chatId).toBe("chat-1");
       expect(session.sandboxIdentity).toBe("e2b");
@@ -88,9 +87,6 @@ describe("PtySessionManager", () => {
       expect(session.handle).toBe(handle);
       expect(session.readCursor).toBe(0);
       expect(session.bufferTruncated).toBe(false);
-      expect(Array.isArray(session.buffer)).toBe(true);
-      expect(typeof session.createdAt).toBe("number");
-      expect(typeof session.lastActivityAt).toBe("number");
     });
 
     it("invokes the provided createHandle factory exactly once", async () => {

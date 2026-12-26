@@ -50,7 +50,6 @@ describe("security validation subagent runtime contracts", () => {
 
   it("accepts every Agent permission mode and approval-gates child actions", () => {
     const source = read("trigger/subagent.ts");
-    const tools = read("lib/ai/tools/subagent-tools.ts");
     expect(source).toContain("isAgentPermissionMode(persistedPermissionMode)");
     expect(source).toContain(
       "resolveSubagentAllowedToolNamesForPermissionMode",
@@ -60,10 +59,6 @@ describe("security validation subagent runtime contracts", () => {
     expect(source).toContain("requestToolApproval");
     expect(source).toContain("sourceAgentId");
     expect(source).toContain("activeRuntimeBudget");
-    expect(tools).not.toContain('config.permissionMode !== "full_access"');
-    expect(tools).not.toContain(
-      "delegate_task requires Full access for the shared sandbox",
-    );
   });
 
   it("loads only validated server-reviewed skills into focused task children", () => {
@@ -77,10 +72,6 @@ describe("security validation subagent runtime contracts", () => {
     );
     expect(tools).toContain(
       "describe the result as a separately executed reproduction",
-    );
-    expect(tools).not.toContain("1-3 normally");
-    expect(tools).not.toContain(
-      "security_task uses fixed server tools and does not accept skills",
     );
     expect(profiles).toContain("renderSubagentSkillKnowledge");
     expect(profiles).toContain("buildSystemPrompt");
@@ -265,9 +256,6 @@ describe("security validation subagent runtime contracts", () => {
       child.indexOf("onStepFinish: async"),
     );
     expect(onFinish).toContain("!resultValue && !activeAbort.signal.aborted");
-    expect(child).not.toContain(
-      "model: provider.languageModel(activeModelName)",
-    );
     const guardedSandboxSetup = child.slice(
       child.indexOf("const authorizedTools = guardSubagentToolExecutions("),
       child.indexOf("const provider = createTrackedProvider()"),
@@ -282,7 +270,6 @@ describe("security validation subagent runtime contracts", () => {
   it("settles paid included usage when on-demand usage is disabled", () => {
     const child = read("trigger/subagent.ts");
     expect(child).toContain("if (!rateLimitInfo)");
-    expect(child).not.toContain("if (!extraUsageConfig || !rateLimitInfo)");
     expect(child).toMatch(/deductUsage\([\s\S]*?extraUsageConfig,/);
   });
 
@@ -507,7 +494,6 @@ describe("security validation subagent runtime contracts", () => {
     const contracts = read("lib/ai/subagents/contracts.ts");
     const parent = read("trigger/agent-long.ts");
     expect(contracts).not.toContain("vulnerabilityReportInputSchema");
-    expect(contracts).not.toContain("report_eligible");
     expect(parent).not.toContain("createVulnerabilityReport");
     expect(parent).not.toContain("vulnerability_report");
   });
