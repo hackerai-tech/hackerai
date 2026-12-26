@@ -493,23 +493,45 @@ test("persistence lag retries are bounded and failures stay silent", async () =>
   expect(setInput).not.toHaveBeenCalled();
 });
 
-test("exhausted completion conflicts are counted as one failed delivery, not four model calls", async () => {
+test("a run that takes five seconds to finish cleaning up still gets suggestions", async () => {
+  // The chat closes at the Agent's end marker, before the run is released.
+  const releasedAt = Date.now() + 5_000;
+  jest
+    .mocked(fetch)
+    .mockImplementation(async () =>
+      Date.now() < releasedAt
+        ? conflict("source_active")
+        : (response() as Response),
+    );
+  const { result } = renderHook(() => useNextActions(base()));
+  await act(async () => jest.advanceTimersByTimeAsync(20_000));
+  expect(result.current.batch).toEqual(batch);
+  expect(generationCalls()).toHaveLength(6);
+  expect(settledEvents()).toHaveLength(1);
+  expect(settledEvents()[0].properties).toMatchObject({
+    outcome: "ready",
+    http_attempts: 6,
+    retry_count: 5,
+  });
+});
+
+test("exhausted completion conflicts are counted as one failed delivery, not six model calls", async () => {
   jest.mocked(fetch).mockResolvedValue({
     ok: false,
     status: 409,
     headers: { get: () => "source_active" },
   } as unknown as Response);
   const { result } = renderHook(() => useNextActions(base()));
-  await act(async () => jest.advanceTimersByTimeAsync(4_000));
-  expect(generationCalls()).toHaveLength(4);
+  await act(async () => jest.advanceTimersByTimeAsync(20_000));
+  expect(generationCalls()).toHaveLength(6);
   expect(settledEvents()).toHaveLength(1);
   expect(settledEvents()[0].properties).toMatchObject({
     outcome: "failed",
     request_kind: "generate",
-    elapsed_ms: 3500,
+    elapsed_ms: 5500,
     delivery_version: 1,
-    http_attempts: 4,
-    retry_count: 3,
+    http_attempts: 6,
+    retry_count: 5,
     http_status: 409,
     server_reason: "source_active",
     failure_phase: "http",
