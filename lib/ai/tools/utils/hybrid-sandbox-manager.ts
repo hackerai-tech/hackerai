@@ -39,7 +39,15 @@ import {
   hostRecoversSession,
   type ConnectionInfo,
 } from "./sandbox-types";
-import { refreshE2BSandboxLeaseBestEffort } from "./sandbox";
+import {
+  refreshE2BSandboxLeaseBestEffort,
+  releaseE2BSandboxIdleLeaseBestEffort,
+} from "./sandbox";
+import {
+  EarlyCloudConnection,
+  type EmitConnectionEffect,
+} from "./early-cloud-connection";
+import { phLogger } from "@/lib/posthog/server";
 import { invalidateSandboxReadiness } from "./sandbox-health";
 import {
   assertCloudWorkspaceAvailable,
@@ -127,6 +135,8 @@ export interface SandboxFallbackInfo {
 const MAX_SANDBOX_HEALTH_FAILURES = 2;
 export { LOCAL_SANDBOX_PRESENCE_GRACE_MS };
 const LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS = 2_000;
+// A canceled run has five seconds for all of its remaining work.
+const EARLY_CONNECTION_RELEASE_WAIT_MS = 2_000;
 
 interface PresenceProbeResult {
   reliable: boolean;
@@ -579,6 +589,10 @@ export class HybridSandboxManager implements SandboxManager {
   private localAcquisitionGeneration = 0;
   private localAcquisition: Promise<void> | null = null;
   private cloudAcquisition: Promise<{ sandbox: AnySandbox }> | null = null;
+  /** Set until a tool takes the connection or its original failure. */
+  private earlyConnection: EarlyCloudConnection | null = null;
+  /** At most one early connect per run, and none once a sandbox was asked for. */
+  private mayConnectEarly = true;
   private readonly acquisitionBudget = new CloudAcquisitionBudget();
   private readonly connectionListingDiagnostics = new WeakMap<
     ConnectionInfo[],
@@ -1126,7 +1140,78 @@ export class HybridSandboxManager implements SandboxManager {
       : undefined;
   }
 
+  /**
+   * Start connecting while the model still writes its first sandbox call. The
+   * first `getSandbox()` takes the result or the original failure. This must
+   * not return the connect: the SDK awaits it before showing the call.
+   */
+  connectEarly(): void {
+    if (!this.mayConnectEarly) return;
+    this.mayConnectEarly = false;
+    const signal = this.cloudSandboxContext?.signal;
+    if (
+      this.sandboxPreference !== "e2b" ||
+      this.subscription === "free" ||
+      this.sandbox ||
+      signal?.aborted
+    )
+      return;
+    this.earlyConnection = new EarlyCloudConnection((emit) =>
+      this.startCloudAcquisition(emit),
+    );
+    signal?.addEventListener(
+      "abort",
+      () => void this.releaseEarlyConnection(),
+      { once: true },
+    );
+  }
+
+  /**
+   * End an early connection no tool took, so it cannot keep the workspace
+   * awake. A connect in flight finishes first: interrupting a resume leaves the
+   * workspace on its full lease and records a failed resume against it.
+   */
+  async releaseEarlyConnection(): Promise<void> {
+    this.mayConnectEarly = false;
+    const early = this.earlyConnection;
+    if (!early) return;
+    const released = early.drop(async (failed) => {
+      this.earlyConnection = null;
+      this.reportEarlyConnection(early, failed ? "failed" : "unused");
+      if (failed) return;
+      const sandbox = this.sandbox;
+      this.sandbox = null;
+      if (isE2BSandbox(sandbox))
+        await releaseE2BSandboxIdleLeaseBestEffort(sandbox);
+    });
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      released,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, EARLY_CONNECTION_RELEASE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
+  }
+
+  private reportEarlyConnection(
+    early: EarlyCloudConnection,
+    outcome: "used" | "failed" | "unused" | "replaced",
+  ): void {
+    phLogger.event("cloud_sandbox_early_connection", {
+      userId: this.userID,
+      chat_id: this.chatId,
+      trigger_run_id: this.cloudSandboxContext?.triggerRunId,
+      subscription_tier: this.subscription,
+      trigger_region: this.cloudSandboxContext?.triggerRegion,
+      outcome,
+      ...early.timing(),
+      cloud_sandbox_early_connection_event_version: 1,
+    });
+  }
+
   async getSandbox(): Promise<{ sandbox: SandboxInstance }> {
+    this.mayConnectEarly = false;
     if (this.localConnectionLost) throw this.localConnectionLost;
     const generation = this.localAcquisitionGeneration;
     if (this.requiredConnectionIdAfterQuarantine) {
@@ -1305,6 +1390,25 @@ export class HybridSandboxManager implements SandboxManager {
   }
 
   private async getCloudSandbox(): Promise<{ sandbox: AnySandbox }> {
+    const early = this.earlyConnection;
+    if (early) {
+      const failure = await early.outcome(this.cloudSandboxContext?.signal);
+      if (failure) {
+        // Parallel calls of one step share this attempt, as they would share a
+        // connect in flight; keep it until all of them have asked.
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (this.earlyConnection === early) {
+          this.earlyConnection = null;
+          this.reportEarlyConnection(early, "failed");
+          try {
+            early.take();
+          } catch {
+            /* A closed stream cannot mask the connection failure. */
+          }
+        }
+        throw failure.error;
+      }
+    }
     if (this.cloudAcquisition) return this.cloudAcquisition;
     // A cooldown's re-probe must reconnect rather than reuse the unready client.
     if (
@@ -1321,9 +1425,12 @@ export class HybridSandboxManager implements SandboxManager {
       if (isE2BSandbox(cached)) {
         try {
           await assertCloudWorkspaceAvailable(this.userID, cached.sandboxId);
-          await refreshE2BSandboxLeaseBestEffort(cached, {
+          const refreshed = await refreshE2BSandboxLeaseBestEffort(cached, {
             source: "hybrid_manager_cache",
           });
+          // No heartbeat protects an unused early connection, so its workspace
+          // may have paused since; connect again instead of handing it over.
+          if (!refreshed && this.earlyConnection) reacquire = true;
         } catch (error) {
           if (!(error instanceof CloudWorkspaceUnavailableError)) throw error;
           reacquire = true;
@@ -1340,19 +1447,44 @@ export class HybridSandboxManager implements SandboxManager {
         this.acquisitionBudget.blocksCachedSandbox()
       )
         return this.getCloudSandbox();
-      if (!reacquire) return { sandbox: cached };
+      if (!reacquire) {
+        const used = this.earlyConnection;
+        this.earlyConnection = null;
+        if (used) {
+          this.reportEarlyConnection(used, "used");
+          used.take();
+        }
+        return { sandbox: cached };
+      }
       invalidateSandboxReadiness(cached);
       this.sandbox = null;
     }
 
     if (this.cloudAcquisition) return this.cloudAcquisition;
+    if (this.earlyConnection)
+      this.reportEarlyConnection(this.earlyConnection, "replaced");
+    this.earlyConnection = null;
+    return this.startCloudAcquisition();
+  }
+
+  /** With `holdEffects`, this connect is early: see `connectEarly`. */
+  private startCloudAcquisition(
+    holdEffects?: EmitConnectionEffect,
+  ): Promise<{ sandbox: AnySandbox }> {
+    const emit: EmitConnectionEffect =
+      holdEffects ?? ((effect: () => void) => effect());
+    const context = this.cloudSandboxContext;
     this.cloudAcquisition = this.acquisitionBudget
       .run(
-        (signal, reportStage) => this.acquireCloudSandbox(signal, reportStage),
+        (signal, reportStage) =>
+          this.acquireCloudSandbox(signal, reportStage, emit),
         {
           userId: this.userID,
           chatId: this.chatId,
-          ...this.cloudSandboxContext,
+          ...context,
+          onTimeout: () => emit(() => context?.onTimeout?.()),
+          // A stop releases an early connect instead of interrupting it.
+          ...(holdEffects && { signal: undefined }),
         },
       )
       .finally(() => {
@@ -1364,6 +1496,7 @@ export class HybridSandboxManager implements SandboxManager {
   private async acquireCloudSandbox(
     signal: AbortSignal,
     reportStage: ReportCloudAcquisitionStage,
+    emit: EmitConnectionEffect,
   ): Promise<{ sandbox: AnySandbox }> {
     reportStage("closing_connection");
     await this.closeCurrentSandbox();
@@ -1374,16 +1507,17 @@ export class HybridSandboxManager implements SandboxManager {
       userId: this.userID,
       setSandbox: (sandbox) => {
         signal.throwIfAborted();
-        this.setSandboxCallback(sandbox);
+        emit(() => this.setSandboxCallback(sandbox));
       },
       onBoot: (info) => {
         signal.throwIfAborted();
-        this.onBoot?.(info);
+        emit(() => this.onBoot?.(info));
       },
       initialSandbox: this.isLocal ? null : this.sandbox,
       // A reconnect must retain the provider that supplied this run's files.
       context: {
         ...this.cloudSandboxContext,
+        onFailure: () => emit(() => this.cloudSandboxContext?.onFailure?.()),
         provider: this.activeCloudProvider,
       },
     });

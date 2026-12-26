@@ -86,6 +86,7 @@ import {
   isE2BSandbox,
 } from "./utils/sandbox-types";
 import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
+import { SANDBOX_ENVIRONMENT_TOOLS } from "./utils/sandbox-tools";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
 import { e2bCostPerMs } from "./utils/e2b-cost";
 import { getE2BSandboxBilledResources } from "./utils/e2b-workspace-size";
@@ -517,6 +518,15 @@ export const createTools = (
     return savedLogins.load(browserSessions, current);
   };
 
+  // Full access only: a reviewed action may still be refused. The caller must
+  // also end the run's lease, which releases a connection no tool used.
+  const connectEarly =
+    isAgentMode(mode) &&
+    !requestToolApproval &&
+    runtimePolicy.keepE2BLeaseAliveForRun
+      ? () => sandboxManager.connectEarly?.()
+      : undefined;
+
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
     // one-time object so model-specific tool schemas can be rebuilt for
@@ -599,6 +609,10 @@ export const createTools = (
       }),
       ...(runtimePolicy.additionalTools?.(context) ?? {}),
     };
+
+    if (connectEarly)
+      for (const name of SANDBOX_ENVIRONMENT_TOOLS)
+        allTools[name].onInputStart = connectEarly;
 
     const browserGuardedTools = browserSessions
       ? browserSessions.guardTools(allTools, runtimePolicy.signal)
@@ -758,6 +772,7 @@ export const createTools = (
     suspendedE2BLeaseWaitCount = 0;
     settleHumanWaits();
     await stopHeartbeat();
+    await sandboxManager.releaseEarlyConnection?.();
   };
 
   /**

@@ -54,6 +54,10 @@ export interface SandboxManager {
   /** Content-free summary of the watched local host's recovered outages. */
   getLocalRecoverySummary?(): LocalRunRecoverySummary | undefined;
   getSandbox(): Promise<{ sandbox: AnySandbox }>;
+  /** Start the run's cloud connect before a tool needs it; at most once. */
+  connectEarly?(): void;
+  /** At run end, let the workspace pause if no tool took the early connect. */
+  releaseEarlyConnection?(): Promise<void>;
   setSandbox(sandbox: AnySandbox): void;
   resetSandbox?(reason?: string): Promise<void>;
   /** Quarantine an unresponsive local connection and keep retry acquisition bound to that explicit selection. */
