@@ -38,7 +38,8 @@ jest.mock("convex/react", () => ({
 jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: mockPush }),
 }));
-jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => true }));
+let mockIsMobile = true;
+jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => mockIsMobile }));
 jest.mock("@workos-inc/authkit-nextjs/components", () => ({
   useAuth: () => ({ user: { id: "qa" }, loading: false }),
 }));
@@ -376,6 +377,21 @@ describe("SharedChatView main landmark", () => {
     render(<SharedChatView shareId={shareId} />);
     const content = await screen.findByText(text);
     expect(screen.getByRole("main")).toContainElement(content);
+  });
+
+  it("keeps the desktop task sidebar outside the main landmark", async () => {
+    mockIsMobile = false;
+    try {
+      render(<SharedChatView shareId={SHARE_ID} />);
+      const conversation = await screen.findByText("Shared conversation");
+      const main = screen.getByRole("main");
+      expect(main).toContainElement(conversation);
+      expect(main).not.toContainElement(
+        await screen.findByTestId("mobile-main-sidebar"),
+      );
+    } finally {
+      mockIsMobile = true;
+    }
   });
 
   it("wraps the loading state in one main landmark", () => {
