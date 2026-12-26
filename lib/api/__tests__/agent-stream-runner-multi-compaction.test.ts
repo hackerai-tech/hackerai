@@ -6052,6 +6052,50 @@ describe("createAgentStream repeated compaction", () => {
     expect(JSON.stringify(retried.messages)).toContain("Use staging");
   });
 
+  it("does not continue on old network settings when their read fails, and keeps the claimed steer for the retry", async () => {
+    const unavailable = new Error("Settings unavailable");
+    const claim = jest
+      .fn()
+      .mockResolvedValueOnce([{ id: "steer", text: "Use staging" }])
+      .mockResolvedValue([]);
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        getBrowserHandoffNotes: async () => [
+          { id: "handoff", text: "Use my selected account." },
+        ],
+        steerInbox: createAgentSteerInbox({ claim }),
+        cloudNetworkPrompt: jest
+          .fn()
+          .mockResolvedValueOnce("\nSaved access: Internet access")
+          .mockRejectedValueOnce(unavailable)
+          .mockResolvedValue("\nSaved access: No internet"),
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer: jest.fn(),
+        },
+      }) as any,
+      initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      }),
+    )) as any;
+    const step = {
+      steps: [],
+      messages: [{ role: "user", content: "Inspect" }],
+    };
+    await expect(stream.prepareStep(step)).rejects.toBe(unavailable);
+    expect(claim).toHaveBeenCalledTimes(1);
+    const retried = await stream.prepareStep(step);
+    expect(retried.system).toContain("Saved access: No internet");
+    expect(retried.system).not.toContain("Saved access: Internet access");
+    expect(
+      retried.messages.map((message: ModelMessage) => message.content),
+    ).toEqual(["Inspect", "Use my selected account.", "Use staging"]);
+  });
+
   it("refreshes cloud network settings after compacted history without retaining the previous access mode", async () => {
     const cloudNetworkPrompt = jest
       .fn()
