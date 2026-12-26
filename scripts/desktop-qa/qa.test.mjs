@@ -70,13 +70,19 @@ async function waitFor(file, predicate) {
   }
   throw new Error("Timed out waiting for test child");
 }
-// Git hooks export GIT_* variables that would redirect fixture commands.
+// Git hooks export GIT_* variables that would redirect fixture commands, and
+// this machine's Git configuration can add hooks and ignore rules.
 function withoutGitEnv(t) {
   const saved = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => name.startsWith("GIT_")),
   );
   for (const name of Object.keys(saved)) delete process.env[name];
-  t.after(() => Object.assign(process.env, saved));
+  const isolated = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
+  Object.assign(process.env, isolated);
+  t.after(() => {
+    for (const name of Object.keys(isolated)) delete process.env[name];
+    Object.assign(process.env, saved);
+  });
 }
 function commitFixture(root, files = []) {
   execFileSync("git", ["init", "-q"], { cwd: root });
