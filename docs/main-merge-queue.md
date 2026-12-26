@@ -13,7 +13,9 @@ PR CI selects validation from the changed paths. Desktop packaging runs when the
 change affects Desktop. The review/security gate checks the applicable processed
 CodeQL analysis. AI review and unresolved comments are advisory in this gate;
 review available feedback separately and address valid findings. Main and nightly
-validation retain the complete test and security plan.
+validation retain the complete test plan. A main push runs CodeQL only for the
+languages it changed, because alerts for the others stay current; the nightly run
+scans every language.
 
 Use the normal squash merge once the current checks and required acceptance are
 complete. A passing PR check does not establish Preview, Production, or native
