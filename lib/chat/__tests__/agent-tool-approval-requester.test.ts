@@ -1182,7 +1182,12 @@ describe("buildAgentToolApprovalRequester Auto review verdicts", () => {
   it.each([
     [
       "a reviewer denial",
-      { ...approval, verdict: "deny", riskCategory: "data_egress" },
+      {
+        ...approval,
+        verdict: "deny",
+        riskCategory: "data_egress",
+        approvalWithheld: "yes",
+      },
       undefined,
     ],
     [
@@ -1198,30 +1203,30 @@ describe("buildAgentToolApprovalRequester Auto review verdicts", () => {
       },
       400,
     ],
-  ])(
-    "leaves %s to the user and logs its status",
-    async (_name, decision, status) => {
-      mockReviewAgentToolAction.mockResolvedValue(decision);
-      const { requester } = buildRequester(autoReview);
+  ])("leaves %s to the user and logs why", async (_name, decision, status) => {
+    mockReviewAgentToolAction.mockResolvedValue(decision);
+    const { requester } = buildRequester(autoReview);
 
-      const result = track(requester(request));
-      await flush();
-      expect(slotClaims()).toBe(1);
-      expect(result.settled).toBe(false);
-      const [, event] = jest
-        .mocked(phLogger.event)
-        .mock.calls.find(([name]) => name === "agent_auto_review_decision")!;
-      expect(event).toMatchObject({ verdict: decision.verdict });
-      expect(event?.provider_status_code).toBe(status);
+    const result = track(requester(request));
+    await flush();
+    expect(slotClaims()).toBe(1);
+    expect(result.settled).toBe(false);
+    const [, event] = jest
+      .mocked(phLogger.event)
+      .mock.calls.find(([name]) => name === "agent_auto_review_decision")!;
+    expect(event).toMatchObject({ verdict: decision.verdict });
+    expect(event?.provider_status_code).toBe(status);
+    expect(event?.approval_withheld).toBe(
+      status === undefined ? "yes" : undefined,
+    );
 
-      mockSessionWaits[0].resolve({
-        ok: true,
-        output: signedDecision(pendingApprovalId(), "approve"),
-      });
-      await flush();
-      expect(result.value).toMatchObject({ approved: true });
-    },
-  );
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "approve"),
+    });
+    await flush();
+    expect(result.value).toMatchObject({ approved: true });
+  });
 });
 
 describe("host command guard approvals", () => {

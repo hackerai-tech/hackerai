@@ -66,7 +66,9 @@ const completion = (content: string, finishReason = "stop") =>
     },
   });
 
+// Holds every field either request needs, so both can share one answer.
 const verdict = JSON.stringify({
+  approvalWithheld: "no",
   verdict: "approve",
   riskCategory: "routine",
   rationale: "The read-only command matches the request.",
@@ -95,9 +97,9 @@ describe("Agent Auto review provider request", () => {
     await expect(review()).resolves.toMatchObject({
       verdict: "approve",
       source: "model",
-      modelCostDollars: 0.0004,
+      modelCostDollars: 0.0008,
     });
-    expect(providerFetch).toHaveBeenCalledTimes(1);
+    expect(providerFetch).toHaveBeenCalledTimes(2);
   });
 
   it("asks the user and keeps only the HTTP status of a rejection", async () => {
@@ -115,19 +117,34 @@ describe("Agent Auto review provider request", () => {
   });
 
   it.each([
-    ["cut off inside the verdict", verdict.slice(0, 40), "length"],
+    ["cut off inside the verdict", verdict.slice(0, 60), "length"],
     ["cut off while reasoning", "", "length"],
     ["empty", "", "stop"],
     ["not a verdict", "Approved, go ahead.", "stop"],
-  ])("asks the user when the answer is %s", async (_name, content, finish) => {
-    providerFetch.mockResolvedValue(completion(content, finish));
+  ])(
+    "asks the user when either answer is %s",
+    async (_name, content, finish) => {
+      for (const brokenCall of [0, 1]) {
+        providerFetch.mockReset();
+        for (const call of [0, 1]) {
+          providerFetch.mockImplementationOnce(async () =>
+            call === brokenCall
+              ? completion(content, finish)
+              : completion(verdict),
+          );
+        }
 
-    const decision = await review();
+        const decision = await review();
 
-    expect(providerFetch).toHaveBeenCalledTimes(1);
-    expect(decision).toMatchObject({ verdict: "ask_user", source: "failure" });
-    expect(decision.providerStatusCode).toBeUndefined();
-  });
+        expect(providerFetch).toHaveBeenCalledTimes(2);
+        expect(decision).toMatchObject({
+          verdict: "ask_user",
+          source: "failure",
+        });
+        expect(decision.providerStatusCode).toBeUndefined();
+      }
+    },
+  );
 
   it("cancels the provider request when the run stops", async () => {
     const stop = new AbortController();
@@ -145,6 +162,8 @@ describe("Agent Auto review provider request", () => {
       verdict: "ask_user",
       source: "failure",
     });
-    expect(providerFetch.mock.calls[0][1].signal?.aborted).toBe(true);
+    for (const [, init] of providerFetch.mock.calls) {
+      expect(init.signal?.aborted).toBe(true);
+    }
   });
 });

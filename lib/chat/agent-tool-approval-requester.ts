@@ -619,6 +619,7 @@ export const buildAgentToolApprovalRequester = ({
           latency_ms: decision.latencyMs,
           failure_class: decision.failureClass ?? "none",
           provider_status_code: decision.providerStatusCode,
+          approval_withheld: decision.approvalWithheld,
           outcome:
             autoReviewRolloutPhase === "shadow"
               ? "human_authoritative"
