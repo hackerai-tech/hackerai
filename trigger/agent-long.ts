@@ -2542,6 +2542,7 @@ export const agentLongTask = task({
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: messagesForProcessing,
         mode,
@@ -4249,6 +4250,7 @@ export const agentLongTask = task({
                 }
                 runReporting.captureCost(captureUsageCost, {
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  moderationTiming,
                   usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
                   usageLog: settled.usageLog,

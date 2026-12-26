@@ -656,6 +656,7 @@ export const createChatHandler = () => {
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: truncatedMessages,
         mode,
@@ -1528,6 +1529,7 @@ export const createChatHandler = () => {
                     }
                     captureUsageCost({
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                      moderationTiming,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
                       usageSettlementId: usageTracker.usageSettlementId,
