@@ -72,6 +72,7 @@ globalThis.IntersectionObserver = class {
   unobserve = jest.fn();
 } as unknown as typeof IntersectionObserver;
 
+const Link = require("next/link").default as typeof import("next/link").default;
 const SidebarHeaderContent = require("../SidebarHeader")
   .default as typeof import("../SidebarHeader").default;
 
@@ -239,6 +240,7 @@ describe("SidebarHeaderContent", () => {
       mockSchedulesVisible = true;
       render(
         <AppRouterContext.Provider value={{} as never}>
+          <Link href="/pricing">Preloaded control</Link>
           <SidebarHeaderContent
             handleCloseSidebar={jest.fn()}
             isCollapsed={isCollapsed}
@@ -246,8 +248,9 @@ describe("SidebarHeaderContent", () => {
         </AppRouterContext.Provider>,
       );
 
-      expect(screen.getAllByRole("link")).toHaveLength(linkCount);
-      expect(mockObserve).not.toHaveBeenCalled();
+      const [control, ...sidebarLinks] = screen.getAllByRole("link");
+      expect(sidebarLinks).toHaveLength(linkCount);
+      expect(mockObserve.mock.calls).toEqual([[control]]);
     },
   );
 
