@@ -123,6 +123,7 @@ async function setup({
     getPostHogBooleanFlagDecisionsForUser: decisions,
     AGENT_RUNTIME_CHECKPOINT_FLAG: "agent-runtime-checkpoint-v1",
     notesEnabled: false,
+    projectContext: {},
     NOTES_RELEVANT_RECALL_FLAG: "notes",
     hasSavedLoginRuntimeIsolation: () => false,
     FINDING_BOUNTY_REPORT_FLAG: "bounty",

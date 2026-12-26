@@ -2713,7 +2713,11 @@ export const agentLongTask = task({
                 ? [SAVED_TEST_LOGINS_FLAG]
                 : []),
               FINDING_BOUNTY_REPORT_FLAG,
-              FINDING_PROJECT_OCCURRENCES_FLAG,
+              // Outside a project the wider scope reaches nothing, and its tool
+              // wording would point the Agent at reports it cannot open.
+              ...(projectContext.projectId
+                ? [FINDING_PROJECT_OCCURRENCES_FLAG]
+                : []),
               ...(budgetFinishEligible ? [AGENT_BUDGET_FINISH_FLAG] : []),
             ],
             userId,

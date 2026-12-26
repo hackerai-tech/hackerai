@@ -430,14 +430,24 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
   });
 
   test("normal and durable Agent both resolve project finding scope once per run", () => {
-    for (const [source, read] of [
-      [chatHandlerSrc, /isFindingProjectOccurrencesEnabled\(/g],
-      [taskSrc, /\[FINDING_PROJECT_OCCURRENCES_FLAG\] === true/g],
+    for (const [source, read, onlyInProject] of [
+      [
+        chatHandlerSrc,
+        /isFindingProjectOccurrencesEnabled\(/g,
+        /projectContext\.projectId\s*\? isFindingProjectOccurrencesEnabled\(userId\)\s*: Promise\.resolve\(false\)/,
+      ],
+      [
+        taskSrc,
+        /\[FINDING_PROJECT_OCCURRENCES_FLAG\] === true/g,
+        /projectContext\.projectId\s*\? \[FINDING_PROJECT_OCCURRENCES_FLAG\]\s*: \[\]/,
+      ],
     ] as const) {
       expect(source.match(read)).toHaveLength(1);
       expect(source).toMatch(
         /projectFindingsEnabled:\s*await projectFindingsAssignment/,
       );
+      // The project tool wording must not reach chats outside a project.
+      expect(source).toMatch(onlyInProject);
     }
   });
 });

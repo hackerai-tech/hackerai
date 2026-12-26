@@ -55,10 +55,11 @@ jest.mock("@/lib/db/actions", () => ({}));
 
 const NOTES = recall.NOTES_RELEVANT_RECALL_FLAG;
 const CHECKPOINT = checkpoint.AGENT_RUNTIME_CHECKPOINT_FLAG;
+const PROJECT = occurrences.FINDING_PROJECT_OCCURRENCES_FLAG;
 const FINDINGS = [
   savedLogins.SAVED_TEST_LOGINS_FLAG,
   bounty.FINDING_BOUNTY_REPORT_FLAG,
-  occurrences.FINDING_PROJECT_OCCURRENCES_FLAG,
+  PROJECT,
 ];
 const BUDGET = AGENT_BUDGET_FINISH_FLAG;
 
@@ -140,6 +141,7 @@ async function start({
   goal = false,
   scheduled = false,
   notes = true,
+  project = true,
   userId = "user-1",
   stop = new AbortController(),
   processChatMessages = () => after(150, {}),
@@ -147,6 +149,7 @@ async function start({
   goal?: boolean;
   scheduled?: boolean;
   notes?: boolean;
+  project?: boolean;
   userId?: string;
   stop?: AbortController;
   processChatMessages?: () => Promise<object>;
@@ -169,6 +172,7 @@ async function start({
     payload: scheduled ? { scheduledRun: {} } : {},
     userStopSignal: stop,
     userCustomization: { include_notes: notes },
+    projectContext: project ? { projectId: "project-1" } : {},
     agentLongMaxDurationMs: 1_000,
     runtimeBudget: {},
     ctx: { run: { id: "run-1" } },
@@ -234,6 +238,14 @@ it.each([
   ["a scheduled run", { scheduled: true }, [[NOTES, CHECKPOINT], FINDINGS]],
   ["notes off", { notes: false }, [[CHECKPOINT], [...FINDINGS, BUDGET]]],
   ["a goal with notes off", { goal: true, notes: false }, [FINDINGS]],
+  [
+    "a chat outside a project",
+    { project: false },
+    [
+      [NOTES, CHECKPOINT],
+      [...FINDINGS.filter((flag) => flag !== PROJECT), BUDGET],
+    ],
+  ],
   ["a blank user ID", { userId: " " }, []],
 ])("asks only for the flags %s uses", async (_, run, expected) => {
   const startup = start(run);
@@ -244,6 +256,7 @@ it.each([
   expect(requestedKeys()).toEqual(expected);
   expect(flags.notesRecall).toBe(asked.includes(NOTES));
   expect(flags.runtimeCheckpoint).toBe(asked.includes(CHECKPOINT));
+  expect(flags.projectFindings).toBe(asked.includes(PROJECT));
   // Undefined leaves the run out of budget-finish reporting; null is unknown.
   expect(flags.budgetFinish).toBe(
     "goal" in run || "scheduled" in run
