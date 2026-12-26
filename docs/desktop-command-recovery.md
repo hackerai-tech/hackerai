@@ -45,7 +45,9 @@ worker checkpoint. This protocol recovers transport disconnects while the native
 bridge and worker operation remain alive. It does not reconstruct a killed
 worker, restart a process after app exit, or promise exactly-once execution across
 crashes. Existing persisted terminal execution records remain the recovery source
-for process loss. Missing state must never be repaired by rerunning a command.
+for process loss. A finished command returns before its record is saved, so a
+worker lost in that gap leaves no record, or one that still says "running".
+Missing state must never be repaired by rerunning a command.
 
 Tests should drop both publications and ACKs, interrupt only one peer, lose the
 terminal frame, reorder controls, cancel during recovery, exhaust bounds, and

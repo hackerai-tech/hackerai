@@ -1341,6 +1341,24 @@ describe("host command guard approvals", () => {
     expect(result.settled).toBe(false);
   });
 
+  it("does not claim the approval slot or wait before the suspend hook has finished", async () => {
+    const hook = deferred<void>();
+    const { requester, writer } = buildRequester({
+      onWaitSuspend: () => hook.promise,
+    });
+
+    track(requester(request));
+    await flush();
+    // Claiming a busy slot can already suspend the run.
+    expect(slotClaims()).toBe(0);
+    expect(mockSessionWait).not.toHaveBeenCalled();
+
+    hook.resolve();
+    await flush();
+    expect(approvalRequestsWritten(writer)).toBe(1);
+    expect(mockSessionWait).toHaveBeenCalledTimes(1);
+  });
+
   it("calls onWaitSuspend before waiting for approval and pairs onWaitResume after decision even if suspend throws", async () => {
     const events: string[] = [];
     const onWaitSuspend = jest.fn(async () => {
