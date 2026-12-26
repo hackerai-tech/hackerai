@@ -622,7 +622,7 @@ describe("buildAgentToolApprovalRequester approval slot delays", () => {
     const result = track(requester(request));
     await flush();
 
-    // Trigger SDK 4.7.7 runs waits of 5s or less as in-process timers that
+    // Trigger SDK 4.9.10 runs waits of 5s or less as in-process timers that
     // count as compute; only longer waits use a durable waitpoint.
     expect(mockWaitFor.mock.calls.map(([{ seconds }]) => seconds)).toEqual([
       1, 2, 4, 6, 6, 6,

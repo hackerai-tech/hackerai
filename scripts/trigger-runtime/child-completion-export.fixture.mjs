@@ -41,7 +41,8 @@ const snapshot = (s) => ({
   outcome: s.attributes["hackerai.child_completion.outcome"],
   association: s.attributes["hackerai.child_completion.association"],
   completionPhase: s.attributes["hackerai.child_completion.phase"],
-  disableContext: s.attributes["hackerai.child_completion.disable_context"],
+  parentKeepsProcess:
+    s.attributes["hackerai.child_completion.parent_keeps_process"],
   probeVersion: s.attributes["hackerai.child_completion.version"],
   resultOk: s.attributes["hackerai.child_completion.result_ok"],
   workerRunning: s.attributes["hackerai.child_completion.worker_running"],
@@ -107,8 +108,8 @@ const sdk = new TracingSDK({
   ],
 });
 const tracer = new TriggerTracer({
-  tracer: sdk.getTracer("trigger-dev-worker", "4.7.7"),
-  logger: sdk.getLogger("trigger-dev-worker", "4.7.7"),
+  tracer: sdk.getTracer("trigger-dev-worker", "fixture"),
+  logger: sdk.getLogger("trigger-dev-worker", "fixture"),
 });
 const cases = [];
 let flushReceipts = 0;
@@ -229,11 +230,11 @@ try {
     assert.equal(flushFinal.traceId, internalTraceId);
     assert.equal(flushFinal.parentSpanId, internalParent);
     assert.equal(typeof flushFinal.probeVersion, "number");
-    assert.equal(flushFinal.probeVersion, 1);
+    assert.equal(flushFinal.probeVersion, 2);
     assert.equal(flushFinal.probeAttempt, 1);
     assert.equal(flushFinal.association, "current_child_context");
     assert.equal(flushFinal.completionPhase, "returned_unacknowledged");
-    assert.equal(flushFinal.disableContext, true);
+    assert.equal(flushFinal.parentKeepsProcess, true);
     assert.equal(flushFinal.workerRunning, false);
     assert.equal(flushFinal.outcome, undefined);
     assert.equal(flushExternal.length, 1, "external receipt has final only");
