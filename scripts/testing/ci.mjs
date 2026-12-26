@@ -21,7 +21,9 @@ export function jestArgs({ mode, shard, coverage, paths }) {
   )
     throw new Error("Invalid Jest execution plan");
   const args = ["--ci", "--maxWorkers=4", `--shard=${shard}`];
-  if (coverage) args.push("--coverage");
+  if (coverage) {
+    args.push("--coverage", "--coverageReporters=text");
+  }
   if (mode === "related") {
     if (!Array.isArray(paths) || !paths.length)
       throw new Error("Related tests require committed paths");
