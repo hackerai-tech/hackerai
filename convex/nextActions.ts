@@ -24,6 +24,7 @@ async function completedChat(
     messageId: string;
   },
   allowPendingAssistant = false,
+  onlyIfSaved = false,
 ) {
   validateServiceKey(args.serviceKey);
   await assertUserCanAccessChatHistory(ctx, args.userId);
@@ -44,6 +45,9 @@ async function completedChat(
     !chat.last_run_finished_at
   )
     return null;
+  // Skip the possibly large newest message when it cannot change the result.
+  if (onlyIfSaved && chat.next_actions?.messageId !== args.messageId)
+    return null;
   const latest = await ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
@@ -62,7 +66,7 @@ export const getForBackend = query({
   args: ownerArgs,
   returns: v.union(nextActionsStateValidator, v.null()),
   handler: async (ctx, args) => {
-    const chat = await completedChat(ctx, args);
+    const chat = await completedChat(ctx, args, false, /* onlyIfSaved */ true);
     const preference = await ctx.db
       .query("user_customization")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
