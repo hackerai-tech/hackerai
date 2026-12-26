@@ -48,6 +48,7 @@ import {
   type IsolatedOperationPhase,
 } from "@/lib/centrifugo/dispatch-operation";
 import {
+  AttachmentCommandCleanupError,
   AttachmentLocalCopySetupDeadlineError,
   runAttachmentCommand,
   throwIfAttachmentAborted,
@@ -126,6 +127,7 @@ import {
   type NativePathReceiverMode,
   getLocalFileRequestFailure,
   hasUnknownExecutionOutcome,
+  isDesktopStopUnconfirmed,
   isLocalCommandRelayUnsubscribedError,
   markDesktopStopUnconfirmed,
   markWindowsPathConversionError,
@@ -3632,11 +3634,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     sslNoRevoke: boolean;
   } | null = null;
 
-  private async detectCurlCaps(signal?: AbortSignal): Promise<{
+  private async detectCurlCaps(
+    signal?: AbortSignal,
+    /** False when asked before curl is selected: a missing curl also answers,
+     * so the caller keeps the answer only once curl is the client. */
+    remember = true,
+  ): Promise<{
     retryAllErrors: boolean;
     retryConnrefused: boolean;
     sslNoRevoke: boolean;
   }> {
+    let caps: NonNullable<typeof this.curlCaps>;
     signal?.throwIfAborted();
     if (this.curlCaps) return this.curlCaps;
     try {
@@ -3645,21 +3653,24 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         signal,
         displayName: "",
       });
+      this.throwIfAttachmentProbeStopUnconfirmed(probe);
       const help = probe.stdout || "";
-      this.curlCaps = {
+      caps = {
         retryAllErrors: help.includes("--retry-all-errors"),
         retryConnrefused: help.includes("--retry-connrefused"),
         sslNoRevoke: help.includes("--ssl-no-revoke"),
       };
     } catch (error) {
       throwIfAttachmentAborted(signal, error);
-      this.curlCaps = {
+      if (isDesktopStopUnconfirmed(error)) throw error;
+      caps = {
         retryAllErrors: false,
         retryConnrefused: false,
         sslNoRevoke: false,
       };
     }
-    return this.curlCaps;
+    if (remember) this.curlCaps = caps;
+    return caps;
   }
 
   /**
@@ -4415,16 +4426,54 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         // `if not exist` breaks under bash and leaves the target dir missing,
         // causing curl to fail with the Windows "invalid filename syntax" error.
         phase = "shell_context";
-        const { useBash, path, nativePath, escapePath, escapeValue } =
-          await this.shellContext(rawPath, signal, shellContextObservation);
-        phase = "http_client";
+        // Every other question is worded for the shell, so ask this one alone.
+        if (!this.shellKind) {
+          shellContextObservation.stage = "detect_shell";
+          await this.detectShell(
+            signal,
+            undefined,
+            shellContextObservation,
+            "shell_context",
+          );
+        }
         // This call's own selection; later awaits and concurrent transfers
         // sharing the adapter cache cannot change it.
         const clientObservation: { selection?: AttachmentClientSelection } = {};
-        const httpClient = await this.detectHttpClient(
-          signal,
-          clientObservation,
-        );
+        // Each question is its own relay round trip, so ask them together. Keep
+        // them separate commands: "curl: command not found" from the options
+        // question must not read as an installed curl. All of them end before
+        // any answer is used, so a failure or Stop leaves none running.
+        const [contextAnswer, clientAnswer, capsAnswer] =
+          await Promise.allSettled([
+            this.shellContext(rawPath, signal, shellContextObservation),
+            this.detectHttpClient(signal, clientObservation),
+            this.httpClient && this.httpClient !== "curl"
+              ? null
+              : this.detectCurlCaps(signal, false),
+          ]);
+        // An unconfirmed Stop, of this run or an earlier command, outranks any
+        // other failure: callers must not treat the computer as idle.
+        for (const [step, answer] of [
+          ["shell_context", contextAnswer],
+          ["http_client", clientAnswer],
+          ["curl_capabilities", capsAnswer],
+        ] as const) {
+          if (
+            answer.status === "rejected" &&
+            (answer.reason instanceof AttachmentCommandCleanupError ||
+              isDesktopStopUnconfirmed(answer.reason))
+          ) {
+            phase = step;
+            throw answer.reason;
+          }
+        }
+        phase = "shell_context";
+        if (contextAnswer.status === "rejected") throw contextAnswer.reason;
+        const { useBash, path, nativePath, escapePath, escapeValue } =
+          contextAnswer.value;
+        phase = "http_client";
+        if (clientAnswer.status === "rejected") throw clientAnswer.reason;
+        const httpClient = clientAnswer.value;
         const clientSelection = clientObservation.selection;
         phase = "prepare_command";
         const dir = this.parentDir(path);
@@ -4453,15 +4502,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           httpClient === "curl" && useBash && this.isWindows();
         if (httpClient === "curl") {
           phase = "curl_capabilities";
-          const caps = await this.detectCurlCaps(signal);
+          if (capsAnswer.status === "rejected") throw capsAnswer.reason;
+          const caps = (this.curlCaps = capsAnswer.value);
           phase = "prepare_command";
           const curlFlags = [
             "-fsSL",
-            this.isWindows() && caps.sslNoRevoke ? "--ssl-no-revoke" : "",
+            this.isWindows() && caps?.sslNoRevoke ? "--ssl-no-revoke" : "",
             "--retry 3",
             "--retry-delay 1",
-            caps.retryAllErrors ? "--retry-all-errors" : "",
-            caps.retryConnrefused ? "--retry-connrefused" : "",
+            caps?.retryAllErrors ? "--retry-all-errors" : "",
+            caps?.retryConnrefused ? "--retry-connrefused" : "",
             curlProgress ? `-w ${escapeValue(CURL_PROGRESS_WRITE_OUT)}` : "",
           ]
             .filter(Boolean)
