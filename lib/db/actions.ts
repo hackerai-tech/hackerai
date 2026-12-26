@@ -92,6 +92,9 @@ const GET_MESSAGES_PAGE_RETRY_DELAYS_MS =
   process.env.NODE_ENV === "test" ? [0, 0] : [250, 1000];
 const CHAT_DELETION_RETRY_DELAYS_MS =
   process.env.NODE_ENV === "test" ? [0, 0] : [250, 1000];
+// Outlasts Convex's per-second write window, yet normally fits the canceled
+// Agent settlement budget, which awaits this reporting write.
+const USAGE_LOG_WRITE_RATE_RETRY_DELAY_MS = 1000;
 const MAX_CHAT_DELETION_FENCE_BATCHES = 50;
 const MAX_ACTIVE_AGENT_RESOURCES_TO_RETURN = 100;
 const REDACTED_ERROR_DATA_VALUE = "[Redacted]";
@@ -3344,6 +3347,26 @@ export async function getNotes({
   }
 }
 
+// Convex answers a write-rate rejection with a non-OK HTTP response, which the
+// SDK rethrows as a plain Error whose whole message is the JSON body. Requiring
+// that exact code excludes lost responses, application errors and quoted text.
+const isConvexWriteRateRejection = (error: unknown): boolean => {
+  if (
+    !(error instanceof Error) ||
+    getRawErrorData(error) !== undefined ||
+    isConvexOutcomeUnknownError(error)
+  ) {
+    return false;
+  }
+  try {
+    return (
+      getObjectString(JSON.parse(error.message), "code") === "TooManyWrites"
+    );
+  } catch {
+    return false;
+  }
+};
+
 export async function logUsageRecord({
   usageSettlementId,
   admissionOperationId,
@@ -3435,26 +3458,38 @@ export async function logUsageRecord({
       non_model_cost_dollars: nonModelCostDollars,
       cost_source: costSource,
     };
-    try {
-      await client.mutation(api.usageLogs.logUsage, {
-        ...args,
-        ...(modelSelection && { model_selection: modelSelection }),
-      });
-    } catch (error) {
-      // Older backends reject this argument before running the mutation. Keep
-      // the ledger row during a staggered deploy and never replay an unknown outcome.
-      if (
-        !modelSelection ||
-        !(error instanceof Error) ||
-        !error.message.includes(
-          "ArgumentValidationError: Object contains extra field `model_selection` that is not in the validator.",
-        )
-      ) {
+    let sendModelSelection = Boolean(modelSelection);
+    let canRetryWriteRate = Boolean(usageSettlementId?.trim());
+    // Each branch below can run once, so this sends at most three calls.
+    for (;;) {
+      try {
+        await client.mutation(api.usageLogs.logUsage, {
+          ...args,
+          ...(sendModelSelection && { model_selection: modelSelection }),
+        });
+        return { status: "persisted" };
+      } catch (error) {
+        // Older backends reject this argument before running the mutation. Keep
+        // the ledger row during a staggered deploy and never replay an unknown outcome.
+        if (
+          sendModelSelection &&
+          error instanceof Error &&
+          error.message.includes(
+            "ArgumentValidationError: Object contains extra field `model_selection` that is not in the validator.",
+          )
+        ) {
+          sendModelSelection = false;
+          continue;
+        }
+        // The settlement ID makes the replay idempotent for this account.
+        if (canRetryWriteRate && isConvexWriteRateRejection(error)) {
+          canRetryWriteRate = false;
+          await waitForRetryDelay(USAGE_LOG_WRITE_RATE_RETRY_DELAY_MS);
+          continue;
+        }
         throw error;
       }
-      await client.mutation(api.usageLogs.logUsage, args);
     }
-    return { status: "persisted" };
   } catch (error) {
     // Ledger persistence is reporting, not money movement. Callers report
     // this outcome with the cost event without failing the response.
