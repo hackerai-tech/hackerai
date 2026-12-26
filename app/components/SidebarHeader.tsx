@@ -234,6 +234,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
                   >
                     <Link
                       href="/findings"
+                      prefetch={false}
                       onClick={handleSectionNavigate}
                       aria-label="Open findings"
                       aria-current={
@@ -261,6 +262,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
                     >
                       <Link
                         href="/schedules"
+                        prefetch={false}
                         onClick={handleSectionNavigate}
                         aria-label="Schedules"
                         aria-current={
@@ -297,6 +299,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
       >
         <Link
           href="/"
+          prefetch={false}
           data-testid="sidebar-home"
           onClick={() => {
             if (pathname !== "/") {
@@ -392,6 +395,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
           >
             <Link
               href="/findings"
+              prefetch={false}
               onClick={handleSectionNavigate}
               aria-label="Open findings"
               aria-current={pathname === "/findings" ? "page" : undefined}
@@ -412,6 +416,7 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
             >
               <Link
                 href="/schedules"
+                prefetch={false}
                 onClick={handleSectionNavigate}
                 aria-current={pathname === "/schedules" ? "page" : undefined}
               >
