@@ -4,7 +4,6 @@ import ts from "typescript";
 import { createActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
 import {
   createAgentRuntimeCheckpoint,
-  resolveAgentRuntimeCheckpointEnabled,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
@@ -30,6 +29,9 @@ function visit(node: ts.Node) {
           "agentLongMaxDurationMs",
           "activeGoal",
           "runtimeBudget",
+          "earlyRunFlags",
+          "budgetFinishEligible",
+          "lateRunFlags",
           "budgetFinishDecision",
           "runtimeCheckpoint",
           "limitWrapUp",
@@ -48,7 +50,7 @@ function visit(node: ts.Node) {
   ts.forEachChild(node, visit);
 }
 visit(source);
-if (!claim || statements.size !== 8)
+if (!claim || statements.size !== 11)
   throw new Error("Worker goal/runtime setup not found");
 const body = ts.transpileModule(
   `return (async () => {
@@ -57,6 +59,9 @@ const body = ts.transpileModule(
     ${statements.get("agentLongMaxDurationMs")}
     ${statements.get("activeGoal")}
     ${claim}
+    ${statements.get("earlyRunFlags")}
+    ${statements.get("budgetFinishEligible")}
+    ${statements.get("lateRunFlags")}
     ${statements.get("runtimeBudget")}
     ${statements.get("budgetFinishDecision")}
     ${statements.get("runtimeCheckpoint")}
@@ -88,7 +93,9 @@ async function setup({
     "agent-runtime-checkpoint-v1": enabled,
     "agent-budget-finish-v1": enabled,
   };
-  const decision = jest.fn(async (flagKey: string) => flags[flagKey] ?? null);
+  const decisions = jest.fn(async (flagKeys: string[]) =>
+    Object.fromEntries(flagKeys.map((key) => [key, flags[key] ?? null])),
+  );
   const mutation = jest.fn(async () => {
     duringClaim();
     return claimed ? { generation: 2, state: "running" } : null;
@@ -111,11 +118,15 @@ async function setup({
     createActiveRuntimeBudget,
     createAgentRuntimeCheckpoint,
     createAgentLimitWrapUp,
-    resolveAgentRuntimeCheckpointEnabled,
     resolveAgentRunFlag,
     AGENT_BUDGET_FINISH_FLAG: "agent-budget-finish-v1",
-    getPostHogBooleanFlagDecisionForUser: decision,
+    getPostHogBooleanFlagDecisionsForUser: decisions,
     AGENT_RUNTIME_CHECKPOINT_FLAG: "agent-runtime-checkpoint-v1",
+    notesEnabled: false,
+    NOTES_RELEVANT_RECALL_FLAG: "notes",
+    hasSavedLoginRuntimeIsolation: () => false,
+    FINDING_BOUNTY_REPORT_FLAG: "bounty",
+    FINDING_PROJECT_OCCURRENCES_FLAG: "occurrences",
     getAgentLongMaxDurationMs: () => maxDurationMs,
     // Keep the former cap available so restoring it fails the duration assertion.
     GOAL_SLICE_MS: 20 * 60 * 1000,
@@ -136,7 +147,11 @@ async function setup({
   const result = await new Function(...Object.keys(deps), body)(
     ...Object.values(deps),
   );
-  return { ...result, exposed, abort, decision, mutation };
+  // The two assignments this suite covers, out of every flag the run asked for.
+  const assignments = decisions.mock.calls
+    .flatMap(([flagKeys]) => flagKeys)
+    .filter((key) => key in flags);
+  return { ...result, exposed, abort, decisions, assignments, mutation };
 }
 
 const nearLimits = {
@@ -203,7 +218,7 @@ it.each([
       run.runtimeCheckpoint?.recordExposure();
       // Goals continue past step limits, so they never get the wrap-up.
       expect(run.limitWrapUp).toBeUndefined();
-      expect(run.decision).not.toHaveBeenCalled();
+      expect(run.assignments).toEqual([]);
       expect(run.exposed).not.toHaveBeenCalled();
       expect(run.abort).not.toHaveBeenCalled();
       jest.advanceTimersByTime(100);
@@ -224,9 +239,9 @@ it.each([false, true])(
     });
     try {
       expect(run.mutation).not.toHaveBeenCalled();
-      expect(run.decision.mock.calls.map(([flagKey]) => flagKey)).toEqual([
-        "agent-budget-finish-v1",
+      expect(run.assignments).toEqual([
         "agent-runtime-checkpoint-v1",
+        "agent-budget-finish-v1",
       ]);
       jest.advanceTimersByTime(899);
       expect(run.runtimeCheckpoint.takeNotice()).toBeUndefined();
@@ -261,7 +276,7 @@ it("does not start runtime or checkpoint setup when the goal claim is rejected",
   const run = await setup({ goal: true, claimed: false });
   expect(run.runtimeBudget).toBeUndefined();
   expect(run.runtimeCheckpoint).toBeUndefined();
-  expect(run.decision).not.toHaveBeenCalled();
+  expect(run.decisions).not.toHaveBeenCalled();
   expect(run.exposed).not.toHaveBeenCalled();
   expect(jest.getTimerCount()).toBe(0);
 });
@@ -288,9 +303,9 @@ it.each([null, false])(
         $process_person_profile: false,
       });
       expect(run.budgetFinishAssignment).toBe(enabled);
-      expect(run.decision.mock.calls.map(([flagKey]) => flagKey)).toEqual([
-        "agent-budget-finish-v1",
+      expect(run.assignments).toEqual([
         "agent-runtime-checkpoint-v1",
+        "agent-budget-finish-v1",
       ]);
       expect(run.runtimeCheckpoint.takeNotice()).toBeUndefined();
     } finally {
@@ -303,9 +318,7 @@ it("skips budget finishing in scheduled jobs even when the flag is enabled", asy
   const run = await setup({ scheduled: true });
   try {
     expect(run.budgetFinishAssignment).toBeUndefined();
-    expect(run.decision.mock.calls.map(([key]) => key)).toEqual([
-      "agent-runtime-checkpoint-v1",
-    ]);
+    expect(run.assignments).toEqual(["agent-runtime-checkpoint-v1"]);
   } finally {
     run.runtimeBudget.dispose();
   }

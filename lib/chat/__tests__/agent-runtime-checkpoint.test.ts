@@ -1,6 +1,6 @@
 import {
   createAgentRuntimeCheckpoint,
-  resolveAgentRuntimeCheckpointEnabled,
+  resolveAgentRunFlag,
 } from "../agent-runtime-checkpoint";
 import { createActiveRuntimeBudget } from "../active-runtime-budget";
 
@@ -9,31 +9,31 @@ describe("Agent runtime checkpoint", () => {
     "uses an available assignment %s",
     async (decision) => {
       await expect(
-        resolveAgentRuntimeCheckpointEnabled({
+        resolveAgentRunFlag({
           loadDecision: async () => decision,
           signal: new AbortController().signal,
         }),
-      ).resolves.toBe(decision === true);
+      ).resolves.toBe(decision);
     },
   );
 
   it("skips lookup when already stopped, and bypasses a pending lookup on Stop", async () => {
     const controller = new AbortController();
     const loadDecision = jest.fn(() => new Promise<boolean>(() => {}));
-    const pending = resolveAgentRuntimeCheckpointEnabled({
+    const pending = resolveAgentRunFlag({
       loadDecision,
       signal: controller.signal,
     });
     await Promise.resolve();
     expect(loadDecision).toHaveBeenCalledTimes(1);
     controller.abort();
-    await expect(pending).resolves.toBe(false);
+    await expect(pending).resolves.toBeNull();
     await expect(
-      resolveAgentRuntimeCheckpointEnabled({
+      resolveAgentRunFlag({
         loadDecision,
         signal: controller.signal,
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBeNull();
     expect(loadDecision).toHaveBeenCalledTimes(1);
   });
 
@@ -41,7 +41,7 @@ describe("Agent runtime checkpoint", () => {
     jest.useFakeTimers();
     try {
       let resolveDecision!: (value: boolean) => void;
-      const pending = resolveAgentRuntimeCheckpointEnabled({
+      const pending = resolveAgentRunFlag({
         loadDecision: () =>
           new Promise<boolean>((resolve) => {
             resolveDecision = resolve;
@@ -50,23 +50,23 @@ describe("Agent runtime checkpoint", () => {
       });
       await Promise.resolve();
       jest.advanceTimersByTime(1000);
-      await expect(pending).resolves.toBe(false);
+      await expect(pending).resolves.toBeNull();
       resolveDecision(true);
-      await expect(pending).resolves.toBe(false);
+      await expect(pending).resolves.toBeNull();
     } finally {
       jest.useRealTimers();
     }
   });
 
-  it("fails closed on lookup errors", async () => {
+  it("reports a lookup error as unknown", async () => {
     await expect(
-      resolveAgentRuntimeCheckpointEnabled({
+      resolveAgentRunFlag({
         loadDecision: async () => {
           throw new Error("unavailable");
         },
         signal: new AbortController().signal,
       }),
-    ).resolves.toBe(false);
+    ).resolves.toBeNull();
   });
 
   it.each([undefined, 0, -1, Infinity, NaN])(
