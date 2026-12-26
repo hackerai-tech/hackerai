@@ -787,5 +787,6 @@ export async function processChatMessages({
     moderationChecked: true,
     platformAuthorized: moderationResult.shouldUncensorResponse,
     allowsFreeAbliteration: moderationResult.allowsFreeAbliteration,
+    moderationTiming: moderationResult.timing,
   };
 }
