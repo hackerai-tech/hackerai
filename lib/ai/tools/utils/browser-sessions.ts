@@ -1600,6 +1600,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
       return {
         url: typeof parsed?.url === "string" ? parsed.url : null,
         marker: typeof parsed?.marker === "boolean" ? parsed.marker : null,
+        ...(typeof parsed?.status === "number" && { status: parsed.status }),
       };
     } catch (error) {
       if (error instanceof ProtectedNavigationBlockedError) return blocked;
