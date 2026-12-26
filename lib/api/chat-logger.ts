@@ -5,7 +5,9 @@ import {
 } from "@/lib/experiments/agent-model-context";
 import {
   agentRunEventUuid,
+  agentRunRegionProperties,
   modelRecoveryAnalyticsProperties,
+  type AgentRunRegions,
 } from "@/lib/analytics/agent-run-reporting";
 import {
   localRecoveryAnalyticsProperties,
@@ -1625,6 +1627,8 @@ type AgentCompletionAnalyticsArgs = {
   projectId?: string;
   /** Added by run reporting: general-delegation tools were available. */
   generalDelegationAvailable?: boolean;
+  /** Added by run reporting. */
+  regions?: AgentRunRegions;
 };
 
 export function captureAgentRun({
@@ -1699,6 +1703,7 @@ export function captureAgentRun({
   resumeTrigger,
   projectId,
   generalDelegationAvailable,
+  regions,
 }: Omit<
   AgentCompletionAnalyticsArgs,
   | "endpoint"
@@ -1867,6 +1872,7 @@ export function captureAgentRun({
       chat_id: chatId,
       ...(projectId && { project_id: projectId }),
       ...(generalDelegationAvailable && { subagent_available: true }),
+      ...agentRunRegionProperties(regions),
       outcome,
       ...(outcome === "aborted" &&
         abortSource && { abort_source: abortSource }),
@@ -2293,6 +2299,7 @@ export function captureAgentCompletionAnalytics(
     resumeTrigger: args.resumeTrigger,
     projectId: args.projectId,
     generalDelegationAvailable: args.generalDelegationAvailable,
+    regions: args.regions,
   });
 }
 
