@@ -8245,6 +8245,37 @@ describe("CentrifugoSandbox", () => {
     );
 
     it.each([
+      ["1:1\n", true, true],
+      ["1:0\r\n", true, false],
+      ["0:1\n", false, true],
+      ["0:0\n", false, false],
+    ])(
+      "forwards the redirect bit only with a complete POSIX 200 marker %j",
+      async (tail, observed, redirected) => {
+        const { observer, outcome } = await uploadWithFrames(
+          { isDesktop: true },
+          [
+            { type: "stdout", data: "__HACKERAI_PUT__:200:" },
+            { type: "stdout", data: tail },
+            { type: "exit", exitCode: 0 },
+          ],
+        );
+        expect(outcome).toBe("resolved");
+        expect(observer.mock.calls).toEqual([
+          ["posix_curl", "200", observed, redirected],
+        ]);
+      },
+    );
+
+    it.each([
+      "__HACKERAI_PUT__:200:1:2\n",
+      "__HACKERAI_PUT__:200:1:12\n",
+      "__HACKERAI_PUT__:200:1:\n",
+      "__HACKERAI_PUT__:200::1\n",
+      "__HACKERAI_PUT__:200:1:1:1\n",
+      "__HACKERAI_PUT__:200:1:1\nPRIVATE",
+      "__HACKERAI_PUT__:other_2xx:1:1\n",
+      "__HACKERAI_PUT__:3xx:1\n",
       "__HACKERAI_PUT__:200:2\n",
       "__HACKERAI_PUT__:other_2xx:1\n",
       "__HACKERAI_PUT__:200:1\nPRIVATE",

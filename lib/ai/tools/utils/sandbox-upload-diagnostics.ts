@@ -36,12 +36,34 @@ export function isDesktopUploadHttp(
 
 export function desktopUploadEvidence(
   stdout: string,
-): [http?: DesktopUploadHttp, responseBytesObserved?: boolean] {
-  const observed = /^__HACKERAI_PUT__:200:([01])\r?\n?$/.exec(stdout);
-  if (observed) return ["200", observed[1] === "1"];
+): [
+  http?: DesktopUploadHttp,
+  responseBytesObserved?: boolean,
+  redirected?: boolean,
+] {
+  const observed = /^__HACKERAI_PUT__:200:([01])(?::([01]))?\r?\n?$/.exec(
+    stdout,
+  );
+  if (observed) {
+    const bytes = observed[1] === "1";
+    return observed[2] === undefined
+      ? ["200", bytes]
+      : ["200", bytes, observed[2] === "1"];
+  }
   const value = /^__HACKERAI_PUT__:([a-z0-9_]+)\r?\n?$/.exec(stdout)?.[1];
   return isDesktopUploadHttp(value) ? [value] : [];
 }
+
+// Desktop only: split curl's "status:redirects" write-out before any status
+// check. Reduce the count to one bit here, so the count never leaves the host.
+// An absent or malformed count stays unknown and keeps the shorter marker.
+const SPLIT_DESKTOP_REDIRECTS = `
+redirect_evidence=
+case "$http_status" in
+  [0-9][0-9][0-9]:0) redirect_evidence=:0 ;;
+  [0-9][0-9][0-9]:[1-9]|[0-9][0-9][0-9]:[1-9][0-9]) redirect_evidence=:1 ;;
+esac
+http_status=\${http_status%%:*}`;
 
 // Classify curl's final response locally. The host's report is only a hint,
 // never a substitute for storage verification. Leave fallback uploads silent.
@@ -51,9 +73,9 @@ const REPORT_DESKTOP_HTTP = `
 case "$http_status" in
   200)
     if [ -s "$response_file" ]; then
-      printf '__HACKERAI_PUT__:200:1\\n'
+      printf '__HACKERAI_PUT__:200:1%s\\n' "$redirect_evidence"
     else
-      printf '__HACKERAI_PUT__:200:0\\n'
+      printf '__HACKERAI_PUT__:200:0%s\\n' "$redirect_evidence"
     fi
     ;;
   2[0-9][0-9]) printf '__HACKERAI_PUT__:other_2xx\\n' ;;
@@ -98,6 +120,9 @@ export function buildPosixCurlUploadCommand(
       ? String(signedLength)
       : "";
   const ordinaryUpload = `curl -fsSL${tlsFlags} ${request} -o /dev/null`;
+  const writeOut = options.reportDesktopHttp
+    ? "%{http_code}:%{num_redirects}"
+    : "%{http_code}";
   // FD 4 streams the response through a bounded, best-effort file sink. Always
   // drain the rest so a failed diagnostic write cannot cause curl's EPIPE/23.
   // FD 3 returns HTTP status and curl exit status independently of that sink.
@@ -140,14 +165,14 @@ curl_result=$(
       if [ "$windows_curl" = 1 ]; then
         curl --fail-with-body -sSL${tlsFlags} ${request} >&4 || curl_exit=$?
       else
-        http_status=$(curl -sSL -o /dev/fd/4 -w '%{http_code}' ${request}) || curl_exit=$?
+        http_status=$(curl -sSL -o /dev/fd/4 -w '${writeOut}' ${request}) || curl_exit=$?
       fi
       printf '%s %s' "$http_status" "$curl_exit" >&3
     } 4>&1 |
     { head -c 8192 > "$response_file" || :; cat >/dev/null; } 2>/dev/null
   } 3>&1
 )
-http_status=\${curl_result% *}
+http_status=\${curl_result% *}${options.reportDesktopHttp ? SPLIT_DESKTOP_REDIRECTS : ""}
 curl_exit=\${curl_result##* }
 report_storage_rejection() {
   storage_code=$(LC_ALL=C head -c 8192 "$response_file" 2>/dev/null | LC_ALL=C sed -nE 's@.*<Code>(${STORAGE_ERROR_CODES.join("|")})</Code>.*@\\1@p' | head -n 1)
