@@ -677,6 +677,122 @@ describe("terminal execution records", () => {
     expect(data.size).toBe(1);
   });
 
+  describe("cleanup interval", () => {
+    const MINUTE_MS = 60_000;
+    const NODE_SCAN = { stdout: '{"complete":true}', exitCode: 0 };
+    const NODE_MISSING = { stdout: '{"unavailable":true}', exitCode: 0 };
+    const CMD_REJECTS_SCRIPT = { stdout: "", exitCode: 255 };
+
+    function localFixture(isWindows: () => boolean, scan = NODE_SCAN) {
+      const { sandbox, data } = sandboxFixture();
+      Object.assign(sandbox, {
+        sandboxKind: "centrifugo",
+        getConnectionId: () => "cleanup-interval",
+        supportsNativeFileRelay: () => true,
+        isWindows,
+        commands: { run: jest.fn().mockResolvedValue(scan) },
+      });
+      return { sandbox, data };
+    }
+
+    /** One command a minute, each with its own store as the terminal tool does. */
+    async function commandEachMinute(
+      sandbox: any,
+      scope: string,
+      minutes: number,
+    ) {
+      for (let i = 0; i < minutes; i++) {
+        await createTerminalRecordStore(sandbox, "u", scope).prune();
+        jest.setSystemTime(Date.now() + MINUTE_MS);
+      }
+    }
+
+    it("downloads Windows records once per 30 minutes and decides removal on that download", async () => {
+      jest.useFakeTimers();
+      const { sandbox, data } = localFixture(() => true);
+      const scope = "windows-interval";
+      const store = createTerminalRecordStore(sandbox, "u", scope);
+      const save = (i: number, updatedAt: number) =>
+        store.save(
+          record({
+            session: sessionId(i),
+            sandboxInstance: terminalSandboxInstance(sandbox),
+            updatedAt,
+          }),
+        );
+      // Records 0 and 1 pass seven days between the first and second scan.
+      const expiring =
+        Date.now() - TERMINAL_RECORD_RETENTION_MS + 20 * MINUTE_MS;
+      for (let i = 0; i < 55; i++) await save(i, i < 2 ? expiring : Date.now());
+
+      await commandEachMinute(sandbox, scope, 10);
+      expect(sandbox.files.list).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(55);
+
+      await save(1, Date.now()); // Another run is still using this record.
+      await commandEachMinute(sandbox, scope, 20);
+      expect(sandbox.files.list).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.remove).not.toHaveBeenCalled();
+
+      await commandEachMinute(sandbox, scope, 1);
+      expect(sandbox.files.list).toHaveBeenCalledTimes(2);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(110);
+      expect(sandbox.files.remove.mock.calls).toEqual([
+        [store.pathFor(sessionId(0))],
+      ]);
+      expect(data.size).toBe(54);
+    });
+
+    it.each([
+      ["a Mac or Linux computer", () => localFixture(() => false), 0],
+      [
+        "a Linux computer without Node",
+        () => localFixture(() => false, NODE_MISSING),
+        10,
+      ],
+      [
+        "Cloud",
+        () => {
+          const { sandbox, data } = sandboxFixture();
+          sandbox.commands = { run: jest.fn().mockResolvedValue(NODE_SCAN) };
+          return { sandbox, data };
+        },
+        0,
+      ],
+    ])("still cleans up every minute on %s", async (label, create, reads) => {
+      jest.useFakeTimers();
+      const { sandbox } = create();
+      const scope = `other-interval-${label}`;
+      await createTerminalRecordStore(sandbox, "u", scope).save(
+        record({ sandboxInstance: terminalSandboxInstance(sandbox) }),
+      );
+      await commandEachMinute(sandbox, scope, 10);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(10);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(reads);
+    });
+
+    it("does not wait 30 minutes for the first Windows scan when the platform is detected late", async () => {
+      jest.useFakeTimers();
+      // Without a declared platform, isWindows() turns true only after a
+      // shell probe, which can settle after the first command's cleanup.
+      let detected = false;
+      const { sandbox } = localFixture(() => detected, CMD_REJECTS_SCRIPT);
+      const scope = "late-platform";
+      await createTerminalRecordStore(sandbox, "u", scope).save(
+        record({ sandboxInstance: terminalSandboxInstance(sandbox) }),
+      );
+      await commandEachMinute(sandbox, scope, 1);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.list).not.toHaveBeenCalled();
+
+      detected = true;
+      await commandEachMinute(sandbox, scope, 10);
+      expect(sandbox.files.list).toHaveBeenCalledTimes(1);
+      expect(sandbox.files.read).toHaveBeenCalledTimes(1);
+      expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+    });
+  });
+
   it("retains the tail of an oversized chunk and the final exit after handle removal", async () => {
     const { sandbox } = sandboxFixture();
     const store = createTerminalRecordStore(sandbox, "u", "c");
@@ -1435,7 +1551,7 @@ describe("terminal execution records", () => {
       ]);
       expect(data.size).toBe(5);
       // The directory guard was released: a later pass runs again.
-      jest.setSystemTime(Date.now() + 61_000);
+      jest.setSystemTime(Date.now() + 30 * 60_000);
       await createTerminalRecordStore(
         sandbox,
         "u",
