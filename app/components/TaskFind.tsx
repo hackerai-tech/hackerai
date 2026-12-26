@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { recordDesktopAction } from "../contexts/DesktopWorkflow";
 import { extractMessageText } from "@/lib/utils/message-utils";
+import { includesIgnoringCase } from "@/lib/utils/text-match";
 import {
   hasOpenShortcutOverlay,
   isShortcutTargetBlocked,
@@ -35,15 +36,13 @@ export function TaskFind({
   const input = useRef<HTMLInputElement>(null);
   const restore = useRef<HTMLElement | null>(null);
   const lastShown = useRef<string | undefined>(undefined);
-  const term = query?.trim().toLocaleLowerCase();
+  const term = query?.trim();
   const results = useMemo(
     () =>
       term
         ? messages
             .filter((message) =>
-              extractMessageText(message.parts)
-                .toLocaleLowerCase()
-                .includes(term),
+              includesIgnoringCase(extractMessageText(message.parts), term),
             )
             .map((message) => message.id)
         : [],
