@@ -85,11 +85,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The Rust target selects the output architecture on this Intel host.
-          - platform: macos-15-intel
+          # Apple Silicon hosts can restore the Rust cache that Desktop PR Builds
+          # saves; Intel hosts compile every crate from scratch. If GitHub runs
+          # short of Apple Silicon runners, set the repository variable
+          # DESKTOP_MACOS_RUNNER to macos-15-intel and start a new build. The
+          # Rust target selects the output architecture on either host.
+          - platform: ${{ vars.DESKTOP_MACOS_RUNNER || 'macos-15' }}
             target: aarch64-apple-darwin
             name: macOS-arm64
-          - platform: macos-15-intel
+          - platform: ${{ vars.DESKTOP_MACOS_RUNNER || 'macos-15' }}
             target: x86_64-apple-darwin
             name: macOS-x64
           - platform: ubuntu-22.04
@@ -115,7 +119,7 @@ jobs:
         uses: ./.github/actions/setup-desktop-tools
 
       - name: Install Rust stable (Linux, Windows)
-        if: matrix.platform != 'macos-15-intel'
+        if: runner.os != 'macOS'
         uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           toolchain: stable
@@ -125,7 +129,7 @@ jobs:
           cache: false
 
       - name: Install Rust stable (macOS - pinned rustup-init)
-        if: matrix.platform == 'macos-15-intel'
+        if: runner.os == 'macOS'
         shell: bash
         env:
           RUSTUP_VERSION: 1.29.0
@@ -205,7 +209,7 @@ jobs:
           grep version tauri.conf.json
 
       - name: Import Apple certificate
-        if: matrix.platform == 'macos-15-intel'
+        if: runner.os == 'macOS'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -247,7 +251,7 @@ jobs:
           args: --target ${{ matrix.target }}
           # Retry transient Apple timestamp/authentication failures in the same
           # workspace, retaining the completed Rust build and all signing checks.
-          retryAttempts: ${{ matrix.platform == 'macos-15-intel' && '2' || '0' }}
+          retryAttempts: ${{ runner.os == 'macOS' && '2' || '0' }}
 
       - name: Sign Debian updater packages
         if: startsWith(matrix.platform, 'ubuntu')
@@ -263,7 +267,7 @@ jobs:
           pnpm tauri signer sign "${packages[0]}"
 
       - name: Notarize macOS DMG
-        if: matrix.platform == 'macos-15-intel'
+        if: runner.os == 'macOS'
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
@@ -344,7 +348,7 @@ jobs:
 
   build-macos-universal:
     needs: [prepare, build]
-    runs-on: macos-15-intel
+    runs-on: ${{ vars.DESKTOP_MACOS_RUNNER || 'macos-15' }}
     permissions:
       contents: read
 
