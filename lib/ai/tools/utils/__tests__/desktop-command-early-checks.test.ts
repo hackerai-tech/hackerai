@@ -33,6 +33,8 @@ const FAST: Timing = { connectMs: 110, onlineMs: 45, writeMs: 5 };
 let timing: Timing;
 /** What the relay reports about the host. */
 let online: boolean;
+/** A Desktop host refuses a command without a permission, as the app does. */
+let isDesktopHost: boolean;
 let redisDown: boolean;
 let connectError: Record<string, unknown> | undefined;
 let startedAt: number;
@@ -127,7 +129,7 @@ function hostReceives(fragment: Record<string, unknown>) {
       });
     reply({ type: "operation_ready" });
     if (payload.type !== "command") return;
-    if (authorizationId !== undefined) {
+    if (isDesktopHost) {
       const grant = await redeemDesktopOperation(String(authorizationId));
       if (grant?.digest !== desktopOperationDigest(payload)) {
         reply({ type: "error", message: "permission refused" });
@@ -205,6 +207,7 @@ function hostGate(ready = true) {
 type RunOptions = Parameters<CentrifugoSandbox["commands"]["run"]>[1];
 
 function desktop({ isDesktop = true, gate = undefined as unknown } = {}) {
+  isDesktopHost = isDesktop;
   const sandbox = new CentrifugoSandbox(
     "user-1",
     {
