@@ -17,6 +17,7 @@ import {
 } from "@/lib/posthog/server";
 import type { SummarizationUsage } from "@/lib/chat/summarization/helpers";
 import type { PreparedPromptVariant } from "./prepared-compaction";
+import type { LatePrimaryReceipt } from "./startup-overlap";
 import { InvalidCompactionSummaryError } from "./startup-compaction";
 import type { ChatMode, SelectedModel, SubscriptionTier } from "@/types";
 import { extractOpenRouterMetadataFromError } from "@/lib/api/openrouter-metadata";
@@ -300,7 +301,9 @@ export class CompactionModelPolicy {
           | InvalidCompactionSummaryError["reason"]
           | "provider_error"
           | "timeout"
-          | "canceled",
+          | "canceled"
+          // A first startup attempt finished after its limit, before this one.
+          | "superseded",
         error?: unknown,
         options?: { cacheAlignedPrefix?: boolean; historyTokens?: number },
       ) => {
@@ -355,7 +358,11 @@ export class CompactionModelPolicy {
         });
       },
       // An exposed compaction flushes its attempt receipts with this outcome.
-      finish: (outcome: "completed" | "error" | "aborted", model?: string) => {
+      finish: (
+        outcome: "completed" | "error" | "aborted",
+        model?: string,
+        latePrimary?: LatePrimaryReceipt,
+      ) => {
         const finished = {
           ...properties,
           ...foregroundProperties(),
@@ -366,6 +373,13 @@ export class CompactionModelPolicy {
           primary_success:
             outcome === "completed" && attempts === 1 && !fallbackUsed,
           duration_ms: Date.now() - startedAt,
+          // The attempt event already reported this call as a timeout at its
+          // limit. What it did afterwards belongs here, not in a second event.
+          ...(latePrimary && {
+            late_primary_outcome: latePrimary.outcome,
+            late_primary_duration_ms: latePrimary.durationMs,
+            late_primary_cost_dollars: latePrimary.usage?.cost ?? null,
+          }),
         };
         if (foregroundVariant)
           phLogger.event("compaction_model_finished", finished, {
