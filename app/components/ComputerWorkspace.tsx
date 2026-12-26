@@ -302,6 +302,7 @@ export function ComputerWorkspace({
   const backButton = useRef<HTMLButtonElement>(null);
   const pickedPreviewId = useRef<string | null>(null);
   const skipInitialFocusRef = useRef(Boolean(initialWorkspaceState));
+  const openerRef = useRef<HTMLElement | null>(null);
   const [lastRequest, setLastRequest] = useState<number | null>(() =>
     initialWorkspaceState ? openRequest : null,
   );
@@ -654,6 +655,13 @@ export function ComputerWorkspace({
       skipInitialFocusRef.current = false;
       return;
     }
+    const focused = document.activeElement;
+    if (
+      focused instanceof HTMLElement &&
+      focused !== document.body &&
+      !frame.current?.contains(focused)
+    )
+      openerRef.current = focused;
     if (phonePreview) {
       backButton.current?.focus({ preventScroll: true });
       return;
@@ -840,6 +848,13 @@ export function ComputerWorkspace({
     focusTab(closing.has(active) ? focusId : active);
   };
 
+  const closePanel = () => {
+    onClose();
+    // The overlay returns focus itself. Do not scroll the chat to the opener.
+    if (!overlay && openerRef.current?.isConnected)
+      openerRef.current.focus({ preventScroll: true });
+  };
+
   return (
     <div
       ref={frame}
@@ -860,7 +875,7 @@ export function ComputerWorkspace({
           )
             return;
           if (fullscreen) setExpanded(false);
-          else onClose();
+          else closePanel();
         }
         if (fullscreen && event.key === "Tab") {
           const elements = Array.from(
@@ -1136,7 +1151,7 @@ export function ComputerWorkspace({
           )}
           <button
             aria-label={overlay ? "Close Computer" : "Minimize sidebar"}
-            onClick={onClose}
+            onClick={closePanel}
             className="mb-1 shrink-0 rounded-md p-2 max-sm:min-h-11 max-sm:min-w-11 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
           >
             {overlay ? <X size={20} /> : <PanelRight size={16} />}
