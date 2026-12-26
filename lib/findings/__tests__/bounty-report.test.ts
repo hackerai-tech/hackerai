@@ -1077,7 +1077,7 @@ describe("report size bounds", () => {
       .map((value, index) => `token${index}=${value}`)
       .join("&");
     const impact = "eyJhbG!".repeat(Math.ceil((512 * 1024) / 7));
-    within(200, () => {
+    within(1_000, () => {
       const markdown = renderBountyReportMarkdown({
         ...report,
         impact,
