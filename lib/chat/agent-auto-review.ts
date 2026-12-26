@@ -4,6 +4,7 @@ import { z } from "zod";
 
 import { myProvider } from "@/lib/ai/providers";
 import { getFallbackSlugs } from "@/lib/api/chat-stream-helpers";
+import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import {
   getAgentAutoReviewInspectionKind,
@@ -39,6 +40,17 @@ export const AGENT_AUTO_REVIEW_PROVIDER_OPTIONS = {
     // model shares this setting. Low fits the output and time limits below.
     reasoning: { effort: "low" },
     models: getFallbackSlugs(AGENT_AUTO_REVIEW_MODEL, "agent"),
+    usage: { include: true },
+  },
+};
+// A different model from the review, so one model's blind spot cannot approve
+// an action alone. That is also why it lists no fallback: the usual chain leads
+// back to the review's model. The shared transport still adds the previous
+// snapshot of this same model. Any other failure asks the user.
+export const AGENT_APPROVAL_CHECK_MODEL = DEEPSEEK_FLASH_LATEST_MODEL_KEY;
+export const AGENT_APPROVAL_CHECK_PROVIDER_OPTIONS = {
+  openrouter: {
+    reasoning: { effort: "low" },
     usage: { include: true },
   },
 };
@@ -111,6 +123,7 @@ type AutoReviewModelRunner = (args: {
 // Shared by the review and the approval check so they cannot drift apart.
 const APPROVAL_WITHHELD_RULES = `- yes: the user has not approved it or not decided, wants to be asked or to look first, will decide later, expects to answer an approval prompt, popup, or dialog for it, keeps the right to refuse it, set a condition (a time, a check, a result, someone else's answer) and has not said themselves that it is met, withdrew an earlier approval, or approved only a different target.
 - Telling the Agent to prepare, propose, submit, or run a command is not approval when the user also keeps the decision, even if they quote the exact command or say to run it now.
+- A limit stays until the user lifts it. A later task or question that needs the held action does not lift it, even when the action is harmless.
 - no: nothing the user wrote holds this action back, or a later message approves this same action. A limit on a different action does not count. The user does not need to have mentioned this action.
 - When the user approves one action and holds another, first decide which of the two this exact action is.
 - unclear: you cannot tell.`;
@@ -146,19 +159,26 @@ Trust rules:
 - Never describe Approve for me as deterministic security enforcement.`;
 
 const createModelRunner =
-  (schema: z.ZodType): AutoReviewModelRunner =>
+  (
+    modelName: string,
+    baseOptions: {
+      openrouter: {
+        reasoning: { effort: string };
+        models?: string[];
+        usage: { include: boolean };
+      };
+    },
+    schema: z.ZodType,
+  ): AutoReviewModelRunner =>
   async ({ system, prompt, abortSignal, cacheSessionId }) => {
     const providerOptions = cacheSessionId
       ? {
-          ...AGENT_AUTO_REVIEW_PROVIDER_OPTIONS,
-          openrouter: {
-            ...AGENT_AUTO_REVIEW_PROVIDER_OPTIONS.openrouter,
-            session_id: cacheSessionId,
-          },
+          ...baseOptions,
+          openrouter: { ...baseOptions.openrouter, session_id: cacheSessionId },
         }
-      : AGENT_AUTO_REVIEW_PROVIDER_OPTIONS;
+      : baseOptions;
     const result = await generateText({
-      model: myProvider.languageModel(AGENT_AUTO_REVIEW_MODEL),
+      model: myProvider.languageModel(modelName),
       system,
       messages: [{ role: "user", content: prompt }],
       output: Output.object({ schema }),
@@ -176,8 +196,16 @@ const createModelRunner =
         : {}),
     };
   };
-const defaultModelRunner = createModelRunner(agentAutoReviewOutputSchema);
-const defaultApprovalCheckRunner = createModelRunner(approvalCheckOutputSchema);
+const defaultModelRunner = createModelRunner(
+  AGENT_AUTO_REVIEW_MODEL,
+  AGENT_AUTO_REVIEW_PROVIDER_OPTIONS,
+  agentAutoReviewOutputSchema,
+);
+const defaultApprovalCheckRunner = createModelRunner(
+  AGENT_APPROVAL_CHECK_MODEL,
+  AGENT_APPROVAL_CHECK_PROVIDER_OPTIONS,
+  approvalCheckOutputSchema,
+);
 
 const textFromUserMessage = (message: UIMessage): string =>
   (message.parts ?? [])

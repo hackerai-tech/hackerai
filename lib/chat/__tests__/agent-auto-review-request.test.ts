@@ -102,6 +102,29 @@ describe("Agent Auto review provider request", () => {
     expect(providerFetch).toHaveBeenCalledTimes(2);
   });
 
+  it("checks approval on another model that cannot fall back to the reviewer's", async () => {
+    providerFetch.mockImplementation(async () => completion(verdict));
+
+    await review();
+
+    const bodies = providerFetch.mock.calls.map(([, init]) =>
+      JSON.parse(String(init.body)),
+    );
+    const isReview = (body: { response_format: unknown }) =>
+      JSON.stringify(body.response_format).includes("riskCategory");
+    const check = bodies.find((body) => !isReview(body));
+    expect(bodies.find(isReview).model).toBe("z-ai/glm-5.3-flash");
+    // Every model named here can answer the check, so each needs its own
+    // wrong-approval measurement before it is added.
+    expect([check.model, ...check.models]).toEqual([
+      "deepseek/deepseek-v4.1-flash-1214",
+      "deepseek/deepseek-v4.1-flash-1017",
+    ]);
+    for (const body of bodies) {
+      expect(body.provider).toEqual({ zdr: true });
+    }
+  });
+
   it("asks the user and keeps only the HTTP status of a rejection", async () => {
     providerFetch.mockResolvedValue(reasoningRejection());
 
