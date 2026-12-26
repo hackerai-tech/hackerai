@@ -202,8 +202,10 @@ import {
   pruneToolOutputs,
   pruneModelMessages,
   limitModelImageToolResults,
+  PRUNE_BATCH_SAVINGS,
   type ModelPruneCheckpointState,
 } from "@/lib/chat/compaction/prune-tool-outputs";
+import type { PruneReplay } from "@/lib/chat/compaction/prune-replay";
 import {
   isProviderMultimodalToolResultRejectionError,
   toolResultsContainImageViewResult,
@@ -573,6 +575,8 @@ export type AgentStreamState = {
   agentContextBudgetExposed?: boolean;
   /** One startup summary gate comparison across retries in this run. */
   startupSummaryGateRecorded?: boolean;
+  /** Durable Agent runs only: start from the previous run's prune cut-off. */
+  pruneReplay?: PruneReplay;
   requestSizeRecovery?: ProviderRequestSizeRecoveryState;
   browserHandoffRecovery?: { attempted?: boolean };
   providerRecoveryContext?: ProviderRecoveryContext;
@@ -3592,15 +3596,23 @@ export async function createAgentStream(
         // once. Successful compaction replaces the source and resets the
         // checkpoint, so a projection never outlives its source.
         let sendPrune:
-          | { source: ModelMessage[]; messages: ModelMessage[]; count: number }
+          | {
+              source: ModelMessage[];
+              messages: ModelMessage[];
+              count: number;
+              pending: number;
+            }
           | undefined;
-        const prunedSendMessages = (): ModelMessage[] => {
+        const prunedSendMessages = (options?: {
+          replay: boolean;
+        }): ModelMessage[] => {
           if (sendPrune?.source !== rollingModelMessages) {
             const result = pruneModelMessages(
               rollingModelMessages as Array<Record<string, unknown>>,
               undefined,
               undefined,
               modelPruneCheckpoint,
+              options,
             );
             sendPrune = {
               source: rollingModelMessages,
@@ -3609,6 +3621,7 @@ export async function createAgentStream(
                   ? (result.messages as ModelMessage[])
                   : rollingModelMessages,
               count: result.prunedCount,
+              pending: result.pendingCount,
             };
           }
           return sendPrune.messages;
@@ -3647,6 +3660,32 @@ export async function createAgentStream(
           contextBudgetDecision = { source: "rolling_check", inputTokens };
           return inputTokens;
         };
+        // Start from the cut-off the previous run ended with, so the provider
+        // can reuse that run's prompt. Once per run: a replacement stream words
+        // its shortened outputs differently, so it has no such prefix to keep.
+        if (
+          state.pruneReplay?.assignment === true &&
+          !state.pruneReplay.result &&
+          steps.length === 0 &&
+          !historyEnabled
+        ) {
+          prunedSendMessages({ replay: true });
+          state.pruneReplay.result = "unchanged";
+          // The two cut-offs differ only while outputs wait for a full batch.
+          if (sendPrune?.count && sendPrune.pending) {
+            state.pruneReplay.result = "applied";
+            // Those outputs add up to one batch, so within one batch of a
+            // summary they could cause it. Prune from scratch there instead.
+            if (
+              (await rollingCheckInputTokens()) >
+              summarizationThreshold - PRUNE_BATCH_SAVINGS
+            ) {
+              state.pruneReplay.result = "near_threshold";
+              modelPruneCheckpoint.prunedToolCallIds.clear();
+              sendPrune = undefined;
+            }
+          }
+        }
         const shouldCompactInRun =
           !shouldCheckDurableSummary &&
           (providerPromptPressure !== null ||
@@ -4827,6 +4866,11 @@ export async function createAgentStream(
             ...state.ctxUsage,
             usedTokens: reportedInputTokens,
           };
+        }
+        if (state.pruneReplay && state.agentStepCount === 1) {
+          state.pruneReplay.firstStepInputTokens = reportedInputTokens;
+          state.pruneReplay.firstStepCacheReadTokens =
+            usage.inputTokenDetails?.cacheReadTokens;
         }
       }
       const stepOpenRouterMetadata = extractOpenRouterMetadata({

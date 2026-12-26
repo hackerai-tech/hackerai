@@ -127,6 +127,7 @@ async function setup({
     NOTES_RELEVANT_RECALL_FLAG: "notes",
     hasSavedLoginRuntimeIsolation: () => false,
     FINDING_BOUNTY_REPORT_FLAG: "bounty",
+    AGENT_PRUNE_REPLAY_FLAG: "prune-replay",
     FINDING_PROJECT_OCCURRENCES_FLAG: "occurrences",
     getAgentLongMaxDurationMs: () => maxDurationMs,
     // Keep the former cap available so restoring it fails the duration assertion.

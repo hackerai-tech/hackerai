@@ -1,5 +1,6 @@
 import type { UIMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
+import { replayPruneCutoff } from "./prune-replay";
 import {
   PROTECTED_TOOLS,
   buildPlaceholderFromParts,
@@ -468,6 +469,8 @@ export function limitModelImageToolResults(
 export interface ModelPruneResult {
   messages: Array<Record<string, unknown>>;
   prunedCount: number;
+  /** Outputs past the protection window that still wait for a full batch. */
+  pendingCount: number;
   tokensSaved: number;
   totalToolOutputTokens: number;
   toolOutputCount: number;
@@ -487,12 +490,16 @@ export interface ModelPruneResult {
  *
  * To build rich placeholders, we first index tool-call input by toolCallId
  * from assistant messages, then correlate with tool-result outputs.
+ *
+ * `replay` first advances an empty checkpoint to the cut-off the previous run
+ * ended with, so a follow-up keeps the prompt prefix that run cached.
  */
 export function pruneModelMessages(
   messages: Array<Record<string, unknown>>,
   budget: number = TOOL_OUTPUT_TOKEN_BUDGET,
   minimumSavings?: number,
   checkpoint?: ModelPruneCheckpointState,
+  { replay = false }: { replay?: boolean } = {},
 ): ModelPruneResult {
   const resolvedMinimumSavings =
     minimumSavings ??
@@ -606,6 +613,7 @@ export function pruneModelMessages(
     return {
       messages,
       prunedCount: 0,
+      pendingCount: 0,
       tokensSaved: 0,
       totalToolOutputTokens: 0,
       toolOutputCount: 0,
@@ -630,6 +638,21 @@ export function pruneModelMessages(
     }
     return saved;
   };
+
+  if (replay && checkpoint) {
+    const cutoff = replayPruneCutoff(
+      toolEntries
+        .map((entry) => ({ ...entry, savings: computeEntrySavings(entry) }))
+        .reverse(),
+      messages.flatMap((msg, mi) => (msg.role === "assistant" ? [mi] : [])),
+      budget,
+      resolvedMinimumSavings,
+    );
+    for (const entry of toolEntries.splice(toolEntries.length - cutoff)) {
+      checkpoint.prunedToolCallIds.add(entry.toolCallId);
+      frozenPrunedEntries.push(entry);
+    }
+  }
 
   // Step 3: Determine newly prunable entries past the protection window.
   const newlyPrunable: PruneEntry[] = [];
@@ -672,6 +695,7 @@ export function pruneModelMessages(
 
   const shouldAdvanceBatch =
     newlyPrunable.length > 0 && newTokensSaved >= resolvedMinimumSavings;
+  const pendingCount = shouldAdvanceBatch ? 0 : newlyPrunable.length;
   if (shouldAdvanceBatch) {
     for (const entry of newlyPrunable) {
       markEntryPruned(entry);
@@ -686,6 +710,7 @@ export function pruneModelMessages(
     return {
       messages,
       prunedCount: 0,
+      pendingCount,
       tokensSaved: 0,
       totalToolOutputTokens,
       toolOutputCount: allToolOutputCount,
@@ -751,6 +776,7 @@ export function pruneModelMessages(
   return {
     messages: newMessages,
     prunedCount,
+    pendingCount,
     tokensSaved,
     totalToolOutputTokens,
     toolOutputCount: allToolOutputCount,
