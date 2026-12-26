@@ -1446,9 +1446,9 @@ describe("desktop-local sandbox file helpers", () => {
         retry_outcome: "refresh_failed",
         retry_total_count: 0,
         retry_failed_count: 0,
-        retry_failure_reason_counts: {},
         refresh_failure_reason: "operation_timeout",
       });
+      expect(refreshEvent?.retry_failure_reason_counts).toEqual({});
     } finally {
       jest.useRealTimers();
       consoleWarnSpy.mockRestore();
