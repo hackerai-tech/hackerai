@@ -311,6 +311,16 @@ test("main and nightly retain full coverage; manual runs retain the complete PR 
     assert.deepEqual(plan.languages, all.languages);
     assert.deepEqual(plan.tooling, all.tooling);
     assert.equal(plan.coverage, event !== "workflow_dispatch");
+    const args = jestArgs({
+      mode: plan.jest,
+      shard: "1/4",
+      coverage: plan.coverage,
+    });
+    assert.equal(args.includes("--coverage"), plan.coverage);
+    assert.deepEqual(
+      args.filter((arg) => arg.startsWith("--coverageReporters")),
+      plan.coverage ? ["--coverageReporters=text"] : [],
+    );
   }
   assert.deepEqual(
     JSON.parse(planOutputs(planForEvent({ GITHUB_EVENT_NAME: "push" })).shards),
