@@ -258,11 +258,16 @@ export class PtySessionManager {
     chatId: string,
     signal?: AbortSignal,
   ): Promise<void> {
-    await this.waitForCheckpoints(
-      [...(this.recordWork.get(chatId) ?? [])],
-      RECORD_SUSPEND_WAIT_MS,
-      signal,
-    );
+    const deadline = Date.now() + RECORD_SUSPEND_WAIT_MS;
+    // A parallel command can open its save while earlier ones are landing.
+    for (;;) {
+      const open = [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.checkpoints.size > 0,
+      );
+      if (!open.length) return;
+      if (await this.waitForCheckpoints(open, deadline - Date.now(), signal))
+        return;
+    }
   }
 
   /** Resolves true if a write is still open at the deadline or on abort. */

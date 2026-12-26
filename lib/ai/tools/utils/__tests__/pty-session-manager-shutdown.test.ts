@@ -220,6 +220,25 @@ describe("terminal record work before the run suspends", () => {
     expect(saved).toEqual(["chat:completed", "chat:completed"]);
   });
 
+  it.each([
+    // Its save opens 1 s into the wait and lands before the limit, or not.
+    [1_500, 2_500],
+    [9_000, 4_000],
+  ])(
+    "also waits, within the same limit, for a parallel command's %d ms save that opens meanwhile",
+    async (saveMs, expectedMs) => {
+      const manager = new PtySessionManager();
+      await finishCommand(manager, 2_000, []);
+
+      const wait = suspend(manager);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await finishCommand(manager, saveMs, []);
+      await jest.advanceTimersByTimeAsync(9_000);
+
+      expect(wait.afterMs).toBe(expectedMs);
+    },
+  );
+
   it("does not hold up the user when nothing is being saved", async () => {
     const manager = new PtySessionManager();
     await finishCommand(manager, 100, []);
