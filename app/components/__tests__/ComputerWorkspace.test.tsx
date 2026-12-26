@@ -5,7 +5,7 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { useState } from "react";
+import { type ComponentProps, useState } from "react";
 import { ComputerWorkspace } from "../ComputerWorkspace";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
 import type { SidebarContent } from "@/types/chat";
@@ -601,7 +601,15 @@ it("lets users reach overflowed tabs and disables arrows at the corresponding ed
 });
 
 describe("focus after closing the docked panel", () => {
-  function Chat({ step = true }: { step?: boolean }) {
+  function Chat({
+    step = true,
+    restored,
+  }: {
+    step?: boolean;
+    restored?: ComponentProps<
+      typeof ComputerWorkspace
+    >["initialWorkspaceState"];
+  }) {
     const [open, setOpen] = useState(false);
     return (
       <>
@@ -611,6 +619,7 @@ describe("focus after closing the docked panel", () => {
         <ComputerWorkspace
           {...props}
           selection={activity}
+          initialWorkspaceState={restored}
           open={open}
           onClose={() => setOpen(false)}
         />
@@ -649,6 +658,44 @@ describe("focus after closing the docked panel", () => {
     fireEvent.keyDown(tab, { key: "Escape" });
     expect(tab).not.toBeVisible();
     expect(step).not.toHaveFocus();
+  });
+
+  it("returns to the step after a reload restored the panel's tabs", () => {
+    render(
+      <Chat restored={{ open: true, updatedAt: 1, activeTab: "activity" }} />,
+    );
+    const step = screen.getByRole("button", { name: "Ran command" });
+    step.focus();
+    fireEvent.click(step);
+    const minimize = screen.getByRole("button", { name: "Minimize sidebar" });
+    minimize.focus();
+    fireEvent.click(minimize);
+    expect(step).toHaveFocus();
+  });
+
+  it("does not return to an earlier step when nothing was focused", () => {
+    const { step, tab } = openPanel();
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(step).toHaveFocus();
+    step.blur();
+    fireEvent.click(step);
+    expect(tab).toHaveFocus();
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(tab).not.toBeVisible();
+    expect(step).not.toHaveFocus();
+  });
+
+  it("still returns to the step after the layout changes", () => {
+    const { rerender, step, tab } = openPanel();
+    const message = screen.getByRole("textbox", { name: "Message" });
+    message.focus();
+    for (const overlay of [true, false]) {
+      mockOverlay = overlay;
+      rerender(<Chat />);
+    }
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(message).not.toHaveFocus();
+    expect(step).toHaveFocus();
   });
 
   it("does not move focus when something else closes the panel", () => {

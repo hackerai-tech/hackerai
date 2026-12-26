@@ -649,19 +649,22 @@ export function ComputerWorkspace({
   // Phone previews show one file or subagent with back navigation instead of the tab strip.
   const phonePreview = phone && (!!activeFile || !!activeSubagent);
 
+  // Runs before the next effect moves focus into the panel.
+  useEffect(() => {
+    const focused = document.activeElement;
+    if (!open || frame.current?.contains(focused)) return;
+    openerRef.current =
+      focused instanceof HTMLElement && focused !== document.body
+        ? focused
+        : null;
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     if (skipInitialFocusRef.current) {
       skipInitialFocusRef.current = false;
       return;
     }
-    const focused = document.activeElement;
-    if (
-      focused instanceof HTMLElement &&
-      focused !== document.body &&
-      !frame.current?.contains(focused)
-    )
-      openerRef.current = focused;
     if (phonePreview) {
       backButton.current?.focus({ preventScroll: true });
       return;
