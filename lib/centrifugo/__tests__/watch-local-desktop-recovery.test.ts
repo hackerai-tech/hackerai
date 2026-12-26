@@ -1226,10 +1226,11 @@ describe("a published execution whose outcome becomes unknown", () => {
       ["command -v curl", "/usr/bin/curl\n"],
       ["curl --help all", ""],
     ]) {
-      const index = run.host.executions.length;
-      await until(() => run.host.executions.length > index);
-      const commandId = run.host.executions[index];
-      expect(commandText(commandId)).toContain(probe);
+      // The curl probes run side by side, so find each by its command.
+      const asked = () =>
+        run.host.executions.find((id) => commandText(id).includes(probe));
+      await until(() => asked() !== undefined);
+      const commandId = asked()!;
       run.host.output(commandId).append({ type: "stdout", data: stdout });
       run.host.output(commandId).append({ type: "exit", exitCode: 0 });
     }
