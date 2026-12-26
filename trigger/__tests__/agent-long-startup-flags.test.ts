@@ -8,6 +8,7 @@ import { captureAgentRun } from "@/lib/api/chat-logger";
 import { AGENT_BUDGET_FINISH_FLAG } from "@/lib/chat/agent-budget-handoff";
 import * as checkpoint from "@/lib/chat/agent-runtime-checkpoint";
 import * as bounty from "@/lib/findings/bounty-policy";
+import * as independentCheck from "@/lib/findings/independent-check-policy";
 import * as occurrences from "@/lib/findings/project-occurrences-policy";
 import * as recall from "@/lib/notes/recall";
 import * as server from "@/lib/posthog/server";
@@ -57,6 +58,7 @@ const NOTES = recall.NOTES_RELEVANT_RECALL_FLAG;
 const CHECKPOINT = checkpoint.AGENT_RUNTIME_CHECKPOINT_FLAG;
 const PROJECT = occurrences.FINDING_PROJECT_OCCURRENCES_FLAG;
 const FINDINGS = [
+  independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
   savedLogins.SAVED_TEST_LOGINS_FLAG,
   bounty.FINDING_BOUNTY_REPORT_FLAG,
   PROJECT,
@@ -77,6 +79,7 @@ const DECLARATIONS = new Set([
   "notesRecallAssignment",
   "budgetFinishEligible",
   "lateRunFlags",
+  "findingCheckAssignment",
   "savedLoginAssignment",
   "findingBountyReportAssignment",
   "projectFindingsAssignment",
@@ -104,6 +107,7 @@ const body = ts.transpileModule(
     await accountChecks();
     return {
       notesRecall: await notesRecallAssignment,
+      findingCheck: await findingCheckAssignment,
       savedLogins: await savedLoginAssignment,
       bountyReport: await findingBountyReportAssignment,
       projectFindings: await projectFindingsAssignment,
@@ -121,6 +125,7 @@ const allOn = (keys: string[]): Reply =>
   Object.fromEntries(keys.map((key) => [key, { enabled: true }]));
 const ALL_ON = {
   notesRecall: true,
+  findingCheck: true,
   savedLogins: true,
   bountyReport: true,
   projectFindings: true,
@@ -129,6 +134,7 @@ const ALL_ON = {
 };
 const UNKNOWN = {
   notesRecall: false,
+  findingCheck: false,
   savedLogins: false,
   bountyReport: false,
   projectFindings: false,
@@ -157,12 +163,14 @@ async function start({
   const dependencies = {
     ...checkpoint,
     ...bounty,
+    ...independentCheck,
     ...occurrences,
     ...recall,
     ...server,
     ...savedLogins,
     AGENT_BUDGET_FINISH_FLAG,
     hasSavedLoginRuntimeIsolation,
+    subagentsEnabled: true,
     createAgentRuntimeCheckpoint: (options: object) => options,
     processChatMessages,
     accountChecks: () => after(150, undefined),

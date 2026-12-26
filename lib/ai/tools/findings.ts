@@ -1,4 +1,5 @@
 import { createFindingWithDedupe } from "@/lib/findings/semantic-dedupe";
+import type { FindingCheckStart } from "./finding-check";
 import { observeFindingTool } from "./finding-telemetry";
 import { tool } from "ai";
 import type { AnySandbox, ToolContext } from "@/types";
@@ -118,9 +119,16 @@ const projectFindingsDescription = (
     ? { description: projectFindingToolDescriptions[name] }
     : {};
 
+/** Present only when this run may check new findings automatically. */
+export type CheckCreatedFinding = (
+  context: ToolContext,
+  created: { findingId: string; toolCallId: string },
+) => Promise<FindingCheckStart>;
+
 export const createCreateVulnerabilityReport = (
   context: ToolContext,
   getCurrentSandbox: () => AnySandbox | null = () => null,
+  checkCreatedFinding?: CheckCreatedFinding,
 ) =>
   tool({
     ...createVulnerabilityReportTool,
@@ -191,6 +199,26 @@ export const createCreateVulnerabilityReport = (
               userId: context.userID,
               earlier_chat_match: await earlierChatMatch(),
             });
+            if (
+              checkCreatedFinding &&
+              !("occurrence_recorded" in result) &&
+              (result.severity === "high" || result.severity === "critical")
+            ) {
+              // The finding is saved: a check that cannot start changes nothing.
+              const check = await checkCreatedFinding(context, {
+                findingId: result.finding_id,
+                toolCallId,
+              }).catch(() => undefined);
+              if (check?.started)
+                return {
+                  ...result,
+                  independent_check: {
+                    agent_id: check.agentId,
+                    message:
+                      "A separate Agent is checking this finding. Continue your work and wait for its result before your final answer. The result is saved with the finding: report it to the user, and do not change, downgrade or close the finding because of it.",
+                  },
+                };
+            }
           }
 
           return result;

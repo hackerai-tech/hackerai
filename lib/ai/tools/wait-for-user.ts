@@ -61,6 +61,8 @@ export const createWaitForUserTool = (
       toolCallId: string,
       markCheck: (check: WaitRevalidationCheck) => void,
     ) => Promise<void>;
+    /** The user's accepted answer, in their own words. */
+    onReply?: (text: string) => void;
   } = {},
 ) =>
   tool({
@@ -243,6 +245,7 @@ export const createWaitForUserTool = (
           trigger_run_id: runId,
         });
         replied = true;
+        options.onReply?.(reply.text);
         return {
           success: true,
           wait_outcome: "message_arrived",

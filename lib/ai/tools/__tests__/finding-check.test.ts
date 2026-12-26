@@ -1,0 +1,265 @@
+/** @jest-environment node */
+jest.mock("server-only", () => ({}));
+
+const mockTrigger = jest.fn();
+jest.mock("@trigger.dev/sdk", () => ({
+  idempotencyKeys: { create: jest.fn(async () => "idem-key") },
+  tasks: { trigger: (...args: unknown[]) => mockTrigger(...args) },
+  logger: { error: jest.fn(), warn: jest.fn(), info: jest.fn() },
+  wait: { for: jest.fn() },
+}));
+const mockMutation = jest.fn();
+jest.mock("@/lib/db/convex-client", () => ({
+  getConvexClient: () => ({
+    mutation: (...args: unknown[]) => mockMutation(...args),
+  }),
+  getConvexUrl: () => "https://convex.test",
+}));
+const mockGetReport = jest.fn();
+jest.mock("@/lib/db/actions", () => ({
+  getReport: (...args: unknown[]) => mockGetReport(...args),
+}));
+jest.mock("@/lib/ai/tools/utils/sandbox-fallback", () => ({
+  getSandboxWithFallbackGuard: async () => ({ sandbox: {} }),
+}));
+jest.mock("@/lib/ai/subagents/sandbox-identity", () => ({
+  getSubagentSandboxIdentity: () => "e2b:sbx_1",
+}));
+const mockEvent = jest.fn();
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: (...args: unknown[]) => mockEvent(...args) },
+}));
+jest.mock("@/lib/analytics/subagents", () => ({
+  captureSubagentLifecycleEvent: jest.fn(),
+  captureSubagentTerminalOutcome: jest.fn(),
+}));
+
+import type { UIMessage } from "ai";
+import { SUBAGENT_PAID_TEXT_MODEL } from "@/lib/ai/subagents/model-routing";
+import { findingCheckUserScope, startFindingCheck } from "../finding-check";
+
+const SCOPE = "Test app.example.test only. Do not touch /admin.";
+const report = {
+  finding_id: "finding-1",
+  title: "Invoice IDOR",
+  target: "https://app.example.test",
+  endpoint: "/invoices?id=PAYLOAD-VALUE",
+  method: "GET",
+  cwe: "CWE-639",
+  severity: "high",
+  updated_at: 100,
+  confidence: "CONFIDENCE-VALUE",
+  description: "DESCRIPTION-VALUE",
+  impact: "IMPACT-VALUE",
+  assumptions: "ASSUMPTIONS-VALUE",
+  technical_analysis: "ANALYSIS-VALUE",
+  poc_description: "POC-VALUE",
+  poc_script_code: "SCRIPT-VALUE",
+  evidence: "EVIDENCE-VALUE",
+  evidence_refs: ["/tmp/REFS-VALUE"],
+  cvss_breakdown: { privileges_required: "L", user_interaction: "N" },
+};
+const setup = (preference = "e2b", context: Record<string, unknown> = {}) => {
+  const write = jest.fn();
+  return {
+    write,
+    context: {
+      userID: "user-1",
+      chatId: "chat-1",
+      triggerRunId: "run-1",
+      assistantMessageId: "message-1",
+      writer: { write },
+      sandboxManager: { getEffectivePreference: () => preference },
+      ...context,
+    } as any,
+  };
+};
+const config = {
+  permissionMode: "full_access",
+  subscription: "pro",
+  billingPolicy: "included_or_extra",
+  // The parent runs a far more expensive model than a check may use.
+  parentModel: "model-opus",
+  parentSelectedModel: "hackerai-max",
+} as any;
+const request = {
+  findingId: "finding-1",
+  origin: "automatic" as const,
+  toolCallId: "tool-1",
+  userScope: SCOPE as string | undefined,
+};
+
+beforeEach(() => {
+  jest.resetAllMocks();
+  mockGetReport.mockResolvedValue({ success: true, report });
+  mockMutation.mockResolvedValue({
+    outcome: "created",
+    subagentId: "sa_1",
+    status: "queued",
+  });
+  mockTrigger.mockResolvedValue({ id: "child-run" });
+});
+
+describe("startFindingCheck", () => {
+  it("starts a linked validator on the paid model with the user's scope and none of the first Agent's proof", async () => {
+    const { context, write } = setup();
+    await expect(
+      startFindingCheck(context, config, request),
+    ).resolves.toMatchObject({ started: true });
+
+    const args = mockMutation.mock.calls[0][1];
+    expect(args).toMatchObject({
+      profile: "security_validation",
+      inheritContext: false,
+      contextRefs: [],
+      parentTriggerRunId: "run-1",
+      parentToolCallId: "tool-1",
+      selectedModel: SUBAGENT_PAID_TEXT_MODEL,
+      findingCheck: {
+        findingId: "finding-1",
+        origin: "automatic",
+        expectedUpdatedAt: 100,
+      },
+    });
+    expect(args).not.toHaveProperty("selectedModelOverride");
+    expect(args.objective).toContain(SCOPE);
+    expect(args.objective).toContain("Invoice IDOR");
+    expect(JSON.stringify(args)).not.toMatch(/[A-Z]+-VALUE/);
+    expect(mockTrigger.mock.calls[0][1]).toMatchObject({ subagentId: "sa_1" });
+    expect(mockTrigger.mock.calls[0][1]).not.toHaveProperty(
+      "selectedModelOverride",
+    );
+    expect(write).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ event: "started" }),
+      }),
+    );
+  });
+
+  it("starts nothing when the reservation refuses, and reports the reason without content", async () => {
+    mockMutation.mockResolvedValue({
+      outcome: "check_refused",
+      reason: "run_limit",
+    });
+    const { context, write } = setup();
+    await expect(startFindingCheck(context, config, request)).resolves.toEqual({
+      started: false,
+      reason: "run_limit",
+    });
+    expect(mockTrigger).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    expect(mockEvent).toHaveBeenCalledWith(
+      "finding_independent_check_requested",
+      {
+        userId: "user-1",
+        parent_trigger_run_id: "run-1",
+        origin: "automatic",
+        outcome: "run_limit",
+      },
+    );
+  });
+
+  it.each<[string, () => any, Partial<typeof request>]>([
+    ["scope_unavailable", () => setup().context, { userScope: undefined }],
+    ["cloud_only", () => setup("desktop").context, {}],
+    [
+      "durable_run_required",
+      () => setup("e2b", { triggerRunId: undefined }).context,
+      {},
+    ],
+  ])("refuses with %s before reserving", async (reason, context, change) => {
+    await expect(
+      startFindingCheck(context(), config, { ...request, ...change }),
+    ).resolves.toEqual({ started: false, reason });
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("allows a check on demand in a local run", async () => {
+    await expect(
+      startFindingCheck(setup("desktop").context, config, {
+        ...request,
+        origin: "on_demand",
+      }),
+    ).resolves.toMatchObject({ started: true });
+  });
+
+  it("fails the reservation when the worker cannot start", async () => {
+    mockTrigger.mockRejectedValue(new Error("down"));
+    await expect(
+      startFindingCheck(setup().context, config, request),
+    ).resolves.toEqual({ started: false, reason: "child_trigger_failed" });
+    expect(mockMutation.mock.calls[1][1]).toMatchObject({
+      subagentId: "sa_1",
+      failureCode: "child_trigger_failed",
+    });
+  });
+
+  it("never retries without the check link when an older backend rejects it", async () => {
+    mockMutation.mockRejectedValue(
+      new Error("ArgumentValidationError: extra field `findingCheck`"),
+    );
+    await expect(
+      startFindingCheck(setup().context, config, request),
+    ).rejects.toThrow("findingCheck");
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("findingCheckUserScope", () => {
+  const user = (...parts: unknown[]) =>
+    ({ id: "u", role: "user", parts }) as UIMessage;
+  const text = (value: string) => ({ type: "text", text: value });
+  const assistant = (...parts: unknown[]) =>
+    ({ id: "a", role: "assistant", parts }) as UIMessage;
+
+  it("keeps every instruction the user gave, in any form, and nothing the Agent wrote", () => {
+    const scope = findingCheckUserScope(
+      [
+        user(text(SCOPE)),
+        assistant(
+          text("AGENT TEXT"),
+          {
+            type: "data-agent-steer",
+            id: "s1",
+            data: { id: "s1", text: "Skip /billing" },
+          },
+          {
+            type: "tool-wait_for_user",
+            output: { reply: "Use staging", note: "AGENT NOTE" },
+          },
+        ),
+      ],
+      ["Stop testing /exports"],
+    );
+    for (const part of [SCOPE, "Skip /billing", "Use staging", "/exports"])
+      expect(scope).toContain(part);
+    expect(scope).not.toContain("AGENT");
+  });
+
+  it.each<[string, UIMessage[]]>([
+    ["no user text", [assistant(text("hello"))]],
+    [
+      "history was summarized",
+      [
+        user(text("<context_summary>\nsummary\n</context_summary>")),
+        user(text(SCOPE)),
+      ],
+    ],
+    [
+      "a document is attached",
+      [user(text(SCOPE), { type: "file", mediaType: "application/pdf" })],
+    ],
+    ["a message is cut", [user(text(SCOPE)), user(text("x".repeat(20_000)))]],
+  ])("has no scope when %s", (_name, messages) => {
+    expect(findingCheckUserScope(messages, [])).toBeUndefined();
+  });
+
+  it("accepts a screenshot next to the request", () => {
+    expect(
+      findingCheckUserScope(
+        [user(text(SCOPE), { type: "file", mediaType: "image/png" })],
+        [],
+      ),
+    ).toBe(SCOPE);
+  });
+});

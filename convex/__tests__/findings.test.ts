@@ -3,6 +3,7 @@ jest.mock("../_generated/api", () => ({
     findingRetests: { deleteForFinding: "deleteFindingRetests" },
     findingAgentRetests: { deleteForFinding: "deleteFindingAgentRetests" },
     findingHunts: { deleteForFinding: "deleteFindingHunts" },
+    findingIndependentChecks: { deleteForFinding: "deleteFindingChecks" },
     findingBountyReports: { deleteForFinding: "deleteFindingBountyReports" },
     findings: {
       backfillFindingProjects: "backfillFindingProjects",
@@ -386,6 +387,11 @@ describe("findings Convex lifecycle", () => {
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
       0,
       "deleteFindingHunts",
+      { findingId: result.finding_id, userId: expect.any(String) },
+    );
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "deleteFindingChecks",
       { findingId: result.finding_id, userId: expect.any(String) },
     );
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
@@ -3506,6 +3512,7 @@ describe("project finding occurrences", () => {
     tables.finding_bounty_reports = [];
     tables.finding_variant_hunts = [];
     tables.finding_agent_retest_runs = [];
+    tables.finding_independent_checks = [];
     const { ctx } = createMockCtx(tables);
 
     // Multi-occurrence finding in chat-1 and chat-2 (proj-1).
@@ -3764,6 +3771,7 @@ describe("project finding occurrences", () => {
     tables.finding_bounty_reports = rows("bounty");
     tables.finding_variant_hunts = rows("hunt");
     tables.finding_agent_retest_runs = rows("retest");
+    tables.finding_independent_checks = rows("check");
     const { ctx } = createMockCtx(tables);
     const pending: any[] = [
       {
@@ -3785,6 +3793,7 @@ describe("project finding occurrences", () => {
       "finding_bounty_reports",
       "finding_variant_hunts",
       "finding_agent_retest_runs",
+      "finding_independent_checks",
     ])
       expect(tables[table].filter((r) => r.chat_id !== "chat-2")).toEqual([]);
   });
@@ -4006,6 +4015,16 @@ describe("project finding occurrences", () => {
         status: "running",
       },
     ];
+    // A running check settles by itself, so moving it must not end it.
+    tables.finding_independent_checks = [
+      {
+        _id: "check-a",
+        finding_id: "finding-chain",
+        user_id: "user-1",
+        chat_id: "chat-1",
+        status: "checking",
+      },
+    ];
     const { ctx } = createMockCtx(tables);
     const pending: any[] = [
       {
@@ -4024,6 +4043,10 @@ describe("project finding occurrences", () => {
       await (reattachFindingChildChats as any).handler(ctx, pending.shift());
     }
     expect(tables.finding_bounty_reports[0].chat_id).toBe("chat-3");
+    expect(tables.finding_independent_checks[0]).toMatchObject({
+      chat_id: "chat-3",
+      status: "checking",
+    });
     expect(tables.finding_variant_hunts[0]).toMatchObject({
       chat_id: "chat-3",
       source_chat_id: "chat-1",

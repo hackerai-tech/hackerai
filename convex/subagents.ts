@@ -25,6 +25,12 @@ import { toSubagentHandle } from "../lib/ai/subagents/agent-handle";
 import { resolveWorkItemDependencyIds } from "../lib/ai/subagents/work-ledger-scheduler";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { isUserBlockedFromChatHistory } from "./lib/suspensionGuards";
+import { FINDING_VALIDATION_MAX_COST_DOLLARS } from "../lib/ai/subagents/finding-validation-gate";
+import { findingCheckOriginValidator } from "./findingIndependentCheckValidators";
+import {
+  admitFindingCheck,
+  settleFindingCheck,
+} from "./findingIndependentChecks";
 
 const statusValidator = v.union(
   v.literal("queued"),
@@ -211,6 +217,17 @@ const isPendingDeletionCancellation = (row: {
 }): boolean =>
   row.status === "canceled" &&
   DELETION_CANCELLATION_REASONS.some((reason) => row.cancel_reason === reason);
+/** End a run and save its finding check, if it has one, in one transaction. */
+const endRun = async (
+  ctx: MutationCtx,
+  row: Doc<"subagent_runs">,
+  end: Partial<Doc<"subagent_runs">> & {
+    status: "completed" | "failed" | "canceled" | "timed_out";
+  },
+): Promise<void> => {
+  await ctx.db.patch(row._id, end);
+  await settleFindingCheck(ctx, row, end);
+};
 const deletionCancellationResultValidator = v.object({
   triggerRunIds: v.array(v.string()),
   hasMore: v.boolean(),
@@ -386,6 +403,13 @@ export const reserveForBackend = mutation({
     dependencyIds: v.optional(v.array(v.string())),
     candidate: v.optional(candidateValidator),
     candidateFingerprint: v.string(),
+    findingCheck: v.optional(
+      v.object({
+        findingId: v.string(),
+        origin: findingCheckOriginValidator,
+        expectedUpdatedAt: v.number(),
+      }),
+    ),
     contextRefs: v.optional(v.array(v.any())),
     sandboxPreference: v.optional(v.string()),
     sandboxIdentity: v.optional(v.string()),
@@ -415,7 +439,9 @@ export const reserveForBackend = mutation({
       v.literal("total_limit"),
       v.literal("spend_limit"),
       v.literal("chat_missing"),
+      v.literal("check_refused"),
     ),
+    reason: v.optional(v.string()),
     subagentId: v.optional(v.string()),
     status: v.optional(statusValidator),
     triggerRunId: v.optional(v.string()),
@@ -479,6 +505,17 @@ export const reserveForBackend = mutation({
       };
     }
 
+    const admission = args.findingCheck
+      ? await admitFindingCheck(
+          ctx,
+          { ...args, ...args.findingCheck },
+          parentRuns,
+        )
+      : undefined;
+    if (admission && !admission.admitted) {
+      return { outcome: "check_refused" as const, reason: admission.reason };
+    }
+
     if (parentRuns.length >= MAX_SUBAGENTS_PER_PARENT_RUN) {
       return { outcome: "total_limit" as const };
     }
@@ -490,7 +527,9 @@ export const reserveForBackend = mutation({
       return { outcome: "spend_limit" as const };
     }
     const childCostLimitDollars = Math.min(
-      SUBAGENT_MAX_COST_DOLLARS,
+      args.findingCheck
+        ? FINDING_VALIDATION_MAX_COST_DOLLARS
+        : SUBAGENT_MAX_COST_DOLLARS,
       childBudgetDollars - parentCostDollars,
     );
     if (
@@ -550,6 +589,7 @@ export const reserveForBackend = mutation({
       output_kind: args.outputKind,
       candidate: args.candidate,
       candidate_fingerprint: args.candidateFingerprint,
+      ...(admission && { finding_check: admission.check }),
       context_refs: contextRefs,
       sandbox_preference: args.sandboxPreference,
       sandbox_identity: args.sandboxIdentity,
@@ -568,6 +608,18 @@ export const reserveForBackend = mutation({
       created_at: now,
       updated_at: now,
     });
+    if (args.findingCheck && admission) {
+      await ctx.db.insert("finding_independent_checks", {
+        user_id: args.userId,
+        chat_id: args.chatId,
+        finding_id: args.findingCheck.findingId,
+        subagent_id: args.subagentId,
+        origin: args.findingCheck.origin,
+        claim_revision: admission.claimRevision,
+        status: "checking",
+        started_at: now,
+      });
+    }
     await ctx.db.insert("subagent_work_items", {
       subagent_id: args.subagentId,
       user_id: args.userId,
@@ -750,6 +802,18 @@ export const sendMessageForBackend = mutation({
     }
 
     const agentName = run.name ?? run.candidate?.title ?? "Subagent";
+    // The parent holds the first Agent's proof and conclusions. A check that
+    // could receive them would no longer be independent.
+    if (run.finding_check) {
+      return {
+        outcome: "independent_check" as const,
+        subagentId: run.subagent_id,
+        agentName,
+        profile: run.profile,
+        status: run.status,
+        parentMessageId: run.parent_message_id,
+      };
+    }
     if (run.status !== "queued" && run.status !== "running") {
       return {
         outcome: "not_active" as const,
@@ -1073,7 +1137,7 @@ export const attachTriggerRunForBackend = mutation({
       isActiveStatus(row.status) &&
       (await isUserBlockedFromChatHistory(ctx, row.user_id))
     ) {
-      await ctx.db.patch(row._id, {
+      await endRun(ctx, row, {
         trigger_run_id: args.triggerRunId,
         status: "canceled",
         cancel_reason: "account_restricted",
@@ -1191,7 +1255,7 @@ export const cancelForBackend = mutation({
     ) {
       return false;
     }
-    await ctx.db.patch(row._id, {
+    await endRun(ctx, row, {
       status: "canceled",
       summary: "Subagent was canceled.",
       cancel_reason: args.reason,
@@ -1227,7 +1291,7 @@ export const failUnattachedForBackend = mutation({
       return false;
     }
     const now = Date.now();
-    await ctx.db.patch(row._id, {
+    await endRun(ctx, row, {
       status: "failed",
       summary: args.summary,
       failure_code: args.failureCode,
@@ -1289,7 +1353,7 @@ export const reconcileQueuedReservation = internalMutation({
       return null;
     }
     const now = Date.now();
-    await ctx.db.patch(row._id, {
+    await endRun(ctx, row, {
       status: "failed",
       summary: "Subagent could not start within the queue limit.",
       failure_code: "queue_timeout",
@@ -1319,7 +1383,7 @@ export const reconcileAttachedRun = internalMutation({
       return null;
     }
     const now = Date.now();
-    await ctx.db.patch(row._id, {
+    await endRun(ctx, row, {
       status: "timed_out",
       summary: "Subagent exceeded its maximum runtime.",
       failure_code: "runtime_watchdog_timeout",
@@ -1349,7 +1413,7 @@ export const cancelForParentBackend = mutation({
     const now = Date.now();
     await Promise.all(
       activeRows.map((row) =>
-        ctx.db.patch(row._id, {
+        endRun(ctx, row, {
           status: "canceled",
           summary: "Subagent was canceled with its parent run.",
           cancel_reason: args.reason,
@@ -1426,7 +1490,7 @@ export const cancelForChatDeletionBackend = mutation({
     const now = Date.now();
     await Promise.all(
       activeRows.map((row) =>
-        ctx.db.patch(row._id, {
+        endRun(ctx, row, {
           status: "canceled",
           summary: "Subagent was canceled because its chat was deleted.",
           cancel_reason: args.reason,
@@ -1498,7 +1562,7 @@ export const cancelForUserDeletionBackend = mutation({
     const now = Date.now();
     await Promise.all(
       activeRows.map((row) =>
-        ctx.db.patch(row._id, {
+        endRun(ctx, row, {
           status: "canceled",
           summary: "Subagent was canceled during data deletion.",
           cancel_reason: args.reason,
@@ -1562,7 +1626,7 @@ export const finishForBackend = mutation({
       return "stale" as const;
     }
     const budgetCost = args.budgetCostDollars ?? args.costDollars;
-    await ctx.db.patch(row._id, {
+    await endRun(ctx, row, {
       status: args.status,
       summary: isCanceledUsageFinalization
         ? (row.summary ?? args.summary)

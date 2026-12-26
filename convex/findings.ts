@@ -1743,6 +1743,11 @@ export const deleteFinding = mutation({
     });
     await ctx.scheduler.runAfter(
       0,
+      internal.findingIndependentChecks.deleteForFinding,
+      { findingId: finding.finding_id, userId: identity.subject },
+    );
+    await ctx.scheduler.runAfter(
+      0,
       internal.findingBountyReports.deleteForFinding,
       { findingId: finding.finding_id, userId: identity.subject },
     );
@@ -1827,6 +1832,7 @@ const REATTACHED_CHILD_TABLES = [
   "finding_bounty_reports",
   "finding_variant_hunts",
   "finding_agent_retest_runs",
+  "finding_independent_checks",
 ] as const;
 
 /** Reattach finding child records after a surviving canonical finding changes owning chat. */
@@ -1870,7 +1876,10 @@ export const reattachFindingChildChats = internalMutation({
     });
     for (const row of batch.page) {
       if (row.user_id === args.userId && row.chat_id !== finding.chat_id) {
-        if (table === "finding_bounty_reports") {
+        if (
+          table === "finding_bounty_reports" ||
+          table === "finding_independent_checks"
+        ) {
           await ctx.db.patch(row._id, { chat_id: finding.chat_id });
         } else {
           const sourceRow = row as

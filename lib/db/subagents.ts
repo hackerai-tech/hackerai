@@ -109,6 +109,13 @@ export const reserveSubagent = async (args: {
   dependencyIds?: string[];
   candidate?: SecurityValidationCandidate;
   candidateFingerprint: string;
+  /** Not optional for an older backend: it must refuse, never run a check
+   * without its record and cost limit. */
+  findingCheck?: {
+    findingId: string;
+    origin: "automatic" | "on_demand";
+    expectedUpdatedAt: number;
+  };
   contextRefs?: SubagentContextRef[];
   sandboxPreference?: string;
   sandboxIdentity?: string;
