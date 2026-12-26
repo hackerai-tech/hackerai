@@ -154,9 +154,11 @@ export const listPending = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
+    // Before the chat: reading it re-runs this query on every chat write.
+    const rows = await openSteersForChat(ctx, args.chatId);
+    if (!rows.length) return [];
     const chat = await getOwnedChat(ctx, args.chatId, identity.subject);
     if (!chat) return [];
-    const rows = await openSteersForChat(ctx, args.chatId);
     return rows
       .filter(
         (row) =>
