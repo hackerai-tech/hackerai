@@ -936,6 +936,15 @@ export class HybridSandboxManager implements SandboxManager {
       return true;
     }
 
+    // Capabilities are written once, when a connection registers its ID.
+    if (
+      this.sandbox &&
+      isCentrifugoSandbox(this.sandbox) &&
+      this.sandbox.getConnectionId() === this.currentConnectionId
+    ) {
+      return this.sandbox.supportsPty();
+    }
+
     const connection = await this.getPreferredConnection();
     if (!connection) {
       return this.subscription !== "free";
