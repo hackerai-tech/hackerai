@@ -354,3 +354,35 @@ describe("SharedChatView fork rejection diagnostic", () => {
     expectForked();
   });
 });
+
+describe("SharedChatView main landmark", () => {
+  const SHARE_ID = "12345678-1234-1234-1234-123456789012";
+
+  it.each([
+    ["an invalid link", "not-a-share-id", undefined, "Invalid share link"],
+    ["a missing task", SHARE_ID, null, "Task not found"],
+    [
+      "a shared task",
+      SHARE_ID,
+      {
+        chat: { id: "task", title: "Shared task", share_date: 1 },
+        messages: [],
+      },
+      "Shared conversation",
+    ],
+  ])("wraps %s in one main landmark", async (_, shareId, result, text) => {
+    // An invalid link never queries, so queue a result only when one is read.
+    if (result !== undefined) mockClient.query.mockResolvedValueOnce(result);
+    render(<SharedChatView shareId={shareId} />);
+    const content = await screen.findByText(text);
+    expect(screen.getByRole("main")).toContainElement(content);
+  });
+
+  it("wraps the loading state in one main landmark", () => {
+    mockClient.query.mockReturnValueOnce(new Promise(() => {}));
+    render(<SharedChatView shareId={SHARE_ID} />);
+    expect(screen.getByRole("main")).toContainElement(
+      screen.getByText("Loading shared task..."),
+    );
+  });
+});
