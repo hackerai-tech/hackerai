@@ -15,6 +15,7 @@ import {
   runWithSuspensionReadCaller,
 } from "../service-query-recovery.node";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
+import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { ChatSDKError } from "@/lib/errors";
 import fs from "node:fs";
 import path from "node:path";
@@ -127,10 +128,58 @@ const success = () =>
       logLines: [],
     }),
   );
+jest.mock("@/lib/utils/abortable-delay", () => ({ abortableDelay: jest.fn() }));
+const { abortableDelay: realDelay } = jest.requireActual<
+  typeof import("@/lib/utils/abortable-delay")
+>("@/lib/utils/abortable-delay");
+
+// Fire the stop once the real backoff has installed its abort listener.
+function cancelDuringBackoff(cancel: () => void) {
+  jest.mocked(abortableDelay).mockImplementationOnce((ms, signal) => {
+    const waiting = realDelay(ms, signal);
+    cancel();
+    return waiting;
+  });
+}
+
+// Only expire the retry once its body reader is listening for cancellation.
+function stalledBodyAtDeadline() {
+  const deadline = new AbortController();
+  const timeout = jest
+    .spyOn(AbortSignal, "timeout")
+    .mockReturnValueOnce(deadline.signal);
+  const response = (signal: AbortSignal) => {
+    const stalled = new Response("incomplete");
+    jest.spyOn(stalled, "text").mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), {
+            once: true,
+          });
+          deadline.abort(new DOMException("Timeout", "TimeoutError"));
+        }),
+    );
+    return stalled;
+  };
+  return {
+    response,
+    expectExpired() {
+      expect(deadline.signal.aborted).toBe(true);
+      expect(timeout).toHaveBeenNthCalledWith(1, 1_500);
+    },
+  };
+}
+
 const registeredMiddleware = (tasks.middleware as jest.Mock).mock.calls[0]?.[1];
 let warn: jest.SpyInstance;
 let info: jest.SpyInstance;
 beforeEach(() => {
+  // Keep real timers and separate millisecond timestamps for fresh proofs.
+  // The backoff timing cases opt into the full interval.
+  jest
+    .mocked(abortableDelay)
+    .mockReset()
+    .mockImplementation((ms, signal) => realDelay(ms === 100 ? 5 : ms, signal));
   jest.spyOn(console, "error").mockImplementation(() => {});
   warn = jest.spyOn(console, "warn").mockImplementation(() => {});
   info = jest.spyOn(console, "info").mockImplementation(() => {});
@@ -767,7 +816,7 @@ it("shares two extra reads between goal timeouts and other resets across nested 
 it("honors cancellation during backoff before issuing another request", async () => {
   const abort = new AbortController();
   globalThis.fetch = jest.fn(async () => {
-    setTimeout(() => abort.abort(), 10);
+    cancelDuringBackoff(() => abort.abort());
     throw reset();
   });
   const client = createServiceConvexClient(deployment);
@@ -852,19 +901,10 @@ it("re-signs unsigned arguments when the first proof has expired", async () => {
 });
 
 it("aborts a stalled retry body within its bounded deadline", async () => {
+  const deadline = stalledBodyAtDeadline();
   globalThis.fetch = jest.fn(async (_url, init) => {
     if ((globalThis.fetch as jest.Mock).mock.calls.length === 1) throw reset();
-    const response = new Response("incomplete");
-    jest.spyOn(response, "text").mockImplementation(
-      () =>
-        new Promise((_resolve, reject) => {
-          const signal = init!.signal!;
-          signal.addEventListener("abort", () => reject(signal.reason), {
-            once: true,
-          });
-        }),
-    );
-    return response;
+    return deadline.response(init!.signal!);
   });
   const client = createServiceConvexClient(deployment);
   await expect(
@@ -872,6 +912,7 @@ it("aborts a stalled retry body within its bounded deadline", async () => {
       client.query(reference, { serviceKey: secret }),
     ),
   ).rejects.toThrow();
+  deadline.expectExpired();
   expect(globalThis.fetch).toHaveBeenCalledTimes(2);
   expect(
     info.mock.calls.map(([line]) => JSON.parse(String(line))).at(-1),
@@ -881,7 +922,7 @@ it("aborts a stalled retry body within its bounded deadline", async () => {
 it("honors a local reader's cancellation during recovery, not only the run signal", async () => {
   const local = new AbortController();
   globalThis.fetch = jest.fn(async () => {
-    setTimeout(() => local.abort(), 10);
+    cancelDuringBackoff(() => local.abort());
     throw reset();
   });
   const client = createServiceConvexClient(deployment, {
@@ -1434,7 +1475,7 @@ describe("finding history tools inside one Agent run", () => {
       let sends = 0;
       const fetch = transport(async (_path, attempt) => {
         if (++sends === 1) {
-          setTimeout(() => tool.abort(), 10);
+          cancelDuringBackoff(() => tool.abort());
           throw reset();
         }
         if (attempt === 1) throw reset();
@@ -1468,7 +1509,7 @@ describe("finding history tools inside one Agent run", () => {
     async (name) => {
       const run = new AbortController();
       const fetch = transport(async () => {
-        setTimeout(() => run.abort(), 10);
+        cancelDuringBackoff(() => run.abort());
         throw reset();
       });
       let result: unknown;
@@ -1483,24 +1524,16 @@ describe("finding history tools inside one Agent run", () => {
   it.each(["hunt", "retest"] as const)(
     "ends a stalled %s history retry body at the recovery deadline",
     async (name) => {
+      const deadline = stalledBodyAtDeadline();
       const fetch = transport(async (_path, attempt, init) => {
         if (attempt === 1) throw reset();
-        const stalled = new Response("incomplete");
-        jest.spyOn(stalled, "text").mockImplementation(
-          () =>
-            new Promise((_resolve, reject) => {
-              const signal = init!.signal!;
-              signal.addEventListener("abort", () => reject(signal.reason), {
-                once: true,
-              });
-            }),
-        );
-        return stalled;
+        return deadline.response(init!.signal!);
       });
       let result: unknown;
       await inRun(async () => {
         result = await tools[name](new AbortController().signal);
       });
+      deadline.expectExpired();
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(result).toMatchObject({ success: false, error: "general" });
       expect(
@@ -1909,7 +1942,7 @@ describe("the Agent worker's first access check", () => {
   it("ends a platform stop during backoff with the platform's own reason", async () => {
     const platform = new AbortController();
     const fetch = transport(async () => {
-      setTimeout(() => platform.abort("run cancelled"), 10);
+      cancelDuringBackoff(() => platform.abort("run cancelled"));
       throw unmeasured();
     });
     let outcome: Awaited<ReturnType<typeof settle>> | undefined;
@@ -1981,7 +2014,7 @@ describe("the Agent worker's first access check", () => {
     let outcome: Awaited<ReturnType<typeof settle>> | undefined;
     await inRun(async (stop) => {
       (globalThis.fetch as jest.Mock).mockImplementationOnce(async () => {
-        setTimeout(() => stop.abort("wait_for_user", stopReason), 10);
+        cancelDuringBackoff(() => stop.abort("wait_for_user", stopReason));
         throw unmeasured();
       });
       outcome = await settle(firstCheck(stop.controller.signal));
@@ -2779,7 +2812,7 @@ describe("the Agent worker's first access check", () => {
     it("ends a platform stop during backoff with the platform's own reason", async () => {
       const platform = new AbortController();
       const fetch = edge(async () => {
-        setTimeout(() => platform.abort("run cancelled"), 10);
+        cancelDuringBackoff(() => platform.abort("run cancelled"));
         return originPage();
       });
       let outcome: Awaited<ReturnType<typeof settle>> | undefined;
@@ -3311,7 +3344,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
   it("starts no retry when the run stops during backoff", async () => {
     const platform = new AbortController();
     const fetch = transport(() => {
-      setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+      cancelDuringBackoff(() => platform.abort(new Error("run cancelled")));
       return edgePage();
     });
     await agentLong(async () => {
@@ -3327,7 +3360,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
   it("honors the reader's own cancellation during backoff", async () => {
     const reader = new AbortController();
     const fetch = transport(() => {
-      setTimeout(() => reader.abort(new Error("tool aborted")), 20);
+      cancelDuringBackoff(() => reader.abort(new Error("tool aborted")));
       return edgePage();
     });
     await agentLong(async () => {
@@ -3471,7 +3504,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     it("cancels the exit-notes retry during backoff", async () => {
       const platform = new AbortController();
       const fetch = transport(() => {
-        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        cancelDuringBackoff(() => platform.abort(new Error("run cancelled")));
         return page();
       }, [NOTES]);
       await agentLong(async () => {
@@ -3835,7 +3868,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     it("starts no retry when the run stops during backoff", async () => {
       const platform = new AbortController();
       const fetch = transport(() => {
-        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        cancelDuringBackoff(() => platform.abort(new Error("run cancelled")));
         return timeout524();
       }, [STATE]);
       await agentLong(async () => {
@@ -4018,7 +4051,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     it("starts no retry when the run stops during backoff", async () => {
       const platform = new AbortController();
       const fetch = transport(() => {
-        setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+        cancelDuringBackoff(() => platform.abort(new Error("run cancelled")));
         throw connectTimeout();
       }, [STATE]);
       await agentLong(async () => {
@@ -4214,6 +4247,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     it.each(stateReasons)(
       "rechecks state once after HTTP %i and the backoff, then dispatches the guarded tool once",
       async (status, reason) => {
+        jest.mocked(abortableDelay).mockImplementationOnce(realDelay);
         const sentAt: number[] = [];
         const fetch = transport(
           () => {
@@ -4548,7 +4582,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
       async (_label, name, read) => {
         const platform = new AbortController();
         const fetch = transport(() => {
-          setTimeout(() => platform.abort(new Error("run cancelled")), 20);
+          cancelDuringBackoff(() => platform.abort(new Error("run cancelled")));
           return internal503();
         }, [name]);
         await agentLong(async () => {
@@ -4562,7 +4596,7 @@ describe("Transient failures on Browser handoff reads in an Agent run", () => {
     it("honors the reader's own cancellation during backoff", async () => {
       const reader = new AbortController();
       const fetch = transport(() => {
-        setTimeout(() => reader.abort(new Error("tool aborted")), 20);
+        cancelDuringBackoff(() => reader.abort(new Error("tool aborted")));
         return internal503();
       }, [NOTES]);
       await agentLong(async () => {
