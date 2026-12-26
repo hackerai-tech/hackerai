@@ -56,6 +56,8 @@ type Plan = {
   reply?: Reply;
   /** What the provider does when cancelled; some still return a billed result. */
   onCancel?: "reject" | Reply;
+  /** What the provider says the call cost, when it says so. */
+  cost?: number;
 };
 type Timed = MockLanguageModelV3 & {
   startedAt?: number;
@@ -69,7 +71,12 @@ const markdown = (mode: "agent" | "ask", body: string) =>
     .match(/^## .+$/gm)!
     .map((heading) => `${heading}\n${body}`)
     .join("\n\n");
-const response = (key: ModelKey, reply: Reply, mode: "agent" | "ask") => {
+const response = (
+  key: ModelKey,
+  reply: Reply,
+  mode: "agent" | "ask",
+  cost?: number,
+) => {
   const body = `written by ${key}`;
   const valid =
     key === THIRD
@@ -105,6 +112,7 @@ const response = (key: ModelKey, reply: Reply, mode: "agent" | "ask") => {
         cacheWrite: undefined,
       },
       outputTokens: { total: 20, text: 20, reasoning: undefined },
+      raw: cost === undefined ? undefined : { cost },
     },
     warnings: [],
   };
@@ -140,7 +148,7 @@ describe("startup summary that outlives its 60 second limit", () => {
           let done = false;
           model.answer = () => {
             done = true;
-            resolve(response(key, plan.reply ?? "valid", mode));
+            resolve(response(key, plan.reply ?? "valid", mode, plan.cost));
           };
           const timer =
             plan.ms === NEVER ? undefined : setTimeout(model.answer, plan.ms);
@@ -151,7 +159,7 @@ describe("startup summary that outlives its 60 second limit", () => {
             clearTimeout(timer);
             const late = plan.onCancel ?? "reject";
             if (late === "reject") reject(abortSignal!.reason);
-            else resolve(response(key, late, mode));
+            else resolve(response(key, late, mode, plan.cost));
           };
           if (abortSignal?.aborted) cancel();
           else abortSignal?.addEventListener("abort", cancel, { once: true });
@@ -564,7 +572,7 @@ describe("startup summary that outlives its 60 second limit", () => {
   });
 
   it("records the first attempt as timed out at 60 seconds, before the race is decided", async () => {
-    const attempt = run({ first: { ms: 70_000 } });
+    const attempt = run({ first: { ms: 70_000, cost: 0.0125 } });
     await jest.advanceTimersByTimeAsync(60_000);
     const atLimit = events("compaction_model_attempt_finished");
     expect(atLimit).toHaveLength(1);
@@ -600,6 +608,7 @@ describe("startup summary that outlives its 60 second limit", () => {
         duration_ms: 70_000,
         late_primary_outcome: "completed",
         late_primary_duration_ms: 70_000,
+        late_primary_cost_dollars: 0.0125,
       },
     ]);
   });
@@ -623,6 +632,7 @@ describe("startup summary that outlives its 60 second limit", () => {
           served_model: SECOND,
           late_primary_outcome: outcome,
           late_primary_duration_ms: ms,
+          late_primary_cost_dollars: null,
         },
       ]);
     },
