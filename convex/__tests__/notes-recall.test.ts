@@ -869,13 +869,13 @@ describe("notes recall backend", () => {
   });
 
   it("deletes user notes in bounded batches and schedules continuation batches", async () => {
-    for (let i = 0; i < 125; i++) {
+    for (let i = 0; i < 25; i++) {
       await create({
         title: `Note ${i}`,
         content: `Body ${i}`,
       });
     }
-    expect(db.tables.notes).toHaveLength(125);
+    expect(db.tables.notes).toHaveLength(25);
 
     const scheduled: Array<{ fn: unknown; args: unknown }> = [];
     const ctxWithScheduler = {
@@ -899,7 +899,7 @@ describe("notes recall backend", () => {
     };
 
     await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
-    expect(db.tables.notes).toHaveLength(25);
+    expect(db.tables.notes).toHaveLength(15);
     expect(scheduled).toHaveLength(1);
     const continuationArgs = scheduled[0]!.args as {
       userId: string;
@@ -909,7 +909,7 @@ describe("notes recall backend", () => {
     expect(continuationArgs.userId).toBe("user-1");
     expect(typeof continuationArgs.maxUpdatedAt).toBe("number");
 
-    // A note created after deleteAllUserNotes returns must survive the continuation batch.
+    // A note created after deleteAllUserNotes returns must survive all continuation batches.
     db.tables.notes.push({
       _id: "notes:post-delete",
       _creationTime: continuationArgs.maxUpdatedAt + 50,
@@ -923,11 +923,15 @@ describe("notes recall backend", () => {
       tokens: 10,
     });
 
-    scheduled.length = 0;
-    await (notes.deleteAllUserNotesBatch as any).handler(
-      ctxWithScheduler,
-      continuationArgs,
-    );
+    let nextArgs: unknown = continuationArgs;
+    while (nextArgs) {
+      scheduled.length = 0;
+      await (notes.deleteAllUserNotesBatch as any).handler(
+        ctxWithScheduler,
+        nextArgs,
+      );
+      nextArgs = scheduled[0]?.args;
+    }
     expect(db.tables.notes.map((n) => n.note_id)).toEqual(["post1"]);
     expect(scheduled).toEqual([]);
   });
@@ -992,5 +996,98 @@ describe("notes recall backend", () => {
     );
     expect(db.tables.notes).toHaveLength(0);
     expect(scheduled).toEqual([]);
+  });
+
+  it("deletes 17 ~1 MiB notes across continuations while staying under the 16 MiB transaction read cap", async () => {
+    const oneMiB = "x".repeat(1024 * 1024);
+    for (let i = 0; i < 17; i++) {
+      db.tables.notes.push({
+        _id: `notes:huge-${i}`,
+        _creationTime: i + 1,
+        user_id: "user-1",
+        note_id: `huge${i}`,
+        title: `Huge ${i}`,
+        content: oneMiB,
+        category: "general",
+        tags: [],
+        updated_at: i + 1,
+        tokens: 1,
+      });
+    }
+
+    const CONVEX_READ_LIMIT = 16 * 1024 * 1024;
+    let currentTxReadBytes = 0;
+    let maxTxReadBytes = 0;
+    const scheduled: Array<{ fn: unknown; args: unknown }> = [];
+
+    const boundedDb = {
+      ...db.ctx.db,
+      query(table: string) {
+        const builder = db.ctx.db.query(table);
+        const wrapResults = (res: any) => ({
+          ...res,
+          async take(n: number) {
+            const rows = await res.take(n);
+            for (const row of rows) {
+              currentTxReadBytes += Buffer.byteLength(
+                JSON.stringify(row),
+                "utf8",
+              );
+            }
+            if (currentTxReadBytes > maxTxReadBytes) {
+              maxTxReadBytes = currentTxReadBytes;
+            }
+            if (currentTxReadBytes >= CONVEX_READ_LIMIT) {
+              throw new Error(
+                `Simulated Convex 16 MiB read limit exceeded: ${currentTxReadBytes}`,
+              );
+            }
+            return rows;
+          },
+        });
+        return {
+          withIndex: (name: string, build: (q: any) => unknown) =>
+            wrapResults(builder.withIndex(name, build)),
+          withSearchIndex: (name: string, build: (q: any) => unknown) =>
+            wrapResults(builder.withSearchIndex(name, build)),
+        };
+      },
+      delete: async (id: string) => {
+        db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+      },
+    };
+
+    const ctxWithScheduler = {
+      ...db.ctx,
+      db: boundedDb,
+      auth: {
+        getUserIdentity: async () => ({ subject: "user-1" }),
+      },
+      scheduler: {
+        runAfter: jest.fn(
+          async (_delay: number, fn: unknown, args: unknown) => {
+            scheduled.push({ fn, args });
+          },
+        ),
+      },
+    };
+
+    currentTxReadBytes = 0;
+    await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
+
+    let continuations = 0;
+    while (scheduled.length > 0) {
+      const next = scheduled.shift()!;
+      continuations++;
+      currentTxReadBytes = 0;
+      await (notes.deleteAllUserNotesBatch as any).handler(
+        ctxWithScheduler,
+        next.args,
+      );
+    }
+
+    expect(db.tables.notes).toHaveLength(0);
+    expect(continuations).toBeGreaterThanOrEqual(4);
+    expect(maxTxReadBytes).toBeLessThan(CONVEX_READ_LIMIT);
   });
 });

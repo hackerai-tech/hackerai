@@ -1163,7 +1163,9 @@ export const deleteUserNote = mutation({
   },
 });
 
-const DELETE_ALL_NOTES_BATCH_SIZE = 100;
+// Cap candidate reads so even max-size (~1 MiB) notes stay well under
+// Convex's 16 MiB per-transaction read limit with headroom for guard queries.
+const DELETE_ALL_NOTES_BATCH_SIZE = 10;
 const DELETE_ALL_NOTES_MAX_BYTES = 4 * 1024 * 1024;
 
 async function deleteNextUserNotesBatch(
