@@ -222,19 +222,19 @@ export const countMessagesTokens = (
   );
 };
 
-/**
- * Truncates content by token count using 25% head + 75% tail strategy.
- * This preserves both the command start (context) and the end (final results/errors),
- * which is typically more useful for debugging than keeping only the beginning.
- */
-export const truncateContent = (
-  content: string,
-  marker: string = TRUNCATION_MESSAGE,
-  maxTokens: number = TOOL_DEFAULT_MAX_TOKENS,
-): string => {
-  const tokens = safeEncode(content);
-  if (tokens.length <= maxTokens) return content;
+export const utf8ByteLength = (content: string): number => {
+  if (content.length === 0) return 0;
+  if (typeof Buffer !== "undefined") {
+    return Buffer.byteLength(content, "utf8");
+  }
+  return new TextEncoder().encode(content).byteLength;
+};
 
+const truncateEncodedTokens = (
+  tokens: number[],
+  marker: string,
+  maxTokens: number,
+): string => {
   const markerTokens = safeCountTokens(marker);
   if (maxTokens <= markerTokens) {
     return maxTokens <= 0 ? "" : decode(safeEncode(marker).slice(-maxTokens));
@@ -253,10 +253,52 @@ export const truncateContent = (
 };
 
 /**
+ * Truncate content only when it exceeds `maxTokens`, using a single BPE encode
+ * pass and skipping BPE entirely when the UTF-8 byte length already fits
+ * (every BPE token encodes at least 1 UTF-8 byte).
+ */
+export const truncateContentIfExceeds = (
+  content: string,
+  marker: string = TRUNCATION_MESSAGE,
+  maxTokens: number = TOOL_DEFAULT_MAX_TOKENS,
+): { text: string; truncated: boolean; originalTokenCount?: number } => {
+  if (maxTokens > 0 && utf8ByteLength(content) <= maxTokens) {
+    return { text: content, truncated: false };
+  }
+
+  const tokens = safeEncode(content);
+  if (tokens.length <= maxTokens) {
+    return {
+      text: content,
+      truncated: false,
+      originalTokenCount: tokens.length,
+    };
+  }
+
+  return {
+    text: truncateEncodedTokens(tokens, marker, maxTokens),
+    truncated: true,
+    originalTokenCount: tokens.length,
+  };
+};
+
+/**
+ * Truncates content by token count using 25% head + 75% tail strategy.
+ * This preserves both the command start (context) and the end (final results/errors),
+ * which is typically more useful for debugging than keeping only the beginning.
+ */
+export const truncateContent = (
+  content: string,
+  marker: string = TRUNCATION_MESSAGE,
+  maxTokens: number = TOOL_DEFAULT_MAX_TOKENS,
+): string => truncateContentIfExceeds(content, marker, maxTokens).text;
+
+/**
  * Slices content to fit within a specific token budget
  */
 export const sliceByTokens = (content: string, maxTokens: number): string => {
   if (maxTokens <= 0) return "";
+  if (utf8ByteLength(content) <= maxTokens) return content;
 
   const tokens = safeEncode(content);
   if (tokens.length <= maxTokens) return content;

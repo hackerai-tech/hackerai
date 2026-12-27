@@ -1,4 +1,4 @@
-import { describe, expect, it } from "@jest/globals";
+import { describe, expect, it, jest } from "@jest/globals";
 import { sanitizeForConvexValue } from "../convex-value-sanitizer";
 
 const expectConvexCompatibleFieldNames = (value: unknown) => {
@@ -223,5 +223,37 @@ describe("sanitizeForConvexValue", () => {
     );
     expect(result[userMetadataRename!.storedKey]).toBe("user payload");
     expect(result._convex_renamed_fields_1).toBeUndefined();
+  });
+
+  it("avoids Object.entries allocations on clean plain objects while returning non-aliased copies", () => {
+    const entriesSpy = jest.spyOn(Object, "entries");
+    try {
+      const nested = { a: 1, b: "ok", items: [1, { c: true }] };
+      const result = sanitizeForConvexValue(nested) as typeof nested;
+      expect(result).toEqual(nested);
+      expect(result).not.toBe(nested);
+      expect(result.items).not.toBe(nested.items);
+      expect(result.items[1]).not.toBe(nested.items[1]);
+      expect(entriesSpy).not.toHaveBeenCalled();
+    } finally {
+      entriesSpy.mockRestore();
+    }
+  });
+
+  it("handles sparse arrays and invalid keys colliding with undefined-valued valid keys", () => {
+    const sparse = new Array<unknown>(3);
+    sparse[1] = "mid";
+    expect(sanitizeForConvexValue(sparse)).toEqual([null, "mid", null]);
+
+    const colliding = sanitizeForConvexValue({
+      $x: "bad",
+      field_x_123: undefined,
+      valid: 42,
+    }) as Record<string, unknown>;
+    expectConvexCompatibleFieldNames(colliding);
+    expect(colliding.valid).toBe(42);
+    expect(colliding._convex_renamed_fields).toEqual([
+      expect.objectContaining({ originalKey: "$x" }),
+    ]);
   });
 });
