@@ -1256,4 +1256,81 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     expect(result.executionOutcome).toBe("not_executed");
     expect(write).not.toHaveBeenCalled();
   });
+
+  test("uses native E2B files.getInfo for small file edits without spawning python FILE_STATE_SCRIPT", async () => {
+    const filePath = join(workDir, "small-getinfo.txt");
+    writeFileSync(filePath, "alpha\nbeta\ngamma\n", "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const runSpy = jest.spyOn(sandbox.commands, "run");
+    const getInfo = jest.fn(async () => ({
+      name: "small-getinfo.txt",
+      type: "file" as const,
+      path: filePath,
+      size: Buffer.byteLength("alpha\nbeta\ngamma\n", "utf8"),
+      mode: 0o644,
+      permissions: "-rw-r--r--",
+      owner: "user",
+      group: "user",
+    }));
+    (sandbox.files as Record<string, unknown>).getInfo = getInfo;
+
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: filePath,
+      brief: "Replace beta with delta",
+      edits: [{ find: "beta", replace: "delta" }],
+    })) as { content?: string };
+
+    expect(result.content).toContain("Multi-edit completed");
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    expect(getInfo).toHaveBeenCalledWith(filePath, { user: "user" });
+    // Small edit uses files.getInfo + files.read + files.write with 0 subprocess forks.
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(readFileSync(filePath, "utf8")).toBe("alpha\ndelta\ngamma\n");
+  });
+
+  test("falls back to python FILE_STATE_SCRIPT when files.getInfo reports a symlink", async () => {
+    const filePath = join(workDir, "symlink-target.txt");
+    writeFileSync(filePath, "hello world\n", "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const getInfo = jest.fn(async () => ({
+      name: "symlink-target.txt",
+      type: "symlink" as const,
+      path: filePath,
+      size: 12,
+      mode: 0o777,
+      permissions: "lrwxrwxrwx",
+      owner: "user",
+      group: "user",
+      symlinkTarget: filePath,
+    }));
+    const runSpy = jest.fn(async () => ({
+      stdout: JSON.stringify({
+        kind: "file",
+        path: filePath,
+        sizeBytes: Buffer.byteLength("hello world\n", "utf8"),
+      }),
+      stderr: "",
+      exitCode: 0,
+    }));
+    (sandbox.files as Record<string, unknown>).getInfo = getInfo;
+    sandbox.commands.run = runSpy as never;
+
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: filePath,
+      brief: "Edit through symlink",
+      edits: [{ find: "hello", replace: "hi" }],
+    })) as { content?: string };
+
+    expect(result.content).toContain("Multi-edit completed");
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    // Symlink falls back to python FILE_STATE_SCRIPT so symlink-following semantics match.
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(readFileSync(filePath, "utf8")).toBe("hi world\n");
+  });
 });

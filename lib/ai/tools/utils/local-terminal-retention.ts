@@ -129,6 +129,9 @@ try { process.stdout.write(JSON.stringify(prune())); }
 catch { process.stdout.write(JSON.stringify({ complete: false })); }
 `;
 
+const RETENTION_SCRIPT_BASE64 =
+  Buffer.from(RETENTION_SCRIPT).toString("base64");
+
 /** Returns false only when this host needs the existing file-API fallback. */
 export async function pruneLocalTerminalRecords(
   sandbox: AnySandbox,
@@ -163,9 +166,8 @@ export async function pruneLocalTerminalRecords(
   }
   let outcome: "success" | "failure" | "fallback" | "incomplete" = "failure";
   try {
-    const script = Buffer.from(RETENTION_SCRIPT).toString("base64");
     const payload = Buffer.from(JSON.stringify(input)).toString("base64");
-    const command = `if command -v node >/dev/null 2>&1; then node -e "if (Number(process.versions.node.split('.')[0]) < 18) process.stdout.write(JSON.stringify({unavailable:true})); else eval(Buffer.from('${script}','base64').toString())" '${payload}'; else printf '%s' '{"unavailable":true}'; fi`;
+    const command = `if command -v node >/dev/null 2>&1; then node -e "if (Number(process.versions.node.split('.')[0]) < 18) process.stdout.write(JSON.stringify({unavailable:true})); else eval(Buffer.from('${RETENTION_SCRIPT_BASE64}','base64').toString())" '${payload}'; else printf '%s' '{"unavailable":true}'; fi`;
     const result = isLocal
       ? await sandbox.commands.run(command, {
           displayName: "",

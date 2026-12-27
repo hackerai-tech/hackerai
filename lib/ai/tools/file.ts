@@ -1423,22 +1423,41 @@ function toWindowsBashPath(path: string): string {
   return path.replace(/\\/g, "/");
 }
 
+const cachedWindowsSandboxShell = new WeakMap<
+  object,
+  Promise<"bash" | "cmd">
+>();
+
 async function detectSandboxShell(
   sandbox: AnySandbox,
 ): Promise<"bash" | "cmd"> {
   if (!isWindowsSandbox(sandbox)) return "bash";
 
-  const probe = await runSandboxCommand(
+  if (
+    isCentrifugoSandbox(sandbox) &&
+    typeof sandbox.detectShell === "function"
+  ) {
+    return sandbox.detectShell();
+  }
+
+  const cached = cachedWindowsSandboxShell.get(sandbox);
+  if (cached) return cached;
+
+  const probePromise = runSandboxCommand(
     sandbox,
     "echo $BASH_VERSION",
     undefined,
     10_000,
-  ).catch(() => null);
-  if (probe?.exitCode === 0 && /^\d/.test(probe.stdout.trim())) {
-    return "bash";
-  }
-
-  return "cmd";
+  )
+    .then((probe): "bash" | "cmd" =>
+      probe?.exitCode === 0 && /^\d/.test(probe.stdout.trim()) ? "bash" : "cmd",
+    )
+    .catch((): "bash" | "cmd" => {
+      cachedWindowsSandboxShell.delete(sandbox);
+      return "cmd";
+    });
+  cachedWindowsSandboxShell.set(sandbox, probePromise);
+  return probePromise;
 }
 
 async function runPythonScript(
@@ -1485,6 +1504,37 @@ async function getSandboxFileState(
   const nativeFiles = getNativeDesktopFiles(sandbox);
   if (nativeFiles?.stat) {
     return nativeFiles.stat(path);
+  }
+
+  // E2B provides a direct envd stat RPC via files.getInfo, avoiding a bash +
+  // python3 subprocess fork on every edit/append/stat. Symlinks and unexpected
+  // errors fall through to FILE_STATE_SCRIPT to preserve Python os.path.isfile
+  // / os.path.getsize semantics.
+  if (
+    isE2BSandbox(sandbox) &&
+    typeof (sandbox.files as { getInfo?: unknown }).getInfo === "function"
+  ) {
+    try {
+      const info = await sandbox.files.getInfo(path, {
+        user: "user" as const,
+      });
+      if (
+        info.type === "file" &&
+        !info.symlinkTarget &&
+        typeof info.size === "number" &&
+        Number.isFinite(info.size)
+      ) {
+        return { kind: "file", path, sizeBytes: info.size };
+      }
+      if (info.type === "dir" && !info.symlinkTarget) {
+        return { kind: "not_file", path };
+      }
+    } catch (error) {
+      if (isMissingSandboxFileError(error)) {
+        return { kind: "missing", path };
+      }
+      // Fall through to FILE_STATE_SCRIPT for permission/transient edge cases.
+    }
   }
 
   const pythonPath = getPythonPathForSandbox(sandbox, path);
@@ -1888,9 +1938,9 @@ function applyNormalizedEdits(
   for (const edit of normalizedEdits) {
     const { find, replace, all = false } = edit;
     if (all) {
-      const count = content.split(find).length - 1;
-      content = content.split(find).join(replace);
-      totalReplacements += count;
+      const parts = content.split(find);
+      totalReplacements += parts.length - 1;
+      content = parts.join(replace);
     } else {
       // A replacer function keeps `$$`, `$&`, etc. literal.
       content = content.replace(find, () => replace);
@@ -2577,52 +2627,54 @@ export const createFile = (
                 executionOutcome: "not_executed" as const,
               };
             }
-            const serializedEdits = edits ? JSON.stringify(edits) : undefined;
-            const exactContent =
-              action === "edit" ? serializedEdits : (text ?? undefined);
-            const autoReviewContentComplete =
-              exactContent !== undefined &&
-              exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
-            const approval = await requestApproval?.({
-              toolCallId,
-              toolName,
-              operation:
-                action === "write"
-                  ? "file_write"
-                  : action === "append"
-                    ? "file_append"
-                    : "file_edit",
-              target: path,
-              brief,
-              autoReviewContext: {
-                type: "file_change",
-                action,
-                path,
-                ...(action === "edit"
-                  ? autoReviewContentComplete
-                    ? { edits }
-                    : {}
-                  : exactContent !== undefined
-                    ? {
-                        text: exactContent.slice(
-                          0,
-                          MAX_AUTO_REVIEW_FILE_CHANGE_CHARS,
-                        ),
-                      }
-                    : {}),
-                complete: autoReviewContentComplete,
-              },
-              ...(hostCommandGuard ? { hostCommandGuard } : {}),
-            });
-            if (approval && !approval.approved) {
-              return {
-                error: approval.reason,
-                approvalDenied: true,
-              };
+            if (requestApproval) {
+              const serializedEdits = edits ? JSON.stringify(edits) : undefined;
+              const exactContent =
+                action === "edit" ? serializedEdits : (text ?? undefined);
+              const autoReviewContentComplete =
+                exactContent !== undefined &&
+                exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
+              const approval = await requestApproval({
+                toolCallId,
+                toolName,
+                operation:
+                  action === "write"
+                    ? "file_write"
+                    : action === "append"
+                      ? "file_append"
+                      : "file_edit",
+                target: path,
+                brief,
+                autoReviewContext: {
+                  type: "file_change",
+                  action,
+                  path,
+                  ...(action === "edit"
+                    ? autoReviewContentComplete
+                      ? { edits }
+                      : {}
+                    : exactContent !== undefined
+                      ? {
+                          text: exactContent.slice(
+                            0,
+                            MAX_AUTO_REVIEW_FILE_CHANGE_CHARS,
+                          ),
+                        }
+                      : {}),
+                  complete: autoReviewContentComplete,
+                },
+                ...(hostCommandGuard ? { hostCommandGuard } : {}),
+              });
+              if (approval && !approval.approved) {
+                return {
+                  error: approval.reason,
+                  approvalDenied: true,
+                };
+              }
+              approvedSandboxIdentity = approval?.approved
+                ? approval.sandboxIdentity
+                : undefined;
             }
-            approvedSandboxIdentity = approval?.approved
-              ? approval.sandboxIdentity
-              : undefined;
           }
 
           const { sandbox } = await getSandboxForFileTool(
