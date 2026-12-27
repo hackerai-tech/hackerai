@@ -2983,8 +2983,11 @@ describe("pruneModelMessages multi-step caching", () => {
     const first = pruneModelMessages(msgs, 100, 1);
     const firstInput = (first.messages[0].content as any[])[0].input;
     expect(firstInput.title).toBe("SQLi");
-    expect(firstInput.description).not.toBe(
-      (toolCallPart.input as Record<string, unknown>).description,
+    expect(firstInput.description).toBe(
+      "[Pruned 8400 chars from create_vulnerability_report input]",
+    );
+    expect(firstInput.proof_of_concept).toBe(
+      "[Pruned 7200 chars from create_vulnerability_report input]",
     );
 
     toolCallPart.input = {
@@ -2996,8 +2999,11 @@ describe("pruneModelMessages multi-step caching", () => {
     const secondInput = (second.messages[0].content as any[])[0].input;
 
     expect(secondInput.title).toBe("IDOR");
-    expect(secondInput.description).not.toBe(
-      (toolCallPart.input as Record<string, unknown>).description,
+    expect(secondInput.description).toBe(
+      "[Pruned 24000 chars from create_vulnerability_report input]",
+    );
+    expect(secondInput.proof_of_concept).toBe(
+      "[Pruned 27000 chars from create_vulnerability_report input]",
     );
     expect(second.tokensSaved).toBeGreaterThan(first.tokensSaved);
   });
