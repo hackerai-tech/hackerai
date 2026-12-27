@@ -491,5 +491,15 @@ describe("retained tail selection", () => {
       projected_part_count: 1,
     });
     expect(selection.tailMessages[0].parts[0]).toEqual(scopePart);
+    const projectedPart = selection.tailMessages[0].parts[1] as {
+      type: string;
+      text: string;
+    };
+    expect(projectedPart.type).toBe("text");
+    expect(projectedPart.text).toContain("[Earlier text shortened]");
+    const retainedTotalTokens =
+      safeCountTokens(scopePart.text) + safeCountTokens(projectedPart.text);
+    expect(retainedTotalTokens).toBeLessThanOrEqual(16);
+    expect(selection.retainedTail?.retained_tokens).toBe(retainedTotalTokens);
   });
 });
