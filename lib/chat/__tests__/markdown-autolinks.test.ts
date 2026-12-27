@@ -86,6 +86,15 @@ describe("markdown-autolinks repair handlers", () => {
       ),
     ).toBe("`https://example.com/a_b_` and [x](https://a.co/b_c)");
 
+    // Uppercase bare URLs must actually be masked before restoration.
+    const upperSample =
+      "Case-insensitive HTTP://EXAMPLE.COM/A_B_ and WWW.EXAMPLE.COM/C~D~ work.";
+    const upperMasked = hideEmphasis.handle(upperSample);
+    expect(upperMasked).not.toBe(upperSample);
+    expect(upperMasked).not.toContain("A_B_");
+    expect(upperMasked).not.toContain("C~D~");
+    expect(restoreEmphasis.handle(upperMasked)).toBe(upperSample);
+
     // Open emphasis leaves the closing underscore unmasked.
     const openMasked = hideEmphasis.handle(
       "Open _check https://example.com/path_",

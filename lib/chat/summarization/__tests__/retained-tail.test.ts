@@ -371,5 +371,96 @@ describe("retained tail selection", () => {
       retained_part_count: 2,
     });
     expect(result.tailMessages[0].parts).toHaveLength(2);
+    expect(
+      result.tailMessages[0].parts.map(
+        (part) => (part as { toolCallId?: string }).toolCallId,
+      ),
+    ).toEqual(["newest", "latest"]);
+  });
+
+  it("retains known zero-token parts when the whole message fits at budget zero, without inspecting dropped older parts", () => {
+    const fileId = "file-zero" as any;
+    const filePart = {
+      type: "file" as const,
+      fileId,
+      mediaType: "text/plain",
+      url: "https://example.com/empty.txt",
+    };
+    const latestText = {
+      type: "text" as const,
+      text: "exact budget tail message content",
+    };
+    const exactBudget = safeCountTokens(latestText.text);
+    const fileTokens = { [fileId]: 0 } as any;
+
+    const wholeMessages: UIMessage[] = [
+      {
+        id: "msg-whole",
+        role: "user",
+        parts: [filePart as any, latestText],
+      },
+    ];
+
+    const wholeSelection = selectRetainedTailForSummarization(wholeMessages, {
+      budgetTokens: exactBudget,
+      fileTokens,
+    });
+    expect(wholeSelection.headMessages).toEqual([]);
+    expect(wholeSelection.retainedTail).toMatchObject({
+      start_message_id: "msg-whole",
+      start_part_index: 0,
+      retained_part_count: 2,
+    });
+    expect(wholeSelection.tailMessages[0].parts).toEqual([
+      filePart,
+      latestText,
+    ]);
+
+    const projected = projectMessagesToTokenBudget(wholeMessages, {
+      budgetTokens: exactBudget,
+      fileTokens,
+    });
+    expect(projected).toHaveLength(1);
+    expect(projected[0].parts).toEqual([filePart, latestText]);
+
+    // When an older non-zero part precedes the zero-token part, the message is
+    // partial: older dropped parts are still not serialized and only parts kept
+    // while remaining > 0 are retained.
+    let droppedReads = 0;
+    const droppedOld: Record<string, unknown> = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "dropped-old",
+      state: "output-available",
+    };
+    Object.defineProperty(droppedOld, "output", {
+      enumerable: true,
+      get() {
+        droppedReads++;
+        return { result: "should never be serialized" };
+      },
+    });
+
+    const partialMessages: UIMessage[] = [
+      {
+        id: "msg-partial",
+        role: "assistant",
+        parts: [droppedOld as any, filePart as any, latestText],
+      },
+    ];
+
+    const partialSelection = selectRetainedTailForSummarization(
+      partialMessages,
+      {
+        budgetTokens: exactBudget,
+        fileTokens,
+      },
+    );
+    expect(droppedReads).toBe(0);
+    expect(partialSelection.retainedTail).toMatchObject({
+      start_message_id: "msg-partial",
+      start_part_index: 2,
+      retained_part_count: 1,
+    });
+    expect(partialSelection.tailMessages[0].parts).toEqual([latestText]);
   });
 });
