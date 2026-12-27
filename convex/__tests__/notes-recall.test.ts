@@ -51,6 +51,7 @@ type Doc = Record<string, any> & { _id: string; _creationTime: number };
 
 const INDEXES: Record<string, string[]> = {
   by_note_id: ["note_id"],
+  by_user_and_category: ["user_id", "category"],
   by_user_and_updated: ["user_id", "updated_at"],
   by_user_and_category_and_updated: ["user_id", "category", "updated_at"],
   by_user_and_target_and_updated: ["user_id", "target", "updated_at"],
@@ -899,17 +900,22 @@ describe("notes recall backend", () => {
     };
 
     await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
-    expect(db.tables.notes).toHaveLength(15);
+    expect(db.tables.notes).toHaveLength(21);
     expect(scheduled).toHaveLength(1);
     const continuationArgs = scheduled[0]!.args as {
       userId: string;
-      maxUpdatedAt: number;
       maxCreationTime: number;
     };
     expect(scheduled[0]!.fn).toBe("notes:deleteAllUserNotesBatch");
     expect(continuationArgs.userId).toBe("user-1");
-    expect(typeof continuationArgs.maxUpdatedAt).toBe("number");
     expect(typeof continuationArgs.maxCreationTime).toBe("number");
+
+    // Editing a remaining pre-request note between batches (advancing
+    // updated_at and moving its category) must not exempt it from deletion.
+    const remainingToEdit = db.tables.notes[db.tables.notes.length - 1]!;
+    const cutoffUpdatedAt = remainingToEdit.updated_at;
+    remainingToEdit.updated_at = cutoffUpdatedAt + 10_000;
+    remainingToEdit.category = "plan";
 
     // Both a post-request note sharing the exact cutoff updated_at millisecond
     // (higher _creationTime) and one saved later must survive all continuations.
@@ -923,7 +929,7 @@ describe("notes recall backend", () => {
         content: "Must remain available",
         category: "findings",
         tags: [],
-        updated_at: continuationArgs.maxUpdatedAt,
+        updated_at: cutoffUpdatedAt,
         tokens: 10,
       },
       {
@@ -935,7 +941,7 @@ describe("notes recall backend", () => {
         content: "Must remain available",
         category: "findings",
         tags: [],
-        updated_at: continuationArgs.maxUpdatedAt + 50,
+        updated_at: cutoffUpdatedAt + 50,
         tokens: 10,
       },
     );
@@ -1020,6 +1026,13 @@ describe("notes recall backend", () => {
 
   it("deletes 17 ~1 MiB notes across continuations while staying under the 16 MiB transaction read cap", async () => {
     const oneMiB = "x".repeat(1024 * 1024);
+    const categories = [
+      "general",
+      "findings",
+      "methodology",
+      "questions",
+      "plan",
+    ];
     for (let i = 0; i < 17; i++) {
       db.tables.notes.push({
         _id: `notes:huge-${i}`,
@@ -1028,7 +1041,7 @@ describe("notes recall backend", () => {
         note_id: `huge${i}`,
         title: `Huge ${i}`,
         content: oneMiB,
-        category: "general",
+        category: categories[i % categories.length],
         tags: [],
         updated_at: i + 1,
         tokens: 1,
@@ -1040,26 +1053,24 @@ describe("notes recall backend", () => {
     let maxTxReadBytes = 0;
     const scheduled: Array<{ fn: unknown; args: unknown }> = [];
 
+    const recordRows = (rows: Array<Record<string, unknown>>) => {
+      for (const row of rows) {
+        currentTxReadBytes += Buffer.byteLength(JSON.stringify(row), "utf8");
+      }
+      if (currentTxReadBytes > maxTxReadBytes) {
+        maxTxReadBytes = currentTxReadBytes;
+      }
+      if (currentTxReadBytes >= CONVEX_READ_LIMIT) {
+        throw new Error(
+          `Simulated Convex 16 MiB read limit exceeded: ${currentTxReadBytes}`,
+        );
+      }
+    };
+
     const boundedDb = {
       ...db.ctx.db,
       query(table: string) {
         const builder = db.ctx.db.query(table);
-        const recordRows = (rows: Array<Record<string, unknown>>) => {
-          for (const row of rows) {
-            currentTxReadBytes += Buffer.byteLength(
-              JSON.stringify(row),
-              "utf8",
-            );
-          }
-          if (currentTxReadBytes > maxTxReadBytes) {
-            maxTxReadBytes = currentTxReadBytes;
-          }
-          if (currentTxReadBytes >= CONVEX_READ_LIMIT) {
-            throw new Error(
-              `Simulated Convex 16 MiB read limit exceeded: ${currentTxReadBytes}`,
-            );
-          }
-        };
         const wrapResults = (res: any): any => ({
           ...res,
           order(direction: "asc" | "desc") {
@@ -1084,6 +1095,10 @@ describe("notes recall backend", () => {
         };
       },
       delete: async (id: string) => {
+        const existing = db.tables.notes.find((row) => row._id === id);
+        if (existing) {
+          recordRows([existing]);
+        }
         db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
       },
     };
