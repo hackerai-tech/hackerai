@@ -159,6 +159,7 @@ describe("automatic finding check gate", () => {
       "SSRF at wss://shop.example.com/ws?url=xss",
       "SSRF at shop.example.com/fetch?url='first xss'",
       "SSRF at api/fetch?url='first xss'",
+      "Check 'https://shop.example.com/?q=' for SSRF in user's profile",
     ]) {
       const ssrfWithQueryValue = { ...finding, cwe: undefined, title };
       const key = findingCheckKey(ssrfWithQueryValue);
@@ -287,6 +288,7 @@ describe("automatic finding check gate", () => {
     // triple-slash paths and single-label UNC paths stay distinct.
     const protoRelA = key("//shop.example.com/a");
     expect(protoRelA).toBe(key("//shop.example.com/b"));
+    expect(protoRelA).toBe(key("//shop.example.com./a"));
     expect(protoRelA).toBe(key("//user:pass@shop.example.com:443/a"));
     expect(protoRelA).toBe(key("https://shop.example.com/a"));
     expect(
