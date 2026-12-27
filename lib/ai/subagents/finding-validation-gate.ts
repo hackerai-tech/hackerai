@@ -81,12 +81,45 @@ const decodeSafeParamName = (rawName: string): string | undefined => {
   return SAFE_PARAM_NAME.test(decoded) ? decoded : undefined;
 };
 
+/**
+ * Split query parameters on `&`, keeping `&` inside balanced single- or
+ * double-quoted parameter values (e.g. `q='a&b'`) inside that parameter so
+ * tokens inside a quoted payload are never mistaken for valueless param names.
+ */
+const splitQueryParts = (rawQuery: string): string[] => {
+  const parts: string[] = [];
+  let start = 0;
+  let activeQuote: "'" | '"' | null = null;
+  for (let i = 0; i < rawQuery.length; i++) {
+    const ch = rawQuery[i];
+    if (activeQuote) {
+      if (ch === activeQuote) activeQuote = null;
+      continue;
+    }
+    if (
+      (ch === "'" || ch === '"') &&
+      i > start &&
+      rawQuery[i - 1] === "=" &&
+      rawQuery.indexOf(ch, i + 1) > i
+    ) {
+      activeQuote = ch;
+      continue;
+    }
+    if (ch === "&") {
+      parts.push(rawQuery.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(rawQuery.slice(start));
+  return parts;
+};
+
 /** Keep parameter names (including safe valueless flags like ?debug) but drop values and URL userinfo. */
 export const withoutPayloadValues = (location: string): string => {
   const withoutUserinfo = stripUrlUserinfo(location);
   const [path, ...query] = withoutUserinfo.split("#")[0].split("?");
   if (query.length === 0) return path;
-  const parts = query.join("?").split("&");
+  const parts = splitQueryParts(query.join("?"));
   const names: string[] = [];
   for (let i = 0; i < parts.length; i++) {
     const part = parts[i];
@@ -106,8 +139,12 @@ export const withoutPayloadValues = (location: string): string => {
 };
 
 const URL_PATH_CHARS = `[^\\s<>"'\`?]`;
-const URL_QUERY_CHARS = `[^\\s<>\`]`;
-const OPTIONAL_QUERY = `(?:\\?${URL_QUERY_CHARS}+)?`;
+// Allow quoted query values immediately after `=` to contain spaces (e.g.
+// `?q='first second'` or `?q="first second"`), while keeping apostrophes inside
+// unquoted text from swallowing surrounding prose.
+const QUOTED_QUERY_VALUE = `=(?:'[^'<>\\\`]*'|"[^"<>\\\`]*")`;
+const URL_QUERY_RUN = `(?:${QUOTED_QUERY_VALUE}|[^\\s<>\\\`])+`;
+const OPTIONAL_QUERY = `(?:\\?${URL_QUERY_RUN})?`;
 const HOST_ATOM = `(?:localhost|\\[[0-9a-f:.]+\\]|(?:\\d{1,3}\\.){3}\\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63})(?::\\d{1,5})?`;
 
 const EMBEDDED_URL_PATTERN = new RegExp(
@@ -117,11 +154,11 @@ const EMBEDDED_URL_PATTERN = new RegExp(
     // Protocol-relative URLs (//user:pass@host/path?query or //host/path?query)
     `(?<![:\\w/])\\/\\/[^\\s/?#<>"'\`]+(?:\\/${URL_PATH_CHARS}*)?${OPTIONAL_QUERY}`,
     // Bare-host URLs with path or query (optional userinfo@)
-    `(?<![:/\\w@])(?:[^\\s/@<>"'\`]+@)?${HOST_ATOM}(?:\\/${URL_PATH_CHARS}*${OPTIONAL_QUERY}|\\?${URL_QUERY_CHARS}+)`,
+    `(?<![:/\\w@])(?:[^\\s/@<>"'\`]+@)?${HOST_ATOM}(?:\\/${URL_PATH_CHARS}*${OPTIONAL_QUERY}|\\?${URL_QUERY_RUN})`,
     // Bare user:pass@host without path/query
     `(?<![:/\\w@])[^\\s/@:<>"'\`]+:[^\\s/@<>"'\`]+@${HOST_ATOM}`,
     // Relative URLs with query string (/path?q=..., ./path?q=..., api/orders?q=...)
-    `(?<![:\\w/@])(?:\\/|\\.?\\.?\\/|[\\w.-]+\\/)${URL_PATH_CHARS}*\\?${URL_QUERY_CHARS}+`,
+    `(?<![:\\w/@])(?:\\/|\\.?\\.?\\/|[\\w.-]+\\/)${URL_PATH_CHARS}*\\?${URL_QUERY_RUN}`,
   ].join("|"),
   "gi",
 );
@@ -205,6 +242,27 @@ const urlHost = (value: string): string | undefined => {
   // Exclude Windows drive paths (e.g. C://work/app, C:\work\app) before URL
   // parsing because `new URL("C://work/app")` interprets `work` as a hostname.
   if (WINDOWS_DRIVE_PATH.test(trimmed)) return undefined;
+  // Normalize protocol-relative network URLs (e.g. //shop.example.com/a,
+  // //user:pass@shop.example.com:8443/a) to their authority host while keeping
+  // triple-slash paths (///work/app) and single-label UNC paths (//work/app)
+  // distinct as filesystem paths.
+  if (trimmed.startsWith("//") && !trimmed.startsWith("///")) {
+    const authority = trimmed.slice(2).split(/[/?#]/)[0];
+    const atIndex = authority.lastIndexOf("@");
+    const hostPort = atIndex >= 0 ? authority.slice(atIndex + 1) : authority;
+    if (!BARE_HOST_PATTERN.test(hostPort)) return undefined;
+    try {
+      const url = new URL(`https:${trimmed}`);
+      const hostname = url.hostname.replace(/\.$/, "").toLowerCase();
+      if (!hostname) return undefined;
+      const rawPort = url.port ? String(Number(url.port)) : "";
+      const port =
+        rawPort && rawPort !== "80" && rawPort !== "443" ? rawPort : "";
+      return port ? `${hostname}:${port}` : hostname;
+    } catch {
+      return undefined;
+    }
+  }
   if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return undefined;
   try {
     const url = new URL(trimmed);

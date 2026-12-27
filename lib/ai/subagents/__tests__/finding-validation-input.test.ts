@@ -184,6 +184,37 @@ describe("buildFindingValidationInput", () => {
     expect(objective).toContain(`"endpoint": "//shop.example.com/y?e"`);
   });
 
+  it("redacts spaced single- and double-quoted query values across URL forms without consuming unquoted prose apostrophes", () => {
+    const { objective } = buildFindingValidationInput({
+      report: {
+        ...report,
+        cwe: undefined,
+        title:
+          "SQLi at https://shop.example.com/a?q='FIRST SECOND'&r=\"THIRD FOURTH\", shop.example.com/b?q='FIFTH SIXTH'&r=\"SEVENTH EIGHTH\", api/orders?q='NINTH TENTH'&r=\"ELEVENTH TWELFTH\", and https://shop.example.com/c?q=don't break user's prose",
+      },
+      userScope,
+    });
+    for (const secret of [
+      "FIRST",
+      "SECOND",
+      "THIRD",
+      "FOURTH",
+      "FIFTH",
+      "SIXTH",
+      "SEVENTH",
+      "EIGHTH",
+      "NINTH",
+      "TENTH",
+      "ELEVENTH",
+      "TWELFTH",
+    ]) {
+      expect(objective).not.toContain(secret);
+    }
+    expect(objective).toContain(
+      `"claim": "SQLi at https://shop.example.com/a?q&r, shop.example.com/b?q&r, api/orders?q&r, and https://shop.example.com/c?q break user's prose"`,
+    );
+  });
+
   it.each([
     ["N", "N", "none; no account is needed"],
     ["H", "N", "an account with elevated privileges"],
