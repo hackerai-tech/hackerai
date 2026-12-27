@@ -37,13 +37,15 @@ const normalizeText = (value: string): string =>
   value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 
 const SAFE_PARAM_NAME = /^[\w.[\]-]+$/;
+const WINDOWS_DRIVE_PATH = /^[a-z]:[\\/]/i;
 const BARE_HOST_PATTERN =
   /^(?:localhost|\[[0-9a-f:.]+\]|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?$/i;
 
-/** Strip `userinfo@` credentials from scheme or bare-host URLs without touching paths. */
+/** Strip `userinfo@` credentials from scheme, protocol-relative, or bare-host URLs without touching paths. */
 export const stripUrlUserinfo = (location: string): string => {
+  if (WINDOWS_DRIVE_PATH.test(location)) return location;
   const schemeMatch = location.match(
-    /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)(.*)$/i,
+    /^((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/?#]*)(.*)$/i,
   );
   if (schemeMatch) {
     const [, scheme, authority, rest] = schemeMatch;
@@ -103,17 +105,48 @@ export const withoutPayloadValues = (location: string): string => {
   return names.length > 0 ? `${path}?${names.join("&")}` : path;
 };
 
-const EMBEDDED_URL_PATTERN =
-  /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+|(?<![:/\w@])(?:[^\s/@<>"'`]+@)?(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?(?:\/[^\s<>"'`]*|\?[^\s<>"'`]+)|(?<![:/\w@])[^\s/@:<>"'`]+:[^\s/@<>"'`]+@(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?|(?<![:\w/])\/[^\s<>"'`?]*\?[^\s<>"'`]+/gi;
+const URL_PATH_CHARS = `[^\\s<>"'\`?]`;
+const URL_QUERY_CHARS = `[^\\s<>\`]`;
+const OPTIONAL_QUERY = `(?:\\?${URL_QUERY_CHARS}+)?`;
+const HOST_ATOM = `(?:localhost|\\[[0-9a-f:.]+\\]|(?:\\d{1,3}\\.){3}\\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,63})(?::\\d{1,5})?`;
 
-/** Separate trailing prose punctuation and unmatched closing brackets from a URL token. */
-const splitTrailingUrlSuffix = (raw: string): [string, string] => {
+const EMBEDDED_URL_PATTERN = new RegExp(
+  [
+    // Explicit scheme URLs (http://, https://, wss://, ftp://, ssh://, etc.)
+    `\\b[a-z][a-z0-9+.-]*:\\/\\/${URL_PATH_CHARS}*${OPTIONAL_QUERY}`,
+    // Protocol-relative URLs (//user:pass@host/path?query or //host/path?query)
+    `(?<![:\\w/])\\/\\/[^\\s/?#<>"'\`]+(?:\\/${URL_PATH_CHARS}*)?${OPTIONAL_QUERY}`,
+    // Bare-host URLs with path or query (optional userinfo@)
+    `(?<![:/\\w@])(?:[^\\s/@<>"'\`]+@)?${HOST_ATOM}(?:\\/${URL_PATH_CHARS}*${OPTIONAL_QUERY}|\\?${URL_QUERY_CHARS}+)`,
+    // Bare user:pass@host without path/query
+    `(?<![:/\\w@])[^\\s/@:<>"'\`]+:[^\\s/@<>"'\`]+@${HOST_ATOM}`,
+    // Relative URLs with query string (/path?q=..., ./path?q=..., api/orders?q=...)
+    `(?<![:\\w/@])(?:\\/|\\.?\\.?\\/|[\\w.-]+\\/)${URL_PATH_CHARS}*\\?${URL_QUERY_CHARS}+`,
+  ].join("|"),
+  "gi",
+);
+
+/** Separate trailing prose punctuation, unmatched brackets, and closing wrapper quotes from a URL token. */
+const splitTrailingUrlSuffix = (
+  raw: string,
+  precedingWrappers: string = "",
+): [string, string] => {
   let end = raw.length;
   while (end > 0) {
     const ch = raw[end - 1];
     if (/[.,;:!?]/.test(ch)) {
       end--;
       continue;
+    }
+    if ((ch === "'" || ch === '"') && precedingWrappers.includes(ch)) {
+      let count = 0;
+      for (let i = 0; i < end; i++) {
+        if (raw[i] === ch) count++;
+      }
+      if (count % 2 === 1) {
+        end--;
+        continue;
+      }
     }
     if (ch === ")" || ch === "]" || ch === "}") {
       const open = ch === ")" ? "(" : ch === "]" ? "[" : "{";
@@ -135,10 +168,20 @@ const splitTrailingUrlSuffix = (raw: string): [string, string] => {
 
 /** Strip query values and credentials from URLs inside free-text titles without truncating prose. */
 export const redactEmbeddedUrls = (text: string): string =>
-  text.replace(EMBEDDED_URL_PATTERN, (match) => {
-    const [rawUrl, trailing] = splitTrailingUrlSuffix(match);
-    return `${withoutPayloadValues(rawUrl)}${trailing}`;
-  });
+  text.replace(
+    EMBEDDED_URL_PATTERN,
+    (match, offset: number, source: string) => {
+      let start = offset;
+      while (start > 0 && /['"([{]/.test(source[start - 1])) {
+        start--;
+      }
+      const [rawUrl, trailing] = splitTrailingUrlSuffix(
+        match,
+        source.slice(start, offset),
+      );
+      return `${withoutPayloadValues(rawUrl)}${trailing}`;
+    },
+  );
 
 /**
  * Specific weakness identifier for a finding: canonical CWE when provided,
@@ -158,9 +201,13 @@ export const findingWeaknessClass = ({
 };
 
 const urlHost = (value: string): string | undefined => {
-  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return undefined;
+  const trimmed = value.trim();
+  // Exclude Windows drive paths (e.g. C://work/app, C:\work\app) before URL
+  // parsing because `new URL("C://work/app")` interprets `work` as a hostname.
+  if (WINDOWS_DRIVE_PATH.test(trimmed)) return undefined;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) return undefined;
   try {
-    const url = new URL(value);
+    const url = new URL(trimmed);
     if (url.protocol === "file:") return undefined;
     const hostname = url.hostname.replace(/\.$/, "").toLowerCase();
     if (!hostname) return undefined;

@@ -152,8 +152,11 @@ describe("automatic finding check gate", () => {
     for (const title of [
       "SSRF at https://shop.example.com/fetch?url=xss",
       "SSRF at https://shop.example.com/fetch?url=(ok)xss",
+      "SSRF at https://shop.example.com/fetch?url='xss'",
+      'SSRF at https://shop.example.com/fetch?url="xss"',
       "SSRF at wss://shop.example.com/ws?url=xss",
       "SSRF at shop.example.com/fetch?url=xss",
+      "SSRF at api/fetch?url=xss",
     ]) {
       const ssrfWithQueryValue = { ...finding, cwe: undefined, title };
       expect(findingCheckKey(ssrfWithQueryValue)).not.toBe(xssKey);
@@ -295,10 +298,22 @@ describe("automatic finding check gate", () => {
     expect(key("services/auth")).not.toBe(key("services/billing"));
   });
 
-  it("keeps targets without a host apart", () => {
+  it("keeps targets without a host apart, including Windows drive paths", () => {
     const key = (target: string) =>
       findingCheckKey({ ...finding, endpoint: undefined, target });
     expect(key("/work/app-one")).not.toBe(key("/work/app-two"));
+    expect(key("C://work/app-one")).not.toBe(key("C://work/app-two"));
+    expect(key("C:\\work\\app-one")).not.toBe(key("C:\\work\\app-two"));
+    expect(
+      decide({
+        finding: {
+          ...finding,
+          endpoint: undefined,
+          target: "C://work/app-two",
+        },
+        startedCheckKeys: [key("C://work/app-one")],
+      }),
+    ).toEqual({ eligible: true, key: key("C://work/app-two") });
     expect(key("Billing service (staging)")).not.toBe(
       key("Orders service (staging)"),
     );
