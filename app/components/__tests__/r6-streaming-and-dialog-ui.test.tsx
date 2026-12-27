@@ -1,6 +1,12 @@
 import "@testing-library/jest-dom";
 import React from "react";
-import { createEvent, fireEvent, render, screen } from "@testing-library/react";
+import {
+  act,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { stripAgentOnlyTerminalGuidance } from "@/app/components/tools/shell-tool-utils";
 import { SidebarProvider, useSidebar } from "@/components/ui/sidebar";
 import { SidebarResizer } from "@/app/components/SidebarResizer";
@@ -111,39 +117,61 @@ describe("Round 6 streaming, sidebar resize, closed dialogs, and TaskFind optimi
     expect(sidebarConsumerRenders).toHaveBeenCalledTimes(baseline);
   });
 
-  it("does not subscribe closed ProjectCreateDialog to useGlobalState", () => {
-    const mockGlobal = useGlobalState as jest.Mock;
-    const { rerender } = render(
-      <ProjectCreateDialog
-        open={false}
-        onOpenChange={jest.fn()}
-        onCreated={jest.fn()}
-      />,
-    );
-    expect(mockGlobal).not.toHaveBeenCalled();
+  it("does not subscribe closed ProjectCreateDialog to useGlobalState, and keeps shell mounted during close animation", () => {
+    jest.useFakeTimers();
+    try {
+      const mockGlobal = useGlobalState as jest.Mock;
+      const { rerender } = render(
+        <ProjectCreateDialog
+          open={false}
+          onOpenChange={jest.fn()}
+          onCreated={jest.fn()}
+        />,
+      );
+      expect(mockGlobal).not.toHaveBeenCalled();
 
-    rerender(
-      <ProjectCreateDialog
-        open={true}
-        onOpenChange={jest.fn()}
-        onCreated={jest.fn()}
-      />,
-    );
-    expect(mockGlobal).toHaveBeenCalled();
+      rerender(
+        <ProjectCreateDialog
+          open={true}
+          onOpenChange={jest.fn()}
+          onCreated={jest.fn()}
+        />,
+      );
+      expect(mockGlobal).toHaveBeenCalled();
+
+      mockGlobal.mockClear();
+      rerender(
+        <ProjectCreateDialog
+          open={false}
+          onOpenChange={jest.fn()}
+          onCreated={jest.fn()}
+        />,
+      );
+      // Shell remains mounted while the close animation plays.
+      expect(mockGlobal).toHaveBeenCalled();
+
+      // After the close animation completes, the subscribed content unmounts.
+      act(() => {
+        jest.advanceTimersByTime(300);
+      });
+      mockGlobal.mockClear();
+      rerender(
+        <ProjectCreateDialog
+          open={false}
+          onOpenChange={jest.fn()}
+          onCreated={jest.fn()}
+        />,
+      );
+      expect(mockGlobal).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
-  it("caches extracted message text in TaskFind across repeated queries", () => {
-    let textReads = 0;
-    const part: Record<string, unknown> = { type: "text" };
-    Object.defineProperty(part, "text", {
-      enumerable: true,
-      get() {
-        textReads++;
-        return "Alpha Vulnerability Report";
-      },
-    });
+  it("invalidates TaskFind search cache when streaming mutates a text part in place", () => {
+    const textPart = { type: "text", text: "Alpha" };
     const messages = [
-      { id: "m1", role: "assistant", parts: [part] },
+      { id: "m1", role: "assistant", parts: [textPart] },
     ] as unknown as ChatMessage[];
 
     render(
@@ -157,13 +185,13 @@ describe("Round 6 streaming, sidebar resize, closed dialogs, and TaskFind optimi
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
     const input = screen.getByRole("textbox");
 
-    fireEvent.change(input, { target: { value: "vuln" } });
+    fireEvent.change(input, { target: { value: "Alpha" } });
     expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
-    const readsAfterFirstQuery = textReads;
-    expect(readsAfterFirstQuery).toBe(1);
 
-    fireEvent.change(input, { target: { value: "report" } });
+    // Simulate AI SDK streaming in-place text mutation on the same parts array.
+    textPart.text += " Beta";
+
+    fireEvent.change(input, { target: { value: "Beta" } });
     expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
-    expect(textReads).toBe(readsAfterFirstQuery);
   });
 });

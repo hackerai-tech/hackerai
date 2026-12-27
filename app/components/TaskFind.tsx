@@ -12,6 +12,7 @@ import {
 import type { ChatMessage } from "@/types";
 
 type CachedMessageSearchText = {
+  partTexts: string[];
   text: string;
   lower: string;
   localeLower?: string;
@@ -22,13 +23,50 @@ const messageSearchTextCache = new WeakMap<
   CachedMessageSearchText
 >();
 
+function collectTextPartStrings(parts: ChatMessage["parts"]): string[] {
+  const texts: string[] = [];
+  if (!Array.isArray(parts)) return texts;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part && part.type === "text" && typeof part.text === "string") {
+      texts.push(part.text);
+    }
+  }
+  return texts;
+}
+
+function matchesCachedPartTexts(
+  parts: ChatMessage["parts"],
+  cachedTexts: string[],
+): boolean {
+  if (!Array.isArray(parts)) return cachedTexts.length === 0;
+  let textIndex = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part && part.type === "text" && typeof part.text === "string") {
+      if (
+        textIndex >= cachedTexts.length ||
+        cachedTexts[textIndex] !== part.text
+      ) {
+        return false;
+      }
+      textIndex++;
+    }
+  }
+  return textIndex === cachedTexts.length;
+}
+
 function getMessageSearchText(
   parts: ChatMessage["parts"],
 ): CachedMessageSearchText {
   let cached = messageSearchTextCache.get(parts);
-  if (!cached) {
+  if (!cached || !matchesCachedPartTexts(parts, cached.partTexts)) {
     const text = extractMessageText(parts);
-    cached = { text, lower: text.toLowerCase() };
+    cached = {
+      partTexts: collectTextPartStrings(parts),
+      text,
+      lower: text.toLowerCase(),
+    };
     messageSearchTextCache.set(parts, cached);
   }
   return cached;

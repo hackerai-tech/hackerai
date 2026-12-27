@@ -21,6 +21,7 @@ import { PersonalizationTab } from "@/app/components/PersonalizationTab";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useSavedLogins } from "@/app/hooks/useSavedLogins";
+import { useKeepMountedWhileClosing } from "@/app/hooks/useKeepMountedWhileClosing";
 import { SavedLoginsTab } from "@/app/components/saved-logins/SavedLoginsTab";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 
@@ -458,6 +459,7 @@ const SettingsDialogContent = ({
 const SettingsDialog = memo(function SettingsDialog(
   props: SettingsDialogProps,
 ) {
+  const shouldMountContent = useKeepMountedWhileClosing(props.open);
   const [showCustomizeDialog, setShowCustomizeDialog] = useState(false);
   const [hasOpenedCustomizeDialog, setHasOpenedCustomizeDialog] =
     useState(false);
@@ -476,7 +478,7 @@ const SettingsDialog = memo(function SettingsDialog(
 
   return (
     <>
-      {props.open && (
+      {shouldMountContent && (
         <SettingsDialogContent
           {...props}
           onCustomInstructions={handleCustomInstructions}

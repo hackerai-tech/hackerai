@@ -9,6 +9,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Loader2, X } from "lucide-react";
 import { useGlobalState } from "../contexts/GlobalState";
 import { useUpgrade } from "../hooks/useUpgrade";
+import { useKeepMountedWhileClosing } from "../hooks/useKeepMountedWhileClosing";
 import { useBillingRecoveryStatus } from "../hooks/useBillingRecoveryStatus";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
 import {
@@ -917,7 +918,10 @@ const PricingDialogContent: React.FC<
 const PricingDialog: React.FC<PricingDialogProps> = React.memo(
   function PricingDialog(props) {
     const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
-    if (!props.isOpen && !showConfirmDialog) {
+    const shouldMountContent = useKeepMountedWhileClosing(
+      props.isOpen || showConfirmDialog,
+    );
+    if (!shouldMountContent) {
       return null;
     }
     return (

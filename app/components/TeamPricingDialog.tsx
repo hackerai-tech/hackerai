@@ -10,6 +10,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useUpgrade } from "../hooks/useUpgrade";
+import { useKeepMountedWhileClosing } from "../hooks/useKeepMountedWhileClosing";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "../contexts/GlobalState";
 import UpgradeConfirmationDialog from "./UpgradeConfirmationDialog";
@@ -697,6 +698,9 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = React.memo(
   function TeamPricingDialog(props) {
     const [showUpgradeConfirmation, setShowUpgradeConfirmation] =
       React.useState(false);
+    const shouldMountContent = useKeepMountedWhileClosing(
+      props.isOpen || showUpgradeConfirmation,
+    );
     const wasOpenRef = React.useRef(false);
 
     React.useEffect(() => {
@@ -712,7 +716,7 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = React.memo(
       }
     }, [props.isOpen]);
 
-    if (!props.isOpen && !showUpgradeConfirmation) {
+    if (!shouldMountContent) {
       return null;
     }
 

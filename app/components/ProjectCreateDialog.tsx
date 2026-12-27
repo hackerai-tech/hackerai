@@ -20,6 +20,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useCreateProject } from "@/app/hooks/useProjects";
+import { useKeepMountedWhileClosing } from "@/app/hooks/useKeepMountedWhileClosing";
 import { isTauriEnvironment, pickLocalFolder } from "@/app/hooks/useTauri";
 
 interface ProjectCreateDialogProps {
@@ -227,6 +228,7 @@ function ProjectCreateDialogContent({
 }
 
 export function ProjectCreateDialog(props: ProjectCreateDialogProps) {
-  if (!props.open) return null;
+  const shouldMountContent = useKeepMountedWhileClosing(props.open);
+  if (!shouldMountContent) return null;
   return <ProjectCreateDialogContent {...props} />;
 }
