@@ -43,14 +43,14 @@ describe("paid daily free allowance", () => {
           if (costUsed >= costLimit) {
             return [0, "cost_limit_reached", requestsUsed, costUsed];
           }
-          if (requireExistingConsent === "1" && requestsUsed < 1) {
-            return [0, "consent_required", requestsUsed, costUsed];
-          }
           if (
             readRedisKey(reservationKey) != null ||
             (keys[3] && readRedisKey(keys[3]) != null)
           ) {
             return [0, "request_in_progress", requestsUsed, costUsed];
+          }
+          if (requireExistingConsent === "1" && requestsUsed < 1) {
+            return [0, "consent_required", requestsUsed, costUsed];
           }
           const nextRequests = requestsUsed + 1;
           redisStore.set(requestsKey, nextRequests);
@@ -888,5 +888,41 @@ describe("paid daily free allowance", () => {
     expect(mget).not.toHaveBeenCalled();
     expect(mockRedis.get).not.toHaveBeenCalled();
     expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports request_in_progress before consent_required when an active lease crosses UTC midnight", async () => {
+    const {
+      getPaidDailyFreeAllowanceKeys,
+      reservePaidDailyFreeAllowanceRequest,
+    } = getIsolatedModule();
+
+    // Start an Agent run right before UTC midnight, leaving its lease active.
+    jest.setSystemTime(new Date("2026-06-11T23:59:30.000Z"));
+    const activeRun = await reservePaidDailyFreeAllowanceRequest(agentContext);
+    expect(activeRun.allowed).toBe(true);
+    expect(activeRun.redisReservation).toBeDefined();
+
+    // Cross UTC midnight: today's request counter is 0, while the Agent lease is still active.
+    jest.setSystemTime(new Date("2026-06-12T00:00:05.000Z"));
+    const blocked = await reservePaidDailyFreeAllowanceRequest(askContext, {
+      requireExistingConsent: true,
+    });
+    expect(blocked).toMatchObject({
+      allowed: false,
+      blockReason: "request_in_progress",
+      status: {
+        available: false,
+        unavailableReason: "request_in_progress",
+        requestsUsed: 0,
+      },
+    });
+    expect(blocked).not.toHaveProperty("redisReservation");
+
+    // Today's request counter remains untouched and the active lease is preserved.
+    const june12Keys = getPaidDailyFreeAllowanceKeys("user_123", "2026-06-12");
+    expect(redisStore.get(june12Keys.requestsKey)).toBeUndefined();
+    expect(redisStore.get(june12Keys.reservationKey)).toBe(
+      activeRun.redisReservation!.token,
+    );
   });
 });

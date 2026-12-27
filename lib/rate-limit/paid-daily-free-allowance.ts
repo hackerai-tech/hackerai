@@ -53,13 +53,15 @@ if currentCost >= costLimit then
   return {0, "cost_limit_reached", currentRequests, currentCost}
 end
 
-if requireExistingConsent and currentRequests < 1 then
-  return {0, "consent_required", currentRequests, currentCost}
+-- Check both active leases before checking today's consent so a midnight
+-- rollover with an active run lease reports request_in_progress without
+-- acquiring a lease or incrementing counters.
+if redis.call("GET", legacyReservationKey) or redis.call("GET", reservationKey) then
+  return {0, "request_in_progress", currentRequests, currentCost}
 end
 
--- An older worker may still own the date-scoped lease during rollout.
-if redis.call("GET", legacyReservationKey) then
-  return {0, "request_in_progress", currentRequests, currentCost}
+if requireExistingConsent and currentRequests < 1 then
+  return {0, "consent_required", currentRequests, currentCost}
 end
 
 local acquired = redis.call(

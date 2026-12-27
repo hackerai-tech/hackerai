@@ -191,7 +191,6 @@ export const createAgentStatusPost =
         (phase) => {
           if (AUTHKIT_SESSION_PHASES.has(phase)) authKitSessionPhase = phase;
         },
-        { skipEntitlements: true },
       );
       userId = authContext.userId;
 
