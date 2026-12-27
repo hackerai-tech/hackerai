@@ -239,5 +239,120 @@ describe("MessagePartHandler memoization", () => {
         false,
       );
     });
+
+    it("invalidates terminal and file parts on matching auto-review lifecycle updates while isolating siblings", () => {
+      const termPart = {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "term-review",
+        state: "input-available",
+        input: { command: "rm -rf /tmp/test" },
+      };
+      const filePart = {
+        type: "tool-file",
+        toolCallId: "file-review",
+        state: "input-available",
+        input: { action: "write", path: "/tmp/out.txt", text: "hi" },
+      };
+      const reviewingTermEvent = {
+        type: "data-agent-auto-review-lifecycle",
+        data: {
+          approvalId: "appr-1",
+          toolCallId: "term-review",
+          status: "reviewing",
+          startedAt: 1000,
+        },
+      };
+      const approvedTermEvent = {
+        type: "data-agent-auto-review-lifecycle",
+        data: {
+          approvalId: "appr-1",
+          toolCallId: "term-review",
+          status: "approved",
+          startedAt: 1000,
+        },
+      };
+      const reviewingFileEvent = {
+        type: "data-agent-auto-review-lifecycle",
+        data: {
+          approvalId: "appr-2",
+          toolCallId: "file-review",
+          status: "reviewing",
+          startedAt: 2000,
+        },
+      };
+
+      const termBefore = {
+        ...props({ ...termPart }),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      const termReviewing = {
+        ...props({ ...termPart }),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart, reviewingTermEvent],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      const termApproved = {
+        ...props({ ...termPart }),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart, reviewingTermEvent, approvedTermEvent],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+
+      // Matching terminal tool must re-render when auto-review starts and clears.
+      expect(areMessagePartHandlerPropsEqual(termBefore, termReviewing)).toBe(
+        false,
+      );
+      expect(areMessagePartHandlerPropsEqual(termReviewing, termApproved)).toBe(
+        false,
+      );
+
+      // Unrelated file sibling stays memoized while terminal auto-review updates.
+      const fileBefore = {
+        ...props({ ...filePart }),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      const fileAfterTermEvent = {
+        ...props({ ...filePart }),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart, reviewingTermEvent],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      expect(
+        areMessagePartHandlerPropsEqual(fileBefore, fileAfterTermEvent),
+      ).toBe(true);
+
+      // Matching file tool MUST re-render when its own auto-review lifecycle arrives.
+      const fileReviewing = {
+        ...props({ ...filePart }),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart, reviewingTermEvent, reviewingFileEvent],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      expect(
+        areMessagePartHandlerPropsEqual(fileAfterTermEvent, fileReviewing),
+      ).toBe(false);
+    });
   });
 });

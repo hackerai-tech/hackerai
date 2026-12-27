@@ -20,6 +20,7 @@ import {
 import { FileToolsHandler } from "./tools/FileToolsHandler";
 import { FileHandler } from "./tools/FileHandler";
 import { TerminalToolHandler } from "./tools/TerminalToolHandler";
+import { getStreamedAgentAutoReviewLifecycle } from "./tools/ToolApprovalControls";
 import { HttpRequestToolHandler } from "./tools/HttpRequestToolHandler";
 import { WebToolHandler } from "./tools/WebToolHandler";
 import { TodoToolHandler } from "./tools/TodoToolHandler";
@@ -80,6 +81,13 @@ const TERMINAL_OUTPUT_PART_TYPES = new Set([
   "tool-shell",
   "tool-run_terminal_cmd",
   "tool-interact_terminal_session",
+]);
+
+const AUTO_REVIEW_LIFECYCLE_PART_TYPES = new Set([
+  "tool-shell",
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+  "tool-file",
 ]);
 
 const subagentLifecycleSignature = (
@@ -263,6 +271,42 @@ export function areMessagePartHandlerPropsEqual(
       (nextProps.terminalOutputByToolCallId?.get(nextToolCallId) ?? "")
     ) {
       return false;
+    }
+  }
+
+  // Auto-review lifecycle events arrive as separate message parts while a
+  // terminal or file tool remains `input-available`. Compare this tool's own
+  // lifecycle entry before memoizing so "Reviewing" starts and clears promptly.
+  if (
+    AUTO_REVIEW_LIFECYCLE_PART_TYPES.has(prevProps.part?.type) &&
+    (prevProps.message.parts !== nextProps.message.parts ||
+      prevProps.part?.toolCallId !== nextProps.part?.toolCallId)
+  ) {
+    const prevToolCallId =
+      typeof prevProps.part?.toolCallId === "string"
+        ? prevProps.part.toolCallId
+        : "";
+    const nextToolCallId =
+      typeof nextProps.part?.toolCallId === "string"
+        ? nextProps.part.toolCallId
+        : "";
+    if (prevToolCallId !== nextToolCallId) return false;
+    if (prevToolCallId) {
+      const prevLifecycle = getStreamedAgentAutoReviewLifecycle({
+        parts: prevProps.message.parts,
+        toolCallId: prevToolCallId,
+      });
+      const nextLifecycle = getStreamedAgentAutoReviewLifecycle({
+        parts: nextProps.message.parts,
+        toolCallId: nextToolCallId,
+      });
+      if (
+        prevLifecycle?.approvalId !== nextLifecycle?.approvalId ||
+        prevLifecycle?.startedAt !== nextLifecycle?.startedAt ||
+        prevLifecycle?.status !== nextLifecycle?.status
+      ) {
+        return false;
+      }
     }
   }
 

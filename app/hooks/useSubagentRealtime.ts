@@ -125,10 +125,7 @@ export const useSubagentRealtime = ({
         flushPending();
         if (mounted) setState("complete");
       } catch {
-        if (flushTimer !== undefined) {
-          clearTimeout(flushTimer);
-          flushTimer = undefined;
-        }
+        flushPending();
         if (mounted && !abort.signal.aborted) setState("error");
       }
     })();

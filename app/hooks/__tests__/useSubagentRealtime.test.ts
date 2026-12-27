@@ -9,6 +9,7 @@ let emittedMessages: UIMessage[] = [];
 let streamControl: {
   push: (msg: UIMessage) => void;
   close: () => void;
+  fail: (err: Error) => void;
 } | null = null;
 
 jest.mock("@/lib/chat/trigger-browser-realtime", () => ({
@@ -24,16 +25,25 @@ jest.mock("ai", () => ({
       for (const msg of emittedMessages) {
         yield msg;
       }
-      const queue: Array<UIMessage | null> = [];
+      const queue: Array<
+        | { kind: "msg"; msg: UIMessage }
+        | { kind: "close" }
+        | { kind: "err"; err: Error }
+      > = [];
       let notify: (() => void) | null = null;
       streamControl = {
         push: (msg: UIMessage) => {
-          queue.push(msg);
+          queue.push({ kind: "msg", msg });
           notify?.();
           notify = null;
         },
         close: () => {
-          queue.push(null);
+          queue.push({ kind: "close" });
+          notify?.();
+          notify = null;
+        },
+        fail: (err: Error) => {
+          queue.push({ kind: "err", err });
           notify?.();
           notify = null;
         },
@@ -45,8 +55,9 @@ jest.mock("ai", () => ({
           });
         }
         const next = queue.shift();
-        if (next === null || next === undefined) break;
-        yield next;
+        if (!next || next.kind === "close") break;
+        if (next.kind === "err") throw next.err;
+        yield next.msg;
       }
     })(),
 }));
@@ -127,5 +138,46 @@ describe("useSubagentRealtime throttling", () => {
 
     expect(result.current.message?.id).toBe("chunk-final");
     expect(result.current.state).toBe("complete");
+  });
+
+  it("flushes a pending throttled snapshot before transitioning to error state", async () => {
+    const { result } = renderHook(() =>
+      useSubagentRealtime({ subagentId: "sa_2", enabled: true }),
+    );
+
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(streamControl).not.toBeNull();
+
+    // Commit leading snapshot, then queue a second snapshot inside the 150ms window
+    // and fail the stream before the throttle timer fires.
+    await act(async () => {
+      streamControl!.push({
+        id: "chunk-1",
+        role: "assistant",
+        parts: [{ type: "text", text: "first" }],
+      });
+      await Promise.resolve();
+      streamControl!.push({
+        id: "chunk-2-pending",
+        role: "assistant",
+        parts: [{ type: "text", text: "second before disconnect" }],
+      });
+      await Promise.resolve();
+    });
+
+    expect(result.current.message?.id).toBe("chunk-1");
+
+    await act(async () => {
+      streamControl!.fail(new Error("stream dropped"));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(result.current.message?.id).toBe("chunk-2-pending");
+    expect(result.current.state).toBe("error");
   });
 });
