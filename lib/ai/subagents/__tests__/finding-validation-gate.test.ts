@@ -152,11 +152,19 @@ describe("automatic finding check gate", () => {
     for (const title of [
       "SSRF at https://shop.example.com/fetch?url=xss",
       "SSRF at https://shop.example.com/fetch?url=(ok)xss",
+      "SSRF at https://shop.example.com/fetch?url='xss'",
+      'SSRF at https://shop.example.com/fetch?url="xss"',
+      "SSRF at https://shop.example.com/fetch?url='first xss'",
+      'SSRF at https://shop.example.com/fetch?url="first xss"',
       "SSRF at wss://shop.example.com/ws?url=xss",
-      "SSRF at shop.example.com/fetch?url=xss",
+      "SSRF at shop.example.com/fetch?url='first xss'",
+      "SSRF at api/fetch?url='first xss'",
+      "Check 'https://shop.example.com/?q=' for SSRF in user's profile",
     ]) {
       const ssrfWithQueryValue = { ...finding, cwe: undefined, title };
-      expect(findingCheckKey(ssrfWithQueryValue)).not.toBe(xssKey);
+      const key = findingCheckKey(ssrfWithQueryValue);
+      expect(JSON.parse(key)[1]).toBe("request_forgery");
+      expect(key).not.toBe(xssKey);
       expect(
         decide({
           finding: ssrfWithQueryValue,
@@ -164,7 +172,7 @@ describe("automatic finding check gate", () => {
         }),
       ).toEqual({
         eligible: true,
-        key: findingCheckKey(ssrfWithQueryValue),
+        key,
       });
     }
   });
@@ -275,6 +283,26 @@ describe("automatic finding check gate", () => {
     );
     // Local file URIs have no network host and remain distinct by full path.
     expect(key("file:///work/app-one")).not.toBe(key("file:///work/app-two"));
+
+    // Protocol-relative network URLs normalize to their host, while
+    // triple-slash paths and single-label UNC paths stay distinct.
+    const protoRelA = key("//shop.example.com/a");
+    expect(protoRelA).toBe(key("//shop.example.com/b"));
+    expect(protoRelA).toBe(key("//shop.example.com./a"));
+    expect(protoRelA).toBe(key("//user:pass@shop.example.com:443/a"));
+    expect(protoRelA).toBe(key("https://shop.example.com/a"));
+    expect(
+      decide({
+        finding: {
+          ...finding,
+          endpoint: undefined,
+          target: "//shop.example.com/b",
+        },
+        startedCheckKeys: [protoRelA],
+      }),
+    ).toEqual({ eligible: false, reason: "same_weakness_on_host" });
+    expect(key("///work/app-one")).not.toBe(key("///work/app-two"));
+    expect(key("//work/app-one")).not.toBe(key("//work/app-two"));
   });
 
   it("handles single-label hosts explicitly while keeping ambiguous label/path targets whole", () => {
@@ -295,10 +323,22 @@ describe("automatic finding check gate", () => {
     expect(key("services/auth")).not.toBe(key("services/billing"));
   });
 
-  it("keeps targets without a host apart", () => {
+  it("keeps targets without a host apart, including Windows drive paths", () => {
     const key = (target: string) =>
       findingCheckKey({ ...finding, endpoint: undefined, target });
     expect(key("/work/app-one")).not.toBe(key("/work/app-two"));
+    expect(key("C://work/app-one")).not.toBe(key("C://work/app-two"));
+    expect(key("C:\\work\\app-one")).not.toBe(key("C:\\work\\app-two"));
+    expect(
+      decide({
+        finding: {
+          ...finding,
+          endpoint: undefined,
+          target: "C://work/app-two",
+        },
+        startedCheckKeys: [key("C://work/app-one")],
+      }),
+    ).toEqual({ eligible: true, key: key("C://work/app-two") });
     expect(key("Billing service (staging)")).not.toBe(
       key("Orders service (staging)"),
     );

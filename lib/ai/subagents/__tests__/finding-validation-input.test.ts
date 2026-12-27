@@ -96,6 +96,7 @@ describe("buildFindingValidationInput", () => {
     ["/api/orders?filter%5Bowner%5D", "/api/orders?filter[owner]"],
     ["/api/orders?%3Cscript%3E=LEAK&ok=1", "/api/orders?ok"],
     ["https://a.example.com/x?u=http://b/?LEAK=1", "https://a.example.com/x?u"],
+    ["//user:LEAK_PASS@shop.example.com/x?id=LEAK", "//shop.example.com/x?id"],
     ["/plain/path", "/plain/path"],
   ])("removes payload values from %s", (endpoint, expected) => {
     const { objective } = buildFindingValidationInput({
@@ -145,6 +146,76 @@ describe("buildFindingValidationInput", () => {
     );
     expect(objective).toContain(
       `"endpoint": "https://shop.example.com/api/orders?id&debug"`,
+    );
+  });
+
+  it("redacts protocol-relative credentials, relative title URLs, and quoted query values while keeping prose intact", () => {
+    const { objective } = buildFindingValidationInput({
+      report: {
+        ...report,
+        cwe: undefined,
+        title:
+          'Exposed //user:PROTO_PASS@shop.example.com/x?k=PROTO_SECRET, check api/orders?token=REL_CANARY, "https://shop.example.com/a?q=\'SQ_CANARY\'", https://shop.example.com/b?q="DQ_CANARY" and?',
+        target: "//tuser:TARGET_PROTO_PASS@shop.example.com/x?t=TARGET_SECRET",
+        endpoint: "//euser:END_PROTO_PASS@shop.example.com/y?e=END_SECRET",
+      },
+      userScope,
+    });
+    for (const secret of [
+      "PROTO_PASS",
+      "PROTO_SECRET",
+      "REL_CANARY",
+      "SQ_CANARY",
+      "DQ_CANARY",
+      "TARGET_PROTO_PASS",
+      "TARGET_SECRET",
+      "END_PROTO_PASS",
+      "END_SECRET",
+    ]) {
+      expect(objective).not.toContain(secret);
+    }
+    expect(objective).toContain(
+      `"claim": "Exposed //shop.example.com/x?k, check api/orders?token, \\"https://shop.example.com/a?q\\", https://shop.example.com/b?q and?"`,
+    );
+    expect(objective).toContain(
+      `"weakness_class": "exposed //shop.example.com/x?k, check api/orders?token, \\"https://shop.example.com/a?q\\", https://shop.example.com/b?q and?"`,
+    );
+    expect(objective).toContain(`"target": "//shop.example.com/x?t"`);
+    expect(objective).toContain(`"endpoint": "//shop.example.com/y?e"`);
+  });
+
+  it("redacts spaced single- and double-quoted query values across URL forms without consuming unquoted or wrapped prose", () => {
+    const { objective } = buildFindingValidationInput({
+      report: {
+        ...report,
+        cwe: undefined,
+        title:
+          "Unexpected response at https://shop.example.com/a?q='FIRST SECOND'&r=\"THIRD FOURTH\", shop.example.com/b?q='FIFTH SIXTH'&r=\"SEVENTH EIGHTH\", api/orders?q='NINTH TENTH'&r=\"ELEVENTH TWELFTH\", 'https://shop.example.com/?empty=' in user's profile, and https://shop.example.com/c?q=don't break user's prose",
+      },
+      userScope,
+    });
+    const loweredObjective = objective.toLowerCase();
+    for (const secret of [
+      "FIRST",
+      "SECOND",
+      "THIRD",
+      "FOURTH",
+      "FIFTH",
+      "SIXTH",
+      "SEVENTH",
+      "EIGHTH",
+      "NINTH",
+      "TENTH",
+      "ELEVENTH",
+      "TWELFTH",
+    ]) {
+      expect(loweredObjective).not.toContain(secret.toLowerCase());
+    }
+    const expectedClaim =
+      "Unexpected response at https://shop.example.com/a?q&r, shop.example.com/b?q&r, api/orders?q&r, 'https://shop.example.com/?empty' in user's profile, and https://shop.example.com/c?q break user's prose";
+    expect(objective).toContain(`"claim": ${JSON.stringify(expectedClaim)}`);
+    expect(objective).toContain(
+      `"weakness_class": ${JSON.stringify(expectedClaim.toLowerCase())}`,
     );
   });
 
