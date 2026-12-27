@@ -125,7 +125,7 @@ const FileItem = ({
   );
 };
 
-const AllFilesDialog = ({
+const AllFilesDialogContent = ({
   open,
   onOpenChange,
   files,
@@ -540,5 +540,12 @@ const AllFilesDialog = ({
     </Dialog>
   );
 };
+
+const AllFilesDialog = React.memo(function AllFilesDialog(
+  props: AllFilesDialogProps,
+) {
+  if (!props.open) return null;
+  return <AllFilesDialogContent {...props} />;
+});
 
 export { AllFilesDialog };

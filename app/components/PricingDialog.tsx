@@ -252,11 +252,12 @@ function DelayedBillingStatus() {
   );
 }
 
-const PricingDialog: React.FC<PricingDialogProps> = ({
-  isOpen,
-  onClose,
-  context,
-}) => {
+const PricingDialogContent: React.FC<
+  PricingDialogProps & {
+    showConfirmDialog: boolean;
+    setShowConfirmDialog: React.Dispatch<React.SetStateAction<boolean>>;
+  }
+> = ({ isOpen, onClose, context, showConfirmDialog, setShowConfirmDialog }) => {
   const { user, organizationId, loading: authLoading } = useAuth();
   const { subscription, isCheckingProPlan, setTeamPricingDialogOpen } =
     useGlobalState();
@@ -317,7 +318,6 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     }
   }, [isOpen, context?.billing]);
   const capturedPricingCtaImpressionRef = React.useRef(false);
-  const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
   const [pendingUpgrade, setPendingUpgrade] = React.useState<{
     plan: string;
     planName: string;
@@ -913,5 +913,21 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
     </>
   );
 };
+
+const PricingDialog: React.FC<PricingDialogProps> = React.memo(
+  function PricingDialog(props) {
+    const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
+    if (!props.isOpen && !showConfirmDialog) {
+      return null;
+    }
+    return (
+      <PricingDialogContent
+        {...props}
+        showConfirmDialog={showConfirmDialog}
+        setShowConfirmDialog={setShowConfirmDialog}
+      />
+    );
+  },
+);
 
 export default PricingDialog;

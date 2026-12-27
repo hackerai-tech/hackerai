@@ -34,7 +34,7 @@ const getFolderName = (path: string): string => {
   return trimmed.split(/[\\/]/).pop() || "New project";
 };
 
-export function ProjectCreateDialog({
+function ProjectCreateDialogContent({
   open,
   onOpenChange,
   onCreated,
@@ -224,4 +224,9 @@ export function ProjectCreateDialog({
       </DialogContent>
     </Dialog>
   );
+}
+
+export function ProjectCreateDialog(props: ProjectCreateDialogProps) {
+  if (!props.open) return null;
+  return <ProjectCreateDialogContent {...props} />;
 }

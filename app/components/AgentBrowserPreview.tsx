@@ -7,6 +7,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -142,26 +143,7 @@ async function withBrowserDeadline<T>(
   }
 }
 
-/**
- * Displays a session's live browser and handoff controls, keeping preview
- * retries bounded and input gated by verified image freshness and control.
- */
-export function AgentBrowserPreview({
-  chatId,
-  agentId,
-  liveSelection,
-  browserRequested = false,
-  browserRequestSource,
-  browserRequestIntent,
-  browserRequestPhase,
-  takeoverRequest,
-  onTakeoverRequestConsumed,
-  runActive = false,
-  onJumpToLive,
-  onContinue,
-  onVisibilityChange,
-  onReturnToChat,
-}: {
+type AgentBrowserPreviewProps = {
   chatId: string;
   agentId: string;
   liveSelection: boolean;
@@ -179,10 +161,35 @@ export function AgentBrowserPreview({
   runActive?: boolean;
   onJumpToLive?: () => void;
   onContinue?: (message: { id: string; text: string }) => Promise<void>;
-}) {
-  const session = useQuery(api.browserHandoffs.getForUser, { chatId, agentId });
+};
+
+type AgentBrowserPreviewInnerProps = AgentBrowserPreviewProps & {
+  session: ReturnType<typeof useQuery<typeof api.browserHandoffs.getForUser>>;
+};
+
+/**
+ * Displays a session's live browser and handoff controls, keeping preview
+ * retries bounded and input gated by verified image freshness and control.
+ */
+function AgentBrowserPreviewInner({
+  chatId,
+  agentId,
+  liveSelection,
+  browserRequested = false,
+  browserRequestSource,
+  browserRequestIntent,
+  browserRequestPhase,
+  takeoverRequest,
+  onTakeoverRequestConsumed,
+  runActive = false,
+  onJumpToLive,
+  onContinue,
+  onVisibilityChange,
+  onReturnToChat,
+  session,
+}: AgentBrowserPreviewInnerProps) {
   const [frame, setFrame] = useState<BrowserFrame | null>(null);
-  const [frameSeenAt, setFrameSeenAt] = useState(0);
+  const [frameStaleState, setFrameStaleState] = useState(false);
   const lastObservedFrame = useRef<BrowserFrame | null>(null);
   const displayedFrameRef = useRef<BrowserFrame | null>(null);
   const lastFreshFrameAt = useRef(0);
@@ -240,8 +247,7 @@ export function AgentBrowserPreview({
       frameEpoch.current++;
       lastFreshFrameAt.current = Date.now();
       setFrame(next);
-      setFrameSeenAt(lastFreshFrameAt.current);
-      setNow(lastFreshFrameAt.current);
+      setFrameStaleState(false);
       setPreviewState("ready");
     },
     [],
@@ -256,10 +262,10 @@ export function AgentBrowserPreview({
   const [refreshDeferred, setRefreshDeferred] = useState<
     "wait" | "open" | null
   >(null);
-  const previewHealthRef = useRef({ previewState, frameSeenAt });
+  const previewHealthRef = useRef({ previewState });
   useLayoutEffect(() => {
-    previewHealthRef.current = { previewState, frameSeenAt };
-  }, [previewState, frameSeenAt]);
+    previewHealthRef.current = { previewState };
+  }, [previewState]);
   const [fullScreen, setFullScreen] = useState(false);
   const inputRef = useRef<HTMLDivElement>(null);
   const keyboardRef = useRef<HTMLTextAreaElement>(null);
@@ -454,7 +460,7 @@ export function AgentBrowserPreview({
   useEffect(() => {
     setFullScreen(false);
     setFrame(null);
-    setFrameSeenAt(0);
+    setFrameStaleState(false);
     lastObservedFrame.current = null;
     displayedFrameRef.current = null;
     lastFreshFrameAt.current = 0;
@@ -695,8 +701,7 @@ export function AgentBrowserPreview({
               };
               const nowAt = Date.now();
               lastFreshFrameAt.current = nowAt;
-              setFrameSeenAt(nowAt);
-              setNow(nowAt);
+              setFrameStaleState(false);
               setPreviewState("ready");
             } else if (responseEtag) {
               lastObservedCacheRef.current = {
@@ -868,10 +873,15 @@ export function AgentBrowserPreview({
       const wokeAt = Date.now();
       setNow(wokeAt);
       const health = previewHealthRef.current;
+      const lastSeenAt = lastFreshFrameAt.current;
+      if (lastSeenAt > 0 && wokeAt - lastSeenAt > FRAME_STALE_MS) {
+        setFrameStaleState(true);
+      }
       if (
         wokeAt - resumedFromHiddenAtRef.current < 50 ||
         (health.previewState === "ready" &&
-          wokeAt - health.frameSeenAt <= FRAME_STALE_MS) ||
+          lastSeenAt > 0 &&
+          wokeAt - lastSeenAt <= FRAME_STALE_MS) ||
         wokeAt - lastRestartAt < 250
       )
         return;
@@ -933,8 +943,7 @@ export function AgentBrowserPreview({
   const sessionGrantExpiresAt = session?.grantExpiresAt;
   const sessionUpdatedAt = session?.updatedAt;
 
-  // Schedule a single one-shot wake at the earliest relevant expiry or stale
-  // deadline instead of polling Date.now() every second unconditionally.
+  // Schedule one-shot wakes for session expiry deadlines independent of frame churn.
   useEffect(() => {
     if (!visuallyActive || !hasSession) return;
 
@@ -949,10 +958,6 @@ export function AgentBrowserPreview({
 
     if (sessionState === "resuming" && typeof sessionUpdatedAt === "number") {
       candidates.push(sessionUpdatedAt + 30_000);
-    }
-
-    if (hasFrame && previewState === "ready" && frameSeenAt > 0) {
-      candidates.push(frameSeenAt + FRAME_STALE_MS + 1);
     }
 
     const deadlines = candidates
@@ -990,11 +995,49 @@ export function AgentBrowserPreview({
     sessionState,
     sessionGrantExpiresAt,
     sessionUpdatedAt,
-    hasFrame,
-    previewState,
-    frameSeenAt,
     now,
   ]);
+
+  // Self-rearming frame staleness timer: incoming video frames advance
+  // lastFreshFrameAt without tearing down and recreating setTimeout per frame.
+  useEffect(() => {
+    if (
+      !visuallyActive ||
+      !hasSession ||
+      !hasFrame ||
+      previewState !== "ready" ||
+      frameStaleState
+    ) {
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleStaleCheck = () => {
+      const seenAt = lastFreshFrameAt.current;
+      if (seenAt <= 0) return;
+      const remaining = seenAt + FRAME_STALE_MS + 1 - Date.now();
+      if (remaining <= 0) {
+        setFrameStaleState(true);
+        return;
+      }
+      timer = setTimeout(() => {
+        const currentSeenAt = lastFreshFrameAt.current;
+        if (currentSeenAt <= 0) return;
+        const nextRemaining = currentSeenAt + FRAME_STALE_MS + 1 - Date.now();
+        if (nextRemaining <= 0) {
+          setFrameStaleState(true);
+        } else {
+          scheduleStaleCheck();
+        }
+      }, remaining);
+    };
+
+    scheduleStaleCheck();
+
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [visuallyActive, hasSession, hasFrame, previewState, frameStaleState]);
 
   useEffect(() => {
     if (!endpoint || !grant || !activeSessionId) return;
@@ -1123,7 +1166,7 @@ export function AgentBrowserPreview({
     !session ||
     !frame ||
     previewState !== "ready" ||
-    now - frameSeenAt > FRAME_STALE_MS;
+    frameStaleState;
   const human = !!grant && !!session;
   // Tool history does not change this live, owner-scoped browser session.
   const canTake =
@@ -2199,7 +2242,7 @@ export function AgentBrowserPreview({
               lastFreshFrameAt.current = 0;
               lastObservedCacheRef.current = { frameHash: null, etag: null };
               lastFreshCacheRef.current = { frameHash: null, etag: null };
-              setFrameSeenAt(0);
+              setFrameStaleState(false);
               setPreviewState("loading");
               setRelayReconnect((value) => value + 1);
             }}
@@ -2263,155 +2306,194 @@ export function AgentBrowserPreview({
           if (!busy) setExitOpen(open);
         }}
       >
-        <DialogContent
-          showCloseButton={false}
-          className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg"
-          style={
-            visibleViewport
-              ? {
-                  maxHeight: Math.max(0, visibleViewport.height - 32),
-                  maxWidth: Math.min(
-                    512,
-                    Math.max(0, visibleViewport.width - 32),
-                  ),
-                  top: visibleViewport.top + visibleViewport.height / 2,
-                  left: visibleViewport.left + visibleViewport.width / 2,
-                }
-              : undefined
-          }
-          onCloseAutoFocus={(event) => {
-            event.preventDefault();
-            // This dialog has no Radix trigger. Restore remote keyboard input
-            // on cancel, or the preview control after a successful handoff.
-            const target = fullScreen
-              ? human
-                ? keyboardActiveRef.current
-                  ? keyboardRef.current
-                  : inputRef.current
-                : resumeButtonRef.current
-              : openButtonRef.current?.disabled
-                ? resumeButtonRef.current
-                : openButtonRef.current;
-            target?.focus({ preventScroll: true });
-          }}
-          onEscapeKeyDown={(event) => {
-            if (busy) event.preventDefault();
-          }}
-          onInteractOutside={(event) => {
-            if (busy) event.preventDefault();
-          }}
-        >
-          <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-2 sm:px-6">
-            <DialogTitle className="text-xl">
-              Tell HackerAI what you did
-            </DialogTitle>
-            <DialogClose asChild>
-              <button
-                type="button"
-                aria-label="Close"
-                disabled={busy}
-                className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
-              >
-                <X size={18} aria-hidden />
-              </button>
-            </DialogClose>
-          </div>
-          <div className="min-h-0 overflow-y-auto px-4 pt-2 pb-4 sm:px-6 space-y-4">
-            <DialogDescription>
-              Add an optional note, such as “I signed in,” to help HackerAI
-              continue. You can also continue without a note.
-            </DialogDescription>
-            <textarea
-              aria-label="What did you do? (optional)"
-              placeholder="e.g. I've signed in…"
-              value={note}
-              onChange={(event) => {
-                const value = event.target.value;
-                setNote(value);
-                // Keep unsent context through reconnect/remount, scoped to this
-                // browser session and tab. Never persist the control grant.
-                try {
-                  if (noteStorageKey) {
-                    if (value) sessionStorage.setItem(noteStorageKey, value);
-                    else sessionStorage.removeItem(noteStorageKey);
+        {exitOpen && (
+          <DialogContent
+            showCloseButton={false}
+            className="flex max-h-[calc(100dvh-2rem)] flex-col gap-0 overflow-hidden p-0 sm:max-w-lg"
+            style={
+              visibleViewport
+                ? {
+                    maxHeight: Math.max(0, visibleViewport.height - 32),
+                    maxWidth: Math.min(
+                      512,
+                      Math.max(0, visibleViewport.width - 32),
+                    ),
+                    top: visibleViewport.top + visibleViewport.height / 2,
+                    left: visibleViewport.left + visibleViewport.width / 2,
                   }
-                } catch {
-                  // Typing and continuing still work when browser storage is blocked.
-                }
-              }}
-              maxLength={4000}
-              disabled={busy || exitRetryAvailable}
-              className="h-24 min-h-20 w-full resize-y rounded-xl border border-input bg-muted/40 p-3 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-            />
-            {offerSaveLogin && (
-              <SaveLoginFields
-                chatId={chatId}
-                browserSessionId={activeSessionId}
-                value={saveLoginDraft}
-                onChange={setSaveLoginDraft}
+                : undefined
+            }
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              // This dialog has no Radix trigger. Restore remote keyboard input
+              // on cancel, or the preview control after a successful handoff.
+              const target = fullScreen
+                ? human
+                  ? keyboardActiveRef.current
+                    ? keyboardRef.current
+                    : inputRef.current
+                  : resumeButtonRef.current
+                : openButtonRef.current?.disabled
+                  ? resumeButtonRef.current
+                  : openButtonRef.current;
+              target?.focus({ preventScroll: true });
+            }}
+            onEscapeKeyDown={(event) => {
+              if (busy) event.preventDefault();
+            }}
+            onInteractOutside={(event) => {
+              if (busy) event.preventDefault();
+            }}
+          >
+            <div className="flex shrink-0 items-center justify-between gap-2 px-4 pt-2 sm:px-6">
+              <DialogTitle className="text-xl">
+                Tell HackerAI what you did
+              </DialogTitle>
+              <DialogClose asChild>
+                <button
+                  type="button"
+                  aria-label="Close"
+                  disabled={busy}
+                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+                >
+                  <X size={18} aria-hidden />
+                </button>
+              </DialogClose>
+            </div>
+            <div className="min-h-0 overflow-y-auto px-4 pt-2 pb-4 sm:px-6 space-y-4">
+              <DialogDescription>
+                Add an optional note, such as “I signed in,” to help HackerAI
+                continue. You can also continue without a note.
+              </DialogDescription>
+              <textarea
+                aria-label="What did you do? (optional)"
+                placeholder="e.g. I've signed in…"
+                value={note}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  setNote(value);
+                  // Keep unsent context through reconnect/remount, scoped to this
+                  // browser session and tab. Never persist the control grant.
+                  try {
+                    if (noteStorageKey) {
+                      if (value) sessionStorage.setItem(noteStorageKey, value);
+                      else sessionStorage.removeItem(noteStorageKey);
+                    }
+                  } catch {
+                    // Typing and continuing still work when browser storage is blocked.
+                  }
+                }}
+                maxLength={4000}
                 disabled={busy || exitRetryAvailable}
+                className="h-24 min-h-20 w-full resize-y rounded-xl border border-input bg-muted/40 p-3 text-base sm:text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
               />
-            )}
-            {!session && (
-              <p className="text-sm text-muted-foreground">
-                This run has ended. Continue will start a new Agent turn with
-                your saved context.
-              </p>
-            )}
-            {session && !canResume && !busy && (
-              <p role="status" className="text-sm text-muted-foreground">
-                {exitRetryAvailable
-                  ? "Your note is saved. Check the chat before trying to continue again."
-                  : "Reconnect the browser preview to continue. You can return to chat while the Agent stays paused. Your note is saved."}
-              </p>
-            )}
-            {error && (
-              <p role="alert" className="text-sm text-destructive">
-                {error}
-              </p>
-            )}
-          </div>
-          <div className="flex shrink-0 flex-col justify-end gap-2 border-t px-4 py-3 sm:flex-row sm:px-6">
-            {fullScreen && (!canResume || exitRetryAvailable) && (
+              {offerSaveLogin && (
+                <SaveLoginFields
+                  chatId={chatId}
+                  browserSessionId={activeSessionId}
+                  value={saveLoginDraft}
+                  onChange={setSaveLoginDraft}
+                  disabled={busy || exitRetryAvailable}
+                />
+              )}
+              {!session && (
+                <p className="text-sm text-muted-foreground">
+                  This run has ended. Continue will start a new Agent turn with
+                  your saved context.
+                </p>
+              )}
+              {session && !canResume && !busy && (
+                <p role="status" className="text-sm text-muted-foreground">
+                  {exitRetryAvailable
+                    ? "Your note is saved. Check the chat before trying to continue again."
+                    : "Reconnect the browser preview to continue. You can return to chat while the Agent stays paused. Your note is saved."}
+                </p>
+              )}
+              {error && (
+                <p role="alert" className="text-sm text-destructive">
+                  {error}
+                </p>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-col justify-end gap-2 border-t px-4 py-3 sm:flex-row sm:px-6">
+              {fullScreen && (!canResume || exitRetryAvailable) && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    // The server resets the pointer on the next take/resume.
+                    mouseRef.current = null;
+                    touchRef.current = null;
+                    const activeGrant = grantRef.current;
+                    grantRef.current = null;
+                    setGrant(null);
+                    setRenewalPending(false);
+                    setExitOpen(false);
+                    setFullScreen(false);
+                    // Leaving the UI must work offline. Revoke this tab's input
+                    // when reachable; lease expiry covers a failed release.
+                    // Only Send and continue may resume the Agent.
+                    if (activeGrant)
+                      void post(
+                        { action: "release", grant: activeGrant },
+                        true,
+                      ).catch(() => undefined);
+                    onReturnToChat?.();
+                  }}
+                  className="rounded-xl border border-border px-5 py-3 font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  Return to chat
+                </button>
+              )}
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => {
-                  // The server resets the pointer on the next take/resume.
-                  mouseRef.current = null;
-                  touchRef.current = null;
-                  const activeGrant = grantRef.current;
-                  grantRef.current = null;
-                  setGrant(null);
-                  setRenewalPending(false);
-                  setExitOpen(false);
-                  setFullScreen(false);
-                  // Leaving the UI must work offline. Revoke this tab's input
-                  // when reachable; lease expiry covers a failed release.
-                  // Only Send and continue may resume the Agent.
-                  if (activeGrant)
-                    void post(
-                      { action: "release", grant: activeGrant },
-                      true,
-                    ).catch(() => undefined);
-                  onReturnToChat?.();
-                }}
-                className="rounded-xl border border-border px-5 py-3 font-medium text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={!canResume || busy}
+                onClick={() => void resumeAgent()}
+                className="justify-self-end rounded-xl bg-foreground px-5 py-3 font-medium text-background hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                Return to chat
+                {busy ? "Continuing…" : "Send and continue"}
               </button>
-            )}
-            <button
-              type="button"
-              disabled={!canResume || busy}
-              onClick={() => void resumeAgent()}
-              className="justify-self-end rounded-xl bg-foreground px-5 py-3 font-medium text-background hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
-            >
-              {busy ? "Continuing…" : "Send and continue"}
-            </button>
-          </div>
-        </DialogContent>
+            </div>
+          </DialogContent>
+        )}
       </Dialog>
     </>
   );
+}
+
+function areAgentBrowserPreviewPropsEqual(
+  prev: AgentBrowserPreviewInnerProps,
+  next: AgentBrowserPreviewInnerProps,
+): boolean {
+  return (
+    prev.session === next.session &&
+    prev.chatId === next.chatId &&
+    prev.agentId === next.agentId &&
+    prev.liveSelection === next.liveSelection &&
+    prev.browserRequested === next.browserRequested &&
+    prev.browserRequestSource === next.browserRequestSource &&
+    prev.browserRequestIntent === next.browserRequestIntent &&
+    prev.browserRequestPhase === next.browserRequestPhase &&
+    prev.takeoverRequest?.requestId === next.takeoverRequest?.requestId &&
+    prev.takeoverRequest?.sessionId === next.takeoverRequest?.sessionId &&
+    prev.onTakeoverRequestConsumed === next.onTakeoverRequestConsumed &&
+    prev.runActive === next.runActive &&
+    prev.onJumpToLive === next.onJumpToLive &&
+    prev.onContinue === next.onContinue &&
+    prev.onVisibilityChange === next.onVisibilityChange &&
+    prev.onReturnToChat === next.onReturnToChat
+  );
+}
+
+const MemoizedAgentBrowserPreview = memo(
+  AgentBrowserPreviewInner,
+  areAgentBrowserPreviewPropsEqual,
+);
+
+export function AgentBrowserPreview(props: AgentBrowserPreviewProps) {
+  const session = useQuery(api.browserHandoffs.getForUser, {
+    chatId: props.chatId,
+    agentId: props.agentId,
+  });
+  return <MemoizedAgentBrowserPreview {...props} session={session} />;
 }

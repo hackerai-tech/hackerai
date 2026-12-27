@@ -45,11 +45,18 @@ interface TeamPricingDialogProps {
   initialPlan?: "monthly" | "yearly";
 }
 
-const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
+const TeamPricingDialogContent: React.FC<
+  TeamPricingDialogProps & {
+    showUpgradeConfirmation: boolean;
+    setShowUpgradeConfirmation: React.Dispatch<React.SetStateAction<boolean>>;
+  }
+> = ({
   isOpen,
   onClose,
   initialSeats = 2,
   initialPlan = "monthly",
+  showUpgradeConfirmation,
+  setShowUpgradeConfirmation,
 }) => {
   const { user } = useAuth();
   const { subscription } = useGlobalState();
@@ -59,8 +66,6 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
   >(initialPlan);
   const [seats, setSeats] = React.useState(initialSeats);
   const [isInitialized, setIsInitialized] = React.useState(false);
-  const [showUpgradeConfirmation, setShowUpgradeConfirmation] =
-    React.useState(false);
   const [targetPlanForConfirmation, setTargetPlanForConfirmation] =
     React.useState<string>("");
   const lastUrlSyncAtRef = React.useRef<number | null>(null);
@@ -211,12 +216,6 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
 
       setIsInitialized(true);
     } else if (!isOpen && isInitialized) {
-      // Clean up URL when dialog closes
-      const url = new URL(window.location.href);
-      url.searchParams.delete("numSeats");
-      url.searchParams.delete("selectedPlan");
-      url.hash = "";
-      replaceTeamUrl(url, "team_close_cleanup");
       setIsInitialized(false);
     }
   }, [isOpen, isInitialized, initialSeats, initialPlan, minSeats, maxSeats]);
@@ -693,5 +692,38 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
     </>
   );
 };
+
+const TeamPricingDialog: React.FC<TeamPricingDialogProps> = React.memo(
+  function TeamPricingDialog(props) {
+    const [showUpgradeConfirmation, setShowUpgradeConfirmation] =
+      React.useState(false);
+    const wasOpenRef = React.useRef(false);
+
+    React.useEffect(() => {
+      if (props.isOpen) {
+        wasOpenRef.current = true;
+      } else if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        const url = new URL(window.location.href);
+        url.searchParams.delete("numSeats");
+        url.searchParams.delete("selectedPlan");
+        url.hash = "";
+        replaceTeamUrl(url, "team_close_cleanup");
+      }
+    }, [props.isOpen]);
+
+    if (!props.isOpen && !showUpgradeConfirmation) {
+      return null;
+    }
+
+    return (
+      <TeamPricingDialogContent
+        {...props}
+        showUpgradeConfirmation={showUpgradeConfirmation}
+        setShowUpgradeConfirmation={setShowUpgradeConfirmation}
+      />
+    );
+  },
+);
 
 export default TeamPricingDialog;
