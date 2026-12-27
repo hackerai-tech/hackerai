@@ -7,8 +7,15 @@ type IndexRange = {
   eq: (field: string, value: unknown) => IndexRange;
 };
 
+type GoalRow = {
+  chatId?: string;
+  userId?: string;
+  state?: string;
+  deletedAt?: number;
+};
+
 function makeContext(
-  goal: unknown,
+  goal: GoalRow | GoalRow[] | null,
   browser: unknown,
   {
     subagents = [],
@@ -17,12 +24,30 @@ function makeContext(
     subagents?: Array<{ status: string }>;
     childHandoffs?: Record<string, unknown>;
   } = {},
-): QueryCtx {
+): QueryCtx & {
+  queryCalls: Array<{
+    table: string;
+    index: string;
+    fields: Record<string, unknown>;
+  }>;
+} {
+  const goalRows: GoalRow[] = Array.isArray(goal)
+    ? goal
+    : goal
+      ? [{ chatId: "chat-1", ...goal }]
+      : [];
+  const queryCalls: Array<{
+    table: string;
+    index: string;
+    fields: Record<string, unknown>;
+  }> = [];
+
   return {
+    queryCalls,
     db: {
       query: jest.fn((table: string) => ({
         withIndex: jest.fn(
-          (_index: string, range: (q: IndexRange) => unknown) => {
+          (index: string, range: (q: IndexRange) => unknown) => {
             const fields: Record<string, unknown> = {};
             const q: IndexRange = {
               eq: (field, value) => {
@@ -31,10 +56,14 @@ function makeContext(
               },
             };
             range(q);
+            queryCalls.push({ table, index, fields });
             return {
-              unique: jest.fn(async () =>
-                table === "agent_goals" ? goal : null,
-              ),
+              unique: jest.fn(async () => {
+                if (table !== "agent_goals") return null;
+                return (
+                  goalRows.find((row) => row.chatId === fields.chatId) ?? null
+                );
+              }),
               order: jest.fn(() => ({
                 first: jest.fn(async () => {
                   if (table !== "browser_handoffs") return null;
@@ -43,19 +72,38 @@ function makeContext(
                     : (childHandoffs[String(fields.agent_id)] ?? null);
                 }),
               })),
-              take: jest.fn(async (limit: number) =>
-                table === "subagent_runs"
-                  ? subagents
-                      .filter((row) => row.status === fields.status)
-                      .slice(0, limit)
-                  : [],
-              ),
+              take: jest.fn(async (limit: number) => {
+                if (table === "subagent_runs") {
+                  return subagents
+                    .filter((row) => row.status === fields.status)
+                    .slice(0, limit);
+                }
+                if (
+                  table === "agent_goals" &&
+                  index === "by_userId_and_state"
+                ) {
+                  return goalRows
+                    .filter(
+                      (row) =>
+                        row.userId === fields.userId &&
+                        row.state === fields.state,
+                    )
+                    .slice(0, limit);
+                }
+                return [];
+              }),
             };
           },
         ),
       })),
     },
-  } as unknown as QueryCtx;
+  } as unknown as QueryCtx & {
+    queryCalls: Array<{
+      table: string;
+      index: string;
+      fields: Record<string, unknown>;
+    }>;
+  };
 }
 
 const chat = {
@@ -160,5 +208,91 @@ describe("sidebar attention read model", () => {
       [chat],
     );
     expect(olderRun.browser_needs_input).toBe(false);
+  });
+
+  it("reads needs_input goals once per user instead of running N per-chat queries", async () => {
+    const chats = Array.from({ length: 50 }, (_, i) => ({
+      id: `chat-${i}`,
+      user_id: "user-1",
+    })) as Doc<"chats">[];
+    const ctx = makeContext(
+      [
+        { chatId: "chat-7", userId: "user-1", state: "needs_input" },
+        { chatId: "chat-12", userId: "user-1", state: "running" },
+        {
+          chatId: "chat-20",
+          userId: "user-1",
+          state: "needs_input",
+          deletedAt: Date.now(),
+        },
+      ],
+      null,
+    );
+
+    const results = await getSidebarChatAttention(ctx, chats);
+    const goalQueries = ctx.queryCalls.filter(
+      (call) => call.table === "agent_goals",
+    );
+
+    expect(goalQueries).toHaveLength(1);
+    expect(goalQueries[0]).toEqual({
+      table: "agent_goals",
+      index: "by_userId_and_state",
+      fields: { userId: "user-1", state: "needs_input" },
+    });
+    expect(results[7]).toEqual({
+      goal_needs_input: true,
+      browser_needs_input: false,
+    });
+    expect(results[12]).toEqual({
+      goal_needs_input: false,
+      browser_needs_input: false,
+    });
+    expect(results[20]).toEqual({
+      goal_needs_input: false,
+      browser_needs_input: false,
+    });
+  });
+
+  it("skips all database reads for chats already marked for deletion", async () => {
+    const deletingChat = {
+      id: "chat-deleting",
+      user_id: "user-1",
+      active_trigger_run_id: "run-1",
+      deletion_started_at: Date.now(),
+    } as Doc<"chats">;
+    const ctx = makeContext(
+      { chatId: "chat-deleting", userId: "user-1", state: "needs_input" },
+      {
+        user_id: "user-1",
+        run_id: "run-1",
+        state: "waiting",
+        expires_at: Date.now() + 60_000,
+      },
+    );
+
+    const [result] = await getSidebarChatAttention(ctx, [deletingChat]);
+    expect(result).toEqual({
+      goal_needs_input: false,
+      browser_needs_input: false,
+    });
+    expect(ctx.queryCalls).toHaveLength(0);
+  });
+
+  it("falls back to per-chat lookups when a user exceeds the batched needs_input cap", async () => {
+    const manyGoals: GoalRow[] = Array.from({ length: 105 }, (_, i) => ({
+      chatId: `chat-goal-${i}`,
+      userId: "user-1",
+      state: "needs_input",
+    }));
+    const ctx = makeContext(manyGoals, null);
+    const targetChats = [
+      { id: "chat-goal-0", user_id: "user-1" },
+      { id: "chat-goal-104", user_id: "user-1" },
+      { id: "chat-none", user_id: "user-1" },
+    ] as Doc<"chats">[];
+
+    const results = await getSidebarChatAttention(ctx, targetChats);
+    expect(results.map((r) => r.goal_needs_input)).toEqual([true, true, false]);
   });
 });
