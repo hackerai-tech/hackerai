@@ -148,6 +148,8 @@ async function start({
   scheduled = false,
   notes = true,
   project = true,
+  subscription = "pro",
+  subagentsEnabled = true,
   userId = "user-1",
   stop = new AbortController(),
   processChatMessages = () => after(150, {}),
@@ -156,6 +158,8 @@ async function start({
   scheduled?: boolean;
   notes?: boolean;
   project?: boolean;
+  subscription?: "free" | "pro";
+  subagentsEnabled?: boolean;
   userId?: string;
   stop?: AbortController;
   processChatMessages?: () => Promise<object>;
@@ -170,7 +174,7 @@ async function start({
     ...savedLogins,
     AGENT_BUDGET_FINISH_FLAG,
     hasSavedLoginRuntimeIsolation,
-    subagentsEnabled: true,
+    subagentsEnabled,
     createAgentRuntimeCheckpoint: (options: object) => options,
     processChatMessages,
     accountChecks: () => after(150, undefined),
@@ -187,7 +191,7 @@ async function start({
     chatId: "chat-1",
     messagesForProcessing: [],
     mode: "agent",
-    subscription: "pro",
+    subscription,
     uploadBasePath: undefined,
     selectedModelOverride: undefined,
     extraUsageAvailable: false,
@@ -243,7 +247,42 @@ it("asks twice instead of six times, without adding a wait or an exposure", asyn
 
 it.each([
   ["a goal", { goal: true }, [[NOTES], FINDINGS]],
-  ["a scheduled run", { scheduled: true }, [[NOTES, CHECKPOINT], FINDINGS]],
+  [
+    "a scheduled run",
+    { scheduled: true },
+    [
+      [NOTES, CHECKPOINT],
+      FINDINGS.filter(
+        (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
+      ),
+    ],
+  ],
+  [
+    "a free run",
+    { subscription: "free" as const },
+    [
+      [NOTES, CHECKPOINT],
+      [
+        ...FINDINGS.filter(
+          (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
+        ),
+        BUDGET,
+      ],
+    ],
+  ],
+  [
+    "a run without subagents",
+    { subagentsEnabled: false },
+    [
+      [NOTES, CHECKPOINT],
+      [
+        ...FINDINGS.filter(
+          (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
+        ),
+        BUDGET,
+      ],
+    ],
+  ],
   ["notes off", { notes: false }, [[CHECKPOINT], [...FINDINGS, BUDGET]]],
   ["a goal with notes off", { goal: true, notes: false }, [FINDINGS]],
   [

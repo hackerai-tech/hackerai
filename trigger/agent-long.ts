@@ -2716,7 +2716,9 @@ export const agentLongTask = task({
         loadDecision: () =>
           getPostHogBooleanFlagDecisionsForUser(
             [
-              ...(subagentsEnabled && subscription !== "free"
+              ...(subagentsEnabled &&
+              subscription !== "free" &&
+              !payload.scheduledRun
                 ? [FINDING_INDEPENDENT_CHECK_FLAG]
                 : []),
               ...(hasSavedLoginRuntimeIsolation()
@@ -3683,18 +3685,43 @@ export const agentLongTask = task({
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
                 // A run rescued by the daily free allowance has no budget left
-                // for a check on the paid model.
+                // for a check on the paid model; scheduled runs and approval
+                // mode never start automatic checks.
                 ...((await findingCheckAssignment) &&
-                  !paidDailyFreeAllowanceReservation && {
-                    checkCreatedFinding: (toolContext, created) =>
-                      startFindingCheck(toolContext, delegationConfig(), {
-                        ...created,
-                        origin: "automatic",
-                        userScope: findingCheckUserScope(
-                          messagesForProcessing,
-                          userFollowUps,
-                        ),
-                      }),
+                  !paidDailyFreeAllowanceReservation &&
+                  !payload.scheduledRun &&
+                  (agentPermissionMode === "full_access" ||
+                    agentPermissionMode === "auto_review") && {
+                    checkCreatedFinding: async (toolContext, created) => {
+                      let handoffNoteTexts: string[] | undefined;
+                      try {
+                        handoffNoteTexts = (await getBrowserHandoffNotes()).map(
+                          (note) => note.text,
+                        );
+                      } catch {
+                        // Fail closed if takeover exit notes cannot be read:
+                        // they may narrow the user's authorized scope.
+                        handoffNoteTexts = undefined;
+                      }
+                      return startFindingCheck(
+                        toolContext,
+                        delegationConfig(),
+                        {
+                          ...created,
+                          origin: "automatic",
+                          userScope:
+                            handoffNoteTexts === undefined
+                              ? undefined
+                              : findingCheckUserScope(
+                                  messagesForProcessing,
+                                  [...userFollowUps, ...handoffNoteTexts],
+                                  {
+                                    historyTruncated: fetched.historyTruncated,
+                                  },
+                                ),
+                        },
+                      );
+                    },
                   }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {

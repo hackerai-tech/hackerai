@@ -1,7 +1,12 @@
 import { EVIDENCE_BASIS_FIELDS } from "./evidence-status";
 
-// The check tests the weakness and required access too, which CWE and CVSS hold.
-const CLAIM_FIELDS = [...EVIDENCE_BASIS_FIELDS, "cwe", "cvss_vector"] as const;
+// The check tests the weakness and required access too, which CWE, CVE and CVSS hold.
+const CLAIM_FIELDS = [
+  ...EVIDENCE_BASIS_FIELDS,
+  "cwe",
+  "cve",
+  "cvss_vector",
+] as const;
 
 type Claim = Partial<Record<(typeof CLAIM_FIELDS)[number], unknown>>;
 

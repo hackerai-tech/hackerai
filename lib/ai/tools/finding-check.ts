@@ -10,6 +10,7 @@ import { getSubagentSandboxIdentity } from "@/lib/ai/subagents/sandbox-identity"
 import { getSandboxWithFallbackGuard } from "@/lib/ai/tools/utils/sandbox-fallback";
 import { extractAgentAutoReviewAuthorizationContext } from "@/lib/chat/agent-auto-review";
 import { splitAgentSteerMessages } from "@/lib/chat/agent-steer";
+import { isCompactPlaceholderOutput } from "@/lib/chat/compaction/storage-compaction";
 import { getReport } from "@/lib/db/actions";
 import { reserveSubagent } from "@/lib/db/subagents";
 import { phLogger } from "@/lib/posthog/server";
@@ -22,6 +23,11 @@ import {
 
 const PROFILE = "security_validation" as const;
 const CHECK_NAME = "Independent check";
+const ACTIVE_RESERVATION_STATUSES = new Set([
+  "queued",
+  "running",
+  "finalizing",
+]);
 
 const asUserText = (text: string): UIMessage => ({
   id: "user-reply",
@@ -29,29 +35,55 @@ const asUserText = (text: string): UIMessage => ({
   parts: [{ type: "text", text }],
 });
 
-/** Answers the user gave while an earlier run waited for them. */
-const waitReplies = (message: UIMessage): string[] =>
-  (message.parts ?? []).flatMap((part) => {
-    const reply =
-      part.type === "tool-wait_for_user"
-        ? (part as { output?: { reply?: unknown } }).output?.reply
-        : undefined;
-    return typeof reply === "string" ? [reply] : [];
-  });
+const isServerGeneratedContinuation = (message: UIMessage): boolean =>
+  message.id.startsWith("goal-continue:") ||
+  (message.metadata as { isAutoContinue?: unknown } | undefined)
+    ?.isAutoContinue === true;
+
+/** Answers the user gave while an earlier run waited for them. Fails closed if compacted. */
+const extractWaitReplies = (
+  message: UIMessage,
+): { replies: string[]; incomplete: boolean } => {
+  const replies: string[] = [];
+  for (const part of message.parts ?? []) {
+    if (part.type !== "tool-wait_for_user") continue;
+    const toolPart = part as { state?: unknown; output?: unknown };
+    if (
+      isCompactPlaceholderOutput(toolPart.output) ||
+      (toolPart.state === "output-available" &&
+        (typeof toolPart.output !== "object" || toolPart.output === null))
+    ) {
+      return { replies: [], incomplete: true };
+    }
+    const reply = (toolPart.output as { reply?: unknown } | undefined)?.reply;
+    if (typeof reply === "string") replies.push(reply);
+  }
+  return { replies, incomplete: false };
+};
 
 /**
  * The user's own words, which set the scope of a check. Undefined when any of
- * them may be missing: a dropped message or an attached document could hold an
- * exclusion, and a history summary is written by the Agent.
+ * them may be missing: truncated history, a compacted wait_for_user reply, an
+ * attached document, or a history summary written by the Agent.
  */
 export const findingCheckUserScope = (
   messages: UIMessage[],
   /** What the user added while this run was working. */
   followUps: readonly string[],
+  options?: { historyTruncated?: boolean },
 ): string | undefined => {
-  const authored = splitAgentSteerMessages(messages).flatMap((message) =>
-    message.role === "user" ? [message] : waitReplies(message).map(asUserText),
-  );
+  if (options?.historyTruncated) return undefined;
+  const authored: UIMessage[] = [];
+  for (const message of splitAgentSteerMessages(messages)) {
+    if (message.role === "user") {
+      if (isServerGeneratedContinuation(message)) continue;
+      authored.push(message);
+      continue;
+    }
+    const wait = extractWaitReplies(message);
+    if (wait.incomplete) return undefined;
+    for (const reply of wait.replies) authored.push(asUserText(reply));
+  }
   const incomplete = authored
     .flatMap((message) => message.parts ?? [])
     .some(
@@ -76,6 +108,7 @@ type FindingCheckRequest = {
   toolCallId: string;
   /** From findingCheckUserScope. Without it, no check may start. */
   userScope: string | undefined;
+  abortSignal?: AbortSignal;
 };
 
 /**
@@ -103,13 +136,27 @@ export async function startFindingCheck(
 async function reserveAndStart(
   context: ToolContext,
   config: SubagentToolsRuntimeConfig,
-  { findingId, origin, toolCallId, userScope }: FindingCheckRequest,
+  {
+    findingId,
+    origin,
+    toolCallId,
+    userScope,
+    abortSignal,
+  }: FindingCheckRequest,
 ): Promise<FindingCheckStart> {
   const refuse = (reason: string) => ({ started: false as const, reason });
   const parentTriggerRunId = context.triggerRunId;
   const parentMessageId = context.assistantMessageId;
+  if (abortSignal?.aborted) return refuse("aborted");
   if (!parentTriggerRunId || !parentMessageId)
     return refuse("durable_run_required");
+  if (config.subscription === "free") return refuse("free_plan");
+  if (
+    origin === "automatic" &&
+    config.permissionMode !== "full_access" &&
+    config.permissionMode !== "auto_review"
+  )
+    return refuse("ask_approval");
   if (
     origin === "automatic" &&
     context.sandboxManager.getEffectivePreference() !== "e2b"
@@ -122,11 +169,13 @@ async function reserveAndStart(
     chatId: context.chatId,
     findingId,
   });
+  if (abortSignal?.aborted) return refuse("aborted");
   if (!saved.success) return refuse("finding_missing");
   const { report } = saved;
   const { sandbox } = await getSandboxWithFallbackGuard({
     sandboxManager: context.sandboxManager,
   });
+  if (abortSignal?.aborted) return refuse("aborted");
   const input = buildFindingValidationInput({
     report: {
       title: report.title,
@@ -174,7 +223,15 @@ async function reserveAndStart(
   if (!reservation.subagentId)
     return refuse(reservation.reason ?? reservation.outcome);
   const { subagentId } = reservation;
+  if (
+    reservation.outcome === "existing" &&
+    (!reservation.status ||
+      !ACTIVE_RESERVATION_STATUSES.has(reservation.status))
+  ) {
+    return refuse(reservation.status ?? "already_finished");
+  }
   if (reservation.status === "queued" && !reservation.triggerRunId) {
+    if (abortSignal?.aborted) return refuse("aborted");
     const started = await triggerReservedSubagent({
       context,
       config,
@@ -185,13 +242,17 @@ async function reserveAndStart(
     });
     if (!started) return refuse("child_trigger_failed");
   }
+  const lifecycleStatus =
+    reservation.status === "running" || reservation.status === "finalizing"
+      ? reservation.status
+      : "queued";
   writeLifecycle(context.writer, {
     subagent_id: subagentId,
     parent_message_id: parentMessageId,
     parent_tool_call_id: toolCallId,
     agent_name: CHECK_NAME,
     event: "started",
-    status: "queued",
+    status: lifecycleStatus,
   });
   return { started: true, agentId: toSubagentHandle(subagentId) };
 }

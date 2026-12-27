@@ -2043,6 +2043,7 @@ export async function getMessagesByChatId({
   let chat = undefined;
   let isNewChat = true;
   let existingMessages: UIMessage[] = [];
+  let historyTruncated = false;
   const abliterationHistory: AbliterationHistoryEntry[] = [];
 
   // Retry payloads can include client history for local attachment restaging.
@@ -2299,6 +2300,7 @@ export async function getMessagesByChatId({
           const reachedLimit = isDone || pagesFetched >= MAX_PAGES;
 
           if (hitBudget || reachedLimit) {
+            if (hitBudget || !isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2306,6 +2308,7 @@ export async function getMessagesByChatId({
           cursor = nextCursor || null;
           if (!cursor) {
             // No more pages
+            if (!isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2425,6 +2428,7 @@ export async function getMessagesByChatId({
 
             return {
               truncatedMessages: truncatedWithSummary,
+              historyTruncated: true,
               ...savedHistory,
               chat,
               isNewChat,
@@ -2476,6 +2480,7 @@ export async function getMessagesByChatId({
           // No summary injection (ask mode or no summary), return as normal
           return {
             truncatedMessages: truncatedFromLoop,
+            historyTruncated,
             ...savedHistory,
             chat,
             isNewChat,
@@ -2485,6 +2490,8 @@ export async function getMessagesByChatId({
           };
         }
       } catch (error) {
+        // Saved history could not be read; callers must treat scope as incomplete.
+        historyTruncated = true;
         logChatMessagePreparationFailure("chat_history_fetch_failed", "warn", {
           chat_id: chatId,
           user_id: userId,
@@ -2608,6 +2615,8 @@ export async function getMessagesByChatId({
 
   return {
     truncatedMessages,
+    historyTruncated:
+      historyTruncated || truncatedMessages.length < allMessages.length,
     chat,
     isNewChat,
     fileTokens,

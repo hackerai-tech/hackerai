@@ -539,8 +539,19 @@ export const reserveForBackend = mutation({
       return { outcome: "active_limit" as const };
     }
 
-    const contextRefs = [...(args.contextRefs ?? [])];
-    if (args.inheritContext && contextRefs.length === 0) {
+    // Independent finding checks always run isolated on the validation profile
+    // with no inherited conversation context or caller model override.
+    const effectiveProfile = args.findingCheck
+      ? "security_validation"
+      : (args.profile ?? "security_validation");
+    const effectiveInheritContext = args.findingCheck
+      ? false
+      : args.inheritContext;
+    const effectiveSelectedModelOverride = args.findingCheck
+      ? undefined
+      : args.selectedModelOverride;
+    const contextRefs = args.findingCheck ? [] : [...(args.contextRefs ?? [])];
+    if (effectiveInheritContext && contextRefs.length === 0) {
       const recentMessages = await ctx.db
         .query("messages")
         .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
@@ -575,13 +586,13 @@ export const reserveForBackend = mutation({
       parent_message_id: args.parentMessageId,
       parent_tool_call_id: args.parentToolCallId,
       parent_trigger_run_id: args.parentTriggerRunId,
-      profile: args.profile ?? "security_validation",
+      profile: effectiveProfile,
       depth: 1,
       status: "queued",
       name: args.name,
       objective: args.objective,
       success_criteria: args.successCriteria,
-      inherit_context: args.inheritContext,
+      inherit_context: effectiveInheritContext,
       skills: args.skills,
       capability_bundles: args.capabilityBundles,
       task_complexity: args.taskComplexity,
@@ -599,7 +610,7 @@ export const reserveForBackend = mutation({
       auto_review_authorization_context: args.autoReviewAuthorizationContext,
       auto_review_conversation_context: args.autoReviewConversationContext,
       selected_model: args.selectedModel,
-      selected_model_override: args.selectedModelOverride,
+      selected_model_override: effectiveSelectedModelOverride,
       billing_policy: args.billingPolicy,
       subscription: args.subscription,
       free_quota_subject: args.freeQuotaSubject,

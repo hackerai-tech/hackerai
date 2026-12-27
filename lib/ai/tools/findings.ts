@@ -122,7 +122,7 @@ const projectFindingsDescription = (
 /** Present only when this run may check new findings automatically. */
 export type CheckCreatedFinding = (
   context: ToolContext,
-  created: { findingId: string; toolCallId: string },
+  created: { findingId: string; toolCallId: string; abortSignal?: AbortSignal },
 ) => Promise<FindingCheckStart>;
 
 export const createCreateVulnerabilityReport = (
@@ -200,6 +200,7 @@ export const createCreateVulnerabilityReport = (
               earlier_chat_match: await earlierChatMatch(),
             });
             if (
+              !abortSignal?.aborted &&
               checkCreatedFinding &&
               !("occurrence_recorded" in result) &&
               (result.severity === "high" || result.severity === "critical")
@@ -208,6 +209,7 @@ export const createCreateVulnerabilityReport = (
               const check = await checkCreatedFinding(context, {
                 findingId: result.finding_id,
                 toolCallId,
+                abortSignal,
               }).catch(() => undefined);
               if (check?.started)
                 return {

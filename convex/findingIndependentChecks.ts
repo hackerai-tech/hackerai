@@ -16,7 +16,7 @@ import {
 import { resolveFindingCheckOutcome } from "../lib/ai/subagents/finding-check-outcome";
 import { decideAutomaticFindingCheck } from "../lib/ai/subagents/finding-validation-gate";
 import { findingClaimRevision } from "../lib/findings/claim-revision";
-import type { AgentPermissionMode, SubscriptionTier } from "../types/chat";
+import type { SubscriptionTier } from "../types/chat";
 
 const DELETE_BATCH_SIZE = 50;
 
@@ -92,9 +92,12 @@ export async function admitFindingCheck(
       },
       severity: finding.severity,
       subscription: args.subscription,
-      // An unknown mode must not start work the user expects to approve.
-      permissionMode: (args.permissionMode ??
-        "ask_approval") as AgentPermissionMode,
+      // Only explicit full_access / auto_review modes may run automatically.
+      permissionMode:
+        args.permissionMode === "full_access" ||
+        args.permissionMode === "auto_review"
+          ? args.permissionMode
+          : "ask_approval",
       autoCheckEnabled: settings?.auto_check_high_findings ?? true,
       // Only the call that created the finding may check it automatically.
       repeatedOccurrence:
@@ -110,6 +113,16 @@ export async function admitFindingCheck(
     if (args.subscription === "free") return refuse("free_plan");
     if (finding.severity !== "high" && finding.severity !== "critical")
       return refuse("severity");
+    // One user request may start at most one on-demand check per finding per
+    // parent run, preventing loops that re-roll or overwrite a refuted verdict.
+    if (
+      parentRuns.some(
+        (row) =>
+          row.finding_check?.finding_id === args.findingId &&
+          !row.finding_check.key,
+      )
+    )
+      return refuse("already_checked_in_run");
   }
   return {
     admitted: true,
@@ -205,8 +218,17 @@ export async function deleteFindingChecksForChatBatch(
       q.eq("user_id", userId).eq("chat_id", chatId),
     )
     .take(DELETE_BATCH_SIZE + 1);
+  const findingsById = new Map<string, Promise<Doc<"findings"> | null>>();
+  const loadFinding = (findingId: string) => {
+    let pending = findingsById.get(findingId);
+    if (!pending) {
+      pending = findFinding(ctx, findingId);
+      findingsById.set(findingId, pending);
+    }
+    return pending;
+  };
   for (const row of rows.slice(0, DELETE_BATCH_SIZE)) {
-    const finding = await findFinding(ctx, row.finding_id);
+    const finding = await loadFinding(row.finding_id);
     if (finding && finding.user_id === userId && finding.chat_id !== chatId)
       await ctx.db.patch(row._id, { chat_id: finding.chat_id });
     else await ctx.db.delete(row._id);
@@ -225,9 +247,14 @@ export const deleteForFinding = internalMutation({
         q.eq("finding_id", args.findingId),
       )
       .take(DELETE_BATCH_SIZE + 1);
-    for (const row of rows.slice(0, DELETE_BATCH_SIZE))
-      if (row.user_id === args.userId) await ctx.db.delete(row._id);
-    if (rows.length > DELETE_BATCH_SIZE)
+    let deleted = 0;
+    for (const row of rows.slice(0, DELETE_BATCH_SIZE)) {
+      if (row.user_id === args.userId) {
+        await ctx.db.delete(row._id);
+        deleted += 1;
+      }
+    }
+    if (deleted > 0 && rows.length > DELETE_BATCH_SIZE)
       await ctx.scheduler.runAfter(
         0,
         internal.findingIndependentChecks.deleteForFinding,
