@@ -564,6 +564,42 @@ class ConfigurationTest(Case):
             {(US1["owner"], US1["workspace"]): 1},
         )
 
+    def test_commit_does_not_persist_pending_cursor_after_sqlite_auto_rollback(self):
+        each = self.open()
+        self.assertTrue(each.process(entry(1, T0 + 1, event(US1)), now=T0 + 1))
+        each.commit()
+        self.assertEqual(each._meta("cursor"), "s=test;i=1")
+
+        # Cap SQLite page growth so a subsequent count insert triggers SQLITE_FULL
+        # and forces SQLite to auto-roll back the active transaction while
+        # each.in_transaction is still True.
+        (pages,) = each.db.execute("PRAGMA page_count").fetchone()
+        each.db.execute(f"PRAGMA max_page_count = {pages + 1}")
+
+        failed = False
+        for i in range(2, 500):
+            ev = {**US1, "workspace": f"{i:032x}"}
+            try:
+                each.process(entry(i, T0 + 2, event(ev)), now=T0 + 2)
+            except collector.sqlite3.OperationalError:
+                failed = True
+                break
+        self.assertTrue(failed, "expected SQLITE_FULL during bulk insert")
+        self.assertFalse(each.db.in_transaction)
+        self.assertTrue(each.in_transaction)
+
+        # Simulate main()'s finally: collector.commit() after the failure.
+        # Lift the page cap first so an accidental autocommit write would succeed.
+        each.db.execute("PRAGMA max_page_count = 1073741823")
+        each.commit()
+
+        self.assertFalse(each.in_transaction)
+        self.assertIsNone(each._pending_cursor)
+        self.assertEqual(each._meta("cursor"), "s=test;i=1")
+        self.assertEqual(each.cursor(), "s=test;i=1")
+        (count_rows,) = each.db.execute("SELECT COUNT(*) FROM counts").fetchone()
+        self.assertEqual(count_rows, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

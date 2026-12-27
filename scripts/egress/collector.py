@@ -283,7 +283,9 @@ class Collector:
     # -- storage helpers -------------------------------------------------
 
     def _begin(self):
-        if not self.in_transaction:
+        if not self.in_transaction or not self.db.in_transaction:
+            if self.in_transaction:
+                self._reset_caches()
             self.db.execute("BEGIN IMMEDIATE")
             self.in_transaction = True
 
@@ -295,10 +297,28 @@ class Collector:
 
     def commit(self):
         if self.in_transaction:
-            if self._pending_cursor is not None:
-                self._set_meta("cursor", self._pending_cursor)
-                self._pending_cursor = None
-            self.db.execute("COMMIT")
+            if not self.db.in_transaction:
+                # SQLite already rolled back (for example on SQLITE_FULL); do not
+                # persist the pending cursor in autocommit mode so discarded rows
+                # remain replayable on restart.
+                self.in_transaction = False
+                self._reset_caches()
+                self.uncommitted = 0
+                self.last_commit = time.monotonic()
+                return
+            try:
+                if self._pending_cursor is not None:
+                    self._set_meta("cursor", self._pending_cursor)
+                self.db.execute("COMMIT")
+            except BaseException:
+                if self.db.in_transaction:
+                    self.db.execute("ROLLBACK")
+                self.in_transaction = False
+                self._reset_caches()
+                self.uncommitted = 0
+                self.last_commit = time.monotonic()
+                raise
+            self._pending_cursor = None
             self.in_transaction = False
         self.uncommitted = 0
         self.last_commit = time.monotonic()
@@ -306,7 +326,8 @@ class Collector:
     def close(self):
         """Discards any uncommitted entries, as a crash would."""
         if self.in_transaction:
-            self.db.execute("ROLLBACK")
+            if self.db.in_transaction:
+                self.db.execute("ROLLBACK")
             self.in_transaction = False
         self._pending_cursor = None
         self._open_minutes.clear()
@@ -323,7 +344,8 @@ class Collector:
             if kind is None:
                 self.collector.commit()
             else:
-                self.collector.db.execute("ROLLBACK")
+                if self.collector.db.in_transaction:
+                    self.collector.db.execute("ROLLBACK")
                 self.collector.in_transaction = False
                 self.collector._reset_caches()
             return False
@@ -358,7 +380,7 @@ class Collector:
         return self._sealed_through
 
     def cursor(self):
-        if self._pending_cursor is not None:
+        if self._pending_cursor is not None and self.db.in_transaction:
             return self._pending_cursor
         return self._meta("cursor")
 
