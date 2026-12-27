@@ -102,8 +102,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "billing_operations",
     "processed_webhooks",
     "processed_checkout_sessions",
-    // Reports contain only cohort-level patterns from runs with at least three
-    // users. Per-user profiles and their direct user IDs are deleted above.
+    // Runs and reports can cover a single user. Deletion removes membership
+    // and per-user profiles, but retains the run and its synthesized report.
     "research_runs",
     "research_reports",
     // Proof of agreement to the Terms (version and time only), kept to

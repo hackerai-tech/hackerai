@@ -171,20 +171,6 @@ const ownerUserId = (record: unknown) =>
     ? (record as { userId: string }).userId
     : undefined;
 
-/** Verified accounts for several owner references in one read. */
-export async function resolveOwners(
-  redis: Redis,
-  refs: Array<{ region: E2BCluster; owner: string }>,
-): Promise<(string | undefined)[]> {
-  if (!refs.length) return [];
-  const records = await redis.mget<unknown[]>(
-    ...refs.map(({ region, owner }) => ownerKey(region, owner)),
-  );
-  if (records.length !== refs.length)
-    throw new Error("Incomplete attribution lookup");
-  return records.map(ownerUserId);
-}
-
 /**
  * Resolves an owner reference and its workspace references to the verified
  * user and sandbox IDs. Workspaces registered to anyone else, or missing,

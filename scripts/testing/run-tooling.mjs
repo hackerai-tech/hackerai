@@ -16,6 +16,7 @@ export const suites = [
   {
     name: "desktop",
     files: [
+      "packages/desktop/scripts/build.test.mjs",
       "scripts/desktop-qa/preview-login.test.mjs",
       "scripts/desktop-qa/qa.test.mjs",
       "scripts/desktop-qa/terminal-output.test.mjs",

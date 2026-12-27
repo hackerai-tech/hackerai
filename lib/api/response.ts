@@ -17,16 +17,6 @@ export const extractErrorMessage = (err: unknown): string => {
   return "";
 };
 
-export const isUnauthorizedError = (err: unknown): boolean => {
-  const normalized = extractErrorMessage(err).toLowerCase();
-  return (
-    normalized.includes("invalid_grant") ||
-    normalized.includes("session has already ended") ||
-    normalized.includes("no session cookie") ||
-    normalized.includes("unauthorized")
-  );
-};
-
 export const isRateLimitError = (err: unknown): boolean => {
   const normalized = extractErrorMessage(err).toLowerCase();
   // Detect common 429 shapes, WorkOS SDK message, and nested cause (TokenRefreshError wraps RateLimitExceededException)

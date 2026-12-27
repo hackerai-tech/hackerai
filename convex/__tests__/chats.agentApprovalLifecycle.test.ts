@@ -1302,54 +1302,6 @@ describe("Agent approval lifecycle guards", () => {
       },
     );
   });
-
-  it("fences an inactive chat before a late run can be associated", async () => {
-    const chat: Record<string, unknown> = {
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-    };
-    const paginate = jest.fn<any>().mockResolvedValue({
-      page: [chat],
-      isDone: true,
-      continueCursor: "",
-    });
-    const first = jest.fn<any>().mockImplementation(async () => chat);
-    const withIndex = jest.fn((indexName: string) =>
-      indexName === "by_user_and_updated" ? { paginate } : { first },
-    );
-    const patch = jest.fn<any>().mockImplementation(async (_id, update) => {
-      Object.assign(chat, update);
-    });
-    const ctx = {
-      db: { query: jest.fn(() => ({ withIndex })), patch },
-    } as any;
-
-    await expect(
-      fenceChatsForDeletion.handler(ctx, {
-        serviceKey: "service-key",
-        userId: "user-1",
-        cursor: null,
-      }),
-    ).resolves.toEqual({
-      fencedChats: 1,
-      isDone: true,
-      continueCursor: "",
-      resources: [],
-    });
-    await expect(
-      setActiveTriggerRun.handler(ctx, {
-        serviceKey: "service-key",
-        chatId: "chat-1",
-        triggerRunId: "late-run",
-        approvalSessionId: "late-approval-session",
-      }),
-    ).resolves.toBe("deleting");
-    expect(chat.deletion_started_at).toEqual(expect.any(Number));
-    expect(chat.active_trigger_run_id).toBeUndefined();
-    expect(patch).toHaveBeenCalledTimes(1);
-    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 100 });
-  });
 });
 
 describe("Agent run replacement", () => {

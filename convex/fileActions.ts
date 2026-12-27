@@ -295,50 +295,45 @@ const processFile = async (
 ): Promise<FileItemChunk[]> => {
   const { fileType, prepend = "" } = options;
 
-  try {
-    switch (fileType) {
-      case "pdf":
-        return await processPdfFile(file as Blob);
+  switch (fileType) {
+    case "pdf":
+      return await processPdfFile(file as Blob);
 
-      case "csv":
-        return await processCsvFile(file as Blob);
+    case "csv":
+      return await processCsvFile(file as Blob);
 
-      case "json":
-        return await processJsonFile(file as Blob);
+    case "json":
+      return await processJsonFile(file as Blob);
 
-      case "txt":
-        return await processTxtFile(file as Blob);
+    case "txt":
+      return await processTxtFile(file as Blob);
 
-      case "md":
-        return await processMarkdownFile(file as Blob, prepend);
+    case "md":
+      return await processMarkdownFile(file as Blob, prepend);
 
-      case "docx":
-        return await processDocxFile(file as Blob, options.fileName);
+    case "docx":
+      return await processDocxFile(file as Blob, options.fileName);
 
-      default: {
-        // Check if the original file is binary before text conversion
-        const blob = file as Blob;
-        const fileBuffer = Buffer.from(await blob.arrayBuffer());
-        const isBinary = await isBinaryFile(fileBuffer);
+    default: {
+      // Check if the original file is binary before text conversion
+      const blob = file as Blob;
+      const fileBuffer = Buffer.from(await blob.arrayBuffer());
+      const isBinary = await isBinaryFile(fileBuffer);
 
-        if (isBinary) {
-          // For binary files, create a single chunk with empty content and 0 tokens
-          return [
-            {
-              content: "",
-              tokens: 0,
-            },
-          ];
-        } else {
-          // For non-binary files, convert to text and process as txt
-          const cleanText = decodeTextBytes(fileBuffer);
-          return await processTxtFile(new Blob([cleanText]));
-        }
+      if (isBinary) {
+        // For binary files, create a single chunk with empty content and 0 tokens
+        return [
+          {
+            content: "",
+            tokens: 0,
+          },
+        ];
+      } else {
+        // For non-binary files, convert to text and process as txt
+        const cleanText = decodeTextBytes(fileBuffer);
+        return await processTxtFile(new Blob([cleanText]));
       }
     }
-  } catch (error) {
-    // Throw clean error message without wrapping
-    throw error;
   }
 };
 

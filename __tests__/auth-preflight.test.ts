@@ -59,9 +59,13 @@ describe("assertAuthenticatedSession", () => {
       or: jest.fn().mockReturnThis(),
       isVisible: jest.fn().mockResolvedValue(isVisible),
     };
+    const openSidebar = {
+      count: jest.fn().mockResolvedValue(0),
+    };
 
     return {
       getByTestId: jest.fn().mockReturnValue(locator),
+      getByRole: jest.fn().mockReturnValue(openSidebar),
     } as unknown as Page;
   }
 

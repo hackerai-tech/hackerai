@@ -34,6 +34,37 @@ const {
 
 describe("phLogger", () => {
   it.each([
+    ["a symbol", Symbol("diagnostic")],
+    ["a function", () => "private function body"],
+    ["an object with undefined JSON", { toJSON: () => undefined }],
+    [
+      "an object with throwing serializers",
+      {
+        toJSON: () => {
+          throw new Error("serializer failed");
+        },
+        toString: () => {
+          throw new Error("stringifier failed");
+        },
+      },
+    ],
+  ])("does not throw while sanitizing %s", (_label, error) => {
+    phLogger.error("provider_failed", { error });
+    expect(mockEmitPostHogLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        attributes: expect.objectContaining({
+          error_message: "[unserializable value]",
+        }),
+      }),
+    );
+    expect(mockCaptureException).toHaveBeenCalledWith(
+      expect.objectContaining({ message: "provider_failed" }),
+      expect.anything(),
+      expect.anything(),
+    );
+  });
+
+  it.each([
     "access_token=FAKE_CREDENTIAL",
     "client_secret=FAKE_CREDENTIAL",
     "refreshToken=FAKE_CREDENTIAL",
