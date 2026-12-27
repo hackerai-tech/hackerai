@@ -424,8 +424,8 @@ describe("retained tail selection", () => {
     expect(projected[0].parts).toEqual([filePart, latestText]);
 
     // When an older non-zero part precedes the zero-token part, the message is
-    // partial: older dropped parts are still not serialized and only parts kept
-    // while remaining > 0 are retained.
+    // partial: older dropped parts are still not serialized, while known
+    // zero-token parts newer than the cut stay in the tail.
     let droppedReads = 0;
     const droppedOld: Record<string, unknown> = {
       type: "tool-run_terminal_cmd",
@@ -458,9 +458,38 @@ describe("retained tail selection", () => {
     expect(droppedReads).toBe(0);
     expect(partialSelection.retainedTail).toMatchObject({
       start_message_id: "msg-partial",
-      start_part_index: 2,
-      retained_part_count: 1,
+      start_part_index: 1,
+      retained_part_count: 2,
     });
-    expect(partialSelection.tailMessages[0].parts).toEqual([latestText]);
+    expect(partialSelection.tailMessages[0].parts).toEqual([
+      filePart,
+      latestText,
+    ]);
+    expect(partialSelection.headMessages).toHaveLength(1);
+    expect(partialSelection.headMessages[0].parts).toHaveLength(1);
+  });
+
+  it("continues scanning older parts when a projected overflow part leaves remaining budget", () => {
+    const scopePart = { type: "text" as const, text: "scope" };
+    const overflowPart = { type: "text" as const, text: "a\n".repeat(1000) };
+    const messages: UIMessage[] = [
+      {
+        id: "msg-projected",
+        role: "assistant",
+        parts: [scopePart, overflowPart],
+      },
+    ];
+
+    const selection = selectRetainedTailForSummarization(messages, {
+      budgetTokens: 16,
+    });
+    expect(selection.headMessages).toEqual([]);
+    expect(selection.retainedTail).toMatchObject({
+      start_message_id: "msg-projected",
+      start_part_index: 0,
+      retained_part_count: 2,
+      projected_part_count: 1,
+    });
+    expect(selection.tailMessages[0].parts[0]).toEqual(scopePart);
   });
 });

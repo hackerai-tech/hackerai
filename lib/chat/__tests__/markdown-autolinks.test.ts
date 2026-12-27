@@ -91,8 +91,9 @@ describe("markdown-autolinks repair handlers", () => {
       "Case-insensitive HTTP://EXAMPLE.COM/A_B_ and WWW.EXAMPLE.COM/C~D~ work.";
     const upperMasked = hideEmphasis.handle(upperSample);
     expect(upperMasked).not.toBe(upperSample);
-    expect(upperMasked).not.toContain("A_B_");
-    expect(upperMasked).not.toContain("C~D~");
+    expect(upperMasked).toBe(
+      "Case-insensitive HTTP://EXAMPLE.COM/A\uFDD0B\uFDD0 and WWW.EXAMPLE.COM/C\uFDD1D\uFDD1 work.",
+    );
     expect(restoreEmphasis.handle(upperMasked)).toBe(upperSample);
 
     // Open emphasis leaves the closing underscore unmasked.

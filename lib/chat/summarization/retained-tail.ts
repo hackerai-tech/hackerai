@@ -194,7 +194,7 @@ const projectNewestTail = (
     // of older dropped parts and avoids re-tokenizing kept tail parts.
     const reversedKept: UIMessage["parts"] = [];
     const trailingStepStarts: UIMessage["parts"] = [];
-    const zeroRemainingParts: UIMessage["parts"] = [];
+    const zeroRemainingStepStarts: UIMessage["parts"] = [];
     let keptUsefulCount = 0;
     let keptTokens = 0;
     let partialStartPartIndex: number | null = null;
@@ -209,7 +209,7 @@ const projectNewestTail = (
         if (reversedKept.length === 0) {
           trailingStepStarts.push(part);
         } else if (remaining <= 0) {
-          zeroRemainingParts.push(part);
+          zeroRemainingStepStarts.push(part);
         } else {
           reversedKept.push(part);
           partialStartPartIndex = partIndex;
@@ -220,7 +220,13 @@ const projectNewestTail = (
 
       if (remaining <= 0) {
         if (isKnownZeroTokenPart(part, fileTokens)) {
-          zeroRemainingParts.push(part);
+          if (zeroRemainingStepStarts.length > 0) {
+            reversedKept.push(...zeroRemainingStepStarts);
+            zeroRemainingStepStarts.length = 0;
+          }
+          reversedKept.push(part);
+          keptUsefulCount++;
+          partialStartPartIndex = partIndex;
           continue;
         }
         isPartial = true;
@@ -250,6 +256,7 @@ const projectNewestTail = (
         projectedPartCount++;
         remaining -= projected.tokens;
         partialStartPartIndex = partIndex;
+        continue;
       }
       break;
     }
@@ -259,12 +266,12 @@ const projectNewestTail = (
         continue;
       }
       const wholeParts =
-        trailingStepStarts.length === 0 && zeroRemainingParts.length === 0
+        trailingStepStarts.length === 0 && zeroRemainingStepStarts.length === 0
           ? reversedKept.reverse()
           : [
               ...trailingStepStarts,
               ...reversedKept,
-              ...zeroRemainingParts,
+              ...zeroRemainingStepStarts,
             ].reverse();
       reversedTail.push({ ...message, parts: wholeParts });
       retainedTokens += keptTokens;
