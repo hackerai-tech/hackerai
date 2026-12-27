@@ -60,7 +60,9 @@ import {
 } from "./lib/sidebarChatAttention";
 import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 
-const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 10;
+// Keep take(batch + 1) plus deletion reads under Convex's 16 MiB read limit
+// even when messages approach the 1 MiB document ceiling.
+const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 7;
 const DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE = 25;
 const DELETE_ALL_CHATS_FINDING_BATCH_SIZE = 25;
 const DELETE_CHAT_SUBAGENT_BATCH_SIZE = 10;
