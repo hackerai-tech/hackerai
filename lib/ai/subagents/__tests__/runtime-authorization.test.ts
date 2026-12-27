@@ -126,6 +126,59 @@ describe("subagent runtime authorization", () => {
     ).rejects.toThrow("Trigger unavailable");
   });
 
+  it("queries child and parent control planes in parallel while preserving child-first error precedence", async () => {
+    let releaseChild!: (val: typeof activeChild) => void;
+    let releaseParent!: (val: { status: string }) => void;
+    let parentStartedBeforeChildSettled = false;
+    let childSettled = false;
+
+    const loadChild = jest.fn(
+      () =>
+        new Promise<typeof activeChild>((resolve) => {
+          releaseChild = (val) => {
+            childSettled = true;
+            resolve(val);
+          };
+        }),
+    );
+    const retrieveParent = jest.fn(() => {
+      parentStartedBeforeChildSettled = !childSettled;
+      return new Promise<{ status: string }>((resolve) => {
+        releaseParent = resolve;
+      });
+    });
+
+    const pending = assertSubagentRuntimeAuthorized({
+      subagentId: "subagent-1",
+      childTriggerRunId: "child-run",
+      parentTriggerRunId: "parent-run",
+      loadChild,
+      retrieveParent,
+    });
+    // Flush microtasks so both Promises start before resolving either.
+    await Promise.resolve();
+    expect(parentStartedBeforeChildSettled).toBe(true);
+    releaseChild(activeChild);
+    releaseParent({ status: "EXECUTING" });
+    await expect(pending).resolves.toBeUndefined();
+
+    // Child revocation takes precedence even when parent lookup also fails.
+    await expect(
+      assertSubagentRuntimeAuthorized({
+        subagentId: "subagent-1",
+        childTriggerRunId: "child-run",
+        parentTriggerRunId: "parent-run",
+        loadChild: jest.fn(async () => ({
+          ...activeChild,
+          status: "canceled" as const,
+        })),
+        retrieveParent: jest.fn(async () => {
+          throw new Error("Trigger unavailable");
+        }),
+      }),
+    ).rejects.toThrow("authorization was revoked");
+  });
+
   it("authorizes immediately before executing every privileged tool", async () => {
     const authorize = jest.fn(async () => undefined);
     const execute = jest.fn(async (input: unknown) => input);

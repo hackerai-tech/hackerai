@@ -39,7 +39,15 @@ export async function assertSubagentRuntimeAuthorized(args: {
     parentTriggerRunId: string,
   ) => Promise<ParentRunAuthorizationSnapshot>;
 }): Promise<void> {
-  const child = await args.loadChild(args.subagentId);
+  const [childResult, parentResult] = await Promise.allSettled([
+    Promise.resolve().then(() => args.loadChild(args.subagentId)),
+    Promise.resolve().then(() => args.retrieveParent(args.parentTriggerRunId)),
+  ]);
+
+  if (childResult.status === "rejected") {
+    throw childResult.reason;
+  }
+  const child = childResult.value;
   if (
     !child ||
     child.trigger_run_id !== args.childTriggerRunId ||
@@ -51,7 +59,10 @@ export async function assertSubagentRuntimeAuthorized(args: {
     );
   }
 
-  const parent = await args.retrieveParent(args.parentTriggerRunId);
+  if (parentResult.status === "rejected") {
+    throw parentResult.reason;
+  }
+  const parent = parentResult.value;
   if (
     typeof parent.status !== "string" ||
     !ACTIVE_PARENT_RUN_STATUSES.has(parent.status)

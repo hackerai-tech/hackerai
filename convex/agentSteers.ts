@@ -154,15 +154,16 @@ export const listPending = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
+    // Check the sparse steer table before reading the hot `chats` row so chat
+    // patches do not invalidate subscriptions when no open steers exist.
+    const rows = (await openSteersForChat(ctx, args.chatId)).filter(
+      (row) => row.user_id === identity.subject,
+    );
+    if (rows.length === 0) return [];
     const chat = await getOwnedChat(ctx, args.chatId, identity.subject);
     if (!chat) return [];
-    const rows = await openSteersForChat(ctx, args.chatId);
     return rows
-      .filter(
-        (row) =>
-          row.user_id === identity.subject &&
-          isWithdrawable(row, chat.active_trigger_run_id),
-      )
+      .filter((row) => isWithdrawable(row, chat.active_trigger_run_id))
       .sort((a, b) => a.created_at - b.created_at)
       .map((row) => ({
         id: row.id,
@@ -229,8 +230,8 @@ export const claimForBackend = mutation({
   returns: v.array(v.object({ id: v.string(), text: v.string() })),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    const chat = await getOwnedChat(ctx, args.chatId, args.userId);
-    if (!chat || chat.active_trigger_run_id !== args.runId) return [];
+    // Check open steers first: most steps have none, avoiding a `chats` read
+    // and OCC contention on `chats` on every Agent step.
     const rows = (
       await ctx.db
         .query("agent_steers")
@@ -241,6 +242,9 @@ export const claimForBackend = mutation({
     ).filter(
       (row) => row.chat_id === args.chatId && row.user_id === args.userId,
     );
+    if (rows.length === 0) return [];
+    const chat = await getOwnedChat(ctx, args.chatId, args.userId);
+    if (!chat || chat.active_trigger_run_id !== args.runId) return [];
     const now = Date.now();
     for (const row of rows)
       if (row.claimed_at === undefined)

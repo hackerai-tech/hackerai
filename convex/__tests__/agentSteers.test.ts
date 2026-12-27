@@ -767,4 +767,40 @@ describe("agent steers", () => {
       expect(await claimNext(f)).toBeNull();
     });
   });
+
+  describe("small-table-first reads", () => {
+    it("skips reading chats in queuedMessages.list, agentSteers.listPending, and agentSteers.claimForBackend when no rows exist", async () => {
+      const f = fixture();
+      const queriedTables: string[] = [];
+      const origQuery = f.ctx.db.query;
+      f.ctx.db.query = (table: string) => {
+        queriedTables.push(table);
+        return origQuery(table);
+      };
+
+      expect(await f.listQueue()).toEqual([]);
+      expect(queriedTables).toEqual(["queued_messages"]);
+
+      queriedTables.length = 0;
+      expect(
+        await steers.listPending.handler(f.ctx as never, { chatId: "chat" }),
+      ).toEqual([]);
+      expect(queriedTables).toEqual(["agent_steers"]);
+
+      queriedTables.length = 0;
+      expect(await f.claim("run-1")).toEqual([]);
+      expect(queriedTables).toEqual(["agent_steers"]);
+
+      // Once rows exist, ownership and active run checks still execute against chats.
+      await f.enqueue("q1");
+      queriedTables.length = 0;
+      const queued = await f.listQueue();
+      expect(queued).toHaveLength(1);
+      expect(queriedTables).toEqual(["queued_messages", "chats"]);
+
+      // Deleting chat hides queued messages even when rows exist.
+      f.rows.chats[0].deletion_started_at = Date.now();
+      expect(await f.listQueue()).toEqual([]);
+    });
+  });
 });
