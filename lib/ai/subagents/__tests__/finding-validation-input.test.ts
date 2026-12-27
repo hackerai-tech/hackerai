@@ -48,13 +48,25 @@ describe("buildFindingValidationInput", () => {
     expect(objective).toContain(JSON.stringify(userScope));
   });
 
-  it("omits invalid method text that could carry query values", () => {
-    const { objective } = buildFindingValidationInput({
+  it("preserves valid HTTP/WebDAV methods up to 32 chars and omits invalid method text", () => {
+    const valid = buildFindingValidationInput({
+      report: { ...report, method: "UPDATEREDIRECTREF" },
+      userScope,
+    }).objective;
+    expect(valid).toContain('"method": "UPDATEREDIRECTREF"');
+
+    const invalid = buildFindingValidationInput({
       report: { ...report, method: "GET /x?token=CANARY123" },
       userScope,
-    });
-    expect(objective).not.toContain("CANARY123");
-    expect(objective).not.toContain('"method"');
+    }).objective;
+    expect(invalid).not.toContain("CANARY123");
+    expect(invalid).not.toContain('"method"');
+
+    const tooLong = buildFindingValidationInput({
+      report: { ...report, method: "A".repeat(33) },
+      userScope,
+    }).objective;
+    expect(tooLong).not.toContain('"method"');
   });
 
   it("never carries the first Agent's proof, evidence, analysis, confidence or severity", () => {
@@ -77,8 +89,11 @@ describe("buildFindingValidationInput", () => {
     ["/search?q=' OR 1=1 -- &page=2", "/search?q&page"],
     ["/run?cmd=x&&LEAK", "/run?cmd"],
     ["/search?<script>LEAK</script>", "/search"],
+    ["https://shop.example.com/x?debug", "https://shop.example.com/x?debug"],
+    ["/api/orders?debug&view=LEAK", "/api/orders?debug&view"],
     ["/api/orders?filter%5Bowner%5D=123", "/api/orders?filter[owner]"],
     ["/api/orders?filter[owner]=123", "/api/orders?filter[owner]"],
+    ["/api/orders?filter%5Bowner%5D", "/api/orders?filter[owner]"],
     ["/api/orders?%3Cscript%3E=LEAK&ok=1", "/api/orders?ok"],
     ["https://a.example.com/x?u=http://b/?LEAK=1", "https://a.example.com/x?u"],
     ["/plain/path", "/plain/path"],
@@ -91,28 +106,45 @@ describe("buildFindingValidationInput", () => {
     expect(objective).not.toContain("LEAK");
   });
 
-  it("redacts query values from embedded URLs in title-derived claim and weakness_class", () => {
+  it("redacts query values and userinfo across HTTP, WebSocket, parenthesized, and scheme-less URLs", () => {
     const { objective } = buildFindingValidationInput({
       report: {
         ...report,
         cwe: undefined,
         title:
-          "Unexpected response at https://shop.example.com/x?token=CANARY123&filter%5Bowner%5D=SECRET456, confirmed on retry.",
-        target: "https://shop.example.com/x?filter%5Bowner%5D=SECRET789",
+          "Unexpected response at https://user:TITLE_PASS@shop.example.com/x?url=(ok)CANARY123&filter%5Bowner%5D=SECRET456, wss://wsuser:WS_PASS@shop.example.com/ws?token=WS_SECRET, and (shop.example.com/y?debug&key=BARE_SECRET).",
+        target:
+          "https://targetuser:TARGET_PASS@shop.example.com/x?filter%5Bowner%5D=SECRET789",
+        endpoint:
+          "https://enduser:END_PASS@shop.example.com/api/orders?id=END_SECRET&debug",
       },
       userScope,
     });
-    expect(objective).not.toContain("CANARY123");
-    expect(objective).not.toContain("SECRET456");
-    expect(objective).not.toContain("SECRET789");
+    for (const secret of [
+      "TITLE_PASS",
+      "CANARY123",
+      "SECRET456",
+      "WS_PASS",
+      "WS_SECRET",
+      "BARE_SECRET",
+      "TARGET_PASS",
+      "SECRET789",
+      "END_PASS",
+      "END_SECRET",
+    ]) {
+      expect(objective).not.toContain(secret);
+    }
     expect(objective).toContain(
-      `"claim": "Unexpected response at https://shop.example.com/x?token&filter[owner], confirmed on retry."`,
+      `"claim": "Unexpected response at https://shop.example.com/x?url&filter[owner], wss://shop.example.com/ws?token, and (shop.example.com/y?debug&key)."`,
     );
     expect(objective).toContain(
-      `"weakness_class": "unexpected response at https://shop.example.com/x?token&filter[owner], confirmed on retry."`,
+      `"weakness_class": "unexpected response at https://shop.example.com/x?url&filter[owner], wss://shop.example.com/ws?token, and (shop.example.com/y?debug&key)."`,
     );
     expect(objective).toContain(
       `"target": "https://shop.example.com/x?filter[owner]"`,
+    );
+    expect(objective).toContain(
+      `"endpoint": "https://shop.example.com/api/orders?id&debug"`,
     );
   });
 
