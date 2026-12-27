@@ -1116,6 +1116,9 @@ const enforceStorageByteLimit = (
     const currentParts = nonCompletedWorkingParts ?? compactedParts;
     const currentPart = currentParts[index];
     const compactedPart = compactNonCompletedPartForStorage(currentPart);
+    if (compactedPart === currentPart) {
+      continue;
+    }
     const prevPartBytes = estimateSizeBytes(currentPart);
     const nextPartBytes = estimateSizeBytes(compactedPart);
     if (nextPartBytes >= prevPartBytes) {
@@ -1137,6 +1140,7 @@ const enforceStorageByteLimit = (
 
   // Fit the largest text first. If it cannot make enough space on its own,
   // continue with the next largest part before giving up the receipt.
+  let maxTextReduction: number | null = null;
   const fitTextAroundReceipt = (): boolean => {
     const textParts = compactedParts
       .flatMap((part, index) =>
@@ -1177,6 +1181,9 @@ const enforceStorageByteLimit = (
       }
     }
 
+    if (isAdditiveJsonEstimator) {
+      maxTextReduction = afterSizeBytes - fittedSizeBytes;
+    }
     return false;
   };
 
@@ -1185,7 +1192,9 @@ const enforceStorageByteLimit = (
     // Inline sandbox links resolve only through stored delivery receipts, so
     // shorten text rather than drop a receipt while that alone meets the cap.
     if (
-      collectSandboxDeliveryReceipts([compactedParts[startIndex]]).length > 0
+      collectSandboxDeliveryReceipts([compactedParts[startIndex]]).length > 0 &&
+      (maxTextReduction === null ||
+        afterSizeBytes - maxTextReduction <= byteLimit)
     ) {
       if (startIndex > 0) {
         compactedParts = compactedParts.slice(startIndex);
@@ -1199,6 +1208,9 @@ const enforceStorageByteLimit = (
     startIndex++;
     compactedCount++;
     if (isAdditiveJsonEstimator) {
+      if (maxTextReduction !== null && isTextPart(droppedPart)) {
+        maxTextReduction = null;
+      }
       const droppedSerialized = JSON.stringify(droppedPart);
       const droppedBytes =
         droppedSerialized === undefined ? 4 : utf8ByteLength(droppedSerialized);

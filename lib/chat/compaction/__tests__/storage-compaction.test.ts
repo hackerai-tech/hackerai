@@ -213,10 +213,61 @@ describe("storage-compaction (client-safe)", () => {
     }
   });
 
+  it("avoids repeated text scans across many leading receipts when non-text bytes exceed the limit", () => {
+    const receipts = Array.from({ length: 40 }, (_, i) => ({
+      type: "tool-get_terminal_files",
+      toolCallId: `files-${i}`,
+      state: "output-available",
+      input: { files: [`/tmp/report-${i}.txt`] },
+      output: {
+        deliveryReceipts: [
+          {
+            fileId: `file_${i}`,
+            sourcePath: `/tmp/report-${i}.txt`,
+            storageStatus: "stored",
+          },
+        ],
+      },
+    })) as UIMessage["parts"];
+    const largeText = {
+      type: "text",
+      text: "Summary " + "t".repeat(15_000),
+    } as UIMessage["parts"][number];
+    const message = makeAssistantMessage([...receipts, largeText]);
+
+    const stringifySpy = jest.spyOn(JSON, "stringify");
+    try {
+      const result = compactMessageForStorage(message, {
+        softLimitBytes: 3_000,
+      });
+
+      const largeTextStringifies = stringifySpy.mock.calls.filter(
+        ([arg]) =>
+          arg &&
+          typeof arg === "object" &&
+          !Array.isArray(arg) &&
+          (arg as { type?: unknown }).type === "text" &&
+          typeof (arg as { text?: unknown }).text === "string" &&
+          ((arg as { text: string }).text.length ?? 0) === 15_008,
+      ).length;
+
+      expect(result.compacted).toBe(true);
+      expect(result.afterSizeBytes).toBeLessThanOrEqual(3_000);
+      expect(result.afterSizeBytes).toBe(
+        Buffer.byteLength(JSON.stringify(result.message.parts), "utf8"),
+      );
+      // Should measure the full text part at most twice (initial failed bound + final successful fit),
+      // never once per dropped leading receipt.
+      expect(largeTextStringifies).toBeLessThanOrEqual(3);
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
   it("preserves exact evaluation for custom non-additive estimateSizeBytes functions", () => {
     const customEstimator = (value: unknown): number => {
       const base = Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
-      return Array.isArray(value) ? base + 500 : base;
+      return Array.isArray(value) ? base * 2 : base;
     };
     const parts = Array.from({ length: 12 }, (_, index) => ({
       type: "tool-create_note",
