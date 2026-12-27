@@ -9,6 +9,7 @@ import {
   useSidebarVisibility,
 } from "../GlobalState";
 import { useToolSidebar } from "@/app/hooks/useToolSidebar";
+import { useSelectedComputerConnection } from "@/app/hooks/useSelectedComputerConnection";
 import { isSidebarFile, isSidebarTerminal } from "@/types/chat";
 
 describe("GlobalState sidebar streaming isolation", () => {
@@ -30,12 +31,13 @@ describe("GlobalState sidebar streaming isolation", () => {
       const core = useGlobalStateCore();
       const { sidebarOpen, sidebarExplicitCloseCount, isGoalSidebar } =
         useSidebarVisibility();
+      const { selectedComputerUnavailable } = useSelectedComputerConnection();
       useLayoutEffect(() => {
         onShellRender();
       });
       return (
         <div data-testid="shell-state">
-          {`${core.chatMode}:${sidebarOpen}:${sidebarExplicitCloseCount}:${isGoalSidebar}`}
+          {`${core.chatMode}:${sidebarOpen}:${sidebarExplicitCloseCount}:${isGoalSidebar}:${selectedComputerUnavailable}`}
         </div>
       );
     }
@@ -102,7 +104,7 @@ describe("GlobalState sidebar streaming isolation", () => {
 
     expect(onShellRender).toHaveBeenCalledTimes(shellBeforeOpen + 1);
     expect(screen.getByTestId("shell-state")).toHaveTextContent(
-      ":true:0:false",
+      ":true:0:false:false",
     );
     expect(screen.getByTestId("tool-0")).toHaveTextContent("active");
     expect(toolRenderCounts[0]).toHaveBeenCalledTimes(
@@ -178,7 +180,9 @@ describe("GlobalState sidebar streaming isolation", () => {
     });
 
     expect(onShellRender).toHaveBeenCalledTimes(shellAfterOpen + 1);
-    expect(screen.getByTestId("shell-state")).toHaveTextContent(":true:0:true");
+    expect(screen.getByTestId("shell-state")).toHaveTextContent(
+      ":true:0:true:false",
+    );
     expect(screen.getByTestId("tool-3")).toHaveTextContent("idle");
     expect(toolRenderCounts[3]).toHaveBeenCalledTimes(
       toolCountsAfterOpen[3] + 2,
@@ -191,7 +195,7 @@ describe("GlobalState sidebar streaming isolation", () => {
 
     expect(onShellRender).toHaveBeenCalledTimes(shellAfterOpen + 2);
     expect(screen.getByTestId("shell-state")).toHaveTextContent(
-      ":false:1:false",
+      ":false:1:false:false",
     );
     expect(actions.getSidebarSnapshot()).toEqual({
       sidebarOpen: false,
