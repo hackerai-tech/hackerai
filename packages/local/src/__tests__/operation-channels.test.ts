@@ -994,4 +994,48 @@ describe("operation channels", () => {
     expect(client.removeSubscription).toHaveBeenCalledWith(sub);
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  it("snapshots retained plain file responses without redundant JSON.parse or TextEncoder allocations", async () => {
+    await router.dispatch(
+      { ...request("snap", "file_read"), fileResponseAck: true },
+      jest.fn(),
+    );
+    subs[0].presence.mockResolvedValue({
+      clients: { receiver: { user: "user-1" } },
+    });
+
+    const parseSpy = jest.spyOn(JSON, "parse");
+    const encodeSpy = jest.spyOn(TextEncoder.prototype, "encode");
+    try {
+      const nestedMeta = { entries: ["a", undefined, Number.NaN] };
+      const reply: Record<string, unknown> = {
+        type: "file_read_result",
+        requestId: "snap",
+        content: "hello café 😀",
+        omitted: undefined,
+        meta: nestedMeta,
+      };
+      await router.publish(reply);
+
+      // OperationChannelRouter.publish avoids its own JSON.parse and TextEncoder.encode
+      // passes (CentrifugoPublishQueue performs its own framing calls downstream).
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+      expect(encodeSpy).toHaveBeenCalledTimes(2);
+
+      // Mutating caller objects after publish must not affect retained replay payload.
+      reply.content = "mutated";
+      nestedMeta.entries[0] = "changed";
+
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(subs[0].publish).toHaveBeenLastCalledWith({
+        type: "file_read_result",
+        requestId: "snap",
+        content: "hello café 😀",
+        meta: { entries: ["a", null, null] },
+      });
+    } finally {
+      parseSpy.mockRestore();
+      encodeSpy.mockRestore();
+    }
+  });
 });

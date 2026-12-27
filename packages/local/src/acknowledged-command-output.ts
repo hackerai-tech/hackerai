@@ -43,7 +43,8 @@ export interface AcknowledgedCommandSettlement {
   publishInFlightAgeMs: number | null;
 }
 
-const TEXT_ENCODER = new TextEncoder();
+import { utf8ByteLength } from "./utf8-byte-length";
+
 const INITIAL_REPLAY_DELAY_MS = 1_000;
 const MAX_REPLAY_DELAY_MS = 10_000;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
@@ -79,6 +80,7 @@ export class AcknowledgedCommandOutput {
   private pumping = false;
   private pumpNeeded = false;
   private resumePending = false;
+  private windowBlocked = false;
   private closed = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private timerWakeAt: number | null = null;
@@ -127,9 +129,7 @@ export class AcknowledgedCommandOutput {
     this.observedFrames++;
     if (chunk.type === "exit" || chunk.type === "error")
       this.terminalType = chunk.type;
-    const bytes = TEXT_ENCODER.encode(
-      chunk.data ?? chunk.message ?? "",
-    ).byteLength;
+    const bytes = utf8ByteLength(chunk.data ?? chunk.message ?? "");
     // Native pipe reads can arrive as thousands of tiny callbacks before the
     // broker replies. Combine only adjacent, never-published data so a small
     // burst doesn't consume the entire frame allowance. Sent sequence IDs and
@@ -157,7 +157,7 @@ export class AcknowledgedCommandOutput {
       tail.bytes += bytes;
       this.bytes += bytes;
       this.peakPendingBytes = Math.max(this.peakPendingBytes, this.bytes);
-      this.triggerPump();
+      this.triggerPumpOnAppend();
       return;
     }
     const sequence = this.nextSequence++;
@@ -179,7 +179,7 @@ export class AcknowledgedCommandOutput {
     });
     this.bytes += bytes;
     this.peakPendingBytes = Math.max(this.peakPendingBytes, this.bytes);
-    this.triggerPump();
+    this.triggerPumpOnAppend();
   }
 
   /** Cumulative receipt; never allow a future/unpublished cursor to discard data. */
@@ -209,6 +209,7 @@ export class AcknowledgedCommandOutput {
       entry.nextRetryAt = -Infinity;
       entry.backoffAttempts = 0;
     }
+    this.windowBlocked = false;
     this.triggerPump(true);
   }
 
@@ -228,6 +229,7 @@ export class AcknowledgedCommandOutput {
       if (id > sequence) break;
       this.bytes -= entry.bytes;
       this.pending.delete(id);
+      this.windowBlocked = false;
     }
     if (
       this.terminalSequence !== undefined &&
@@ -291,6 +293,7 @@ export class AcknowledgedCommandOutput {
       publishInFlightAgeMs: age(this.publishStartedAt),
     });
     this.closed = true;
+    this.windowBlocked = false;
     this.clearTimer();
     this.pending.clear();
     this.bytes = 0;
@@ -312,23 +315,32 @@ export class AcknowledgedCommandOutput {
 
   private scheduleTimer(afterFailure: boolean): void {
     if (this.closed) {
+      this.windowBlocked = false;
       this.clearTimer();
       return;
     }
     const now = Date.now();
     let wakeAt = this.deadline;
+    let windowSaturatedInBackoff = false;
     if (!this.pumping) {
       let count = 0;
+      let allInBackoff = true;
       for (const entry of this.pending.values()) {
-        if (count++ >= 32) break;
+        if (count >= 32) break;
+        count++;
         if (entry.nextRetryAt > now) {
           if (entry.nextRetryAt < wakeAt) wakeAt = entry.nextRetryAt;
-        } else if (!afterFailure) {
-          wakeAt = now;
-          break;
+        } else {
+          allInBackoff = false;
+          if (!afterFailure) {
+            wakeAt = now;
+            break;
+          }
         }
       }
+      windowSaturatedInBackoff = !afterFailure && count === 32 && allInBackoff;
     }
+    this.windowBlocked = windowSaturatedInBackoff;
     if (this.timer !== undefined && this.timerWakeAt === wakeAt) return;
     this.clearTimer();
     const delay = Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(0, wakeAt - now));
@@ -336,8 +348,30 @@ export class AcknowledgedCommandOutput {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.timerWakeAt = null;
+      this.windowBlocked = false;
       void this.pump();
     }, delay);
+  }
+
+  private triggerPumpOnAppend(): void {
+    if (this.closed) return;
+    if (
+      !this.pumping &&
+      this.windowBlocked &&
+      this.timerWakeAt !== null &&
+      Date.now() < this.timerWakeAt
+    ) {
+      if (!this.isActive()) {
+        this.stop(
+          new Error(
+            "Command output acknowledgement deadline exceeded; completion is unknown.",
+          ),
+          "ownership_lost",
+        );
+      }
+      return;
+    }
+    this.triggerPump();
   }
 
   private triggerPump(fromResume = false): void {
@@ -364,8 +398,8 @@ export class AcknowledgedCommandOutput {
     }
     if (this.pumping) return;
     this.pumping = true;
-    // Keep the deadline watchdog armed even if a publish hangs indefinitely.
-    this.scheduleTimer(false);
+    this.windowBlocked = false;
+    let watchdogArmed = false;
     let hadFailure = false;
     try {
       // A sliding window bounds unacknowledged traffic. Lost ACKs and messages
@@ -384,6 +418,11 @@ export class AcknowledgedCommandOutput {
           )
             break;
           if (Date.now() < entry.nextRetryAt) continue;
+          if (!watchdogArmed) {
+            watchdogArmed = true;
+            // Keep the deadline watchdog armed while a publish is awaited.
+            this.scheduleTimer(false);
+          }
           this.highestSent = Math.max(this.highestSent, sequence);
           this.publishAttempts++;
           if (entry.attempts++ > 0) this.replayAttempts++;
