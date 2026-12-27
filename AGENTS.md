@@ -55,10 +55,16 @@ sources under `third_party/` are a separate application dependency.
 
 ## Focused Validation
 
-When writing, reviewing, or removing HackerAI tests, follow the
+Before you write, change, review, or remove a test, even one assertion, load the
 [test-quality skill](.agents/skills/hackerai-test-quality/SKILL.md). Require a
 concrete failure each test would catch; preserve unique regression coverage
 when simplifying the suite. Test count and coverage percentage are not goals.
+
+To show that a test fails without your fix, commit or copy the fixed file, restore
+the old one with `git show <base>:<path>`, and put yours back afterwards. If the
+path was added by the fix and is absent at the base, move or remove it temporarily
+before the test and restore it afterward. Never use `git stash`: every worktree
+shares one stash, and another session may be using it.
 
 Use the smallest check that proves the changed behavior: targeted tests, lint,
 and type checking for the affected scope. Test outcomes and meaningful logic,
@@ -284,9 +290,10 @@ Wait for the PR's current required checks before merging. A newer `main` commit
 alone does not require updating the branch; investigate failed checks or actual
 merge conflicts instead of bypassing them.
 
-Poll once within 30-60 seconds after PR creation to confirm checks started, then
-every 2-3 minutes while CI, Vercel, or Trigger checks are active. If the user asks
-for status, report briefly and continue unless told to stop.
+Wait for checks with your harness's watch tool (in T3 Code,
+`watch_pull_request`) and end the turn; it wakes the thread when they change. Do
+not sleep or loop on check status. Only where no watch tool exists, read the
+checks every 2-3 minutes.
 
 Review available bot and human comments as hypotheses. Fix valid actionable
 findings with the smallest appropriate change, or explain why a suggestion does
@@ -373,9 +380,11 @@ testing does not authorize merging or releasing.
 ## Release Receipts
 
 For every meaningful change, include a short release receipt in the PR
-description and final handoff using the five fields in the
+description using the five fields in the
 [pull request template](pull_request_template.md). Keep each field to one or two
-lines so the founder can approve the result without reading the diff.
+lines so the founder can approve the result without reading the diff. The chat
+handoff links the PR instead of repeating the receipt; it adds only what the
+founder must decide or do.
 
 Link the working Preview/demo and identify the tested commit and environment.
 For docs, CI, or tooling changes without an app demo, link the relevant
