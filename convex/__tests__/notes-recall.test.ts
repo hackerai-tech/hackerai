@@ -153,6 +153,13 @@ function createDb() {
               ]),
               q
             ),
+            lte: (field: string, value: unknown) => (
+              ranges.push([
+                field,
+                (v) => v !== undefined && compare(v, value) <= 0,
+              ]),
+              q
+            ),
           };
           build(q);
           const rows = tables[table]
@@ -893,18 +900,35 @@ describe("notes recall backend", () => {
 
     await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
     expect(db.tables.notes).toHaveLength(25);
-    expect(scheduled).toEqual([
-      {
-        fn: "notes:deleteAllUserNotesBatch",
-        args: { userId: "user-1" },
-      },
-    ]);
+    expect(scheduled).toHaveLength(1);
+    const continuationArgs = scheduled[0]!.args as {
+      userId: string;
+      maxUpdatedAt: number;
+    };
+    expect(scheduled[0]!.fn).toBe("notes:deleteAllUserNotesBatch");
+    expect(continuationArgs.userId).toBe("user-1");
+    expect(typeof continuationArgs.maxUpdatedAt).toBe("number");
+
+    // A note created after deleteAllUserNotes returns must survive the continuation batch.
+    db.tables.notes.push({
+      _id: "notes:post-delete",
+      _creationTime: continuationArgs.maxUpdatedAt + 50,
+      user_id: "user-1",
+      note_id: "post1",
+      title: "Saved after delete-all",
+      content: "Must remain available",
+      category: "findings",
+      tags: [],
+      updated_at: continuationArgs.maxUpdatedAt + 50,
+      tokens: 10,
+    });
 
     scheduled.length = 0;
-    await (notes.deleteAllUserNotesBatch as any).handler(ctxWithScheduler, {
-      userId: "user-1",
-    });
-    expect(db.tables.notes).toHaveLength(0);
+    await (notes.deleteAllUserNotesBatch as any).handler(
+      ctxWithScheduler,
+      continuationArgs,
+    );
+    expect(db.tables.notes.map((n) => n.note_id)).toEqual(["post1"]);
     expect(scheduled).toEqual([]);
   });
 
@@ -950,18 +974,22 @@ describe("notes recall backend", () => {
     // Each note is ~1.5 MiB, so only 2 fit within the 4 MiB batch byte cap.
     expect(db.tables.notes).toHaveLength(3);
     expect(scheduled).toHaveLength(1);
+    const batch1Args = scheduled[0]!.args;
 
     scheduled.length = 0;
-    await (notes.deleteAllUserNotesBatch as any).handler(ctxWithScheduler, {
-      userId: "user-1",
-    });
+    await (notes.deleteAllUserNotesBatch as any).handler(
+      ctxWithScheduler,
+      batch1Args,
+    );
     expect(db.tables.notes).toHaveLength(1);
     expect(scheduled).toHaveLength(1);
+    const batch2Args = scheduled[0]!.args;
 
     scheduled.length = 0;
-    await (notes.deleteAllUserNotesBatch as any).handler(ctxWithScheduler, {
-      userId: "user-1",
-    });
+    await (notes.deleteAllUserNotesBatch as any).handler(
+      ctxWithScheduler,
+      batch2Args,
+    );
     expect(db.tables.notes).toHaveLength(0);
     expect(scheduled).toEqual([]);
   });

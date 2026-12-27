@@ -1169,12 +1169,15 @@ const DELETE_ALL_NOTES_MAX_BYTES = 4 * 1024 * 1024;
 async function deleteNextUserNotesBatch(
   ctx: Pick<MutationCtx, "db" | "scheduler">,
   userId: string,
+  maxUpdatedAt: number,
 ): Promise<boolean> {
   await assertUserCanAccessChatHistory(ctx, userId);
 
   const candidates = await ctx.db
     .query("notes")
-    .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
+    .withIndex("by_user_and_updated", (q) =>
+      q.eq("user_id", userId).lte("updated_at", maxUpdatedAt),
+    )
     .take(DELETE_ALL_NOTES_BATCH_SIZE + 1);
 
   if (candidates.length === 0) {
@@ -1202,6 +1205,7 @@ async function deleteNextUserNotesBatch(
   if (batch.length < candidates.length) {
     await ctx.scheduler.runAfter(0, internal.notes.deleteAllUserNotesBatch, {
       userId,
+      maxUpdatedAt,
     });
     return true;
   }
@@ -1225,7 +1229,8 @@ export const deleteAllUserNotes = mutation({
     }
 
     try {
-      await deleteNextUserNotesBatch(ctx, identity.subject);
+      const maxUpdatedAt = Date.now();
+      await deleteNextUserNotesBatch(ctx, identity.subject, maxUpdatedAt);
       return null;
     } catch (error) {
       console.error("Failed to delete all notes:", error);
@@ -1244,10 +1249,11 @@ export const deleteAllUserNotes = mutation({
 export const deleteAllUserNotesBatch = internalMutation({
   args: {
     userId: v.string(),
+    maxUpdatedAt: v.number(),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
-    await deleteNextUserNotesBatch(ctx, args.userId);
+    await deleteNextUserNotesBatch(ctx, args.userId, args.maxUpdatedAt);
     return null;
   },
 });
