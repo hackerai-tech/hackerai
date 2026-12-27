@@ -603,7 +603,89 @@ export const createChatHandler = () => {
       const uploadBasePath = isAgentMode(mode)
         ? getUploadBasePath(sandboxPreference)
         : undefined;
-      const processMessagesArgs = {
+
+      // For paid chats, no free-tier pre-flight gates block processChatMessages,
+      // so start chat persistence now to overlap Convex I/O with message/file
+      // and moderation processing. Attach a no-op catch so an early rejection
+      // cannot trigger an unhandledRejection before we await it below.
+      const initialChatWritePromise =
+        subscription !== "free"
+          ? handleInitialChatAndUserMessage({
+              chatId,
+              userId,
+              messages: stripLocalDesktopSourcePaths(truncatedMessages),
+              regenerate,
+              chat,
+              isHidden: isAutoContinue ? true : undefined,
+              projectId: projectContext.projectId,
+            })
+          : null;
+      initialChatWritePromise?.catch(() => undefined);
+
+      if (subscription === "free") {
+        await handleInitialChatAndUserMessage({
+          chatId,
+          userId,
+          messages: stripLocalDesktopSourcePaths(truncatedMessages),
+          regenerate,
+          chat,
+          isHidden: isAutoContinue ? true : undefined,
+          projectId: projectContext.projectId,
+        });
+      }
+
+      // The recurring weekly window or capped-refill stage is frozen for this
+      // request's check and settlement.
+      const freeAllowanceResetAssignment =
+        await freeAllowanceResetAssignmentPromise;
+      const freeAllowance = freeAllowancePolicyForAssignment(
+        freeAllowanceResetAssignment,
+      );
+      const freeMonthlyBudgetSnapshot =
+        subscription === "free"
+          ? await checkFreeCostCapWithExposure(
+              () =>
+                checkFreeMonthlyCostLimit(
+                  freeUsageSubject,
+                  undefined,
+                  freeAllowance,
+                ),
+              {
+                posthog,
+                userId,
+                assignment: freeAllowanceResetAssignment,
+                allowance: freeAllowance,
+                surface: isAgentMode(mode) ? "agent" : "ask",
+                mode,
+                dedupeId: requestId,
+              },
+            )
+          : null;
+
+      // Free ask: pre-flight rate-limit before any token counting/model work.
+      const freeAskRateLimitInfo =
+        mode === "ask" && subscription === "free"
+          ? await checkRateLimit(
+              userId,
+              mode,
+              subscription,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              freeQuotaSubject,
+            )
+          : null;
+
+      let {
+        processedMessages,
+        selectedModel,
+        sandboxFiles,
+        platformAuthorized,
+        moderationChecked,
+        allowsFreeAbliteration,
+        moderationTiming,
+      } = await processChatMessages({
         messages: truncatedMessages,
         mode,
         userId,
@@ -616,108 +698,11 @@ export const createChatHandler = () => {
         directGlmVisionEnabled,
         chatId,
         requestId,
-      };
-      const persistInitialChatAndUserMessage = () =>
-        handleInitialChatAndUserMessage({
-          chatId,
-          userId,
-          messages: stripLocalDesktopSourcePaths(truncatedMessages),
-          regenerate,
-          chat,
-          isHidden: isAutoContinue ? true : undefined,
-          projectId: projectContext.projectId,
-        });
+      });
 
-      let freeAllowanceResetAssignment: Awaited<
-        typeof freeAllowanceResetAssignmentPromise
-      >;
-      let freeAllowance: ReturnType<typeof freeAllowancePolicyForAssignment>;
-      let freeMonthlyBudgetSnapshot: Awaited<
-        ReturnType<typeof checkFreeMonthlyCostLimit>
-      > | null = null;
-      let freeAskRateLimitInfo: Awaited<
-        ReturnType<typeof checkRateLimit>
-      > | null = null;
-      let processedChatResult: Awaited<ReturnType<typeof processChatMessages>>;
-
-      if (subscription !== "free") {
-        // Paid requests have no free-tier pre-flight gates, so chat persistence
-        // and message/file/moderation processing can run concurrently.
-        const [chatWriteResult, assignmentResult, processedResult] =
-          await Promise.allSettled([
-            persistInitialChatAndUserMessage(),
-            freeAllowanceResetAssignmentPromise,
-            processChatMessages(processMessagesArgs),
-          ]);
-        if (chatWriteResult.status === "rejected") {
-          throw chatWriteResult.reason;
-        }
-        if (assignmentResult.status === "rejected") {
-          throw assignmentResult.reason;
-        }
-        if (processedResult.status === "rejected") {
-          throw processedResult.reason;
-        }
-        freeAllowanceResetAssignment = assignmentResult.value;
-        freeAllowance = freeAllowancePolicyForAssignment(
-          freeAllowanceResetAssignment,
-        );
-        processedChatResult = processedResult.value;
-      } else {
-        await persistInitialChatAndUserMessage();
-
-        // The recurring weekly window or capped-refill stage is frozen for this
-        // request's check and settlement.
-        freeAllowanceResetAssignment =
-          await freeAllowanceResetAssignmentPromise;
-        freeAllowance = freeAllowancePolicyForAssignment(
-          freeAllowanceResetAssignment,
-        );
-        freeMonthlyBudgetSnapshot = await checkFreeCostCapWithExposure(
-          () =>
-            checkFreeMonthlyCostLimit(
-              freeUsageSubject,
-              undefined,
-              freeAllowance,
-            ),
-          {
-            posthog,
-            userId,
-            assignment: freeAllowanceResetAssignment,
-            allowance: freeAllowance,
-            surface: isAgentMode(mode) ? "agent" : "ask",
-            mode,
-            dedupeId: requestId,
-          },
-        );
-
-        // Free ask: pre-flight rate-limit before any token counting/model work.
-        freeAskRateLimitInfo =
-          mode === "ask"
-            ? await checkRateLimit(
-                userId,
-                mode,
-                subscription,
-                undefined,
-                undefined,
-                undefined,
-                undefined,
-                freeQuotaSubject,
-              )
-            : null;
-
-        processedChatResult = await processChatMessages(processMessagesArgs);
+      if (initialChatWritePromise) {
+        await initialChatWritePromise;
       }
-
-      let {
-        processedMessages,
-        selectedModel,
-        sandboxFiles,
-        platformAuthorized,
-        moderationChecked,
-        allowsFreeAbliteration,
-        moderationTiming,
-      } = processedChatResult;
 
       // Empty after processing → providers reject the request before the route can stream.
       if (!processedMessages || processedMessages.length === 0) {
