@@ -191,11 +191,13 @@ it("deletes a chat's files with that chat, not with a branch of it", async () =>
 it.each([
   {
     action: "regenerating the answer",
+    attachmentsLeft: 1,
     act: (ctx: unknown, chatId: string) =>
       run(deleteLastAssistantMessage, ctx, { chatId }),
   },
   {
     action: "editing the question and dropping its attachment",
+    attachmentsLeft: 0,
     act: (ctx: unknown, _: string, messageId: string) =>
       run(regenerateWithNewContent, ctx, {
         messageId,
@@ -205,7 +207,7 @@ it.each([
   },
 ])(
   "keeps the original chat's files when $action in a branch",
-  async ({ act }) => {
+  async ({ act, attachmentsLeft }) => {
     const chat = await savedChat();
     await chat.save("user", [await chat.upload("question-file")]);
     await chat.save("assistant", [await chat.upload("report")]);
@@ -217,8 +219,16 @@ it.each([
 
     await act(chat.ctx, branchId, inBranch()[0].id);
 
-    // The branch did discard its copy of the answer.
-    expect(inBranch().map((message) => message.role)).toEqual(["user"]);
+    // The branch itself did change: its answer and any dropped attachment went.
+    expect(
+      inBranch().map(({ role, file_ids, parts }) => ({
+        role,
+        fileIds: file_ids?.length ?? 0,
+        fileParts: parts.filter((part: any) => part.type === "file").length,
+      })),
+    ).toEqual([
+      { role: "user", fileIds: attachmentsLeft, fileParts: attachmentsLeft },
+    ]);
     expect(chat.fileNames()).toEqual(["question-file", "report"]);
     expect(chat.deletedObjects()).toEqual([]);
     await expect(chat.downloads("original")).resolves.toEqual(["report"]);
