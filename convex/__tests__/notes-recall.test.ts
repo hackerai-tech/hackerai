@@ -904,24 +904,41 @@ describe("notes recall backend", () => {
     const continuationArgs = scheduled[0]!.args as {
       userId: string;
       maxUpdatedAt: number;
+      maxCreationTime: number;
     };
     expect(scheduled[0]!.fn).toBe("notes:deleteAllUserNotesBatch");
     expect(continuationArgs.userId).toBe("user-1");
     expect(typeof continuationArgs.maxUpdatedAt).toBe("number");
+    expect(typeof continuationArgs.maxCreationTime).toBe("number");
 
-    // A note created after deleteAllUserNotes returns must survive all continuation batches.
-    db.tables.notes.push({
-      _id: "notes:post-delete",
-      _creationTime: continuationArgs.maxUpdatedAt + 50,
-      user_id: "user-1",
-      note_id: "post1",
-      title: "Saved after delete-all",
-      content: "Must remain available",
-      category: "findings",
-      tags: [],
-      updated_at: continuationArgs.maxUpdatedAt + 50,
-      tokens: 10,
-    });
+    // Both a post-request note sharing the exact cutoff updated_at millisecond
+    // (higher _creationTime) and one saved later must survive all continuations.
+    db.tables.notes.push(
+      {
+        _id: "notes:post-same-ms",
+        _creationTime: continuationArgs.maxCreationTime + 0.001,
+        user_id: "user-1",
+        note_id: "postSameMs",
+        title: "Saved in same millisecond after delete-all",
+        content: "Must remain available",
+        category: "findings",
+        tags: [],
+        updated_at: continuationArgs.maxUpdatedAt,
+        tokens: 10,
+      },
+      {
+        _id: "notes:post-later-ms",
+        _creationTime: continuationArgs.maxCreationTime + 50,
+        user_id: "user-1",
+        note_id: "postLaterMs",
+        title: "Saved after delete-all",
+        content: "Must remain available",
+        category: "findings",
+        tags: [],
+        updated_at: continuationArgs.maxUpdatedAt + 50,
+        tokens: 10,
+      },
+    );
 
     let nextArgs: unknown = continuationArgs;
     while (nextArgs) {
@@ -932,7 +949,10 @@ describe("notes recall backend", () => {
       );
       nextArgs = scheduled[0]?.args;
     }
-    expect(db.tables.notes.map((n) => n.note_id)).toEqual(["post1"]);
+    expect(db.tables.notes.map((n) => n.note_id)).toEqual([
+      "postSameMs",
+      "postLaterMs",
+    ]);
     expect(scheduled).toEqual([]);
   });
 
@@ -1024,24 +1044,35 @@ describe("notes recall backend", () => {
       ...db.ctx.db,
       query(table: string) {
         const builder = db.ctx.db.query(table);
-        const wrapResults = (res: any) => ({
+        const recordRows = (rows: Array<Record<string, unknown>>) => {
+          for (const row of rows) {
+            currentTxReadBytes += Buffer.byteLength(
+              JSON.stringify(row),
+              "utf8",
+            );
+          }
+          if (currentTxReadBytes > maxTxReadBytes) {
+            maxTxReadBytes = currentTxReadBytes;
+          }
+          if (currentTxReadBytes >= CONVEX_READ_LIMIT) {
+            throw new Error(
+              `Simulated Convex 16 MiB read limit exceeded: ${currentTxReadBytes}`,
+            );
+          }
+        };
+        const wrapResults = (res: any): any => ({
           ...res,
+          order(direction: "asc" | "desc") {
+            return wrapResults(res.order(direction));
+          },
+          async first() {
+            const row = await res.first();
+            if (row) recordRows([row]);
+            return row;
+          },
           async take(n: number) {
             const rows = await res.take(n);
-            for (const row of rows) {
-              currentTxReadBytes += Buffer.byteLength(
-                JSON.stringify(row),
-                "utf8",
-              );
-            }
-            if (currentTxReadBytes > maxTxReadBytes) {
-              maxTxReadBytes = currentTxReadBytes;
-            }
-            if (currentTxReadBytes >= CONVEX_READ_LIMIT) {
-              throw new Error(
-                `Simulated Convex 16 MiB read limit exceeded: ${currentTxReadBytes}`,
-              );
-            }
+            recordRows(rows);
             return rows;
           },
         });
