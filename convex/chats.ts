@@ -293,7 +293,7 @@ async function deleteMessageForChatDeletion(
   // Copied messages reference the original task's files.
   const fileIdsToDelete =
     !message.source_message_id && message.file_ids?.length
-      ? message.file_ids
+      ? [...new Set(message.file_ids)]
       : [];
   const [files, feedback] = await Promise.all([
     fileIdsToDelete.length > 0
