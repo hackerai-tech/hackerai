@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { PAID_FUNNEL_EVENTS } from "@/lib/analytics/paid-funnel";
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mockCancelSubscription = jest.fn();
@@ -381,7 +381,7 @@ describe("CancelSubscriptionDialog", () => {
     // regular rate kept separate from the charge.
     const summary = screen.getByTestId("downgrade-renewal-summary");
     expect(summary).toHaveTextContent("Estimated next charge");
-    expect(summary).toHaveTextContent(usd(27.5));
+    expect(within(summary).getByText(usd(27.5))).toBeVisible();
     expect(summary).toHaveTextContent(
       `Charged on${longDate(PAUSE_EFFECTIVE_AT)}`,
     );
@@ -468,7 +468,11 @@ describe("CancelSubscriptionDialog", () => {
       screen.getByText(/We cancel the unpaid Pro renewal so it isn't charged/),
     ).toBeVisible();
     const summary = screen.getByTestId("downgrade-renewal-summary");
-    expect(summary).toHaveTextContent(`${usd(25)}/month`);
+    expect(
+      within(summary)
+        .getByText("/month")
+        .parentElement?.textContent?.replace(/\s+/g, " "),
+    ).toBe(`${usd(25)}/month`);
     expect(summary).toHaveTextContent("StartsToday");
     expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
       PAID_FUNNEL_EVENTS.retentionOfferImpressed,
@@ -544,7 +548,11 @@ describe("CancelSubscriptionDialog", () => {
     });
     const summary = screen.getByTestId("downgrade-renewal-summary");
     expect(summary).toHaveTextContent("Pro regular price");
-    expect(summary).toHaveTextContent(`${usd(25)}/month`);
+    expect(
+      within(summary)
+        .getByText("/month")
+        .parentElement?.textContent?.replace(/\s+/g, " "),
+    ).toBe(`${usd(25)}/month`);
     expect(summary).toHaveTextContent(`Starts${longDate(PAUSE_EFFECTIVE_AT)}`);
     expect(summary).not.toHaveTextContent("Estimated next charge");
     expect(

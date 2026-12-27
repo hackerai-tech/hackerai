@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { openRenewalSwitch } from "@/lib/billing/renewal-switch-dialog";
 import { RenewalSwitchDialog } from "../RenewalSwitchDialog";
@@ -58,7 +58,7 @@ describe("RenewalSwitchDialog", () => {
       .replace(/\s+/g, " ");
     const dialog = screen.getByRole("dialog", { name: "Switch to Pro+" });
     expect(dialog).toHaveTextContent("$200.00 canceled");
-    expect(dialog).toHaveTextContent(expectedPrice);
+    expect(within(dialog).getByText(expectedPrice)).toBeVisible();
     expect(dialog).toHaveTextContent("You’re on Free until you pay for Pro+");
     await userEvent.click(screen.getByRole("button", { name: "Keep Ultra" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
