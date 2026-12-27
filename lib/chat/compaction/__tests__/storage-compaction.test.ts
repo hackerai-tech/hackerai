@@ -256,6 +256,8 @@ describe("storage-compaction (client-safe)", () => {
       expect(result.afterSizeBytes).toBe(
         Buffer.byteLength(JSON.stringify(result.message.parts), "utf8"),
       );
+      expect(result.message.parts.slice(0, -1)).toEqual(receipts.slice(28));
+      expect(result.message.parts.at(-1)).toMatchObject({ type: "text" });
       // Should measure the full text part at most twice (initial failed bound + final successful fit),
       // never once per dropped leading receipt.
       expect(largeTextStringifies).toBeLessThanOrEqual(3);
