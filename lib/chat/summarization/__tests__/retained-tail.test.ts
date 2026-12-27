@@ -298,4 +298,78 @@ describe("retained tail selection", () => {
       { type: "text", text: "retained part" },
     ]);
   });
+
+  it("budgets oversized messages in a single backward pass without serializing dropped older parts", () => {
+    let droppedReads = 0;
+    let keptReads = 0;
+
+    const droppedParts = Array.from({ length: 120 }, (_, i) => {
+      const part: Record<string, unknown> = {
+        type: "tool-run_terminal_cmd",
+        toolCallId: `old-${i}`,
+        state: "output-available",
+      };
+      Object.defineProperty(part, "output", {
+        enumerable: true,
+        get() {
+          droppedReads++;
+          return { result: `old output ${i} `.repeat(40) };
+        },
+      });
+      return part;
+    });
+
+    const keptPart: Record<string, unknown> = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "newest",
+      state: "output-available",
+    };
+    Object.defineProperty(keptPart, "output", {
+      enumerable: true,
+      get() {
+        keptReads++;
+        return { result: "recent finding" };
+      },
+    });
+
+    const latestPart: Record<string, unknown> = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "latest",
+      state: "output-available",
+    };
+    Object.defineProperty(latestPart, "output", {
+      enumerable: true,
+      get() {
+        keptReads++;
+        return { result: "latest output" };
+      },
+    });
+
+    const messages: UIMessage[] = [
+      {
+        id: "assistant-big",
+        role: "assistant",
+        parts: [...droppedParts, keptPart, latestPart] as any,
+      },
+    ];
+
+    const budgetForLastTwo =
+      safeCountTokens(JSON.stringify(keptPart)) +
+      safeCountTokens(JSON.stringify(latestPart));
+    keptReads = 0;
+
+    const result = selectRetainedTailForSummarization(messages, {
+      budgetTokens: budgetForLastTwo,
+    });
+
+    // Only the 2 retained parts are inspected once each; dropped older parts are never serialized.
+    expect(droppedReads).toBe(0);
+    expect(keptReads).toBe(2);
+    expect(result.retainedTail).toMatchObject({
+      start_message_id: "assistant-big",
+      start_part_index: 120,
+      retained_part_count: 2,
+    });
+    expect(result.tailMessages[0].parts).toHaveLength(2);
+  });
 });
