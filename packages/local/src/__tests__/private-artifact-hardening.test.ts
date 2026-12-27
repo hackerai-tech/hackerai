@@ -172,14 +172,15 @@ describe("private artifact fallback", () => {
 
       // Second run on an already-hardened tree should not invoke handle.chmod at all.
       const chmodCalls: number[] = [];
+      const realFsPromises =
+        jest.requireActual<typeof import("node:fs/promises")>(
+          "node:fs/promises",
+        );
+      const originalOpen = realFsPromises.open;
       const openSpy = jest
-        .spyOn(fsPromises, "open")
+        .spyOn(realFsPromises, "open")
         .mockImplementation(async (...args) => {
-          const handle = await jest
-            .requireActual<typeof import("node:fs/promises")>(
-              "node:fs/promises",
-            )
-            .open(...args);
+          const handle = await originalOpen(...args);
           const origChmod = handle.chmod.bind(handle);
           handle.chmod = (async (m: number) => {
             chmodCalls.push(m);
@@ -191,6 +192,7 @@ describe("private artifact fallback", () => {
         await expect(hardenExistingTerminalArtifacts([root])).resolves.toBe(
           true,
         );
+        expect(openSpy).toHaveBeenCalled();
         expect(chmodCalls).toHaveLength(0);
       } finally {
         openSpy.mockRestore();

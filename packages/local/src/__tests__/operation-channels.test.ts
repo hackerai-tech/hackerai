@@ -1038,4 +1038,49 @@ describe("operation channels", () => {
       encodeSpy.mockRestore();
     }
   });
+
+  it("preserves nested toJSON(key) semantics including undefined omissions in retained snapshots", async () => {
+    await router.dispatch(
+      { ...request("snap-tojson", "file_read"), fileResponseAck: true },
+      jest.fn(),
+    );
+    subs[0].presence.mockResolvedValue({
+      clients: { receiver: { user: "user-1" } },
+    });
+
+    await router.publish({
+      type: "file_read_result",
+      requestId: "snap-tojson",
+      meta: {
+        toJSON(key: string) {
+          return key;
+        },
+      },
+      dropped: {
+        toJSON() {
+          return undefined;
+        },
+      },
+      items: [
+        {
+          toJSON(key: string) {
+            return `idx-${key}`;
+          },
+        },
+        {
+          toJSON() {
+            return undefined;
+          },
+        },
+      ],
+    });
+
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(subs[0].publish).toHaveBeenLastCalledWith({
+      type: "file_read_result",
+      requestId: "snap-tojson",
+      meta: "meta",
+      items: ["idx-0", null],
+    });
+  });
 });

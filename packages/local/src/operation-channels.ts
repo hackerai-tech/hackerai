@@ -5,7 +5,11 @@ import {
 } from "./centrifugo-transport";
 import { utf8ByteLength } from "./utf8-byte-length";
 
-function snapshotJsonValue(value: unknown, seen?: Set<object>): unknown {
+function snapshotJsonValue(
+  value: unknown,
+  seen?: Set<object>,
+  propertyKey = "",
+): unknown {
   if (
     value === null ||
     typeof value === "string" ||
@@ -24,7 +28,24 @@ function snapshotJsonValue(value: unknown, seen?: Set<object>): unknown {
   }
   const maybeToJson = (value as { toJSON?: unknown }).toJSON;
   if (typeof maybeToJson === "function") {
-    return JSON.parse(JSON.stringify(value));
+    if (propertyKey === "") {
+      const serialized = JSON.stringify(value);
+      return serialized === undefined ? undefined : JSON.parse(serialized);
+    }
+    const wrapper: Record<string, unknown> = {};
+    Object.defineProperty(wrapper, propertyKey, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const parsed = JSON.parse(JSON.stringify(wrapper)) as Record<
+      string,
+      unknown
+    >;
+    return Object.prototype.hasOwnProperty.call(parsed, propertyKey)
+      ? parsed[propertyKey]
+      : undefined;
   }
   const activeSeen = seen ?? new Set<object>();
   if (activeSeen.has(value)) {
@@ -34,7 +55,7 @@ function snapshotJsonValue(value: unknown, seen?: Set<object>): unknown {
     activeSeen.add(value);
     const out = new Array<unknown>(value.length);
     for (let i = 0; i < value.length; i++) {
-      const cloned = snapshotJsonValue(value[i], activeSeen);
+      const cloned = snapshotJsonValue(value[i], activeSeen, String(i));
       out[i] = cloned === undefined ? null : cloned;
     }
     activeSeen.delete(value);
@@ -42,7 +63,8 @@ function snapshotJsonValue(value: unknown, seen?: Set<object>): unknown {
   }
   const proto = Object.getPrototypeOf(value);
   if (proto !== Object.prototype && proto !== null) {
-    return JSON.parse(JSON.stringify(value));
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? undefined : JSON.parse(serialized);
   }
   activeSeen.add(value);
   const out: Record<string, unknown> = {};
@@ -52,6 +74,7 @@ function snapshotJsonValue(value: unknown, seen?: Set<object>): unknown {
     const cloned = snapshotJsonValue(
       (value as Record<string, unknown>)[key],
       activeSeen,
+      key,
     );
     if (cloned === undefined) continue;
     if (key === "__proto__") {
