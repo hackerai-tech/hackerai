@@ -14,12 +14,13 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import {
   changedSince,
+  CIGateError,
   integrationSuites,
   selectPlan,
   planForEvent,
   planOutputs,
 } from "./ci-plan.mjs";
-import { jestArgs } from "./ci.mjs";
+import { jestArgs, main } from "./ci.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const env = {
@@ -362,9 +363,15 @@ function gate(needs) {
   });
 }
 
-test("the actual aggregate command accepts intentional skips and fails closed for every missing or unsuccessful prerequisite", () => {
-  assert.equal(gate(results(all)).status, 0);
-  assert.equal(gate(results(selectPlan(["README.md"]))).status, 0);
+test("the aggregate gate rejects each missing or unsuccessful prerequisite and invalid plan", () => {
+  // Exercise the same entry point and serialized input for the matrix.
+  // An unrelated exception must not count as a gate rejection.
+  const rejects = (needs, label) =>
+    assert.throws(
+      () => main("gate", { CI_NEEDS: JSON.stringify(needs) }),
+      CIGateError,
+      label,
+    );
   for (const job of [
     "changes",
     "lint",
@@ -378,21 +385,28 @@ test("the actual aggregate command accepts intentional skips and fails closed fo
       const needs = results(all);
       if (result) needs[job].result = result;
       else delete needs[job];
-      assert.notEqual(gate(needs).status, 0, `${job}: ${result}`);
+      rejects(needs, `${job}: ${result}`);
     }
   }
   const needs = results(all);
   delete needs.changes.outputs.security;
-  assert.notEqual(gate(needs).status, 0);
+  rejects(needs);
   const badIntegrations = results(all);
   badIntegrations.changes.outputs.integration_suites = '["unknown"]';
-  assert.notEqual(gate(badIntegrations).status, 0);
+  rejects(badIntegrations);
   const emptyIntegrations = results(all);
   emptyIntegrations.changes.outputs.integration_suites = "[]";
-  assert.notEqual(gate(emptyIntegrations).status, 0);
+  rejects(emptyIntegrations);
+});
+
+test("the aggregate CLI accepts intentional skips and reports failures with safe diagnostics", () => {
+  assert.equal(gate(results(all)).status, 0);
+  assert.equal(gate(results(selectPlan(["README.md"]))).status, 0);
   const failed = results(all);
   failed.jest.result = "failure";
-  assert.match(gate(failed).stderr, /CI job did not satisfy its plan: jest/);
+  const rejected = gate(failed);
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /CI job did not satisfy its plan: jest/);
   const malformed = spawnSync(
     process.execPath,
     ["scripts/testing/ci.mjs", "gate"],
