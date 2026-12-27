@@ -177,6 +177,33 @@ describe("subagent runtime authorization", () => {
         }),
       }),
     ).rejects.toThrow("authorization was revoked");
+
+    // Child denial (null, revoked, or rejected) settles immediately without
+    // waiting on a slow or stalled parent lookup.
+    const neverSettlingParent = jest.fn(
+      () => new Promise<{ status: string }>(() => {}),
+    );
+    await expect(
+      assertSubagentRuntimeAuthorized({
+        subagentId: "subagent-1",
+        childTriggerRunId: "child-run",
+        parentTriggerRunId: "parent-run",
+        loadChild: jest.fn(async () => null),
+        retrieveParent: neverSettlingParent,
+      }),
+    ).rejects.toThrow("authorization was revoked");
+
+    await expect(
+      assertSubagentRuntimeAuthorized({
+        subagentId: "subagent-1",
+        childTriggerRunId: "child-run",
+        parentTriggerRunId: "parent-run",
+        loadChild: jest.fn(async () => {
+          throw new Error("Convex unavailable");
+        }),
+        retrieveParent: neverSettlingParent,
+      }),
+    ).rejects.toThrow("Convex unavailable");
   });
 
   it("authorizes immediately before executing every privileged tool", async () => {
