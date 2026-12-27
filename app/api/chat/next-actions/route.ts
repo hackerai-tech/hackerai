@@ -28,12 +28,28 @@ import {
 
 export const maxDuration = 20;
 /**
- * Until when this server skips the flag lookup, after PostHog last said "on".
- * All users share this value, so it is only valid while the flag gives everyone
- * the same answer: remove it before any partial rollout or new test. The flag
- * stays the off switch, so nothing but "on" may be remembered.
+ * Until when each user and plan can skip the flag lookup after PostHog said
+ * "on". Assignments can be user-specific, so a process-global positive cache
+ * would let a control user inherit another user's enabled result.
  */
-let flagOnUntil = 0;
+const FLAG_CACHE_TTL_MS = 60_000;
+const MAX_FLAG_CACHE_ENTRIES = 1_000;
+const flagOnUntilByUser = new Map<string, number>();
+
+const rememberFlagForUser = (key: string, until: number) => {
+  flagOnUntilByUser.set(key, until);
+  // Expire old entries first, then bound the process-local cache if many users
+  // pass through one server instance.
+  const now = Date.now();
+  for (const [cachedKey, cachedUntil] of flagOnUntilByUser) {
+    if (cachedUntil <= now) flagOnUntilByUser.delete(cachedKey);
+  }
+  while (flagOnUntilByUser.size > MAX_FLAG_CACHE_ENTRIES) {
+    const oldest = flagOnUntilByUser.keys().next().value;
+    if (oldest === undefined) break;
+    flagOnUntilByUser.delete(oldest);
+  }
+};
 const empty = (status = 200, reason?: NextActionsDeliveryReason) =>
   NextResponse.json(
     { suggestions: [] },
@@ -163,8 +179,10 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
     const { chatId, messageId } = parsed.data;
     if (!posthog) return empty(200, "analytics_unavailable");
     progress.stage = "eligibility";
-    let enabled = Date.now() < flagOnUntil;
+    const flagCacheKey = `${userId}:${subscription}`;
+    let enabled = (flagOnUntilByUser.get(flagCacheKey) ?? 0) > Date.now();
     if (!enabled) {
+      flagOnUntilByUser.delete(flagCacheKey);
       const askedAt = Date.now();
       const assignment = await getPostHogFlagWithoutExposure(
         posthog,
@@ -176,7 +194,8 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
       // A disabled flag is not a randomized control assignment.
       if (!enabled && assignment !== "control")
         return empty(200, "not_offered");
-      if (enabled) flagOnUntil = askedAt + 60_000;
+      if (enabled)
+        rememberFlagForUser(flagCacheKey, askedAt + FLAG_CACHE_TTL_MS);
     }
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
     const convex = getConvexClient(signal);
