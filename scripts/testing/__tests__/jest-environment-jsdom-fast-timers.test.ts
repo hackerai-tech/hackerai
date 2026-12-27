@@ -77,7 +77,11 @@ describe("FastTimersJSDOMEnvironment", () => {
         );
         try {
           const realDate = env.global.Date;
+          const realSetTimeout = env.global.setTimeout;
           env.fakeTimersModern.useFakeTimers();
+          if (env.global.setTimeout === realSetTimeout) {
+            throw new Error("Expected fake timers to replace setTimeout");
+          }
           if (env.global.Date !== realDate) {
             throw new Error("Expected Date to stay unfaked");
           }
@@ -85,6 +89,9 @@ describe("FastTimersJSDOMEnvironment", () => {
             throw new Error("Expected setImmediate to stay undefined");
           }
           env.fakeTimersModern.useRealTimers();
+          if (env.global.setTimeout !== realSetTimeout) {
+            throw new Error("Expected real timers to restore setTimeout");
+          }
         } finally {
           await env.teardown();
         }
