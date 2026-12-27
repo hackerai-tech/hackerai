@@ -229,7 +229,6 @@ export function sanitizeForConvexValue(
     Array<{ storedKey: string; originalKey: string }> | undefined;
   let userMetadataValue: unknown;
   let hasUserMetadataValue = false;
-  let ownKeyCount = 0;
 
   for (let i = 0; i < keysList.length; i++) {
     const key = keysList[i];
@@ -244,7 +243,6 @@ export function sanitizeForConvexValue(
       }
 
       sanitized[key] = sanitizedChild;
-      ownKeyCount++;
       continue;
     }
 
@@ -252,7 +250,6 @@ export function sanitizeForConvexValue(
     const sanitizedKey = sanitizeInvalidFieldName(key, usedKeys);
     usedKeys.add(sanitizedKey);
     sanitized[sanitizedKey] = sanitizedChild;
-    ownKeyCount++;
     if (!renamedFields) renamedFields = [];
     renamedFields.push({
       storedKey: sanitizedKey,
@@ -269,7 +266,6 @@ export function sanitizeForConvexValue(
       );
       usedKeys.add(sanitizedKey);
       sanitized[sanitizedKey] = userMetadataValue;
-      ownKeyCount++;
       renamedFields.push({
         storedKey: sanitizedKey,
         originalKey: RENAMED_FIELDS_METADATA_KEY,
@@ -277,13 +273,11 @@ export function sanitizeForConvexValue(
     }
 
     sanitized[RENAMED_FIELDS_METADATA_KEY] = renamedFields;
-    ownKeyCount++;
   } else if (hasUserMetadataValue) {
     sanitized[RENAMED_FIELDS_METADATA_KEY] = userMetadataValue;
-    ownKeyCount++;
   }
 
-  if (!isPlainObject(value) && ownKeyCount === 0) {
+  if (!isPlainObject(value) && Object.keys(sanitized).length === 0) {
     seen.delete(value);
     return String(value);
   }

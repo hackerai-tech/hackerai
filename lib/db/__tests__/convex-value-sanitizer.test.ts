@@ -247,13 +247,36 @@ describe("sanitizeForConvexValue", () => {
 
     const colliding = sanitizeForConvexValue({
       $x: "bad",
-      field_x_123: undefined,
+      field_x_mofdap: undefined,
       valid: 42,
     }) as Record<string, unknown>;
     expectConvexCompatibleFieldNames(colliding);
     expect(colliding.valid).toBe(42);
+    expect("field_x_mofdap" in colliding).toBe(false);
+    expect(colliding.field_x_mofdap_1).toBe("bad");
     expect(colliding._convex_renamed_fields).toEqual([
-      expect.objectContaining({ originalKey: "$x" }),
+      { storedKey: "field_x_mofdap_1", originalKey: "$x" },
     ]);
+  });
+
+  it("falls back to String(value) for non-plain objects with no retained own properties", () => {
+    class ToolOutput {
+      ["__proto__"] = "ignored";
+      toString() {
+        return "tool failed";
+      }
+    }
+
+    class OrdinaryOutput {
+      status = "ok";
+      toString() {
+        return "fallback";
+      }
+    }
+
+    expect(sanitizeForConvexValue(new ToolOutput())).toBe("tool failed");
+    expect(sanitizeForConvexValue(new OrdinaryOutput())).toEqual({
+      status: "ok",
+    });
   });
 });
