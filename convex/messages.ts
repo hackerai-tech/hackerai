@@ -158,18 +158,23 @@ export const getSavedFilesByChatId = query({
       .query("messages")
       .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
       .order("desc")
+      .filter((q) =>
+        q.and(
+          q.eq(q.field("role"), "assistant"),
+          q.eq(q.field("user_id"), identity.subject),
+          q.neq(q.field("is_hidden"), true),
+          q.neq(q.field("file_ids"), undefined),
+        ),
+      )
       .paginate(
-        withMessagePageReadLimit({
+        historyPageLimits({
           ...args.paginationOpts,
           numItems: Math.min(args.paginationOpts.numItems, 14),
         }),
       );
+    // A present file_ids field can still be an empty array.
     const messages = result.page.filter(
-      (message) =>
-        message.role === "assistant" &&
-        message.user_id === identity.subject &&
-        message.is_hidden !== true &&
-        (message.file_ids?.length ?? 0) > 0,
+      (message) => (message.file_ids?.length ?? 0) > 0,
     );
     const fileIds = [...new Set(messages.flatMap((m) => m.file_ids ?? []))];
     const files = await Promise.all(fileIds.map((id) => ctx.db.get(id)));
