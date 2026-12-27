@@ -1286,22 +1286,27 @@ function paginatedHistory(rows: Record<string, any>[]) {
   let matches: (row: Record<string, any>) => boolean = () => true;
   const paginate = jest
     .fn<any>()
-    .mockImplementation(async ({ numItems, maximumRowsRead }) => {
-      const eligible = rows.slice(0, maximumRowsRead).filter(matches);
-      const page = eligible.slice(0, numItems);
-      return {
-        page,
-        isDone:
-          (maximumRowsRead === undefined || maximumRowsRead >= rows.length) &&
-          page.length === eligible.length,
-        continueCursor: "",
-      };
+    .mockImplementation(async ({ cursor, numItems, maximumRowsRead }) => {
+      const start = Number(cursor ?? 0);
+      const end = Math.min(
+        rows.length,
+        start + (maximumRowsRead ?? rows.length),
+      );
+      const page = [];
+      let index = start;
+      while (index < end && page.length < numItems) {
+        const row = rows[index++];
+        if (matches(row)) page.push(row);
+      }
+      const isDone = index === rows.length;
+      return { page, isDone, continueCursor: isDone ? "" : String(index) };
     });
   return {
     filter(predicate: (q: any) => boolean) {
       matches = (row) =>
         predicate({
           field: (name: string) => row[name],
+          and: (...values: boolean[]) => values.every(Boolean),
           eq: (a: unknown, b: unknown) => a === b,
           neq: (a: unknown, b: unknown) => a !== b,
           or: (a: boolean, b: boolean) => a || b,
@@ -2135,37 +2140,21 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
   function context(
     owner: string | null = USER_ID,
     legacyOwner: string | null = null,
+    recent = Array.from({ length: 14 }, () =>
+      makeMessage({ role: "assistant", file_ids: [] }),
+    ),
   ) {
     const chatOwners = { access: owner, legacy: legacyOwner };
-    const paginate = jest
-      .fn<any>()
-      .mockImplementation(async ({ cursor }: { cursor: string | null }) =>
-        cursor === "older"
-          ? {
-              page: [
-                makeMessage({
-                  id: "older-message",
-                  role: "assistant",
-                  parts: [],
-                  file_ids: [report._id, report._id, "missing", "foreign"],
-                }),
-              ],
-              isDone: true,
-              continueCursor: "",
-            }
-          : {
-              page: [
-                makeMessage(),
-                makeMessage({
-                  role: "assistant",
-                  is_hidden: true,
-                  file_ids: ["hidden"],
-                }),
-              ],
-              isDone: false,
-              continueCursor: "older",
-            },
-      );
+    const history = paginatedHistory([
+      ...recent,
+      makeMessage({
+        id: "older-message",
+        role: "assistant",
+        parts: [],
+        file_ids: [report._id, report._id, "missing", "foreign"],
+      }),
+    ]);
+    const { paginate } = history;
     const get = jest
       .fn<any>()
       .mockImplementation(async (id: string) =>
@@ -2199,7 +2188,7 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
                         : { id: CHAT_ID, user_id: chatOwners.legacy },
                   }),
                 }
-              : { withIndex: () => ({ order: () => ({ paginate }) }) },
+              : { withIndex: () => ({ order: () => history }) },
         ),
         get,
       },
@@ -2217,7 +2206,42 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
       .map(([line]) => String(line))
       .filter((line) => line.includes("saved_files_chat_missing"));
 
-  it("retains the cursor across empty recent pages and finds old saved IDs even with no tool history", async () => {
+  it("skips non-candidates before filling a saved file page", async () => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const candidate = { role: "assistant", file_ids: ["skipped"] };
+    const { ctx, get } = context(USER_ID, null, [
+      makeMessage({ role: "assistant" }),
+      makeMessage({ ...candidate, is_hidden: true }),
+      makeMessage({ ...candidate, user_id: "other-user" }),
+      makeMessage({ ...candidate, role: "user" }),
+    ]);
+    const result = await getSavedFilesByChatId.handler(ctx, {
+      chatId: CHAT_ID,
+      paginationOpts: { numItems: 1, cursor: null },
+    });
+    expect(result.page.map((entry) => entry.id)).toEqual(["older-message"]);
+    expect(get).not.toHaveBeenCalledWith("skipped");
+  });
+
+  it("continues after an empty scan bounded by a tighter caller limit", async () => {
+    const { getSavedFilesByChatId } = await import("../messages");
+    const { ctx, get, paginate } = context(USER_ID, null, [makeMessage()]);
+    const opts = { numItems: 14, maximumRowsRead: 1, maximumBytesRead: 4096 };
+    const first = await getSavedFilesByChatId.handler(ctx, {
+      chatId: CHAT_ID,
+      paginationOpts: { ...opts, cursor: null },
+    });
+    expect(first).toEqual({ page: [], isDone: false, continueCursor: "1" });
+    expect(paginate).toHaveBeenCalledWith({ ...opts, cursor: null });
+    expect(get).not.toHaveBeenCalled();
+    const next = await getSavedFilesByChatId.handler(ctx, {
+      chatId: CHAT_ID,
+      paginationOpts: { ...opts, cursor: first.continueCursor },
+    });
+    expect(next.page.map((entry) => entry.id)).toEqual(["older-message"]);
+  });
+
+  it("retains the cursor across empty file arrays and finds old saved IDs even with no tool history", async () => {
     const { getSavedFilesByChatId } = await import("../messages");
     const { ctx, paginate, get } = context();
     const recent = await getSavedFilesByChatId.handler(ctx, {
@@ -2227,7 +2251,7 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
     expect(recent).toEqual({
       page: [],
       isDone: false,
-      continueCursor: "older",
+      continueCursor: "14",
     });
     expect(get).not.toHaveBeenCalled();
     const older = await getSavedFilesByChatId.handler(ctx, {
@@ -2251,6 +2275,7 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
     expect(paginate).toHaveBeenNthCalledWith(1, {
       numItems: 14,
       cursor: null,
+      maximumRowsRead: 2048,
       maximumBytesRead: 4 * 1024 * 1024,
     });
     expect(older.isDone).toBe(true);
@@ -2285,7 +2310,7 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
       chatId: CHAT_ID,
       paginationOpts: { numItems: 14, cursor: null },
     });
-    expect(recent.continueCursor).toBe("older");
+    expect(recent.continueCursor).toBe("14");
     paginate.mockClear();
     // Deletion removes the access row and chat in one transaction.
     chatOwners.access = null;
@@ -2328,7 +2353,7 @@ describe("getSavedFilesByChatId — workspace-independent saved downloads", () =
     const { getSavedFilesByChatId } = await import("../messages");
     const args = {
       chatId: CHAT_ID,
-      paginationOpts: { numItems: 14, cursor: "older" },
+      paginationOpts: { numItems: 14, cursor: "14" },
     };
     const owned = context(null, USER_ID);
     const result = await getSavedFilesByChatId.handler(owned.ctx, args);
