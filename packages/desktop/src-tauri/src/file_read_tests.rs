@@ -115,3 +115,175 @@ async fn file_read_preserves_uncapped_invalid_bytes_and_range_metadata() {
     assert_eq!(response["startLine"], 2);
     assert_eq!(response["totalLines"], 3);
 }
+
+#[test]
+fn swar_newline_count_matches_scalar_across_borrow_edge_cases() {
+    // Specifically exercises 0x0A followed by 0x0B / 0x09 / 0x0A across every
+    // 8-byte alignment where a borrowing SWAR formula would false-positive.
+    let cases: [&[u8]; 7] = [
+        b"",
+        b"\n",
+        b"\n\x0b\n\x0b\n\x0b\n\x0b\n",
+        b"a\n\x0b\x09\x00\xff\x7f\x80\n\x0b",
+        b"\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0a\x0b",
+        b"0123456\n\x0b89abcdef\x0b\n",
+        &[
+            0x0b, 0x0a, 0x0b, 0x0a, 0x09, 0x0a, 0x00, 0x0a, 0x0b, 0x01, 0x80, 0x7f,
+        ],
+    ];
+    for case in cases {
+        let expected = case.iter().filter(|&&b| b == b'\n').count() as u64;
+        assert_eq!(
+            crate::count_newlines_swar(case),
+            expected,
+            "mismatch for {:?}",
+            case
+        );
+    }
+
+    // Exhaustive 0..=255 sliding pattern across all 8 alignments.
+    let mut all_bytes = Vec::with_capacity(2048);
+    for shift in 0..8usize {
+        for b in 0u8..=255 {
+            all_bytes.push(b);
+            if (b as usize + shift) % 5 == 0 {
+                all_bytes.push(b'\n');
+                all_bytes.push(0x0b);
+            }
+        }
+    }
+    let expected = all_bytes.iter().filter(|&&b| b == b'\n').count() as u64;
+    assert_eq!(crate::count_newlines_swar(&all_bytes), expected);
+}
+
+#[test]
+fn streaming_authorized_message_digest_matches_canonical_sha256() {
+    use sha2::{Digest, Sha256};
+
+    let payloads = [
+        json!({}),
+        json!({"type": "file_stat", "path": "/tmp/example.txt"}),
+        json!({
+            "type": "file_write",
+            "path": "/tmp/unicode-€-😀.txt",
+            "content": "line 1\n\"quoted\" \\ slash \u{0000} € 😀\n".repeat(400),
+            "isBase64": false,
+            "nested": [1, true, null, {"a": "b"}]
+        }),
+    ];
+    for payload in payloads {
+        let expected = format!(
+            "{:x}",
+            Sha256::digest(&serde_json::to_vec(&payload).unwrap())
+        );
+        let actual = crate::authorized_message_digest(&payload).unwrap();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[tokio::test]
+async fn dispatch_desktop_file_request_handles_all_file_ops_without_json_roundtrip() {
+    let fixture = Fixture::new();
+    let target = fixture.root.join("dispatch.txt");
+    let target_str = target.to_string_lossy().to_string();
+
+    let missing = crate::dispatch_desktop_file_request(json!({
+        "type": "file_stat",
+        "path": target_str,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(missing["kind"], "missing");
+
+    let wrote = crate::dispatch_desktop_file_request(json!({
+        "type": "file_write",
+        "path": target_str,
+        "content": "alpha\nbeta\ngamma\n",
+        "is_base64": false,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(wrote["ok"], true);
+
+    let appended = crate::dispatch_desktop_file_request(json!({
+        "type": "file_append",
+        "path": target_str,
+        "content": "delta\n",
+        "is_base64": false,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(appended["ok"], true);
+
+    let read = crate::dispatch_desktop_file_request(json!({
+        "type": "file_read",
+        "path": target_str,
+        "range_start": 2,
+        "range_end": 3,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(read["content"], "beta\ngamma\n");
+    assert_eq!(read["totalLines"], 4);
+    assert_eq!(read["startLine"], 2);
+    assert_eq!(read["truncated"], false);
+
+    let list = crate::dispatch_desktop_file_request(json!({
+        "type": "file_list",
+        "path": fixture.root.to_string_lossy().to_string(),
+    }))
+    .await
+    .unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["name"], "dispatch.txt");
+
+    let removed = crate::dispatch_desktop_file_request(json!({
+        "type": "file_remove",
+        "path": target_str,
+    }))
+    .await
+    .unwrap();
+    assert_eq!(removed["ok"], true);
+
+    let err = crate::dispatch_desktop_file_request(json!({
+        "type": "unknown_op",
+        "path": target_str,
+    }))
+    .await
+    .unwrap_err();
+    assert!(err.contains("Unsupported desktop file request type"));
+}
+
+#[tokio::test]
+async fn file_read_handles_empty_and_large_streaming_paths() {
+    let fixture = Fixture::new();
+
+    let empty = fixture.read(b"", json!({})).await;
+    assert_eq!(content(&empty), "");
+    assert_eq!(empty["totalLines"], 0);
+    assert_eq!(empty["truncated"], false);
+
+    // Trigger large-file path with small max_full_bytes: both tooLarge and ranged.
+    let lines = (1..=200)
+        .map(|i| format!("line-{i:04}-payload\n"))
+        .collect::<String>();
+    let too_large = fixture
+        .read(lines.as_bytes(), json!({"max_full_bytes": 128}))
+        .await;
+    assert_eq!(too_large["tooLarge"], true);
+    assert_eq!(too_large["totalLines"], 200);
+
+    let ranged_large = fixture
+        .read(
+            lines.as_bytes(),
+            json!({"max_full_bytes": 128, "range_start": 150, "range_end": 152}),
+        )
+        .await;
+    assert_eq!(
+        content(&ranged_large),
+        "line-0150-payload\nline-0151-payload\nline-0152-payload\n"
+    );
+    assert_eq!(ranged_large["startLine"], 150);
+    assert_eq!(ranged_large["totalLines"], 0);
+    assert_eq!(ranged_large["truncated"], false);
+}
