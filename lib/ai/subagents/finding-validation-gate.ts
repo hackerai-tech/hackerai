@@ -1,4 +1,8 @@
-import { deriveFindingCategory } from "@/lib/findings/category";
+import {
+  deriveFindingCategory,
+  FINDING_CATEGORIES,
+  type FindingCategory,
+} from "@/lib/findings/category";
 import type { CreateVulnerabilityReportInput } from "@/lib/findings/validation";
 import { normalizeNoteTarget } from "@/lib/notes/policy";
 import type { AgentPermissionMode, SubscriptionTier } from "@/types/chat";
@@ -14,40 +18,132 @@ type CheckedFinding = Pick<
   "title" | "target" | "endpoint" | "cwe"
 >;
 
+const BROAD_FINDING_CATEGORIES: ReadonlySet<string> = new Set(
+  FINDING_CATEGORIES.filter((category) => category !== "other"),
+);
+
+const DEFAULT_SCHEME_PORTS: Readonly<Record<string, string>> = {
+  "http:": "80",
+  "https:": "443",
+  "ws:": "80",
+  "wss:": "443",
+  "ftp:": "21",
+  "ftps:": "990",
+  "ssh:": "22",
+  "sftp:": "22",
+};
+
 const normalizeText = (value: string): string =>
   value.normalize("NFKC").trim().toLowerCase().replace(/\s+/g, " ");
 
-const decodeSafeParamName = (part: string): string[] => {
-  const eqIndex = part.indexOf("=");
-  if (eqIndex <= 0) return [];
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(part.slice(0, eqIndex));
-  } catch {
-    return [];
+const SAFE_PARAM_NAME = /^[\w.[\]-]+$/;
+const BARE_HOST_PATTERN =
+  /^(?:localhost|\[[0-9a-f:.]+\]|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?$/i;
+
+/** Strip `userinfo@` credentials from scheme or bare-host URLs without touching paths. */
+export const stripUrlUserinfo = (location: string): string => {
+  const schemeMatch = location.match(
+    /^([a-z][a-z0-9+.-]*:\/\/)([^/?#]*)(.*)$/i,
+  );
+  if (schemeMatch) {
+    const [, scheme, authority, rest] = schemeMatch;
+    const atIndex = authority.lastIndexOf("@");
+    return atIndex >= 0
+      ? `${scheme}${authority.slice(atIndex + 1)}${rest}`
+      : location;
   }
-  return /^[\w.[\]-]+$/.test(decoded) ? [decoded] : [];
+  const bareMatch = location.match(/^([^/?#]+)([/?#].*)?$/);
+  if (!bareMatch) return location;
+  const [, authority, rest = ""] = bareMatch;
+  const atIndex = authority.lastIndexOf("@");
+  if (atIndex < 0) return location;
+  const userinfo = authority.slice(0, atIndex);
+  const host = authority.slice(atIndex + 1);
+  if (
+    BARE_HOST_PATTERN.test(host) &&
+    (userinfo.includes(":") || rest.startsWith("/") || rest.startsWith("?"))
+  ) {
+    return `${host}${rest}`;
+  }
+  return location;
 };
 
-/** Keep parameter names but drop their values, which often hold the payload. */
+const decodeSafeParamName = (rawName: string): string | undefined => {
+  if (!rawName) return undefined;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawName);
+  } catch {
+    return undefined;
+  }
+  return SAFE_PARAM_NAME.test(decoded) ? decoded : undefined;
+};
+
+/** Keep parameter names (including safe valueless flags like ?debug) but drop values and URL userinfo. */
 export const withoutPayloadValues = (location: string): string => {
-  const [path, ...query] = location.split("#")[0].split("?");
-  const names = query.join("?").split("&").flatMap(decodeSafeParamName);
+  const withoutUserinfo = stripUrlUserinfo(location);
+  const [path, ...query] = withoutUserinfo.split("#")[0].split("?");
+  if (query.length === 0) return path;
+  const parts = query.join("?").split("&");
+  const names: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    const eqIndex = part.indexOf("=");
+    if (eqIndex > 0) {
+      const name = decodeSafeParamName(part.slice(0, eqIndex));
+      if (name) names.push(name);
+    } else if (eqIndex === -1 && parts[i - 1] !== "") {
+      // Skip bare tokens right after `&&` (shell chains like `?cmd=x&&LEAK`)
+      // while retaining genuine valueless query flags like `?debug`.
+      const name = decodeSafeParamName(part);
+      if (name) names.push(name);
+    }
+  }
   return names.length > 0 ? `${path}?${names.join("&")}` : path;
 };
 
-const EMBEDDED_URL_PATTERN = /\bhttps?:\/\/[^\s<>"'`)]+/gi;
-const TRAILING_PUNCTUATION = /[.,;:!?]+$/;
+const EMBEDDED_URL_PATTERN =
+  /\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]+|(?<![:/\w@])(?:[^\s/@<>"'`]+@)?(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?(?:\/[^\s<>"'`]*|\?[^\s<>"'`]+)|(?<![:/\w@])[^\s/@:<>"'`]+:[^\s/@<>"'`]+@(?:localhost|(?:\d{1,3}\.){3}\d{1,3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63})(?::\d{1,5})?|(?<![:\w/])\/[^\s<>"'`?]*\?[^\s<>"'`]+/gi;
 
-/** Strip query values from URLs inside free-text titles without truncating prose. */
+/** Separate trailing prose punctuation and unmatched closing brackets from a URL token. */
+const splitTrailingUrlSuffix = (raw: string): [string, string] => {
+  let end = raw.length;
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (/[.,;:!?]/.test(ch)) {
+      end--;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      const open = ch === ")" ? "(" : ch === "]" ? "[" : "{";
+      let opens = 0;
+      let closes = 0;
+      for (let i = 0; i < end; i++) {
+        if (raw[i] === open) opens++;
+        else if (raw[i] === ch) closes++;
+      }
+      if (closes > opens) {
+        end--;
+        continue;
+      }
+    }
+    break;
+  }
+  return [raw.slice(0, end), raw.slice(end)];
+};
+
+/** Strip query values and credentials from URLs inside free-text titles without truncating prose. */
 export const redactEmbeddedUrls = (text: string): string =>
   text.replace(EMBEDDED_URL_PATTERN, (match) => {
-    const trailing = match.match(TRAILING_PUNCTUATION)?.[0] ?? "";
-    const rawUrl = trailing ? match.slice(0, -trailing.length) : match;
+    const [rawUrl, trailing] = splitTrailingUrlSuffix(match);
     return `${withoutPayloadValues(rawUrl)}${trailing}`;
   });
 
-/** Without a CWE or known category, the title keeps unrelated findings apart. */
+/**
+ * Specific weakness identifier for a finding: canonical CWE when provided,
+ * otherwise derived category or normalized redacted title.
+ */
 export const findingWeaknessClass = ({
   cwe,
   title,
@@ -62,11 +158,16 @@ export const findingWeaknessClass = ({
 };
 
 const urlHost = (value: string): string | undefined => {
-  if (!/^https?:\/\//i.test(value)) return undefined;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) return undefined;
   try {
     const url = new URL(value);
-    const hostname = url.hostname.replace(/\.$/, "");
-    return url.port ? `${hostname}:${url.port}` : hostname;
+    if (url.protocol === "file:") return undefined;
+    const hostname = url.hostname.replace(/\.$/, "").toLowerCase();
+    if (!hostname) return undefined;
+    const rawPort = url.port ? String(Number(url.port)) : "";
+    const port =
+      rawPort && rawPort !== DEFAULT_SCHEME_PORTS[url.protocol] ? rawPort : "";
+    return port ? `${hostname}:${port}` : hostname;
   } catch {
     return undefined;
   }
@@ -81,31 +182,101 @@ const canonicalizeBareAuthority = (authority: string): string => {
     : `${portMatch[1]}:${port}`;
 };
 
-/** An absolute endpoint names the real host; otherwise read it from the target. */
+const SINGLE_LABEL_HOST = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+
+/**
+ * An absolute endpoint names the real host; otherwise read it from the target.
+ *
+ * Host rules:
+ * - Network URLs (`http`, `https`, `ws`, `wss`, `ftp`, `ssh`, etc., excluding
+ *   `file:`) always extract their canonical hostname + non-default port.
+ * - Bare targets extract a host when unambiguous: multi-label/IP/port
+ *   authorities (`shop.example.com/store`, `intranet:8080/api`), `localhost`
+ *   (with or without path), or a pathless single DNS label (`intranet`).
+ * - Bare single-label targets with a path (`intranet/api`, `services/auth`)
+ *   are ambiguous with relative filesystem paths and therefore compare whole,
+ *   alongside absolute/relative paths (`/work/app`, `./src`) and descriptions.
+ */
 const findingHost = ({
   target,
   endpoint,
 }: Pick<CheckedFinding, "target" | "endpoint">): string => {
   const host = urlHost(endpoint ?? "") ?? urlHost(target);
   if (host) return host;
-  const trimmedTarget = target.trim();
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedTarget)) {
+  const trimmedTarget = stripUrlUserinfo(target.trim());
+  if (
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmedTarget) ||
+    /^(?:[./\\~]|[a-z]:[\\/])/i.test(trimmedTarget)
+  ) {
     return normalizeText(trimmedTarget);
   }
+  const hasPath = /[/?#\\]/.test(trimmedTarget);
   const authority = trimmedTarget.split(/[/?#]/)[0];
-  const bare =
-    /[.:]/.test(authority) || authority.toLowerCase() === "localhost"
-      ? normalizeNoteTarget(authority)
-      : undefined;
-  // Local paths and descriptions have no host, so compare them whole.
+  const isUnambiguousBareHost =
+    /[.:]/.test(authority) ||
+    authority.toLowerCase() === "localhost" ||
+    (!hasPath && SINGLE_LABEL_HOST.test(authority));
+  const bare = isUnambiguousBareHost
+    ? normalizeNoteTarget(authority)
+    : undefined;
+  // Local paths, descriptions, and ambiguous `label/path` targets compare whole.
   return bare?.ok
     ? canonicalizeBareAuthority(bare.target)
-    : normalizeText(target);
+    : normalizeText(trimmedTarget);
 };
 
 /** One automatic check covers the same weakness across a host's endpoints. */
 export const findingCheckKey = (finding: CheckedFinding): string =>
   JSON.stringify([findingHost(finding), findingWeaknessClass(finding)]);
+
+const parseCheckKey = (key: string): readonly [string, string] | undefined => {
+  try {
+    const parsed = JSON.parse(key);
+    return Array.isArray(parsed) &&
+      parsed.length === 2 &&
+      typeof parsed[0] === "string" &&
+      typeof parsed[1] === "string"
+      ? [parsed[0], parsed[1]]
+      : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const isExplicitCwe = (weakness: string): boolean => /^cwe-\d+$/.test(weakness);
+
+/**
+ * Policy for deduplicating automatic checks on the same host:
+ * - Distinct explicit CWEs stay separate (e.g. CWE-89 SQLi vs CWE-78 command
+ *   injection, or CWE-918 SSRF vs CWE-352 CSRF).
+ * - An explicit CWE and an untagged finding in the same derived category on the
+ *   same host deduplicate in either order (e.g. CWE-89 and untagged "SQL
+ *   injection"), preventing two automatic checks on one underlying weakness.
+ */
+const matchesStartedCheckKey = (
+  candidateKey: string,
+  startedKey: string,
+): boolean => {
+  if (candidateKey === startedKey) return true;
+  const candidate = parseCheckKey(candidateKey);
+  const started = parseCheckKey(startedKey);
+  if (!candidate || !started || candidate[0] !== started[0]) return false;
+  const [, weakA] = candidate;
+  const [, weakB] = started;
+  if (isExplicitCwe(weakA) && BROAD_FINDING_CATEGORIES.has(weakB)) {
+    return (
+      deriveFindingCategory({ cwe: weakA, title: "" }) ===
+      (weakB as FindingCategory)
+    );
+  }
+  if (isExplicitCwe(weakB) && BROAD_FINDING_CATEGORIES.has(weakA)) {
+    return (
+      deriveFindingCategory({ cwe: weakB, title: "" }) ===
+      (weakA as FindingCategory)
+    );
+  }
+  return false;
+};
 
 export type AutomaticFindingCheckSkipReason =
   | "unsupported_report"
@@ -154,7 +325,8 @@ export const decideAutomaticFindingCheck = ({
   if (!autoCheckEnabled) return skip("disabled_by_user");
   if (repeatedOccurrence) return skip("repeated_occurrence");
   const key = findingCheckKey(finding);
-  if (startedCheckKeys.includes(key)) return skip("same_weakness_on_host");
+  if (startedCheckKeys.some((started) => matchesStartedCheckKey(key, started)))
+    return skip("same_weakness_on_host");
   if (startedCheckKeys.length >= FINDING_VALIDATION_MAX_AUTO_PER_RUN)
     return skip("run_limit");
   return { eligible: true, key };
