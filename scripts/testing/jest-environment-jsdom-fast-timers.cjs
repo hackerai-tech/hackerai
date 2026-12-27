@@ -1,5 +1,4 @@
 const JSDOMEnvironment = require("jest-environment-jsdom").TestEnvironment;
-const { ModernFakeTimers } = require("@jest/fake-timers");
 
 /**
  * JSDOM omits Node's `setImmediate` from its window global, so
@@ -18,12 +17,13 @@ class FastTimersJSDOMEnvironment extends JSDOMEnvironment {
       this.global.setImmediate = setImmediate;
       this.global.clearImmediate = clearImmediate;
       if (this.fakeTimersModern) {
+        const ModernFakeTimers = this.fakeTimersModern.constructor;
         this.fakeTimersModern.dispose();
+        this.fakeTimersModern = new ModernFakeTimers({
+          config: config.projectConfig,
+          global: this.global,
+        });
       }
-      this.fakeTimersModern = new ModernFakeTimers({
-        config: config.projectConfig,
-        global: this.global,
-      });
     }
   }
 }
