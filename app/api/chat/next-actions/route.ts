@@ -482,7 +482,9 @@ export async function DELETE(req: NextRequest) {
   }, 10_000);
   slowTimer.unref?.();
   try {
-    const { userId } = await getUserIDAndPro(req);
+    const { userId } = await getUserIDAndPro(req, undefined, undefined, {
+      skipEntitlements: true,
+    });
     stage = "read_request";
     const raw = await req.text();
     if (raw.length > 512) return empty(400);

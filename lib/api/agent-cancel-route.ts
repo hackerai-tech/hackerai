@@ -115,7 +115,9 @@ export const createAgentCancelPost =
       }
 
       stage = "authenticate";
-      const authContext = await getUserIDAndPro(req);
+      const authContext = await getUserIDAndPro(req, undefined, undefined, {
+        skipEntitlements: true,
+      });
       userId = authContext.userId;
 
       stage = "get_chat";

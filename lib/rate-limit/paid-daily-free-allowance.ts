@@ -366,12 +366,19 @@ export async function getPaidDailyFreeAllowanceStatus(
   let rawLegacyReservation: unknown;
   try {
     [rawRequestsUsed, rawCostUsed, rawReservation, rawLegacyReservation] =
-      await Promise.all([
-        redis.get(requestsKey),
-        redis.get(costKey),
-        redis.get(reservationKey),
-        redis.get(legacyReservationKey),
-      ]);
+      typeof redis.mget === "function"
+        ? await redis.mget(
+            requestsKey,
+            costKey,
+            reservationKey,
+            legacyReservationKey,
+          )
+        : await Promise.all([
+            redis.get(requestsKey),
+            redis.get(costKey),
+            redis.get(reservationKey),
+            redis.get(legacyReservationKey),
+          ]);
   } catch {
     return baseStatus("redis_unavailable");
   }
@@ -426,39 +433,57 @@ export async function reservePaidDailyFreeAllowanceRequest(
   } = {},
 ): Promise<PaidDailyFreeAllowanceReservation> {
   const requireExistingConsent = options.requireExistingConsent === true;
-  const status = await getPaidDailyFreeAllowanceStatus(ctx);
-  if (!status.available) {
+  const staticReason = getStaticUnavailableReason(ctx);
+  if (staticReason) {
+    const status = baseStatus(staticReason);
     return { allowed: false, status, blockReason: status.unavailableReason };
+  }
+
+  const costLimitDollars = getPaidDailyFreeAllowanceCostLimitDollars();
+  const costLimitPoints = dollarsToPoints(costLimitDollars);
+  const { bucket, reset, ttlMs } = getCurrentUtcDayWindow();
+  const makeStatus = (
+    overrides: Partial<PaidDailyFreeAllowanceStatus> = {},
+  ): PaidDailyFreeAllowanceStatus => ({
+    type: "paid_daily_free_allowance",
+    available: false,
+    requestsUsed: 0,
+    costLimitDollars,
+    costUsedDollars: 0,
+    costRemainingDollars: costLimitDollars,
+    costLimitPoints,
+    costUsedPoints: 0,
+    costRemainingPoints: costLimitPoints,
+    resetTime: new Date(reset),
+    resetTimestamp: reset,
+    ...overrides,
+  });
+
+  if (costLimitPoints <= 0) {
+    const status = makeStatus({ unavailableReason: "cost_limit_reached" });
+    return { allowed: false, status, blockReason: "cost_limit_reached" };
   }
 
   const redis = getRedisClient();
   if (!redis) {
-    if (requireExistingConsent && status.requestsUsed < 1) {
-      return { allowed: false, status, blockReason: "consent_required" };
-    }
     if (process.env.NODE_ENV !== "production") {
+      const status = makeStatus({ available: true, rateLimitSkipped: true });
+      if (requireExistingConsent) {
+        return { allowed: false, status, blockReason: "consent_required" };
+      }
       return {
         allowed: true,
         status: {
           ...status,
-          requestsUsed: status.requestsUsed + 1,
-          rateLimitSkipped: true,
+          requestsUsed: 1,
         },
       };
     }
 
-    return {
-      allowed: false,
-      status: {
-        ...status,
-        available: false,
-        unavailableReason: "redis_unavailable",
-      },
-      blockReason: "redis_unavailable",
-    };
+    const status = makeStatus({ unavailableReason: "redis_unavailable" });
+    return { allowed: false, status, blockReason: "redis_unavailable" };
   }
 
-  const { bucket, reset, ttlMs } = getCurrentUtcDayWindow();
   const { requestsKey, costKey, reservationKey, legacyReservationKey } =
     getPaidDailyFreeAllowanceKeys(ctx.userId, bucket);
   const reservationToken = crypto.randomUUID();
@@ -477,7 +502,7 @@ export async function reservePaidDailyFreeAllowanceRequest(
       RESERVE_PAID_DAILY_FREE_ALLOWANCE_SCRIPT,
       [requestsKey, costKey, reservationKey, legacyReservationKey],
       [
-        status.costLimitPoints,
+        costLimitPoints,
         ttlMs,
         reservationTtlMs,
         reservationToken,
@@ -485,13 +510,10 @@ export async function reservePaidDailyFreeAllowanceRequest(
       ],
     )) as [number, PaidDailyFreeAllowanceBlockReason | "ok", number, number];
   } catch {
+    const status = makeStatus({ unavailableReason: "redis_unavailable" });
     return {
       allowed: false,
-      status: {
-        ...status,
-        available: false,
-        unavailableReason: "redis_unavailable",
-      },
+      status,
       blockReason: "redis_unavailable",
     };
   }
@@ -500,28 +522,22 @@ export async function reservePaidDailyFreeAllowanceRequest(
   const allowed = allowedRaw === 1;
   const requestsUsed = Math.max(0, Number(requestsUsedRaw ?? 0));
   const costUsedPoints = Math.max(0, Number(costUsedRaw ?? 0));
-  const costRemainingPoints = Math.max(
-    0,
-    status.costLimitPoints - costUsedPoints,
-  );
+  const costRemainingPoints = Math.max(0, costLimitPoints - costUsedPoints);
   const blockReason = allowed ? undefined : rawReason;
   const consentRequired = blockReason === "consent_required";
-  const nextStatus: PaidDailyFreeAllowanceStatus = {
-    ...status,
+  const nextStatus: PaidDailyFreeAllowanceStatus = makeStatus({
     available: (allowed || consentRequired) && costRemainingPoints > 0,
     requestsUsed,
     costUsedPoints,
     costUsedDollars: pointsToDollars(costUsedPoints),
     costRemainingPoints,
     costRemainingDollars: pointsToDollars(costRemainingPoints),
-    resetTime: new Date(reset),
-    resetTimestamp: reset,
     ...(blockReason &&
       blockReason !== "ok" &&
       blockReason !== "consent_required" && {
         unavailableReason: blockReason,
       }),
-  };
+  });
 
   return {
     allowed,

@@ -862,4 +862,31 @@ describe("paid daily free allowance", () => {
     });
     expect(redisStore.get(june12Keys.requestsKey)).toBeUndefined();
   });
+
+  it("batches status reads via mget when available and reserves in a single eval", async () => {
+    const mget = jest.fn(async (...keys: string[]) =>
+      keys.map((key) => readRedisKey(key) ?? null),
+    );
+    mockCreateRedisClient.mockReturnValue({
+      ...mockRedis,
+      mget,
+    });
+    const {
+      getPaidDailyFreeAllowanceStatus,
+      reservePaidDailyFreeAllowanceRequest,
+    } = getIsolatedModule();
+
+    const status = await getPaidDailyFreeAllowanceStatus(askContext);
+    expect(status.available).toBe(true);
+    expect(mget).toHaveBeenCalledTimes(1);
+    expect(mockRedis.get).not.toHaveBeenCalled();
+
+    mget.mockClear();
+    mockRedis.eval.mockClear();
+    const reservation = await reservePaidDailyFreeAllowanceRequest(askContext);
+    expect(reservation.allowed).toBe(true);
+    expect(mget).not.toHaveBeenCalled();
+    expect(mockRedis.get).not.toHaveBeenCalled();
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+  });
 });
