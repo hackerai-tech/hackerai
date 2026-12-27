@@ -272,6 +272,18 @@ const getJsonSize = (value: unknown): number => {
 const CONVEX_DOCUMENT_MAX_BYTES = 1024 * 1024;
 const MESSAGE_DOCUMENT_TARGET_BYTES = 960 * 1024;
 const MIN_SEARCH_CONTENT_CHARS = 256;
+// Exact byte overhead added by inserting a top-level `content` field into a
+// Convex document that does not already define `content` (`"content"` key +
+// terminator, derived lazily from convex/values so tests mocking only `v` can
+// still import this module).
+let cachedContentFieldOverheadBytes: number | undefined;
+const getContentFieldOverheadBytes = (): number => {
+  if (cachedContentFieldOverheadBytes === undefined) {
+    cachedContentFieldOverheadBytes =
+      getConvexSize({ content: "" }) - getConvexSize({}) - getConvexSize("");
+  }
+  return cachedContentFieldOverheadBytes;
+};
 
 const getMessageDocumentSize = (document: Record<string, unknown>): number =>
   getDocumentSize(document as Record<string, Value>);
@@ -334,12 +346,25 @@ const sliceValidUnicodePrefix = (value: string, end: number): string => {
   return sliced;
 };
 
-const fitSearchContentToDocument = (
+export const fitSearchContentToDocument = (
   baseDocument: Record<string, unknown>,
   content: string,
+  baseSizeBytes?: number,
 ): { content?: string; fullSizeBytes: number; indexedSizeBytes?: number } => {
-  const fullDocument = { ...baseDocument, content };
-  const fullSizeBytes = getMessageDocumentSize(fullDocument);
+  // Convex document size is strictly additive over top-level fields. Reuse
+  // the caller's already-computed base document size when `baseDocument` has
+  // no `content` field instead of re-walking and UTF-8-encoding `parts` again.
+  const resolvedBaseSizeBytes =
+    baseSizeBytes !== undefined && baseDocument.content === undefined
+      ? baseSizeBytes
+      : getMessageDocumentSize({ ...baseDocument, content: undefined });
+  const contentFieldOverheadBytes = getContentFieldOverheadBytes();
+  const sizeWithContent = (candidate: string) =>
+    resolvedBaseSizeBytes +
+    contentFieldOverheadBytes +
+    getConvexSize(candidate);
+
+  const fullSizeBytes = sizeWithContent(content);
   if (fullSizeBytes <= MESSAGE_DOCUMENT_TARGET_BYTES) {
     return { content, fullSizeBytes, indexedSizeBytes: fullSizeBytes };
   }
@@ -352,10 +377,7 @@ const fitSearchContentToDocument = (
   while (low <= high) {
     const midpoint = Math.floor((low + high) / 2);
     const candidate = sliceValidUnicodePrefix(content, midpoint);
-    const candidateSize = getMessageDocumentSize({
-      ...baseDocument,
-      content: candidate,
-    });
+    const candidateSize = sizeWithContent(candidate);
 
     if (candidateSize <= MESSAGE_DOCUMENT_TARGET_BYTES) {
       best = candidate;
@@ -962,12 +984,14 @@ export const saveMessage = mutation({
             parts: partsForSave,
             content: undefined,
           };
-          if (getMessageDocumentSize(base) > MESSAGE_DOCUMENT_TARGET_BYTES)
+          const baseDocumentSizeBytes = getMessageDocumentSize(base);
+          if (baseDocumentSizeBytes > MESSAGE_DOCUMENT_TARGET_BYTES)
             throw new Error("Recovered Agent message is too large to save");
           patch.parts = partsForSave;
           patch.content = fitSearchContentToDocument(
             base,
             extractTextFromParts(partsForSave),
+            baseDocumentSizeBytes,
           ).content;
         }
 
@@ -1121,7 +1145,11 @@ export const saveMessage = mutation({
 
       const indexedContent =
         content.length > 0
-          ? fitSearchContentToDocument(messageDocumentBase, content)
+          ? fitSearchContentToDocument(
+              messageDocumentBase,
+              content,
+              baseDocumentSizeBytes,
+            )
           : null;
 
       if (
@@ -1703,7 +1731,11 @@ export const saveAssistantMessage = mutation({
       // Match backend saves: canonical parts remain intact while the duplicated
       // search text uses only the space left in the complete document.
       const indexedContent = content
-        ? fitSearchContentToDocument(messageDocumentBase, content)
+        ? fitSearchContentToDocument(
+            messageDocumentBase,
+            content,
+            baseDocumentSizeBytes,
+          )
         : null;
       await ctx.db.insert("messages", {
         ...messageDocumentBase,
