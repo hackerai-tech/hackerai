@@ -9,8 +9,11 @@ export function braceRevisions(command) {
   let quote = "";
   let result = "";
   let segment = "";
+  // Each ( ... ) or $( ... ) starts with fresh quoting, then resumes the outer one.
+  const outer = [];
   for (let i = 0; i < command.length; i++) {
     const char = command[i];
+    const opens = char === "(" && (!quote || /(^|[^\\])\$$/.test(result));
     if (quote === "'") {
       if (char === "'") quote = "";
     } else if (char === "\\") {
@@ -18,10 +21,19 @@ export function braceRevisions(command) {
       segment += "  ";
       i++;
       continue;
+    } else if (opens) {
+      outer.push({ quote, segment });
+      quote = segment = "";
+      result += char;
+      continue;
+    } else if (char === ")" && !quote && outer.length) {
+      ({ quote, segment } = outer.pop());
+      result += char;
+      continue;
     } else if (char === '"') quote = quote ? "" : '"';
     else if (char === "'" && !quote) quote = "'";
     else if (/[;|&\n]/.test(char) && !quote) segment = "";
-    else if (char === "$" && /(^|[\s(`])git\s/.test(segment)) {
+    else if (char === "$" && /(^|[\s`])git\s/.test(segment)) {
       const match = /^\$([A-Za-z_]\w*):(?=[\w.[$])/.exec(command.slice(i));
       if (match) {
         result += `\${${match[1]}}:`;

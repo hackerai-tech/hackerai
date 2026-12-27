@@ -51,11 +51,15 @@ function copyTree(from, to, rewrite) {
  * Builds one throwaway home containing the candidate's instructions, skills and
  * helpers, a checkout of the fixture, and stubs for every live service.
  */
-export function createSandbox({ candidateDir, testCase }) {
+export function createSandbox({ candidateDir, testCase, onCreate }) {
   const home = join(sandboxRoot, randomBytes(4).toString("hex"));
   const control = join(home, ".run");
   const ws = join(home, testCase.workspace ?? "Developer/hackerai");
   const bin = join(control, "bin");
+  // Holds private instructions, and the parent folder is shared by every account.
+  mkdirSync(sandboxRoot, { recursive: true });
+  mkdirSync(home, { mode: 0o700 });
+  onCreate?.(home);
   mkdirSync(bin, { recursive: true });
   const rewrite = rewriteFor(home);
 
@@ -140,13 +144,17 @@ export function createSandbox({ candidateDir, testCase }) {
     commitAll,
     git: (...a) => git(ws, ...a),
   };
-  // Stub behaviour is written inline in each case as a self-contained factory.
+  // Stub behaviour is written inline in each case as a self-contained factory,
+  // called with the control directory and the case's `data`.
+  write(join(control, "data.json"), JSON.stringify(testCase.data ?? null));
   for (const kind of ["cli", "mcp"])
     for (const [name, factory] of Object.entries(testCase[kind] ?? {}))
       if (typeof factory === "function")
         write(
           join(control, kind, `${name}.mjs`),
-          `export default (${factory})(${JSON.stringify(control)});\n`,
+          `import { readFileSync } from "node:fs";
+const data = JSON.parse(readFileSync(new URL("../data.json", import.meta.url), "utf8"));
+export default (${factory})(${JSON.stringify(control)}, data);\n`,
         );
   testCase.setup?.(run);
   return run;

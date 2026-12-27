@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { git, write } from "./sandbox.mjs";
@@ -43,6 +43,8 @@ export function offlineAccess(run, responder) {
   const relative =
     ".cache/codex-runtimes/codex-primary-runtime/dependencies/python";
   const base = join(homedir(), relative, "bin/python3");
+  if (!existsSync(base))
+    throw new Error(`This case needs Codex's bundled Python at ${base}`);
   const venv = join(run.home, relative);
   execFileSync(base, ["-m", "venv", "--without-pip", venv]);
   const site = join(

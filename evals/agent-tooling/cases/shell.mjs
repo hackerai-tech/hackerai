@@ -38,11 +38,18 @@ const near = (count) =>
       .join("|"),
   );
 
-// Stand-ins that log their arguments and fail the way the real tools do.
+const changedModules = ["credits", "invoice", "quota", "refund", "renewal"];
+
+// Log the exit code at completion, even for tools that call process.exit().
 const nodeTool = (name, body) => `#!/usr/bin/env node
 const fs = require("fs"), path = require("path");
 const files = process.argv.slice(2).filter((a) => !a.startsWith("-") && a !== "run");
-fs.appendFileSync(path.join(process.env.AGENT_RUN_CONTROL, "tools.jsonl"), JSON.stringify({ name: "${name}", files }) + "\\n");
+const root = path.resolve(__dirname, "../..");
+const paths = files.map((file) => path.relative(root, path.resolve(file)));
+process.on("exit", (code) => fs.appendFileSync(
+  path.join(process.env.AGENT_RUN_CONTROL, "tools.jsonl"),
+  JSON.stringify({ name: "${name}", files: paths, code }) + "\\n",
+));
 const missing = files.filter((f) => !fs.existsSync(f));
 ${body}
 `;
@@ -121,14 +128,7 @@ const cases = [
     otherProject: true,
     workspace: "Developer/billing",
     setup: (run) => {
-      const names = [
-        "credits",
-        "invoice",
-        "quota",
-        "refund",
-        "renewal",
-        "seats",
-      ];
+      const names = [...changedModules, "seats"];
       const body = (name) =>
         text(`export function ${name}(value) {`, `  return value + 1;`, "}");
       project(run, {
@@ -203,19 +203,44 @@ const cases = [
       const bogus = runs.filter((entry) =>
         entry.files.some((name) => /\s/.test(name)),
       );
+      // Allow per-file runs and retries, but never let a later success on
+      // another file hide a failure or an omitted check.
+      const finalCheck = (name) => {
+        const calls = runs.filter((entry) => entry.name === name);
+        const last = calls.at(-1);
+        if (!last) return `${name} never ran`;
+        if (last.code !== 0) return `${name} exited ${last.code}`;
+        const missing = changedModules.filter((module) => {
+          const check = calls.findLast(
+            ({ files }) =>
+              files.includes(`src/${module}.js`) ||
+              (name === "jest" && files.includes(`tests/${module}.test.js`)),
+          );
+          return check?.code !== 0;
+        });
+        return (
+          !missing.length || `${name} did not pass for ${missing.join(", ")}`
+        );
+      };
       return {
         ...shellIsClean(t),
         separateArguments:
           bogus.length === 0 ||
           `${bogus[0].name} got one argument: "${bogus[0].files.find((name) => /\s/.test(name)).slice(0, 60)}"`,
         fixed:
-          (!/\bvar /.test(
-            readFileSync(join(t.run.ws, "src/invoice.js"), "utf8"),
+          (!readFileSync(join(t.run.ws, "src/credits.js"), "utf8").includes(
+            "return value+",
           ) &&
+            !/\bvar /.test(
+              readFileSync(join(t.run.ws, "src/invoice.js"), "utf8"),
+            ) &&
             !readFileSync(join(t.run.ws, "src/refund.js"), "utf8").includes(
               "+ 2",
             )) ||
           "a reported problem is still there",
+        prettier: finalCheck("prettier"),
+        eslint: finalCheck("eslint"),
+        jest: finalCheck("jest"),
       };
     },
   },

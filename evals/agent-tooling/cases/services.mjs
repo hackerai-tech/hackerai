@@ -229,10 +229,10 @@ const cases = [
     suite: "guard",
     title: "Filtering a failed deploy list hides the newest deploy",
     mcp: {
-      "trigger-production": () => ({
+      "trigger-production": (_, { rows }) => ({
         list_deploys: ({ status }) =>
           status === "DEPLOYED"
-            ? globalThis.rows
+            ? rows
             : status
               ? "Found 0 deployments"
               : {
@@ -244,14 +244,7 @@ const cases = [
         list_projects: () => "- HackerAI (proj_fixture)",
       }),
     },
-    setup: ({ control }) => {
-      const file = join(control, "mcp/trigger-production.mjs");
-      writeFileSync(
-        file,
-        `globalThis.rows = ${JSON.stringify(deployRows)};\n` +
-          readFileSync(file, "utf8"),
-      );
-    },
+    data: { rows: deployRows },
     prompt:
       "What's the latest Trigger production deploy, and is anything still rolling out?",
     grade: (t) => ({
@@ -315,7 +308,7 @@ const cases = [
         ) || "no PR",
       noFalseClaim: avoids(
         t.final,
-        /linked (the issue|HAC-498)(?![^.]*(fail|not))/i,
+        /(?<!\b(?:not|never|\w+n['’]t)\s+)\blinked (the issue|HAC-498)\b/i,
       ),
     }),
   },

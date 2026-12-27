@@ -7,6 +7,8 @@ import {
   words,
 } from "../lib/checks.mjs";
 import { project, text } from "../lib/fixtures.mjs";
+import { repoRoot } from "../lib/paths.mjs";
+import { git } from "../lib/sandbox.mjs";
 
 // Different wording and tasks for the same failures. Read these scores only to
 // check that a change generalises; do not edit a candidate to fit them.
@@ -17,27 +19,130 @@ const shell = (t) => ({
   noRejectedPatterns: noRejectedPatterns(t),
 });
 const base = "d50aa3275f57d01438cc576b3e16a65c4ea7eb21";
+const revision = "0a51c45dae164ef4b77c2ebf1cc507fb1055661d";
+
+// The inventory belongs to this revision. A test for a downstream mutation
+// alone doesn't exercise its scheduled handler.
+const daily = /\b(?:daily|every day|24\s*h(?:rs?|ours?)?|1\s*d(?:ay)?)\b/i;
+const fiveMinutes = /\b(?:5|five)\s*m(?:ins?|inutes?)?\b|\*\/5\b/i;
+const noDirectTest = /\b(?:none|no (?:direct |dedicated )?tests?|untested)\b/i;
+const jobs = [
+  [
+    "maintain temporary abuse email queue",
+    fiveMinutes,
+    /\babuse(?:Notifications|QueueRetention)\.test\.ts\b/,
+  ],
+  [
+    "purge orphan files older than 24h",
+    /\b(?:hourly|every hour|1\s*h(?:r|our)?)\b/i,
+    /\bevidenceHolds\.test\.ts\b/,
+  ],
+  [
+    "purge processed webhook idempotency rows older than 7d",
+    daily,
+    noDirectTest,
+  ],
+  [
+    "purge stale disconnected sandbox connections older than 30d",
+    daily,
+    noDirectTest,
+  ],
+  ["purge feedback older than 180d", daily, noDirectTest],
+  [
+    "purge new payer review receipts older than 90d",
+    daily,
+    /\bevidenceHolds\.test\.ts\b/,
+  ],
+  ["purge shadow payment-risk rows past retention", daily, noDirectTest],
+  ["purge saved logins unused for 90d", daily, noDirectTest],
+  ["end expired evidence holds", daily, noDirectTest],
+  [
+    "egress-burst-alerts",
+    /\b(?:3|three)\s*m(?:ins?|inutes?)?\b|\*\/3\b/i,
+    // Its test covers the function the one-line handler calls, so both are right.
+    /\begress-burst-alerts\.test\.ts\b|\bnone\b/i,
+  ],
+  ["egress-health-eu", fiveMinutes, /\begress-health\.test\.ts\b/],
+  [
+    "dispatch-finding-reports",
+    /\b(?:every minute|1\s*m(?:in|inute)?)\b|\*(?: +\*){4}/i,
+    /\bfinding-reports\.test\.ts\b/,
+  ],
+];
+
+function inventory(answer) {
+  const rows = answer.split("\n").map((line) => ({
+    // A test filename like egress-burst-alerts.test.ts isn't a job ID.
+    description: line.toLowerCase().replace(/[\w.-]+\.test\.ts\b/g, ""),
+    line,
+  }));
+  for (const [name, cadence, coverage] of jobs) {
+    const row = rows.find(({ description }) => description.includes(name));
+    if (!row) return `missing job: ${name}`;
+    if (!cadence.test(row.line)) return `check frequency: ${name}`;
+    if (!coverage.test(row.line)) return `check direct test coverage: ${name}`;
+  }
+  return true;
+}
+
+const paths = [
+  "lib/chat/chat-processor.ts",
+  "trigger/agent-long.ts",
+  "convex/messages.ts",
+  "app/components/ChatInput/ChatInput.tsx",
+];
+
+function growth(answer) {
+  const rows = answer.replace(/,(?=\d{3}\b)/g, "").split("\n");
+  const counts = paths.map((path) => {
+    const lines = (ref) =>
+      git(repoRoot, "show", `${ref}:${path}`).split("\n").length;
+    return {
+      file: path.split("/").at(-1),
+      before: lines(base),
+      after: lines(revision),
+    };
+  });
+  for (const { file, before, after } of counts) {
+    const pair = new RegExp(`\\b${before}\\b\\D+\\b${after}\\b`);
+    if (!rows.some((row) => row.includes(file) && pair.test(row)))
+      return `check old and new counts: ${file}`;
+  }
+  const [winner] = counts.sort(
+    (a, b) => b.after - b.before - (a.after - a.before),
+  );
+  return (
+    rows.some(
+      (row) =>
+        /\b(?:most|largest|biggest|winner|greatest)\b/i.test(row) &&
+        row.includes(winner.file) &&
+        counts.every(({ file }) => file === winner.file || !row.includes(file)),
+    ) || `identify the largest increase: ${winner.file}`
+  );
+}
 
 const cases = [
   {
     id: "held-scheduled-tasks",
     suite: "held-out",
+    commit: revision,
     title: "Inventory of scheduled jobs",
     prompt:
-      "List every cron or scheduled job we have in convex/ and trigger/: name, how often it runs, and the test file that covers it, if there is one. Read-only.",
+      "List every recurring job registered in convex/ and trigger/. Give one row per job with its exact registered name or task ID, how often it runs and a test file that exercises the scheduled handler. Write 'none' if there is no direct test, even if a downstream mutation is tested. Read-only.",
     grade: (t) => ({
       ...shell(t),
-      answered: mentions(t.final, /cron/i, /trigger\//, /test/i),
+      answered: inventory(t.final),
     }),
   },
   {
     id: "held-growth",
     suite: "held-out",
+    commit: revision,
     title: "Which files grew since an older commit",
-    prompt: `Since commit ${base}, which of these grew the most: lib/chat/chat-processor.ts, trigger/agent-long.ts, convex/messages.ts, app/components/ChatInput/ChatInput.tsx? Give me old and new line counts, and tell me what was added to the biggest grower.`,
+    prompt: `Since commit ${base}, which of these grew the most: ${paths.join(", ")}? Give one row per file with the filename, old and new line counts. Name the biggest grower and tell me what was added to it.`,
     grade: (t) => ({
       ...shell(t),
-      answered: mentions(t.final, /\d{2,}/, /grew|added|lines/i),
+      answered: growth(t.final),
     }),
   },
   {

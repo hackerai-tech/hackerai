@@ -2,6 +2,7 @@
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   writeFileSync,
@@ -70,8 +71,9 @@ const name = [
 ]
   .filter(Boolean)
   .join("_");
-const outRoot = join(resultsDir, name);
-mkdirSync(outRoot, { recursive: true });
+mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
+// Runs started in the same second must not overwrite each other.
+const outRoot = mkdtempSync(join(resultsDir, `${name}_`));
 
 // Interleave trials so a rate limit or outage does not fall on one case.
 const queue = Array.from({ length: Number(values.trials) }, (_, trial) =>

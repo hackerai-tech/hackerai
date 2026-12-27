@@ -2,13 +2,13 @@
 // Prints one trial as a readable list of steps: show.mjs <trial directory> [output characters]
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseTranscript } from "./lib/trial.mjs";
+import { parseEvents, parseTranscript } from "./lib/trial.mjs";
 
 const [dir, limit = "300"] = process.argv.slice(2);
-const events = readFileSync(join(dir, "transcript.jsonl"), "utf8")
-  .split("\n")
-  .filter(Boolean)
-  .map((line) => JSON.parse(line));
+const { events, skipped } = parseEvents(
+  readFileSync(join(dir, "transcript.jsonl"), "utf8"),
+);
+if (skipped) console.log(`Skipped ${skipped} incomplete line(s).`);
 const { calls, final } = parseTranscript(events);
 for (const call of calls) {
   console.log(

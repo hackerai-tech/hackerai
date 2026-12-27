@@ -25,6 +25,19 @@ const textOf = (content) =>
     ? content
     : (content ?? []).map((part) => part.text ?? "").join("\n");
 
+/** A killed trial can end in half a line, so count bad lines and carry on. */
+export function parseEvents(text) {
+  const events = [];
+  let skipped = 0;
+  for (const line of text.split("\n").filter(Boolean))
+    try {
+      events.push(JSON.parse(line));
+    } catch {
+      skipped++;
+    }
+  return { events, skipped };
+}
+
 /** Turns stream-json events into the small view the graders use. */
 export function parseTranscript(events) {
   const calls = [];
@@ -84,17 +97,29 @@ function baseEnv(candidate) {
   };
 }
 
-export async function runTrial({
-  testCase,
-  candidate,
-  candidateDir,
-  model,
-  effort,
-  outDir,
-  keep,
-}) {
+export async function runTrial(options) {
+  const { testCase, candidateDir, outDir, keep } = options;
   mkdirSync(outDir, { recursive: true });
-  const run = createSandbox({ candidateDir, testCase });
+  let home;
+  try {
+    const run = createSandbox({
+      candidateDir,
+      testCase,
+      onCreate: (path) => (home = path),
+    });
+    const record = await runInSandbox(run, options);
+    if (keep) record.sandbox = run.home;
+    return record;
+  } finally {
+    // Also when setup throws: the sandbox holds a copy of the candidate.
+    if (home && !keep) rmSync(home, { recursive: true, force: true });
+  }
+}
+
+async function runInSandbox(
+  run,
+  { testCase, candidate, candidateDir, model, effort, outDir },
+) {
   const rewrite = rewriteFor(run.home);
   const hook = (command) => [{ hooks: [{ type: "command", command }] }];
   // Only project settings load, so the candidate's user settings are passed here.
@@ -210,16 +235,7 @@ export async function runTrial({
   kill();
   log.end();
 
-  const events = stdout
-    .split("\n")
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line)];
-      } catch {
-        return [];
-      }
-    });
+  const { events } = parseEvents(stdout);
   const transcript = parseTranscript(events);
   const record = {
     case: testCase.id,
@@ -263,7 +279,5 @@ export async function runTrial({
   }
   record.final = transcript.final;
   writeFileSync(join(outDir, "record.json"), JSON.stringify(record, null, 2));
-  if (keep) record.sandbox = run.home;
-  else rmSync(run.home, { recursive: true, force: true });
   return record;
 }

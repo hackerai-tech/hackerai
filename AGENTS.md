@@ -61,8 +61,10 @@ concrete failure each test would catch; preserve unique regression coverage
 when simplifying the suite. Test count and coverage percentage are not goals.
 
 To show that a test fails without your fix, commit or copy the fixed file, restore
-the old one with `git show <base>:<path>`, and put yours back afterwards. Never use
-`git stash`: every worktree shares one stash, and another session may be using it.
+the old one with `git show <base>:<path>`, and put yours back afterwards. If the
+path was added by the fix and is absent at the base, move or remove it temporarily
+before the test and restore it afterward. Never use `git stash`: every worktree
+shares one stash, and another session may be using it.
 
 Use the smallest check that proves the changed behavior: targeted tests, lint,
 and type checking for the affected scope. Test outcomes and meaningful logic,

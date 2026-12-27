@@ -15,12 +15,21 @@ if [ -n "$ZSH_VERSION" ]; then
     grep() {
       if [[ "$*" == *'.{'[0-9]*,[0-9]* ]]; then
         local -a words
-        local word options=1
+        local word flags rest options=1 argument=
         for word in "$@"; do
-          if [[ "$word" == -- ]]; then
+          if [[ -n "$argument" ]]; then
+            argument=
+          elif [[ "$word" == -- ]]; then
             options=
-          elif [[ -n "$options" && "$word" =~ '^-[^-ABCDdefm]*E[^-ABCDdefm]*$' ]]; then
-            word="${word//E/P}"
+          elif [[ -n "$options" && "$word" == (--regexp|--file) ]]; then
+            argument=1
+          elif [[ -n "$options" && "$word" == -[^-]* ]]; then
+            # The first of these flags takes the rest of the word, or the next
+            # word, as its value. Only the flags before it select the engine.
+            flags="${word%%[ABCDdefm]*}"
+            rest="${word#"$flags"}"
+            word="${flags//E/P}$rest"
+            [[ ${#rest} == 1 ]] && argument=1
           fi
           words+=("$word")
         done

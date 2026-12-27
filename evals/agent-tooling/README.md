@@ -5,7 +5,8 @@ Code itself (`claude -p`, your subscription login) and an editable copy of
 everything the agent reads: system prompt additions, global and repository
 instructions, memory, skills, hooks, access helpers and MCP tool descriptions.
 
-macOS only. Trials run real shell commands with permission prompts off, inside a
+macOS only. The Linear, PostHog and Vercel helper cases also need the Python that
+Codex bundles in `~/.cache/codex-runtimes/`. Trials run real shell commands with permission prompts off, inside a
 throwaway home under `/Users/Shared/hai-workspaces`. Service CLIs, the Keychain,
 MCP servers and network access are stubbed, and a hook denies commands that name
 your real home. That is a guard against accidents, not a security boundary.
@@ -26,7 +27,8 @@ node apply.mjs my-idea --write             # install, keeping a backup
 
 To include your memory and access-helper folders in a snapshot, list them in
 `~/.config/hackerai/agent-tooling-eval/snapshot.json`; `snapshot.mjs` shows the
-format.
+format. Hooks are copied from your Claude Code settings, with the scripts in
+`~/.claude/hooks/`; hook scripts kept anywhere else are not.
 
 Candidates and results hold private instructions, so they live in
 `~/.config/hackerai/agent-tooling-eval`, never in this repository.
@@ -50,7 +52,7 @@ Candidates and results hold private instructions, so they live in
 ## Add a case
 
 Add an object to a file in `cases/`: a `prompt` in the user's words, an optional
-`setup` that writes the workspace, stub services in `cli` and `mcp`, and `grade`,
+`setup` that writes the workspace, stub services in `cli` and `mcp` with their `data`, and `grade`,
 which returns `true` or a short reason for each check. Cases must be synthetic: no
 customer data, production numbers or private wording.
 

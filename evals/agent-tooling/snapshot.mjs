@@ -45,6 +45,19 @@ const clean = (path) =>
   !/\/(\.trash|synced|__pycache__|node_modules|\.git)(\/|$)/.test(path);
 copy(join(home, ".claude/CLAUDE.md"), "home/.claude/CLAUDE.md");
 copy(join(home, ".zshrc"), "home/.zshrc");
+// Take only the hooks from the live settings; the rest can hold credentials.
+const settingsFile = join(home, ".claude/settings.json");
+const { hooks } = existsSync(settingsFile)
+  ? JSON.parse(readFileSync(settingsFile, "utf8"))
+  : {};
+if (hooks) {
+  mkdirSync(join(target, "home/.claude"), { recursive: true });
+  writeFileSync(
+    join(target, "home/.claude/settings.json"),
+    JSON.stringify({ hooks }, null, 2) + "\n",
+  );
+  copy(join(home, ".claude/hooks"), "home/.claude/hooks", clean);
+}
 // Machine-specific folders stay out of this repository: {"memory": "<path>",
 // "helpers": ["<path>"]}, both relative to your home.
 const configFile = join(stateDir, "snapshot.json");
@@ -67,7 +80,9 @@ for (const path of [
   ".claude",
 ])
   copy(join(repoRoot, path), `repo/${path}`, clean);
-for (const skill of readdirSync(join(home, ".claude/skills")))
+const list = (path, options) =>
+  existsSync(path) ? readdirSync(path, options) : [];
+for (const skill of list(join(home, ".claude/skills")))
   if (
     !skill.startsWith(".") &&
     skill !== "synced" &&
@@ -77,7 +92,7 @@ for (const skill of readdirSync(join(home, ".claude/skills")))
 
 // The T3 Code prompt and MCP schemas are not files on disk. Recover them from
 // the newest recorded requests so trials see the text agents really receive.
-const transcripts = readdirSync(join(home, ".claude/projects"), {
+const transcripts = list(join(home, ".claude/projects"), {
   recursive: true,
 })
   .filter((path) => path.endsWith(".jsonl"))
