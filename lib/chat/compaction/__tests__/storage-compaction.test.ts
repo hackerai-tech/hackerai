@@ -257,7 +257,16 @@ describe("storage-compaction (client-safe)", () => {
         Buffer.byteLength(JSON.stringify(result.message.parts), "utf8"),
       );
       expect(result.message.parts.slice(0, -1)).toEqual(receipts.slice(28));
-      expect(result.message.parts.at(-1)).toMatchObject({ type: "text" });
+      const retainedTextPart = result.message.parts.at(-1) as {
+        type?: unknown;
+        text?: unknown;
+      };
+      expect(retainedTextPart.type).toBe("text");
+      expect(typeof retainedTextPart.text).toBe("string");
+      expect((retainedTextPart.text as string).startsWith("Summary ")).toBe(
+        true,
+      );
+      expect((retainedTextPart.text as string).length).toBeGreaterThan(20);
       // Should measure the full text part at most twice (initial failed bound + final successful fit),
       // never once per dropped leading receipt.
       expect(largeTextStringifies).toBeLessThanOrEqual(3);
