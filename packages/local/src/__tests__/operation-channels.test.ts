@@ -1026,7 +1026,11 @@ describe("operation channels", () => {
       reply.content = "mutated";
       nestedMeta.entries[0] = "changed";
 
+      const initialPublishes = subs[0].publish.mock.calls.length;
       await jest.advanceTimersByTimeAsync(1000);
+      expect(subs[0].publish.mock.calls.length).toBeGreaterThan(
+        initialPublishes,
+      );
       expect(subs[0].publish).toHaveBeenLastCalledWith({
         type: "file_read_result",
         requestId: "snap",
@@ -1075,7 +1079,9 @@ describe("operation channels", () => {
       ],
     });
 
+    const initialPublishes = subs[0].publish.mock.calls.length;
     await jest.advanceTimersByTimeAsync(1000);
+    expect(subs[0].publish.mock.calls.length).toBeGreaterThan(initialPublishes);
     expect(subs[0].publish).toHaveBeenLastCalledWith({
       type: "file_read_result",
       requestId: "snap-tojson",
