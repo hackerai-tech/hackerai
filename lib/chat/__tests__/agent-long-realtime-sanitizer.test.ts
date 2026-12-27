@@ -48,6 +48,22 @@ describe("sanitizeAgentLongRealtimeChunk", () => {
     }
   });
 
+  it("falls back to compaction instead of dropping an oversized chunk with an empty delta", () => {
+    const oversizedEmpty = {
+      type: "text-delta",
+      id: "t1",
+      delta: "",
+      metadata: "x".repeat(AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES + 1_024),
+    };
+    const result = sanitizeAgentLongRealtimeChunk(oversizedEmpty);
+    expect(result.length).toBeGreaterThan(0);
+    for (const part of result) {
+      expect(getBytes(part)).toBeLessThanOrEqual(
+        AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES,
+      );
+    }
+  });
+
   it("compacts oversized tool-input-error chunks", () => {
     const command = "curl https://example.test ".repeat(70_000);
     const chunk = {

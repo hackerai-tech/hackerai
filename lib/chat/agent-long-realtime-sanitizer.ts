@@ -125,6 +125,7 @@ const splitOversizedString = (
   value: string,
   getCandidateBytes: (candidate: string) => number,
 ): string[] | null => {
+  if (value.length === 0) return null;
   const candidateFits = (candidate: string) =>
     getCandidateBytes(candidate) <= AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES;
 
@@ -162,8 +163,7 @@ const withSplitStringField = (
   const parts = splitOversizedString(value, (candidate) =>
     getSerializedBytes({ ...chunk, [field]: candidate }),
   );
-  if (!parts) return null;
-  if (parts.length === 1) return null;
+  if (!parts || parts.length <= 1) return null;
 
   return parts.map((part) => ({
     ...chunk,
@@ -193,8 +193,7 @@ const withSplitNestedStringField = (
       },
     }),
   );
-  if (!parts) return null;
-  if (parts.length === 1) return null;
+  if (!parts || parts.length <= 1) return null;
 
   const baseId = typeof chunk.id === "string" ? chunk.id : chunk.type;
   return parts.map((part, index) => ({
