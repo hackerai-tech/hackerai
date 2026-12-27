@@ -4984,18 +4984,22 @@ describe("saveMessage lazy diagnostics and sanitization fast path", () => {
     });
 
     try {
+      const originalParts = [{ type: "text", text: "original parts" }] as any;
       const caught = await saveMessage({
         chatId: "chat-boom",
         userId: "user-boom",
         message: {
           id: "msg-boom",
           role: "assistant",
-          parts: [{ type: "text", text: "original parts" }] as any,
+          parts: originalParts,
         },
       }).catch((error) => error);
 
       expect(caught).toBeDefined();
       expect(sharedGetMessagePersistenceDiagnostics).toHaveBeenCalledTimes(1);
+      expect(sharedGetMessagePersistenceDiagnostics).toHaveBeenCalledWith(
+        originalParts,
+      );
     } finally {
       errorSpy.mockRestore();
     }
