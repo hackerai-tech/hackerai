@@ -76,28 +76,37 @@ describe("assertAuthenticatedSession", () => {
   });
 
   it("opens a visible mobile drawer before checking its user menu", async () => {
+    let drawerOpened = false;
     const userMenuButton = {
       or: jest.fn().mockReturnThis(),
-      isVisible: jest
-        .fn()
-        .mockResolvedValueOnce(false)
-        .mockResolvedValueOnce(true),
+      isVisible: async () => drawerOpened,
     };
-    const openSidebarButton = {
-      isVisible: jest.fn().mockResolvedValue(true),
-      click: jest.fn().mockResolvedValue(undefined),
+    const hiddenOpenSidebarButton = {
+      isVisible: async () => false,
+      click: jest.fn(),
     };
-    const openSidebar = {
-      count: jest.fn().mockResolvedValue(1),
-      nth: jest.fn().mockReturnValue(openSidebarButton),
+    const visibleOpenSidebarButton = {
+      isVisible: async () => true,
+      click: jest.fn(async () => {
+        drawerOpened = true;
+      }),
     };
+    const buttons = [hiddenOpenSidebarButton, visibleOpenSidebarButton];
     const page = {
       getByTestId: jest.fn().mockReturnValue(userMenuButton),
-      getByRole: jest.fn().mockReturnValue(openSidebar),
+      getByRole: jest.fn().mockReturnValue({
+        count: async () => buttons.length,
+        nth: (index: number) => buttons[index],
+      }),
     } as unknown as Page;
 
     await expect(assertAuthenticatedSession(page)).resolves.toBeUndefined();
-    expect(openSidebarButton.click).toHaveBeenCalledTimes(1);
+    expect(page.getByRole).toHaveBeenCalledWith(
+      "button",
+      expect.objectContaining({ name: "Open sidebar" }),
+    );
+    expect(hiddenOpenSidebarButton.click).not.toHaveBeenCalled();
+    expect(visibleOpenSidebarButton.click).toHaveBeenCalledTimes(1);
   });
 
   it("fails before live actions when storage state is stale", async () => {
