@@ -38,7 +38,6 @@ import {
 } from "@/lib/workspace-preview/chat-files";
 import {
   extractAllSidebarContent,
-  extractSidebarContentFromMessage,
   isSameSidebarContent,
 } from "@/lib/utils/sidebar-utils";
 import type { PersistedChatComputerSidebarState } from "@/lib/utils/client-storage";
@@ -349,12 +348,8 @@ export function ComputerWorkspace({
       }
       return activityExecutions.at(-1) ?? null;
     }
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const content = extractSidebarContentFromMessage(messages[index]);
-      if (content.length) return content.at(-1) ?? null;
-    }
-    return null;
-  }, [open, activity, activityExecutions, messages, restoredActivityTarget]);
+    return activityExecutions.at(-1) ?? null;
+  }, [open, activity, activityExecutions, restoredActivityTarget]);
 
   const { enabled: desktopEnabled } = useDesktopWorkflow();
   const [tabMenu, setTabMenu] = useState<{
