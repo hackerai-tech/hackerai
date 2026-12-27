@@ -134,7 +134,7 @@ import {
   assertFreeAgentGates,
   assertChatModeAccess,
   buildExtraUsageConfig,
-  estimatePreflightInputTokens,
+  estimatePreflightInputDetails,
   getContentFilterRetryModel,
   getRetryFallbackModel,
   isAutoModelSelectionForRetry,
@@ -434,15 +434,23 @@ export const createChatHandler = () => {
           coerceSelectedModel(rawSelectedModel ?? null),
           subscription,
         );
-      await assertUserCanMakeCostIncurringRequest(userId, {
-        retryNetworkFailure: true,
-        signal: req.signal,
-      });
-      await assertTermsAccepted({
-        userId,
-        accountCreatedAt,
-        signal: req.signal,
-      });
+      const [suspensionResult, termsResult] = await Promise.allSettled([
+        assertUserCanMakeCostIncurringRequest(userId, {
+          retryNetworkFailure: true,
+          signal: req.signal,
+        }),
+        assertTermsAccepted({
+          userId,
+          accountCreatedAt,
+          signal: req.signal,
+        }),
+      ]);
+      if (suspensionResult.status === "rejected") {
+        throw suspensionResult.reason;
+      }
+      if (termsResult.status === "rejected") {
+        throw termsResult.reason;
+      }
       await enforceRegionalSubscriptionFirst({
         userId,
         subscription,
@@ -592,72 +600,10 @@ export const createChatHandler = () => {
           subscription,
           selectedModelOverride,
         });
-      await handleInitialChatAndUserMessage({
-        chatId,
-        userId,
-        messages: stripLocalDesktopSourcePaths(truncatedMessages),
-        regenerate,
-        chat,
-        isHidden: isAutoContinue ? true : undefined,
-        projectId: projectContext.projectId,
-      });
-
-      // The recurring weekly window or capped-refill stage is frozen for this
-      // request's check and settlement.
-      const freeAllowanceResetAssignment =
-        await freeAllowanceResetAssignmentPromise;
-      const freeAllowance = freeAllowancePolicyForAssignment(
-        freeAllowanceResetAssignment,
-      );
-      const freeMonthlyBudgetSnapshot =
-        subscription === "free"
-          ? await checkFreeCostCapWithExposure(
-              () =>
-                checkFreeMonthlyCostLimit(
-                  freeUsageSubject,
-                  undefined,
-                  freeAllowance,
-                ),
-              {
-                posthog,
-                userId,
-                assignment: freeAllowanceResetAssignment,
-                allowance: freeAllowance,
-                surface: isAgentMode(mode) ? "agent" : "ask",
-                mode,
-                dedupeId: requestId,
-              },
-            )
-          : null;
-
-      // Free ask: pre-flight rate-limit before any token counting/model work.
-      const freeAskRateLimitInfo =
-        mode === "ask" && subscription === "free"
-          ? await checkRateLimit(
-              userId,
-              mode,
-              subscription,
-              undefined,
-              undefined,
-              undefined,
-              undefined,
-              freeQuotaSubject,
-            )
-          : null;
-
       const uploadBasePath = isAgentMode(mode)
         ? getUploadBasePath(sandboxPreference)
         : undefined;
-
-      let {
-        processedMessages,
-        selectedModel,
-        sandboxFiles,
-        platformAuthorized,
-        moderationChecked,
-        allowsFreeAbliteration,
-        moderationTiming,
-      } = await processChatMessages({
+      const processMessagesArgs = {
         messages: truncatedMessages,
         mode,
         userId,
@@ -670,7 +616,108 @@ export const createChatHandler = () => {
         directGlmVisionEnabled,
         chatId,
         requestId,
-      });
+      };
+      const persistInitialChatAndUserMessage = () =>
+        handleInitialChatAndUserMessage({
+          chatId,
+          userId,
+          messages: stripLocalDesktopSourcePaths(truncatedMessages),
+          regenerate,
+          chat,
+          isHidden: isAutoContinue ? true : undefined,
+          projectId: projectContext.projectId,
+        });
+
+      let freeAllowanceResetAssignment: Awaited<
+        typeof freeAllowanceResetAssignmentPromise
+      >;
+      let freeAllowance: ReturnType<typeof freeAllowancePolicyForAssignment>;
+      let freeMonthlyBudgetSnapshot: Awaited<
+        ReturnType<typeof checkFreeMonthlyCostLimit>
+      > | null = null;
+      let freeAskRateLimitInfo: Awaited<
+        ReturnType<typeof checkRateLimit>
+      > | null = null;
+      let processedChatResult: Awaited<ReturnType<typeof processChatMessages>>;
+
+      if (subscription !== "free") {
+        // Paid requests have no free-tier pre-flight gates, so chat persistence
+        // and message/file/moderation processing can run concurrently.
+        const [chatWriteResult, assignmentResult, processedResult] =
+          await Promise.allSettled([
+            persistInitialChatAndUserMessage(),
+            freeAllowanceResetAssignmentPromise,
+            processChatMessages(processMessagesArgs),
+          ]);
+        if (chatWriteResult.status === "rejected") {
+          throw chatWriteResult.reason;
+        }
+        if (assignmentResult.status === "rejected") {
+          throw assignmentResult.reason;
+        }
+        if (processedResult.status === "rejected") {
+          throw processedResult.reason;
+        }
+        freeAllowanceResetAssignment = assignmentResult.value;
+        freeAllowance = freeAllowancePolicyForAssignment(
+          freeAllowanceResetAssignment,
+        );
+        processedChatResult = processedResult.value;
+      } else {
+        await persistInitialChatAndUserMessage();
+
+        // The recurring weekly window or capped-refill stage is frozen for this
+        // request's check and settlement.
+        freeAllowanceResetAssignment =
+          await freeAllowanceResetAssignmentPromise;
+        freeAllowance = freeAllowancePolicyForAssignment(
+          freeAllowanceResetAssignment,
+        );
+        freeMonthlyBudgetSnapshot = await checkFreeCostCapWithExposure(
+          () =>
+            checkFreeMonthlyCostLimit(
+              freeUsageSubject,
+              undefined,
+              freeAllowance,
+            ),
+          {
+            posthog,
+            userId,
+            assignment: freeAllowanceResetAssignment,
+            allowance: freeAllowance,
+            surface: isAgentMode(mode) ? "agent" : "ask",
+            mode,
+            dedupeId: requestId,
+          },
+        );
+
+        // Free ask: pre-flight rate-limit before any token counting/model work.
+        freeAskRateLimitInfo =
+          mode === "ask"
+            ? await checkRateLimit(
+                userId,
+                mode,
+                subscription,
+                undefined,
+                undefined,
+                undefined,
+                undefined,
+                freeQuotaSubject,
+              )
+            : null;
+
+        processedChatResult = await processChatMessages(processMessagesArgs);
+      }
+
+      let {
+        processedMessages,
+        selectedModel,
+        sandboxFiles,
+        platformAuthorized,
+        moderationChecked,
+        allowsFreeAbliteration,
+        moderationTiming,
+      } = processedChatResult;
 
       // Empty after processing → providers reject the request before the route can stream.
       if (!processedMessages || processedMessages.length === 0) {
@@ -787,7 +834,13 @@ export const createChatHandler = () => {
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);
 
-      const estimatedInputTokens = await estimatePreflightInputTokens({
+      const cloudSandboxSelection = {
+        provider: "e2b",
+        reason: "e2b_only",
+      } as const;
+
+      const preflightModel = selectedModel;
+      const preflightEstimate = await estimatePreflightInputDetails({
         mode,
         subscription,
         userId,
@@ -795,14 +848,12 @@ export const createChatHandler = () => {
         selectedModelOverride,
         userCustomization,
         truncatedMessages,
+        cloudSandboxProvider: cloudSandboxSelection.provider,
       });
+      const estimatedInputTokens = preflightEstimate.estimatedInputTokens;
 
       // PostHog client for analytics.
       posthog ??= PostHogClient();
-      const cloudSandboxSelection = {
-        provider: "e2b",
-        reason: "e2b_only",
-      } as const;
 
       const fileCounts = countFileAttachments(truncatedMessages);
       const chatLogContext = {
@@ -1277,20 +1328,28 @@ export const createChatHandler = () => {
 
             const trackedProvider = createTrackedProvider();
 
-            let currentSystemPrompt = await systemPrompt(
-              userId,
-              mode,
-              subscription,
-              selectedModel,
-              userCustomization,
-              sandboxContext,
-              "full_access",
-              false,
-              cloudSandboxSelection.provider,
-              selectedModelOverride,
-            );
+            const canReusePreflightPrompt =
+              sandboxContext === null &&
+              selectedModel === preflightModel &&
+              preflightEstimate.systemPromptText !== null;
+            let currentSystemPrompt = canReusePreflightPrompt
+              ? preflightEstimate.systemPromptText!
+              : await systemPrompt(
+                  userId,
+                  mode,
+                  subscription,
+                  selectedModel,
+                  userCustomization,
+                  sandboxContext,
+                  "full_access",
+                  false,
+                  cloudSandboxSelection.provider,
+                  selectedModelOverride,
+                );
 
-            const systemPromptTokens = safeCountTokens(currentSystemPrompt);
+            const systemPromptTokens = canReusePreflightPrompt
+              ? preflightEstimate.systemPromptTokens
+              : safeCountTokens(currentSystemPrompt);
 
             const contextUsageOn = isContextUsageEnabled(subscription, mode);
             const ctxSystemTokens = contextUsageOn ? systemPromptTokens : 0;

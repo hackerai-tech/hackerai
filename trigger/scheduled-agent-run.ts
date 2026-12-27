@@ -162,13 +162,16 @@ export const scheduledAgentRun = task({
 
       let triggerRegion: TriggerRunRegion;
       try {
-        triggerRegion = await resolveCloudWorkspaceRegion({
-          userId,
-          preferredRegion: REGIONS.includes(template.region ?? "")
-            ? (template.region as TriggerRunRegion)
-            : DEFAULT_TRIGGER_RUN_REGION,
-        });
-        const workspace = await readCloudWorkspaceState(userId);
+        const [resolvedRegion, workspace] = await Promise.all([
+          resolveCloudWorkspaceRegion({
+            userId,
+            preferredRegion: REGIONS.includes(template.region ?? "")
+              ? (template.region as TriggerRunRegion)
+              : DEFAULT_TRIGGER_RUN_REGION,
+          }),
+          readCloudWorkspaceState(userId),
+        ]);
+        triggerRegion = resolvedRegion;
         await assertCloudWorkspaceAvailable(
           userId,
           workspace?.phase === "e2b" ? workspace.destinationId : undefined,

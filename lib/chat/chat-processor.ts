@@ -688,6 +688,33 @@ export async function processChatMessages({
     mode,
   );
 
+  // Moderation only inspects text parts of the last 3 user messages. When none
+  // of those recent user messages carries a file part, processMessageFiles will
+  // not add or alter any text part in them, so moderation can overlap S3/Convex
+  // file resolution for historical attachments.
+  let recentUserHasFiles = false;
+  let userSeen = 0;
+  for (
+    let i = messagesWithLimitedFiles.length - 1;
+    i >= 0 && userSeen < 3;
+    i--
+  ) {
+    const msg = messagesWithLimitedFiles[i];
+    if (msg?.role !== "user") continue;
+    userSeen++;
+    if (
+      Array.isArray(msg.parts) &&
+      msg.parts.some((part: any) => part?.type === "file")
+    ) {
+      recentUserHasFiles = true;
+      break;
+    }
+  }
+
+  const earlyModerationPromise = recentUserHasFiles
+    ? null
+    : getModerationResult(messagesWithLimitedFiles, subscription !== "free");
+
   // Process all file attachments: transform URLs, detect media/PDFs, and add document content
   const {
     messages: messagesWithUrls,
@@ -774,10 +801,8 @@ export async function processChatMessages({
   // Strip originalContent from file edit outputs (large data not needed by model)
   const cleanedMessages = stripOriginalContentFromMessages(sanitizedMessages);
 
-  const moderationResult = await getModerationResult(
-    cleanedMessages,
-    subscription !== "free",
-  );
+  const moderationResult = await (earlyModerationPromise ??
+    getModerationResult(cleanedMessages, subscription !== "free"));
 
   return {
     processedMessages: cleanedMessages,

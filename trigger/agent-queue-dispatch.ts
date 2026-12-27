@@ -125,11 +125,22 @@ export const agentQueueDispatch = task({
         return await skip("settings_changed");
       }
 
-      await assertUserCanMakeCostIncurringRequest(userId);
-      const fresh = await getCurrentAgentEntitlementContext({
-        userId,
-        organizationId: run.organizationId,
-      });
+      const [suspensionResult, entitlementResult, chatResult] =
+        await Promise.allSettled([
+          assertUserCanMakeCostIncurringRequest(userId),
+          getCurrentAgentEntitlementContext({
+            userId,
+            organizationId: run.organizationId,
+          }),
+          getChatById({ id: chatId }),
+        ]);
+      if (suspensionResult.status === "rejected") {
+        throw suspensionResult.reason;
+      }
+      if (entitlementResult.status === "rejected") {
+        throw entitlementResult.reason;
+      }
+      const fresh = entitlementResult.value;
       if (
         fresh.subscription !== run.subscription ||
         fresh.organizationId !== run.organizationId
@@ -143,7 +154,10 @@ export const agentQueueDispatch = task({
         sandboxPreference: run.sandboxPreference,
       });
 
-      const chat = await getChatById({ id: chatId });
+      if (chatResult.status === "rejected") {
+        throw chatResult.reason;
+      }
+      const chat = chatResult.value;
       if (
         !chat ||
         chat.user_id !== userId ||

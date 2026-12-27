@@ -313,12 +313,9 @@ async function suspendCustomerUsers({
     // Other missing mappings can be repaired between deliveries.
     throw new Error("Cannot identify fraud suspension users");
   }
-  let resolvedCount = 0;
-
-  for (const userId of userIds) {
-    const suspensionId = await getConvexClient().mutation(
-      api.userSuspensions.upsertActive,
-      {
+  const suspensionIds = await Promise.all(
+    userIds.map((userId) =>
+      getConvexClient().mutation(api.userSuspensions.upsertActive, {
         serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
         userId,
         category,
@@ -329,10 +326,10 @@ async function suspendCustomerUsers({
         stripeChargeId: chargeId ?? undefined,
         workosOrganizationId: orgId ?? undefined,
         sourceCreatedAt: sourceCreatedUnix * 1000,
-      },
-    );
-    if (suspensionId === null) resolvedCount++;
-  }
+      }),
+    ),
+  );
+  const resolvedCount = suspensionIds.filter((id) => id === null).length;
   if (resolvedCount === 0) return "cleanup";
   return resolvedCount === userIds.length ? "resolved" : "mixed";
 }
@@ -391,8 +388,10 @@ async function blockFraudulentUser(
   if (!(await beginCustomerCleanup(eventId, claimToken, customerId))) {
     return { customerId, reason: "customer_has_restored_user" };
   }
-  await expireOpenCheckoutSessions(customerId);
-  await cancelAllSubscriptions(customerId);
+  await Promise.all([
+    expireOpenCheckoutSessions(customerId),
+    cancelAllSubscriptions(customerId),
+  ]);
   if (chargeId && !(await reportChargeFraudulent(chargeId, isLinkCharge))) {
     // Cleanup has started, so keep the claim in review rather than completing
     // or replaying it. Support decides the Link account disposition.

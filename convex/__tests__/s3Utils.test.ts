@@ -6,8 +6,10 @@ jest.mock("@aws-sdk/client-s3");
 jest.mock("@aws-sdk/s3-request-presigner");
 
 describe("s3Utils", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     jest.clearAllMocks();
+    const { clearS3ClientPool } = await import("../s3Utils");
+    clearS3ClientPool();
     process.env.AWS_S3_ACCESS_KEY_ID = "test-access-key";
     process.env.AWS_S3_SECRET_ACCESS_KEY = "test-secret-key";
     process.env.AWS_S3_REGION = "us-east-1";
@@ -60,6 +62,22 @@ describe("s3Utils", () => {
           }),
         }),
       );
+    });
+
+    it("reuses pooled S3 client for matching config and separates distinct configs", async () => {
+      const { S3Client } = await import("@aws-sdk/client-s3");
+      const { getS3Client } = await import("../s3Utils");
+
+      const first = getS3Client();
+      const second = getS3Client();
+      const euPathStyle = getS3Client(
+        { region: "eu-central-1", bucket: "test-eu-bucket" },
+        { forcePathStyle: true },
+      );
+
+      expect(first).toBe(second);
+      expect(euPathStyle).not.toBe(first);
+      expect(S3Client).toHaveBeenCalledTimes(2);
     });
 
     it("should throw error if credentials are missing", async () => {
