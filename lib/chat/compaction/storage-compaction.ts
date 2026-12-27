@@ -62,15 +62,22 @@ const COMPACT_PLACEHOLDER_PATTERN =
 
 const utf8Encoder = new TextEncoder();
 
+const utf8ByteLength = (value: string): number =>
+  typeof Buffer === "function"
+    ? Buffer.byteLength(value, "utf8")
+    : utf8Encoder.encode(value).byteLength;
+
 /**
  * Fast UTF-8 byte-based token estimator (~4 bytes/token) used by client-safe
  * storage compaction so browser Stop handling avoids loading `gpt-tokenizer`.
  */
 export const estimateTokensFast = (content: string): number =>
-  Math.ceil(utf8Encoder.encode(content).byteLength / 4);
+  Math.ceil(utf8ByteLength(content) / 4);
 
-export const estimateSerializedSizeBytes = (value: unknown): number =>
-  utf8Encoder.encode(JSON.stringify(value)).byteLength;
+export const estimateSerializedSizeBytes = (value: unknown): number => {
+  const serialized = JSON.stringify(value);
+  return serialized === undefined ? 0 : utf8ByteLength(serialized);
+};
 
 export const isModelToolOutput = (
   output: unknown,
@@ -935,15 +942,18 @@ const compactToolPartsToByteLimit = (
     return { parts, compactedCount: 0, afterSizeBytes };
   }
 
+  const isAdditiveJsonEstimator =
+    estimateSizeBytes === estimateSerializedSizeBytes;
   let compactedCount = 0;
-  let compactedParts = parts;
+  let workingParts: UIMessage["parts"] | null = null;
 
   for (
     let index = 0;
-    index < compactedParts.length && afterSizeBytes > softLimitBytes;
+    index < parts.length && afterSizeBytes > softLimitBytes;
     index++
   ) {
-    const part = compactedParts[index] as ToolPart;
+    const currentParts = workingParts ?? parts;
+    const part = currentParts[index] as ToolPart;
     if (
       !(includeProtectedTools
         ? isCompletedToolPart(part)
@@ -955,21 +965,24 @@ const compactToolPartsToByteLimit = (
     const compactedPart = compactToolPartForStorage(part, {
       includeProtectedTools,
     });
-    if (estimateSizeBytes(compactedPart) >= estimateSizeBytes(part)) {
+    const prevPartBytes = estimateSizeBytes(part);
+    const nextPartBytes = estimateSizeBytes(compactedPart);
+    if (nextPartBytes >= prevPartBytes) {
       continue;
     }
 
-    compactedParts = compactedParts.map((currentPart, partIndex) =>
-      partIndex === index
-        ? (compactedPart as UIMessage["parts"][number])
-        : currentPart,
-    );
+    if (!workingParts) {
+      workingParts = parts.slice();
+    }
+    workingParts[index] = compactedPart as UIMessage["parts"][number];
     compactedCount++;
-    afterSizeBytes = estimateSizeBytes(compactedParts);
+    afterSizeBytes = isAdditiveJsonEstimator
+      ? afterSizeBytes + nextPartBytes - prevPartBytes
+      : estimateSizeBytes(workingParts);
   }
 
   return {
-    parts: compactedParts,
+    parts: workingParts ?? parts,
     compactedCount,
     afterSizeBytes,
   };
@@ -1084,6 +1097,8 @@ const enforceStorageByteLimit = (
   compactedCount: number;
   afterSizeBytes: number;
 } => {
+  const isAdditiveJsonEstimator =
+    estimateSizeBytes === estimateSerializedSizeBytes;
   const protectedCompaction = compactToolPartsToByteLimit(parts, byteLimit, {
     includeProtectedTools: true,
     estimateSizeBytes,
@@ -1092,22 +1107,32 @@ const enforceStorageByteLimit = (
   let compactedCount = protectedCompaction.compactedCount;
   let afterSizeBytes = protectedCompaction.afterSizeBytes;
 
+  let nonCompletedWorkingParts: UIMessage["parts"] | null = null;
   for (
     let index = 0;
     index < compactedParts.length && afterSizeBytes > byteLimit;
     index++
   ) {
-    const currentPart = compactedParts[index];
+    const currentParts = nonCompletedWorkingParts ?? compactedParts;
+    const currentPart = currentParts[index];
     const compactedPart = compactNonCompletedPartForStorage(currentPart);
-    if (estimateSizeBytes(compactedPart) >= estimateSizeBytes(currentPart)) {
+    const prevPartBytes = estimateSizeBytes(currentPart);
+    const nextPartBytes = estimateSizeBytes(compactedPart);
+    if (nextPartBytes >= prevPartBytes) {
       continue;
     }
 
-    compactedParts = compactedParts.map((part, partIndex) =>
-      partIndex === index ? compactedPart : part,
-    );
+    if (!nonCompletedWorkingParts) {
+      nonCompletedWorkingParts = compactedParts.slice();
+    }
+    nonCompletedWorkingParts[index] = compactedPart;
     compactedCount++;
-    afterSizeBytes = estimateSizeBytes(compactedParts);
+    afterSizeBytes = isAdditiveJsonEstimator
+      ? afterSizeBytes + nextPartBytes - prevPartBytes
+      : estimateSizeBytes(nonCompletedWorkingParts);
+  }
+  if (nonCompletedWorkingParts) {
+    compactedParts = nonCompletedWorkingParts;
   }
 
   // Fit the largest text first. If it cannot make enough space on its own,
@@ -1121,10 +1146,17 @@ const enforceStorageByteLimit = (
       )
       .sort((a, b) => b.sizeBytes - a.sizeBytes);
     const fittedParts = compactedParts.slice();
+    let fittedSizeBytes = afterSizeBytes;
     let shortenedCount = 0;
 
-    for (const { part, index } of textParts) {
+    for (const { part, index, sizeBytes } of textParts) {
       const fittedPart = truncateTextPartToFit(part, (candidate) => {
+        if (isAdditiveJsonEstimator) {
+          return (
+            fittedSizeBytes - sizeBytes + estimateSizeBytes(candidate) <=
+            byteLimit
+          );
+        }
         fittedParts[index] = candidate;
         return estimateSizeBytes(fittedParts) <= byteLimit;
       });
@@ -1133,27 +1165,52 @@ const enforceStorageByteLimit = (
         fittedParts[index] = fittedPart;
         compactedParts = fittedParts;
         compactedCount += shortenedCount;
-        afterSizeBytes = estimateSizeBytes(compactedParts);
+        afterSizeBytes = isAdditiveJsonEstimator
+          ? fittedSizeBytes - sizeBytes + estimateSizeBytes(fittedPart)
+          : estimateSizeBytes(compactedParts);
         return true;
       }
-      fittedParts[index] = { ...part, text: "" };
+      const emptyPart = { ...part, text: "" };
+      fittedParts[index] = emptyPart;
+      if (isAdditiveJsonEstimator) {
+        fittedSizeBytes += estimateSizeBytes(emptyPart) - sizeBytes;
+      }
     }
 
     return false;
   };
 
-  while (compactedParts.length > 1 && afterSizeBytes > byteLimit) {
+  let startIndex = 0;
+  while (compactedParts.length - startIndex > 1 && afterSizeBytes > byteLimit) {
     // Inline sandbox links resolve only through stored delivery receipts, so
     // shorten text rather than drop a receipt while that alone meets the cap.
     if (
-      collectSandboxDeliveryReceipts([compactedParts[0]]).length > 0 &&
-      fitTextAroundReceipt()
+      collectSandboxDeliveryReceipts([compactedParts[startIndex]]).length > 0
     ) {
-      break;
+      if (startIndex > 0) {
+        compactedParts = compactedParts.slice(startIndex);
+        startIndex = 0;
+      }
+      if (fitTextAroundReceipt()) {
+        break;
+      }
     }
-    compactedParts = compactedParts.slice(1);
+    const droppedPart = compactedParts[startIndex];
+    startIndex++;
     compactedCount++;
-    afterSizeBytes = estimateSizeBytes(compactedParts);
+    if (isAdditiveJsonEstimator) {
+      const droppedSerialized = JSON.stringify(droppedPart);
+      const droppedBytes =
+        droppedSerialized === undefined ? 4 : utf8ByteLength(droppedSerialized);
+      afterSizeBytes -= droppedBytes + 1;
+    } else {
+      compactedParts = compactedParts.slice(startIndex);
+      startIndex = 0;
+      afterSizeBytes = estimateSizeBytes(compactedParts);
+    }
+  }
+  if (startIndex > 0) {
+    compactedParts = compactedParts.slice(startIndex);
   }
 
   if (compactedParts.length === 1 && afterSizeBytes > byteLimit) {
