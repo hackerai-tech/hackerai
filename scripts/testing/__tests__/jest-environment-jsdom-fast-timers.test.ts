@@ -53,4 +53,46 @@ describe("FastTimersJSDOMEnvironment", () => {
     expect(typeof setImmediate).toBe("undefined");
     expect(typeof clearImmediate).toBe("undefined");
   });
+
+  it("preserves project-level fakeTimers.doNotFake during automatic activation", () => {
+    const { execFileSync } =
+      require("node:child_process") as typeof import("node:child_process");
+    const path = require("node:path") as typeof import("node:path");
+    const envPath = path.resolve(
+      __dirname,
+      "../jest-environment-jsdom-fast-timers.cjs",
+    );
+    const script = `
+      const FastTimersJSDOMEnvironment = require(${JSON.stringify(envPath)});
+      (async () => {
+        const env = new FastTimersJSDOMEnvironment(
+          {
+            globalConfig: {},
+            projectConfig: {
+              testEnvironmentOptions: {},
+              fakeTimers: { enableGlobally: true, doNotFake: ["Date"] },
+            },
+          },
+          { console, docblockPragmas: {}, testPath: __filename },
+        );
+        try {
+          const realDate = env.global.Date;
+          env.fakeTimersModern.useFakeTimers();
+          if (env.global.Date !== realDate) {
+            throw new Error("Expected Date to stay unfaked");
+          }
+          if (typeof env.global.setImmediate !== "undefined") {
+            throw new Error("Expected setImmediate to stay undefined");
+          }
+          env.fakeTimersModern.useRealTimers();
+        } finally {
+          await env.teardown();
+        }
+      })().catch((err) => {
+        console.error(err);
+        process.exit(1);
+      });
+    `;
+    execFileSync(process.execPath, ["-e", script], { stdio: "pipe" });
+  });
 });

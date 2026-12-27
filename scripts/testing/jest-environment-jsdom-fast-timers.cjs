@@ -36,18 +36,21 @@ class FastTimersJSDOMEnvironment extends JSDOMEnvironment {
         delete this.global.clearImmediate;
       }
 
+      const projectDoNotFake = Array.isArray(
+        config.projectConfig?.fakeTimers?.doNotFake,
+      )
+        ? config.projectConfig.fakeTimers.doNotFake
+        : [];
       const originalUseFakeTimers = this.fakeTimersModern.useFakeTimers.bind(
         this.fakeTimersModern,
       );
       this.fakeTimersModern.useFakeTimers = (fakeTimersConfig) => {
-        const doNotFake = Array.isArray(fakeTimersConfig?.doNotFake)
-          ? [
-              ...new Set([
-                ...HIDDEN_IMMEDIATE_APIS,
-                ...fakeTimersConfig.doNotFake,
-              ]),
-            ]
-          : HIDDEN_IMMEDIATE_APIS;
+        const baseDoNotFake = Array.isArray(fakeTimersConfig?.doNotFake)
+          ? fakeTimersConfig.doNotFake
+          : projectDoNotFake;
+        const doNotFake = [
+          ...new Set([...HIDDEN_IMMEDIATE_APIS, ...baseDoNotFake]),
+        ];
         return originalUseFakeTimers({
           ...fakeTimersConfig,
           doNotFake,
