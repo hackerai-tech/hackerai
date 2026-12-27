@@ -2809,3 +2809,110 @@ describe("get_terminal_files delivery records", () => {
     expect(attachments.get(path)?.fileId).toBe("file-0");
   });
 });
+
+describe("pruneModelMessages multi-step caching", () => {
+  it("avoids O(S^2) re-serialization and re-tokenization of historical tool parts across steps", () => {
+    const checkpoint = createModelPruneCheckpointState();
+    const rolling: Array<Record<string, unknown>> = [
+      { role: "user", content: "Audit target" },
+    ];
+
+    const stringifySpy = jest.spyOn(JSON, "stringify");
+    try {
+      let lastResult: ReturnType<typeof pruneModelMessages> | undefined;
+      for (let step = 0; step < 25; step++) {
+        const callId = `call-${step}`;
+        rolling.push({
+          role: "assistant",
+          content: [
+            {
+              type: "tool-call",
+              toolCallId: callId,
+              toolName: "run_terminal_cmd",
+              input: { command: `scan-${step}` },
+            },
+          ],
+        });
+        rolling.push({
+          role: "tool",
+          content: [
+            {
+              type: "tool-result",
+              toolCallId: callId,
+              toolName: "run_terminal_cmd",
+              output: {
+                type: "json",
+                value: {
+                  exitCode: 0,
+                  output: `step-${step}-` + "x".repeat(4_000),
+                },
+              },
+            },
+          ],
+        });
+
+        lastResult = pruneModelMessages(rolling, 2_000, 1_000, checkpoint);
+      }
+
+      // 25 tool results total. Without caching, 25 steps perform 25*26/2 = 325
+      // JSON.stringify calls on tool outputs (plus placeholder re-evaluations).
+      // With part-level caching, each distinct tool-result output is stringified once.
+      expect(stringifySpy.mock.calls.length).toBeLessThanOrEqual(35);
+      expect(lastResult?.prunedCount).toBeGreaterThan(0);
+      expect(lastResult?.tokensSaved).toBeGreaterThan(0);
+      expect(lastResult?.skipReason).toBeNull();
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
+  it("recomputes cached metrics if a tool-call input or tool-result output reference changes", () => {
+    const toolCallPart: Record<string, unknown> = {
+      type: "tool-call",
+      toolCallId: "call-mut",
+      toolName: "create_vulnerability_report",
+      input: {
+        title: "SQLi",
+        description: "d".repeat(12_000),
+        proof_of_concept: "p".repeat(12_000),
+      },
+    };
+    const toolResultPart: Record<string, unknown> = {
+      type: "tool-result",
+      toolCallId: "call-mut",
+      toolName: "run_terminal_cmd",
+      output: {
+        type: "json",
+        value: { exitCode: 0, output: "a".repeat(8_000) },
+      },
+    };
+    const msgs: Array<Record<string, unknown>> = [
+      { role: "assistant", content: [toolCallPart] },
+      { role: "tool", content: [toolResultPart] },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-keep",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: "recent ".repeat(600) },
+          },
+        ],
+      },
+    ];
+
+    const first = pruneModelMessages(msgs, 100, 1);
+    toolResultPart.output = {
+      type: "json",
+      value: { exitCode: 1, output: "short" },
+    };
+    const second = pruneModelMessages(msgs, 100, 1);
+
+    expect(second.totalToolOutputTokens).toBeLessThan(
+      first.totalToolOutputTokens,
+    );
+    const updatedOutput = (second.messages[1].content as any[])[0].output.value;
+    expect(updatedOutput).toContain("exit code 1");
+  });
+});

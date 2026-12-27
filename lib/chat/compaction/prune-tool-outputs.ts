@@ -317,6 +317,28 @@ const toTextModelToolOutput = (value: string) => ({
   value,
 });
 
+interface CachedToolCallInputPrune {
+  toolName: string;
+  rawInput: unknown;
+  pruned: { prunedInput: unknown; savedTokens: number } | null;
+}
+
+interface CachedToolResultPrune {
+  toolName: string;
+  output: unknown;
+  outputTokens: number;
+  hasPlaceholder: boolean;
+  placeholderArgs?: unknown;
+  placeholder?: string;
+  placeholderTokens?: number;
+}
+
+// Per-part WeakMap caches avoid O(S^2) re-tokenization and placeholder building
+// across multi-step agent runs where rollingModelMessages preserves prior part
+// references until compaction resets history.
+const toolCallInputPruneCache = new WeakMap<object, CachedToolCallInputPrune>();
+const toolResultPruneCache = new WeakMap<object, CachedToolResultPrune>();
+
 export const MODEL_IMAGE_TOOL_RESULT_LIMIT = 3;
 export const ELIDED_IMAGE_TOOL_RESULT_MESSAGE =
   "[Older image tool result omitted to bound Agent context. Re-run the view action if visual inspection is still needed.]";
@@ -514,18 +536,33 @@ export function pruneModelMessages(
         const rawInput = p.input ?? p.args;
         argsById.set(p.toolCallId, rawInput);
         if (typeof p.toolName === "string") {
-          const compacted = pruneBulkyToolCallInput(p.toolName, rawInput);
-          if (compacted.changed) {
-            const savedTokens = Math.max(
-              0,
-              countOutputTokens(rawInput) - countOutputTokens(compacted.input),
-            );
-            if (savedTokens > 0) {
-              prunableInputById.set(p.toolCallId, {
-                prunedInput: compacted.input,
-                savedTokens,
-              });
+          let cached = toolCallInputPruneCache.get(p);
+          if (
+            !cached ||
+            cached.toolName !== p.toolName ||
+            !Object.is(cached.rawInput, rawInput)
+          ) {
+            const compacted = pruneBulkyToolCallInput(p.toolName, rawInput);
+            let pruned: { prunedInput: unknown; savedTokens: number } | null =
+              null;
+            if (compacted.changed) {
+              const savedTokens = Math.max(
+                0,
+                countOutputTokens(rawInput) -
+                  countOutputTokens(compacted.input),
+              );
+              if (savedTokens > 0) {
+                pruned = {
+                  prunedInput: compacted.input,
+                  savedTokens,
+                };
+              }
             }
+            cached = { toolName: p.toolName, rawInput, pruned };
+            toolCallInputPruneCache.set(p, cached);
+          }
+          if (cached.pruned) {
+            prunableInputById.set(p.toolCallId, cached.pruned);
           }
         }
       }
@@ -545,6 +582,7 @@ export function pruneModelMessages(
     outputTokens: number;
     inputSavedTokens: number;
     tokens: number;
+    cachedResult?: CachedToolResultPrune;
   };
   const frozenPrunedEntries: PruneEntry[] = [];
   const toolEntries: PruneEntry[] = [];
@@ -574,10 +612,28 @@ export function pruneModelMessages(
       if (outputAlreadyCompact && inputSavedTokens === 0) continue;
       if (part.output == null && inputSavedTokens === 0) continue;
 
-      const outputTokens =
-        outputAlreadyCompact || part.output == null
-          ? 0
-          : countOutputTokens(modelOutputValue);
+      let cachedResult: CachedToolResultPrune | undefined;
+      let outputTokens = 0;
+      if (!outputAlreadyCompact && part.output != null) {
+        const existing = toolResultPruneCache.get(part as object);
+        if (
+          existing &&
+          existing.toolName === part.toolName &&
+          Object.is(existing.output, part.output)
+        ) {
+          cachedResult = existing;
+          outputTokens = existing.outputTokens;
+        } else {
+          outputTokens = countOutputTokens(modelOutputValue);
+          cachedResult = {
+            toolName: part.toolName,
+            output: part.output,
+            outputTokens,
+            hasPlaceholder: false,
+          };
+          toolResultPruneCache.set(part as object, cachedResult);
+        }
+      }
       const entry: PruneEntry = {
         msgIdx: mi,
         partIdx: pi,
@@ -588,6 +644,7 @@ export function pruneModelMessages(
         outputTokens,
         inputSavedTokens,
         tokens: outputTokens + inputSavedTokens,
+        cachedResult,
       };
       if (
         checkpoint &&
@@ -617,16 +674,41 @@ export function pruneModelMessages(
     toolEntries.reduce((s, e) => s + e.tokens, 0) +
     frozenPrunedEntries.reduce((s, e) => s + e.tokens, 0);
 
+  const getEntryPlaceholder = (
+    entry: PruneEntry,
+  ): { placeholder: string; placeholderTokens: number } => {
+    const args = argsById.get(entry.toolCallId);
+    const cached = entry.cachedResult;
+    if (
+      cached &&
+      cached.hasPlaceholder &&
+      Object.is(cached.placeholderArgs, args)
+    ) {
+      return {
+        placeholder: cached.placeholder!,
+        placeholderTokens: cached.placeholderTokens!,
+      };
+    }
+    const placeholder = buildPlaceholderFromParts(
+      entry.toolName,
+      args,
+      entry.output,
+    );
+    const placeholderTokens = safeCountTokens(placeholder);
+    if (cached) {
+      cached.hasPlaceholder = true;
+      cached.placeholderArgs = args;
+      cached.placeholder = placeholder;
+      cached.placeholderTokens = placeholderTokens;
+    }
+    return { placeholder, placeholderTokens };
+  };
+
   const computeEntrySavings = (entry: PruneEntry): number => {
     let saved = entry.inputSavedTokens;
     if (!entry.outputAlreadyCompact && entry.output != null) {
-      const args = argsById.get(entry.toolCallId);
-      const placeholder = buildPlaceholderFromParts(
-        entry.toolName,
-        args,
-        entry.output,
-      );
-      saved += entry.outputTokens - safeCountTokens(placeholder);
+      saved +=
+        entry.outputTokens - getEntryPlaceholder(entry).placeholderTokens;
     }
     return saved;
   };
@@ -644,14 +726,17 @@ export function pruneModelMessages(
     remainingBudget -= entry.tokens;
   }
 
-  const toPruneOutput = new Set<string>();
+  const toPruneOutput = new Map<string, string>();
   const toPruneInputIds = new Set<string>();
   let prunedCount = 0;
   let tokensSaved = 0;
 
   const markEntryPruned = (entry: PruneEntry) => {
     if (!entry.outputAlreadyCompact && entry.output != null) {
-      toPruneOutput.add(`${entry.msgIdx}:${entry.partIdx}`);
+      toPruneOutput.set(
+        `${entry.msgIdx}:${entry.partIdx}`,
+        getEntryPlaceholder(entry).placeholder,
+      );
     }
     if (
       entry.inputSavedTokens > 0 &&
@@ -732,16 +817,10 @@ export function pruneModelMessages(
     if (!hasPartsToPrune) return msg;
 
     const newContent = content.map((part, pi) => {
-      if (!toPruneOutput.has(`${mi}:${pi}`)) return part;
+      const placeholder = toPruneOutput.get(`${mi}:${pi}`);
+      if (placeholder === undefined) return part;
 
       const resultPart = part as ToolResultPart;
-      const args = argsById.get(resultPart.toolCallId);
-      const placeholder = buildPlaceholderFromParts(
-        resultPart.toolName,
-        args,
-        resultPart.output,
-      );
-
       return { ...resultPart, output: toTextModelToolOutput(placeholder) };
     });
 
