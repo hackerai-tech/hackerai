@@ -291,17 +291,27 @@ async function deleteMessageForChatDeletion(
   message: Doc<"messages">,
 ) {
   // Copied messages reference the original task's files.
-  if (!message.source_message_id && message.file_ids?.length) {
-    for (const fileId of message.file_ids) {
-      const file = await ctx.db.get(fileId);
-      if (file) {
-        await scheduleFileDeletion(ctx, file, message.chat_id);
-        await fileCountAggregate.deleteIfExists(ctx, file);
-        await ctx.db.delete(file._id);
-      }
+  const fileIdsToDelete =
+    !message.source_message_id && message.file_ids?.length
+      ? message.file_ids
+      : [];
+  const [files, feedback] = await Promise.all([
+    fileIdsToDelete.length > 0
+      ? Promise.all(fileIdsToDelete.map((fileId) => ctx.db.get(fileId)))
+      : Promise.resolve([]),
+    message.feedback_id
+      ? ctx.db.get(message.feedback_id)
+      : Promise.resolve(null),
+  ]);
+
+  for (const file of files) {
+    if (file) {
+      await scheduleFileDeletion(ctx, file, message.chat_id);
+      await fileCountAggregate.deleteIfExists(ctx, file);
+      await ctx.db.delete(file._id);
     }
   }
-  if (message.feedback_id && (await ctx.db.get(message.feedback_id))) {
+  if (message.feedback_id && feedback) {
     await ctx.db.delete(message.feedback_id);
   }
 
@@ -573,29 +583,39 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
   const messages = await ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chat.id))
-    .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE);
+    .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
 
   if (messages.length > 0) {
-    for (const message of messages) {
+    for (const message of messages.slice(
+      0,
+      DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
+    )) {
       await deleteMessageForChatDeletion(ctx, message);
     }
 
-    await scheduleDeleteAllChatsBatch(ctx, userId);
-    return true;
+    if (messages.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
+      await scheduleDeleteAllChatsBatch(ctx, userId);
+      return true;
+    }
   }
 
   const summaries = await ctx.db
     .query("chat_summaries")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chat.id))
-    .take(DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE);
+    .take(DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE + 1);
 
   if (summaries.length > 0) {
-    for (const summary of summaries) {
+    for (const summary of summaries.slice(
+      0,
+      DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE,
+    )) {
       await ctx.db.delete(summary._id);
     }
 
-    await scheduleDeleteAllChatsBatch(ctx, userId);
-    return true;
+    if (summaries.length > DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE) {
+      await scheduleDeleteAllChatsBatch(ctx, userId);
+      return true;
+    }
   }
 
   if (await deleteSubagentDataForChat(ctx, chat.id)) {
