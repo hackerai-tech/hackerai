@@ -890,7 +890,75 @@ describe("paid daily free allowance", () => {
     expect(mockRedis.eval).toHaveBeenCalledTimes(1);
   });
 
-  it("reports request_in_progress before consent_required when an active lease crosses UTC midnight", async () => {
+  it("executes the actual reservation Lua script and checks active leases before consent_required across UTC midnight", async () => {
+    const evalReserveLua = (
+      script: string,
+      keys: string[],
+      args: Array<number | string>,
+    ) => {
+      const redis = {
+        call: (cmd: string, ...cmdArgs: Array<string | number>) => {
+          const key = String(cmdArgs[0]);
+          if (cmd === "GET") {
+            const val = readRedisKey(key);
+            return val === undefined ? null : String(val);
+          }
+          if (cmd === "SET") {
+            const val = String(cmdArgs[1]);
+            const hasNx = cmdArgs.includes("NX");
+            if (hasNx && readRedisKey(key) !== undefined) return null;
+            redisStore.set(key, val);
+            const pxIdx = cmdArgs.indexOf("PX");
+            if (pxIdx !== -1) {
+              redisExpiry.set(key, Date.now() + Number(cmdArgs[pxIdx + 1]));
+            }
+            return "OK";
+          }
+          if (cmd === "INCRBY") {
+            const next = Number(readRedisKey(key) ?? 0) + Number(cmdArgs[1]);
+            redisStore.set(key, next);
+            return next;
+          }
+          if (cmd === "PEXPIRE") {
+            redisExpiry.set(key, Date.now() + Number(cmdArgs[1]));
+            return 1;
+          }
+          throw new Error(`Unsupported Redis command in Lua test: ${cmd}`);
+        },
+      };
+      // Translate the production Lua reservation script into executable JS so
+      // branch order and Redis key checks are verified against the real script.
+      const jsBody = script
+        .replace(/--[^\n]*/g, "")
+        .replace(/\bKEYS\[(\d+)\]/g, (_, i) => `KEYS[${Number(i) - 1}]`)
+        .replace(/\bARGV\[(\d+)\]/g, (_, i) => `ARGV[${Number(i) - 1}]`)
+        .replace(/\blocal\s+/g, "let ")
+        .replace(/\bif\s+(.+?)\s+then\b/g, "if ($1) {")
+        .replace(/\bend\b/g, "}")
+        .replace(/\band\b/g, "&&")
+        .replace(/\bor\b/g, "||")
+        .replace(/\bnot\s+/g, "!")
+        .replace(/return\s+\{([^}]+)\}/g, "return [$1];");
+      const fn = new Function(
+        "KEYS",
+        "ARGV",
+        "redis",
+        "tonumber",
+        "math",
+        jsBody,
+      );
+      return fn(keys, args.map(String), redis, (v: unknown) => Number(v), Math);
+    };
+
+    const luaRedis = {
+      get: mockRedis.get,
+      eval: jest.fn(
+        async (script: string, keys: string[], args: Array<number | string>) =>
+          evalReserveLua(script, keys, args),
+      ),
+    };
+    mockCreateRedisClient.mockReturnValue(luaRedis);
+
     const {
       getPaidDailyFreeAllowanceKeys,
       reservePaidDailyFreeAllowanceRequest,
