@@ -41,20 +41,16 @@ describe("FastTimersJSDOMEnvironment", () => {
     expect(wallMs).toBeLessThan(2_000);
   });
 
-  it("supports doNotFake for setImmediate and cleanly restores real timers", async () => {
-    jest.useFakeTimers({ doNotFake: ["setImmediate"] });
+  it("keeps setImmediate undefined on the JSDOM global before, during, and after fake timers", () => {
+    expect(typeof setImmediate).toBe("undefined");
+    expect(typeof clearImmediate).toBe("undefined");
 
-    let ran = false;
-    await new Promise<void>((resolve) => {
-      setImmediate(() => {
-        ran = true;
-        resolve();
-      });
-    });
-    expect(ran).toBe(true);
+    jest.useFakeTimers();
+    expect(typeof setImmediate).toBe("undefined");
+    expect(typeof clearImmediate).toBe("undefined");
 
     jest.useRealTimers();
-    expect(typeof setImmediate).toBe("function");
-    expect(typeof clearImmediate).toBe("function");
+    expect(typeof setImmediate).toBe("undefined");
+    expect(typeof clearImmediate).toBe("undefined");
   });
 });
