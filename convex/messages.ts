@@ -1790,6 +1790,30 @@ async function readTrailingResponseChain(
 }
 
 /**
+ * Delete files a message no longer uses. A copied message only references the
+ * original task's files, so those stay.
+ */
+async function deleteMessageFiles(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  fileIds: Id<"files">[] = message.file_ids ?? [],
+): Promise<void> {
+  if (message.source_message_id) return;
+  for (const fileId of fileIds) {
+    try {
+      const file = await ctx.db.get(fileId);
+      if (file) {
+        await scheduleUntrackedFileObjectDeletion(ctx, file);
+        await fileCountAggregate.deleteIfExists(ctx, file);
+        await ctx.db.delete(file._id);
+      }
+    } catch (error) {
+      console.error(`Failed to delete file ${fileId}:`, error);
+    }
+  }
+}
+
+/**
  * Shared deletion for a verified trailing chain: model-history and summary
  * invalidation, then file, feedback and message cleanup.
  */
@@ -1818,21 +1842,11 @@ async function deleteTrailingResponseChain(
 
   // Delete files and messages
   for (const msg of messagesToDelete) {
-    if (msg.file_ids && msg.file_ids.length > 0) {
-      for (const fileId of msg.file_ids) {
-        if (protectedFileIds.has(fileId)) continue;
-        try {
-          const file = await ctx.db.get(fileId);
-          if (file) {
-            await scheduleUntrackedFileObjectDeletion(ctx, file);
-            await fileCountAggregate.deleteIfExists(ctx, file);
-            await ctx.db.delete(file._id);
-          }
-        } catch (error) {
-          console.error(`Failed to delete file ${fileId}:`, error);
-        }
-      }
-    }
+    await deleteMessageFiles(
+      ctx,
+      msg,
+      msg.file_ids?.filter((fileId) => !protectedFileIds.has(fileId)),
+    );
     if (msg.feedback_id) {
       try {
         await ctx.db.delete(msg.feedback_id);
@@ -3322,20 +3336,7 @@ export const regenerateWithNewContent = mutation({
         filesToDelete = currentFileIds;
       }
 
-      // Delete removed files
-      for (const fileId of filesToDelete) {
-        try {
-          const file = await ctx.db.get(fileId);
-          if (file) {
-            await scheduleUntrackedFileObjectDeletion(ctx, file);
-            // Delete from aggregate
-            await fileCountAggregate.deleteIfExists(ctx, file);
-            await ctx.db.delete(file._id);
-          }
-        } catch (error) {
-          console.error(`Failed to delete file ${fileId}:`, error);
-        }
-      }
+      await deleteMessageFiles(ctx, message, filesToDelete);
 
       // Build new parts: text + remaining file parts
       const newParts: any[] = [];
@@ -3379,21 +3380,7 @@ export const regenerateWithNewContent = mutation({
       ]);
 
       for (const msg of messages) {
-        if (msg.file_ids && msg.file_ids.length > 0) {
-          for (const fileId of msg.file_ids) {
-            try {
-              const file = await ctx.db.get(fileId);
-              if (file) {
-                await scheduleUntrackedFileObjectDeletion(ctx, file);
-                // Delete from aggregate
-                await fileCountAggregate.deleteIfExists(ctx, file);
-                await ctx.db.delete(file._id);
-              }
-            } catch (error) {
-              console.error(`Failed to delete file ${fileId}:`, error);
-            }
-          }
-        }
+        await deleteMessageFiles(ctx, msg);
 
         if (msg.feedback_id) {
           try {
