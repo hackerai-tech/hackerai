@@ -309,13 +309,58 @@ describe("MessagePartHandler memoization", () => {
         terminalOutputByToolCallId: new Map<string, string>(),
       };
 
-      // Matching terminal tool must re-render when auto-review starts and clears.
+      // Matching terminal tool must re-render when auto-review starts and clears,
+      // both with cloned parts and when the part object reference itself is shared.
       expect(areMessagePartHandlerPropsEqual(termBefore, termReviewing)).toBe(
         false,
       );
       expect(areMessagePartHandlerPropsEqual(termReviewing, termApproved)).toBe(
         false,
       );
+
+      const sharedTermBefore = {
+        ...props(termPart),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      const sharedTermReviewing = {
+        ...props(termPart),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart, reviewingTermEvent],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      expect(
+        areMessagePartHandlerPropsEqual(sharedTermBefore, sharedTermReviewing),
+      ).toBe(false);
+
+      const sharedFileBefore = {
+        ...props(filePart),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      const sharedFileReviewing = {
+        ...props(filePart),
+        message: {
+          id: "message-1",
+          role: "assistant",
+          parts: [termPart, filePart, reviewingFileEvent],
+        },
+        terminalOutputByToolCallId: new Map<string, string>(),
+      };
+      expect(
+        areMessagePartHandlerPropsEqual(sharedFileBefore, sharedFileReviewing),
+      ).toBe(false);
 
       // Unrelated file sibling stays memoized while terminal auto-review updates.
       const fileBefore = {
