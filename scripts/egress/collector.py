@@ -210,23 +210,27 @@ class LineReader:
 
     def feed(self, chunk):
         lines = []
-        self.buffer += chunk
+        buf = self.buffer + chunk
+        pos = 0
         while True:
-            newline = self.buffer.find(b"\n")
+            newline = buf.find(b"\n", pos)
             if newline < 0:
-                if len(self.buffer) > self.max_bytes:
+                tail = buf[pos:]
+                if len(tail) > self.max_bytes:
                     if not self.discarding:
                         lines.append(OVERSIZED)
                     self.discarding = True
                     self.buffer = b""
+                else:
+                    self.buffer = tail
                 return lines
-            line, self.buffer = self.buffer[:newline], self.buffer[newline + 1 :]
             if self.discarding:
                 self.discarding = False
-            elif len(line) > self.max_bytes:
+            elif newline - pos > self.max_bytes:
                 lines.append(OVERSIZED)
             else:
-                lines.append(line)
+                lines.append(buf[pos:newline])
+            pos = newline + 1
 
 
 class Collector:
@@ -244,6 +248,9 @@ class Collector:
         self.uncommitted = 0
         self.last_commit = time.monotonic()
         self.latest_entry_minute = None
+        self._sealed_through = None
+        self._open_minutes = set()
+        self._pending_cursor = None
         # executescript commits implicitly, so the schema is created before
         # any transaction; every statement is idempotent.
         self.db.executescript(
@@ -267,8 +274,11 @@ class Collector:
                 current = int((time.time() if now is None else now) // 60)
                 self._set_meta("region", region)
                 self._set_meta("sealed_through", str(current - 1))
+                self._sealed_through = current - 1
                 self._open(current)
                 self.db.execute("UPDATE open_minutes SET complete = 0 WHERE minute = ?", (current,))
+            else:
+                self._sealed_through = int(self._meta("sealed_through"))
 
     # -- storage helpers -------------------------------------------------
 
@@ -277,8 +287,17 @@ class Collector:
             self.db.execute("BEGIN IMMEDIATE")
             self.in_transaction = True
 
+    def _reset_caches(self):
+        self._pending_cursor = None
+        self._open_minutes.clear()
+        stored = self._meta("sealed_through")
+        self._sealed_through = int(stored) if stored is not None else None
+
     def commit(self):
         if self.in_transaction:
+            if self._pending_cursor is not None:
+                self._set_meta("cursor", self._pending_cursor)
+                self._pending_cursor = None
             self.db.execute("COMMIT")
             self.in_transaction = False
         self.uncommitted = 0
@@ -289,6 +308,8 @@ class Collector:
         if self.in_transaction:
             self.db.execute("ROLLBACK")
             self.in_transaction = False
+        self._pending_cursor = None
+        self._open_minutes.clear()
         self.db.close()
 
     class _Tx:
@@ -304,6 +325,7 @@ class Collector:
             else:
                 self.collector.db.execute("ROLLBACK")
                 self.collector.in_transaction = False
+                self.collector._reset_caches()
             return False
 
     def _transaction(self):
@@ -321,16 +343,23 @@ class Collector:
         )
 
     def _open(self, minute):
+        if minute in self._open_minutes:
+            return
         self.db.execute(
             "INSERT OR IGNORE INTO open_minutes(minute, complete, dropped_events, overflow) "
             "VALUES(?, 1, 0, 0)",
             (minute,),
         )
+        self._open_minutes.add(minute)
 
     def sealed_through(self):
-        return int(self._meta("sealed_through"))
+        if self._sealed_through is None:
+            self._sealed_through = int(self._meta("sealed_through"))
+        return self._sealed_through
 
     def cursor(self):
+        if self._pending_cursor is not None:
+            return self._pending_cursor
         return self._meta("cursor")
 
     # -- journal entries -------------------------------------------------
@@ -370,7 +399,8 @@ class Collector:
         seen = min(minute, current)
         self.latest_entry_minute = max(self.latest_entry_minute or seen, seen)
         # The cursor advances even for a discarded entry, so it is not replayed.
-        self._set_meta("cursor", cursor)
+        # Persisted once at transaction commit instead of on every journal line.
+        self._pending_cursor = cursor
         message = entry.get("MESSAGE")
         match = EVENT.fullmatch(message) if isinstance(message, str) else None
         if (
@@ -442,16 +472,20 @@ class Collector:
         replaying, a minute is sealed only after a later entry has been read,
         since journal entries arrive in order."""
         now = time.time() if now is None else now
-        with self._transaction():
-            sealed = self.sealed_through()
-            current = int(now // 60)
-            through = current - 1 if now - current * 60 >= SEAL_GRACE_S else current - 2
-            if not reader_idle:
-                if self.latest_entry_minute is None:
-                    return 0
-                through = min(through, self.latest_entry_minute - 1)
-            if through <= sealed:
+        sealed = self.sealed_through()
+        current = int(now // 60)
+        through = current - 1 if now - current * 60 >= SEAL_GRACE_S else current - 2
+        if not reader_idle:
+            if self.latest_entry_minute is None:
+                if self.in_transaction:
+                    self.commit()
                 return 0
+            through = min(through, self.latest_entry_minute - 1)
+        if through <= sealed:
+            if self.in_transaction:
+                self.commit()
+            return 0
+        with self._transaction():
             skipped = max(0, through - sealed - MAX_OUTBOX_BATCHES)
             if skipped:
                 # A longer outage than the outbox can hold is a reported gap.
@@ -461,6 +495,8 @@ class Collector:
             for minute in range(sealed + skipped + 1, through + 1):
                 self._seal_minute(minute)
             self._set_meta("sealed_through", str(through))
+            self._sealed_through = through
+            self._open_minutes = {m for m in self._open_minutes if m > through}
             return through - sealed - skipped
 
     def _add_dropped_batches(self, count):

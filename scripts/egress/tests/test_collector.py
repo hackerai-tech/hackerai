@@ -518,6 +518,52 @@ class ConfigurationTest(Case):
         self.assertEqual(reader.feed(b"abcdef\nok\n"), [b"ok"])
         self.assertEqual(reader.feed(b"123456789\n"), [collector.OVERSIZED])
 
+        # Multi-line chunk with mixed normal, oversized, and trailing partial bytes.
+        batch_reader = collector.LineReader(max_bytes=16)
+        payload = b"".join(f"line-{i:03d}\n".encode() for i in range(200))
+        payload += b"x" * 20 + b"\ntail"
+        out = batch_reader.feed(payload)
+        self.assertEqual(len(out), 201)
+        self.assertEqual(out[0], b"line-000")
+        self.assertEqual(out[199], b"line-199")
+        self.assertIs(out[200], collector.OVERSIZED)
+        self.assertEqual(batch_reader.feed(b"-end\n"), [b"tail-end"])
+
+    def test_idle_seal_skips_write_transactions_and_rollback_resets_caches(self):
+        each = self.open()
+        each.commit()
+        with mock.patch.object(each, "_begin", wraps=each._begin) as begin_spy:
+            # Already sealed through MINUTE - 1; T0 + 1 is still inside MINUTE.
+            self.assertEqual(each.seal(now=T0 + 1), 0)
+            self.assertEqual(each.seal(now=T0 + 30), 0)
+            begin_spy.assert_not_called()
+
+        # Uncommitted process() writes are still committed by seal() even when
+        # no new minute is ready to seal.
+        self.assertTrue(each.process(entry(1, T0 + 10, event(US1)), now=T0 + 10))
+        self.assertEqual(each.cursor(), "s=test;i=1")
+        self.assertEqual(each.seal(now=T0 + 10), 0)
+        self.assertFalse(each.in_transaction)
+        self.assertEqual(each._meta("cursor"), "s=test;i=1")
+
+        # Rolling back a transaction clears pending cursor and open-minute cache.
+        self.assertTrue(each.process(entry(2, T0 + 61, event(US1)), now=T0 + 61))
+        self.assertEqual(each.cursor(), "s=test;i=2")
+        try:
+            with each._transaction():
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        self.assertEqual(each.cursor(), "s=test;i=1")
+        self.assertEqual(each._open_minutes, set())
+        # Re-inserting into the rolled-back minute still opens it cleanly.
+        self.assertTrue(each.process(entry(2, T0 + 61, event(US1)), now=T0 + 61))
+        each.seal(now=T0 + 120 + GRACE)
+        self.assertEqual(
+            self.counts(self.batches(each)[MINUTE + 1]),
+            {(US1["owner"], US1["workspace"]): 1},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

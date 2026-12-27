@@ -49,32 +49,33 @@ export async function runLint(env = process.env, root = process.cwd()) {
   })
     .split("\0")
     .filter(Boolean);
-  const { ESLint } = await import("eslint");
-  const ignoreCheck = new ESLint({ cwd: root, globInputPaths: false });
-  const targets = [];
-  for (const path of lintTargets(changed, tracked, root)) {
-    if (!(await ignoreCheck.isPathIgnored(path))) targets.push(path);
+  const candidates = lintTargets(changed, tracked, root);
+  if (!candidates.length) {
+    console.log("No applicable lint sources.");
+    return 0;
   }
+  const { ESLint } = await import("eslint");
+  const concurrency = lintConcurrency(candidates.length);
+  const useCache =
+    env.CI_ESLINT_CACHE === "1" && candidates.length > MULTITHREAD_MIN_FILES;
+  const eslint = new ESLint({
+    cwd: root,
+    globInputPaths: false,
+    concurrency,
+    ...(useCache && {
+      cache: true,
+      cacheStrategy: "content",
+      cacheLocation: resolve(root, ".eslintcache"),
+    }),
+  });
+  const ignored = await Promise.all(
+    candidates.map((path) => eslint.isPathIgnored(path)),
+  );
+  const targets = candidates.filter((_, index) => !ignored[index]);
   if (!targets.length) {
     console.log("No applicable lint sources.");
     return 0;
   }
-  const concurrency = lintConcurrency(targets.length);
-  const useCache =
-    env.CI_ESLINT_CACHE === "1" && targets.length > MULTITHREAD_MIN_FILES;
-  const eslint =
-    concurrency === "off" && !useCache
-      ? ignoreCheck
-      : new ESLint({
-          cwd: root,
-          globInputPaths: false,
-          concurrency,
-          ...(useCache && {
-            cache: true,
-            cacheStrategy: "content",
-            cacheLocation: resolve(root, ".eslintcache"),
-          }),
-        });
   const results = await eslint.lintFiles(targets);
   const formatter = await eslint.loadFormatter("stylish");
   console.log(formatter.format(results));

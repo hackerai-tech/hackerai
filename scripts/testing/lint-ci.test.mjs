@@ -203,3 +203,27 @@ export default [
   assert.equal(afterEdit.length, 57);
   assert.match(afterEdit[56], /lib[\\/]file-10\.js$/);
 });
+
+test("single ESLint instance filters ignored files in parallel and exits early when no sources apply", (t) => {
+  const f = fixture(t);
+  f.put(
+    "eslint.config.mjs",
+    'export default [{ignores:["ignored/**"]},{rules:{"no-debugger":"error"}}];\n',
+  );
+  for (let i = 0; i < 55; i++) {
+    f.put(`lib/ok-${i}.js`, `export const ok${i} = ${i};\n`);
+  }
+  f.put("ignored/skip.js", "debugger;\n");
+  const base = f.commit();
+
+  const full = f.run(base, "push");
+  assert.equal(full.status, 0, full.stderr);
+  assert.match(full.stdout, /Linted 56 source files/);
+
+  // Non-source change exits early without running ESLint.
+  f.put("docs/notes.md", "# notes\n");
+  f.commit();
+  const none = f.run(base, "pull_request");
+  assert.equal(none.status, 0, none.stderr);
+  assert.match(none.stdout, /No applicable lint sources\./);
+});
