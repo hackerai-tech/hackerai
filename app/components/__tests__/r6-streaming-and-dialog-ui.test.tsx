@@ -147,12 +147,25 @@ describe("Round 6 streaming, sidebar resize, closed dialogs, and TaskFind optimi
           onCreated={jest.fn()}
         />,
       );
-      // Shell remains mounted while the close animation plays.
+      // Shell remains mounted throughout the 250ms close animation window.
       expect(mockGlobal).toHaveBeenCalled();
 
-      // After the close animation completes, the subscribed content unmounts.
       act(() => {
-        jest.advanceTimersByTime(300);
+        jest.advanceTimersByTime(249);
+      });
+      mockGlobal.mockClear();
+      rerender(
+        <ProjectCreateDialog
+          open={false}
+          onOpenChange={jest.fn()}
+          onCreated={jest.fn()}
+        />,
+      );
+      expect(mockGlobal).toHaveBeenCalled();
+
+      // Once the 250ms close delay elapses, the subscribed content unmounts.
+      act(() => {
+        jest.advanceTimersByTime(1);
       });
       mockGlobal.mockClear();
       rerender(
