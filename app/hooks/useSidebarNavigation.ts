@@ -8,6 +8,8 @@ import {
 import type { SidebarContent } from "@/types/chat";
 
 interface UseSidebarNavigationProps {
+  /** Skip sidebar content extraction while the panel is hidden. */
+  enabled?: boolean;
   /** Undefined when the caller does not know whether the run is active. */
   isRunActive?: boolean;
   messages: Message[];
@@ -18,15 +20,21 @@ interface UseSidebarNavigationProps {
   ) => void;
 }
 
+const EMPTY_TOOL_EXECUTIONS: SidebarContent[] = [];
+
 export const useSidebarNavigation = ({
+  enabled = true,
   isRunActive,
   messages,
   sidebarContent,
   onNavigate,
 }: UseSidebarNavigationProps) => {
   const toolExecutions = useMemo(
-    () => extractAllSidebarContent(messages, isRunActive),
-    [messages, isRunActive],
+    () =>
+      enabled
+        ? extractAllSidebarContent(messages, isRunActive)
+        : EMPTY_TOOL_EXECUTIONS,
+    [enabled, messages, isRunActive],
   );
 
   const currentIndex = useMemo(() => {
