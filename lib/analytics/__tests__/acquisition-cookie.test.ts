@@ -61,20 +61,8 @@ describe("signed first-touch attribution cookie", () => {
     expect(serializeSignedFirstTouchAttribution(attribution)).toBeNull();
   });
 
-  it("accepts bounded legacy cookies only during their migration window", () => {
+  it("rejects unsigned legacy cookies", () => {
     const legacy = serializeFirstTouchAttribution(attribution);
-
-    expect(
-      parseFirstTouchAttributionCookie(
-        legacy,
-        new Date("2026-10-01T00:00:00.000Z"),
-      ),
-    ).toEqual(attribution);
-    expect(
-      parseFirstTouchAttributionCookie(
-        legacy,
-        new Date("2026-11-15T00:00:00.000Z"),
-      ),
-    ).toBeNull();
+    expect(parseFirstTouchAttributionCookie(legacy)).toBeNull();
   });
 });

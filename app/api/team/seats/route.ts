@@ -188,7 +188,6 @@ export const POST = async (req: NextRequest) => {
     const currentQuantity = subscriptionItem.quantity || 1;
     const isIncrease = quantity > currentQuantity;
 
-    // Validate decrease constraints
     if (!isIncrease && quantity < totalUsed) {
       return NextResponse.json(
         {
@@ -352,7 +351,6 @@ export const PATCH = async (req: NextRequest) => {
       );
     }
 
-    // Validate decrease constraints
     if (isDecrease) {
       if (totalUsed === currentQuantity) {
         return NextResponse.json(

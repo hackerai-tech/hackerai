@@ -629,6 +629,8 @@ describe("model content-filter exclusions", () => {
           output: { status: "skipped", reason: "no_eligible_evidence" },
         },
         { ok: false, error: { message: "fetch failed" } },
+        // The profile was deleted between the child save and the parent read.
+        { ok: true, output: { status: "completed" } },
       ],
     });
     mockQuery.mockResolvedValue([storedProfile("U01")]);
@@ -638,31 +640,35 @@ describe("model content-filter exclusions", () => {
     });
 
     const result = await parent.run(
-      { ...parentPayload, userIds: ["user-1", "user-2", "user-3", "user-4"] },
+      {
+        ...parentPayload,
+        userIds: ["user-1", "user-2", "user-3", "user-4", "user-5"],
+      },
       taskOptions,
     );
 
     expect(result).toMatchObject({
       usersAnalyzed: 1,
-      failedProfiles: 2,
+      failedProfiles: 3,
       skippedProfiles: 1,
       blockedProfiles: 1,
       excludedUsers: [
         { userId: "user-2", reason: "model_content_filter" },
         { userId: "user-3", reason: "no_eligible_evidence" },
         { userId: "user-4", reason: "profile_failed" },
+        { userId: "user-5", reason: "profile_failed" },
       ],
       report: {
         coverage: {
-          usersRequested: 4,
+          usersRequested: 5,
           usersAnalyzed: 1,
-          profilesFailed: 2,
+          profilesFailed: 3,
           profilesSkipped: 1,
         },
       },
     });
     expect(result.report.unknowns[0]).toMatch(
-      /^1 of 4 requested users were not analyzed because the model's content filter refused/,
+      /^1 of 5 requested users were not analyzed because the model's content filter refused/,
     );
     expect(result.report.unknowns).toContain("Model-reported gap");
     expect(pmUserResearchResultSchema.safeParse(result).success).toBe(true);
