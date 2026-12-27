@@ -758,7 +758,7 @@ export const Messages = memo(function Messages({
   const { enabled: desktopWorkflow } = useDesktopWorkflow();
   const [foundId, setFoundId] = useState<string | null>(null);
   const timelineRowsRef = useRef(timelineRows);
-  useEffect(() => {
+  useLayoutEffect(() => {
     timelineRowsRef.current = timelineRows;
   }, [timelineRows]);
   const revealSourceMessage = useCallback(

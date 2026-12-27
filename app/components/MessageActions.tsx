@@ -244,19 +244,21 @@ const MessageActionsComponent = ({
   const shouldComputeTimestamp =
     typeof messageCreatedAt === "number" &&
     !isLastAssistantLoading &&
-    !isEditing &&
-    !isMobile;
-  const formattedCreatedAt = useMemo(
-    () =>
-      shouldComputeTimestamp
-        ? formatMessageActionTimestamp(
-            messageCreatedAt,
-            undefined,
-            recordMessageTimestampFailure,
-          )
-        : null,
-    [shouldComputeTimestamp, messageCreatedAt],
-  );
+    !isEditing;
+  const currentDayKey = shouldComputeTimestamp
+    ? (() => {
+        const now = new Date();
+        return `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+      })()
+    : "";
+  const formattedCreatedAt = useMemo(() => {
+    if (!shouldComputeTimestamp || !currentDayKey) return null;
+    return formatMessageActionTimestamp(
+      messageCreatedAt,
+      undefined,
+      recordMessageTimestampFailure,
+    );
+  }, [shouldComputeTimestamp, messageCreatedAt, currentDayKey]);
   const timestampDateTime = useMemo(
     () =>
       formattedCreatedAt !== null && typeof messageCreatedAt === "number"

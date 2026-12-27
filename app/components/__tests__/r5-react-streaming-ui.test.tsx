@@ -79,20 +79,11 @@ describe("Round 5 React streaming and files UI optimizations", () => {
 
   it("isolates TodoBlock toggle updates so sibling trees and other messages do not re-render", () => {
     const siblingRenders = jest.fn();
-    const otherMessageRenders = jest.fn();
+    const otherMessageProfiler = jest.fn();
 
     const SiblingProbe = React.memo(function SiblingProbe() {
       siblingRenders();
       return <div data-testid="sibling-probe" />;
-    });
-
-    const OtherMessageTodo = React.memo(function OtherMessageTodo({
-      todos,
-    }: {
-      todos: Todo[];
-    }) {
-      otherMessageRenders();
-      return <TodoBlock todos={todos} blockId="block-b" messageId="msg-b" />;
     });
 
     const todosA: Todo[] = [
@@ -116,21 +107,31 @@ describe("Round 5 React streaming and files UI optimizations", () => {
       <TodoBlockProvider>
         <SiblingProbe />
         <TodoBlock todos={todosA} blockId="block-a" messageId="msg-a" />
-        <OtherMessageTodo todos={todosB} />
+        <React.Profiler id="todo-b" onRender={otherMessageProfiler}>
+          <TodoBlock todos={todosB} blockId="block-b" messageId="msg-b" />
+        </React.Profiler>
       </TodoBlockProvider>,
     );
 
-    expect(siblingRenders).toHaveBeenCalledTimes(1);
-    expect(otherMessageRenders).toHaveBeenCalledTimes(1);
+    const siblingBaseline = siblingRenders.mock.calls.length;
+    const otherBaseline = otherMessageProfiler.mock.calls.length;
+    expect(siblingBaseline).toBe(1);
+    expect(otherBaseline).toBeGreaterThanOrEqual(1);
 
     const [toggleA] = screen.getAllByRole("button", {
       name: /(Collapse|Expand) todos/i,
     });
-    fireEvent.click(toggleA);
-    fireEvent.click(toggleA);
+    const initialLabel = toggleA.getAttribute("aria-label");
+    expect(initialLabel).toMatch(/^(Collapse|Expand) todos$/);
 
-    expect(siblingRenders).toHaveBeenCalledTimes(1);
-    expect(otherMessageRenders).toHaveBeenCalledTimes(1);
+    fireEvent.click(toggleA);
+    expect(toggleA.getAttribute("aria-label")).not.toBe(initialLabel);
+
+    fireEvent.click(toggleA);
+    expect(toggleA.getAttribute("aria-label")).toBe(initialLabel);
+
+    expect(siblingRenders).toHaveBeenCalledTimes(siblingBaseline);
+    expect(otherMessageProfiler).toHaveBeenCalledTimes(otherBaseline);
   });
 
   it("scans only newly appended dataStream parts in useAutoContinue and resets on clear", () => {
