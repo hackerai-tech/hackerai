@@ -29,6 +29,7 @@ function makeContext(
     table: string;
     index: string;
     fields: Record<string, unknown>;
+    limit?: number;
   }>;
 } {
   const goalRows: GoalRow[] = Array.isArray(goal)
@@ -40,6 +41,7 @@ function makeContext(
     table: string;
     index: string;
     fields: Record<string, unknown>;
+    limit?: number;
   }> = [];
 
   return {
@@ -56,7 +58,13 @@ function makeContext(
               },
             };
             range(q);
-            queryCalls.push({ table, index, fields });
+            const call: {
+              table: string;
+              index: string;
+              fields: Record<string, unknown>;
+              limit?: number;
+            } = { table, index, fields };
+            queryCalls.push(call);
             return {
               unique: jest.fn(async () => {
                 if (table !== "agent_goals") return null;
@@ -73,6 +81,7 @@ function makeContext(
                 }),
               })),
               take: jest.fn(async (limit: number) => {
+                call.limit = limit;
                 if (table === "subagent_runs") {
                   return subagents
                     .filter((row) => row.status === fields.status)
@@ -239,6 +248,7 @@ describe("sidebar attention read model", () => {
       table: "agent_goals",
       index: "by_userId_and_state",
       fields: { userId: "user-1", state: "needs_input" },
+      limit: 101,
     });
     expect(results[7]).toEqual({
       goal_needs_input: true,
@@ -294,5 +304,24 @@ describe("sidebar attention read model", () => {
 
     const results = await getSidebarChatAttention(ctx, targetChats);
     expect(results.map((r) => r.goal_needs_input)).toEqual([true, true, false]);
+    const batchedQueries = ctx.queryCalls.filter(
+      (call) =>
+        call.table === "agent_goals" && call.index === "by_userId_and_state",
+    );
+    expect(batchedQueries).toEqual([
+      {
+        table: "agent_goals",
+        index: "by_userId_and_state",
+        fields: { userId: "user-1", state: "needs_input" },
+        limit: 101,
+      },
+    ]);
+    const perChatQueries = ctx.queryCalls.filter(
+      (call) => call.table === "agent_goals" && call.index === "by_chatId",
+    );
+    expect(perChatQueries.map((call) => call.fields.chatId)).toEqual([
+      "chat-goal-104",
+      "chat-none",
+    ]);
   });
 });
