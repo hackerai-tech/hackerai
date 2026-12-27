@@ -7099,7 +7099,7 @@ describe("createAgentStream repeated compaction", () => {
       });
 
       const step2Messages = [...step0Messages, ...step1Response];
-      await stream.prepareStep({
+      const prep2 = await stream.prepareStep({
         stepNumber: 2,
         steps: [{}, {}],
         messages: step2Messages,
@@ -7132,13 +7132,10 @@ describe("createAgentStream repeated compaction", () => {
           ...finalResponse,
         ]),
       );
-      expect(savedSnapshot.messages[0]).toEqual(
-        expect.objectContaining({ role: "user", content: "Audit endpoint" }),
-      );
-      expect(savedSnapshot.messages.at(-1)).toEqual({
-        role: "assistant",
-        content: "Final answer",
-      });
+      expect(savedSnapshot.messages).toEqual([
+        ...(prep2.messages as ModelMessage[]),
+        { role: "assistant", content: "Final answer" },
+      ]);
     } finally {
       cloneSpy.mockRestore();
     }
