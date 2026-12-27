@@ -17,6 +17,14 @@ jest.mock("../lib/evidenceHolds", () => ({
 jest.mock("../lib/serviceFunctions", () => ({
   query: (config: unknown) => config,
   mutation: (config: unknown) => config,
+  internalMutation: (config: unknown) => config,
+}));
+jest.mock("../_generated/api", () => ({
+  internal: {
+    notes: {
+      deleteAllUserNotesBatch: "notes:deleteAllUserNotesBatch",
+    },
+  },
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
 // These accounts are not banned; ban refusals are covered in
@@ -785,5 +793,176 @@ describe("notes recall backend", () => {
     expect(metadataOnlyUpdate).not.toHaveProperty("original");
     expect(metadataOnlyUpdate.modified.content.length).toBeLessThanOrEqual(281);
     expect(metadataOnlyUpdate.modified.content.endsWith("…")).toBe(true);
+  });
+
+  it("dispatches note recall queries concurrently in a single parallel wave", async () => {
+    await create({
+      title: "Alpha target",
+      content: "alpha endpoint finding",
+      category: "findings",
+      target: "alpha.example",
+    });
+    await create({
+      title: "Beta target",
+      content: "beta endpoint finding",
+      category: "findings",
+      target: "beta.example",
+    });
+    await create({
+      title: "General note",
+      content: "alpha methodology checklist",
+      category: "general",
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalQueries = 0;
+    const origQuery = db.ctx.db.query.bind(db.ctx.db);
+    const wrappedDb = {
+      ...db.ctx.db,
+      query(table: string) {
+        const builder = origQuery(table);
+        const wrapTake = (inner: any) => ({
+          ...inner,
+          order(direction: "asc" | "desc") {
+            return wrapTake(inner.order(direction));
+          },
+          async take(n: number) {
+            totalQueries++;
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const rows = await inner.take(n);
+            inFlight--;
+            return rows;
+          },
+        });
+        return {
+          withIndex: (name: string, build: (q: any) => unknown) =>
+            wrapTake(builder.withIndex(name, build)),
+          withSearchIndex: (name: string, build: (q: any) => unknown) =>
+            wrapTake(builder.withSearchIndex(name, build)),
+        };
+      },
+    };
+
+    const recalled = await run(
+      notes.getNoteRecallCandidatesForBackend,
+      { ...db.ctx, db: wrappedDb },
+      {
+        userId: "user-1",
+        targets: ["alpha.example", "beta.example"],
+        searchText: "alpha methodology",
+      },
+    );
+
+    expect(totalQueries).toBe(5);
+    expect(maxInFlight).toBe(5);
+    expect(recalled).toHaveLength(3);
+  });
+
+  it("deletes user notes in bounded batches and schedules continuation batches", async () => {
+    for (let i = 0; i < 125; i++) {
+      await create({
+        title: `Note ${i}`,
+        content: `Body ${i}`,
+      });
+    }
+    expect(db.tables.notes).toHaveLength(125);
+
+    const scheduled: Array<{ fn: unknown; args: unknown }> = [];
+    const ctxWithScheduler = {
+      ...db.ctx,
+      db: {
+        ...db.ctx.db,
+        delete: async (id: string) => {
+          db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+        },
+      },
+      auth: {
+        getUserIdentity: async () => ({ subject: "user-1" }),
+      },
+      scheduler: {
+        runAfter: jest.fn(
+          async (_delay: number, fn: unknown, args: unknown) => {
+            scheduled.push({ fn, args });
+          },
+        ),
+      },
+    };
+
+    await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
+    expect(db.tables.notes).toHaveLength(25);
+    expect(scheduled).toEqual([
+      {
+        fn: "notes:deleteAllUserNotesBatch",
+        args: { userId: "user-1" },
+      },
+    ]);
+
+    scheduled.length = 0;
+    await (notes.deleteAllUserNotesBatch as any).handler(ctxWithScheduler, {
+      userId: "user-1",
+    });
+    expect(db.tables.notes).toHaveLength(0);
+    expect(scheduled).toEqual([]);
+  });
+
+  it("respects the 4 MiB byte cap per batch when deleting large notes", async () => {
+    const bigBody = "a".repeat(1_500_000);
+    for (let i = 0; i < 5; i++) {
+      db.tables.notes.push({
+        _id: `notes:big-${i}`,
+        _creationTime: i + 1,
+        user_id: "user-1",
+        note_id: `big${i}`,
+        title: `Big ${i}`,
+        content: bigBody,
+        category: "general",
+        tags: [],
+        updated_at: i + 1,
+        tokens: 1,
+      });
+    }
+
+    const scheduled: Array<{ fn: unknown; args: unknown }> = [];
+    const ctxWithScheduler = {
+      ...db.ctx,
+      db: {
+        ...db.ctx.db,
+        delete: async (id: string) => {
+          db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+        },
+      },
+      auth: {
+        getUserIdentity: async () => ({ subject: "user-1" }),
+      },
+      scheduler: {
+        runAfter: jest.fn(
+          async (_delay: number, fn: unknown, args: unknown) => {
+            scheduled.push({ fn, args });
+          },
+        ),
+      },
+    };
+
+    await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
+    // Each note is ~1.5 MiB, so only 2 fit within the 4 MiB batch byte cap.
+    expect(db.tables.notes).toHaveLength(3);
+    expect(scheduled).toHaveLength(1);
+
+    scheduled.length = 0;
+    await (notes.deleteAllUserNotesBatch as any).handler(ctxWithScheduler, {
+      userId: "user-1",
+    });
+    expect(db.tables.notes).toHaveLength(1);
+    expect(scheduled).toHaveLength(1);
+
+    scheduled.length = 0;
+    await (notes.deleteAllUserNotesBatch as any).handler(ctxWithScheduler, {
+      userId: "user-1",
+    });
+    expect(db.tables.notes).toHaveLength(0);
+    expect(scheduled).toEqual([]);
   });
 });

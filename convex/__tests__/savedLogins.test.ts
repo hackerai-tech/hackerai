@@ -1538,4 +1538,91 @@ describe("saved logins", () => {
       for (const spy of spies) expect(spy).not.toHaveBeenCalled();
     });
   });
+
+  describe("scoped listing and parallel project hydration", () => {
+    it("scopes personal-only list queries without reading other projects or project docs", async () => {
+      const db = createDb({ projects: projects() });
+      await create(db, { ...personal, name: "Personal" });
+      await create(db, {
+        scope: "project",
+        name: "Alpha",
+        projectId: PROJECT_A,
+      });
+      await create(db, {
+        scope: "project",
+        name: "Beta",
+        projectId: PROJECT_A2,
+      });
+
+      const getSpy = jest.spyOn(db, "get");
+      const rows = await savedLogins.list.handler(
+        { db, auth: asUser("user-1") } as any,
+        { projectId: null } as any,
+      );
+
+      expect(rows.map((r: any) => r.name)).toEqual(["Personal"]);
+      expect(getSpy).not.toHaveBeenCalled();
+    });
+
+    it("scopes project list queries to personal plus that project only", async () => {
+      const db = createDb({ projects: projects() });
+      await create(db, { ...personal, name: "Personal" });
+      await create(db, {
+        scope: "project",
+        name: "Alpha",
+        projectId: PROJECT_A,
+      });
+      await create(db, {
+        scope: "project",
+        name: "Beta",
+        projectId: PROJECT_A2,
+      });
+
+      const getSpy = jest.spyOn(db, "get");
+      const rows = await savedLogins.list.handler(
+        { db, auth: asUser("user-1") } as any,
+        { projectId: PROJECT_A } as any,
+      );
+
+      expect(rows.map((r: any) => r.name).sort()).toEqual([
+        "Alpha",
+        "Personal",
+      ]);
+      expect(rows.find((r: any) => r.name === "Alpha")?.project_id).toBe(
+        PROJECT_A,
+      );
+      expect(getSpy).toHaveBeenCalledTimes(1);
+      expect(getSpy).toHaveBeenCalledWith(PROJECT_A);
+    });
+
+    it("hydrates distinct project names concurrently for unscoped listings", async () => {
+      const db = createDb({ projects: projects() });
+      await create(db, {
+        scope: "project",
+        name: "Alpha",
+        projectId: PROJECT_A,
+      });
+      await create(db, {
+        scope: "project",
+        name: "Beta",
+        projectId: PROJECT_A2,
+      });
+
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const origGet = db.get.bind(db);
+      db.get = async (id: string) => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        const doc = await origGet(id);
+        inFlight--;
+        return doc;
+      };
+
+      const rows = await list(db, "user-1");
+      expect(rows).toHaveLength(2);
+      expect(maxInFlight).toBe(2);
+    });
+  });
 });

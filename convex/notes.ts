@@ -1,11 +1,14 @@
 import { normalizeSearchText } from "./lib/searchText";
-import { mutation, query } from "./lib/serviceFunctions";
-import { v, ConvexError } from "convex/values";
+import { internalMutation, mutation, query } from "./lib/serviceFunctions";
+import { v, ConvexError, getDocumentSize } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
+import type { MutationCtx } from "./_generated/server";
 import {
   buildNoteSearchMetadata,
   buildRecallExcerpt,
@@ -743,13 +746,16 @@ export const getNoteRecallCandidatesForBackend = query({
     // early "the" must not pin the excerpt to the prefix.
     const excerptTerms = searchTerms.filter(isRecallKeyword);
 
+    const queries: Array<Promise<Doc<"notes">[]>> = [];
+    const uniqueTargets = [...new Set(args.targets)].slice(
+      0,
+      RECALL_MAX_TARGET_KEYS,
+    );
+
     for (const scope of scopes) {
-      for (const target of [...new Set(args.targets)].slice(
-        0,
-        RECALL_MAX_TARGET_KEYS,
-      )) {
-        add(
-          await ctx.db
+      for (const target of uniqueTargets) {
+        queries.push(
+          ctx.db
             .query("notes")
             .withIndex("by_user_and_project_and_target_and_updated", (q) =>
               q
@@ -761,8 +767,8 @@ export const getNoteRecallCandidatesForBackend = query({
             .take(RECALL_PER_TARGET),
         );
       }
-      add(
-        await ctx.db
+      queries.push(
+        ctx.db
           .query("notes")
           .withIndex(
             "by_user_and_project_and_target_and_category_and_updated",
@@ -780,8 +786,8 @@ export const getNoteRecallCandidatesForBackend = query({
         // Title, tag and engagement-label keywords, ranked by relevance, so
         // matching labels cannot starve behind unrelated ones. Selection
         // still requires an exact label phrase in the task.
-        add(
-          await ctx.db
+        queries.push(
+          ctx.db
             .query("notes")
             .withSearchIndex("search_note_metadata", (q) =>
               q
@@ -791,8 +797,8 @@ export const getNoteRecallCandidatesForBackend = query({
             )
             .take(RECALL_METADATA_SCAN),
         );
-        add(
-          await ctx.db
+        queries.push(
+          ctx.db
             .query("notes")
             .withSearchIndex("search_notes", (q) =>
               q
@@ -803,6 +809,11 @@ export const getNoteRecallCandidatesForBackend = query({
             .take(RECALL_SEARCH_SCAN),
         );
       }
+    }
+
+    const batches = await Promise.all(queries);
+    for (const batch of batches) {
+      add(batch);
     }
 
     const now = Date.now();
@@ -1152,8 +1163,54 @@ export const deleteUserNote = mutation({
   },
 });
 
+const DELETE_ALL_NOTES_BATCH_SIZE = 100;
+const DELETE_ALL_NOTES_MAX_BYTES = 4 * 1024 * 1024;
+
+async function deleteNextUserNotesBatch(
+  ctx: Pick<MutationCtx, "db" | "scheduler">,
+  userId: string,
+): Promise<boolean> {
+  await assertUserCanAccessChatHistory(ctx, userId);
+
+  const candidates = await ctx.db
+    .query("notes")
+    .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
+    .take(DELETE_ALL_NOTES_BATCH_SIZE + 1);
+
+  if (candidates.length === 0) {
+    return false;
+  }
+
+  const pageLimit = Math.min(candidates.length, DELETE_ALL_NOTES_BATCH_SIZE);
+  const batch: Array<Doc<"notes">> = [];
+  let bytes = 0;
+
+  for (let i = 0; i < pageLimit; i++) {
+    const note = candidates[i]!;
+    const noteBytes = getDocumentSize(note);
+    if (batch.length > 0 && bytes + noteBytes > DELETE_ALL_NOTES_MAX_BYTES) {
+      break;
+    }
+    batch.push(note);
+    bytes += noteBytes;
+  }
+
+  await Promise.all(
+    batch.map((note) => deleteLoadedDocument(ctx.db, "notes", note)),
+  );
+
+  if (batch.length < candidates.length) {
+    await ctx.scheduler.runAfter(0, internal.notes.deleteAllUserNotesBatch, {
+      userId,
+    });
+    return true;
+  }
+
+  return false;
+}
+
 /**
- * Delete all notes for the authenticated user
+ * Delete all notes for the authenticated user in bounded batches.
  */
 export const deleteAllUserNotes = mutation({
   args: {},
@@ -1168,17 +1225,7 @@ export const deleteAllUserNotes = mutation({
     }
 
     try {
-      const notes = await ctx.db
-        .query("notes")
-        .withIndex("by_user_and_updated", (q) =>
-          q.eq("user_id", identity.subject),
-        )
-        .collect();
-
-      for (const note of notes) {
-        await ctx.db.delete(note._id);
-      }
-
+      await deleteNextUserNotesBatch(ctx, identity.subject);
       return null;
     } catch (error) {
       console.error("Failed to delete all notes:", error);
@@ -1191,5 +1238,16 @@ export const deleteAllUserNotes = mutation({
           error instanceof Error ? error.message : "Failed to delete notes",
       });
     }
+  },
+});
+
+export const deleteAllUserNotesBatch = internalMutation({
+  args: {
+    userId: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await deleteNextUserNotesBatch(ctx, args.userId);
+    return null;
   },
 });
