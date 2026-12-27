@@ -42,6 +42,8 @@ const toReadableStream = (
     },
   });
 
+const SUBAGENT_REALTIME_THROTTLE_MS = 150;
+
 export const useSubagentRealtime = ({
   subagentId,
   enabled,
@@ -63,6 +65,22 @@ export const useSubagentRealtime = ({
 
     const abort = new AbortController();
     let mounted = true;
+    let lastCommitAt = 0;
+    let pendingMessage: UIMessage | null = null;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const flushPending = () => {
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
+      if (!mounted || pendingMessage === null) return;
+      const next = pendingMessage;
+      pendingMessage = null;
+      lastCommitAt = Date.now();
+      setMessage(next);
+    };
+
     setState("connecting");
 
     void (async () => {
@@ -86,16 +104,41 @@ export const useSubagentRealtime = ({
         for await (const nextMessage of messages) {
           if (!mounted) return;
           setState("live");
-          setMessage(nextMessage);
+          const now = Date.now();
+          const elapsed = now - lastCommitAt;
+          if (
+            flushTimer === undefined &&
+            elapsed >= SUBAGENT_REALTIME_THROTTLE_MS
+          ) {
+            lastCommitAt = now;
+            setMessage(nextMessage);
+          } else {
+            pendingMessage = nextMessage;
+            if (flushTimer === undefined) {
+              flushTimer = setTimeout(
+                flushPending,
+                Math.max(0, SUBAGENT_REALTIME_THROTTLE_MS - elapsed),
+              );
+            }
+          }
         }
+        flushPending();
         if (mounted) setState("complete");
       } catch {
+        if (flushTimer !== undefined) {
+          clearTimeout(flushTimer);
+          flushTimer = undefined;
+        }
         if (mounted && !abort.signal.aborted) setState("error");
       }
     })();
 
     return () => {
       mounted = false;
+      if (flushTimer !== undefined) {
+        clearTimeout(flushTimer);
+        flushTimer = undefined;
+      }
       abort.abort();
     };
   }, [enabled, retryKey, subagentId]);

@@ -180,4 +180,42 @@ describe("CodeHighlight", () => {
     ).toBeInTheDocument();
     expect(mockShikiRenderCount).toBe(0);
   });
+
+  it("skips re-rendering finished blocks when only the HAST node object reference changes", () => {
+    mockInlineCode = false;
+    const code = "const x = 1;";
+
+    const { rerender } = render(
+      <CodeHighlight
+        className="language-js"
+        node={
+          {
+            type: "element",
+            tagName: "code",
+            position: { start: { line: 1 } },
+          } as any
+        }
+      >
+        {code}
+      </CodeHighlight>,
+    );
+    expect(mockShikiRenderCount).toBe(1);
+
+    // Passing a brand-new HAST node object with identical inline semantics must keep memo hit.
+    rerender(
+      <CodeHighlight
+        className="language-js"
+        node={
+          {
+            type: "element",
+            tagName: "code",
+            position: { start: { line: 2 } },
+          } as any
+        }
+      >
+        {code}
+      </CodeHighlight>,
+    );
+    expect(mockShikiRenderCount).toBe(1);
+  });
 });

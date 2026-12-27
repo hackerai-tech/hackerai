@@ -176,4 +176,68 @@ describe("MessagePartHandler memoization", () => {
       expect(areMessagePartHandlerPropsEqual(before, after)).toBe(true);
     });
   });
+
+  describe("scoped terminalOutputByToolCallId equality", () => {
+    it("does not invalidate non-terminal or unrelated terminal parts when terminalOutputByToolCallId map identity changes", () => {
+      const filePart = {
+        type: "tool-file",
+        toolCallId: "file-1",
+        state: "output-available",
+        input: { action: "read", path: "/tmp/a.txt" },
+        output: { content: "abc" },
+      };
+      const beforeFile = {
+        ...props({ ...filePart }),
+        terminalOutputByToolCallId: new Map([["term-live", "chunk 1"]]),
+      };
+      const afterFile = {
+        ...props({ ...filePart }),
+        terminalOutputByToolCallId: new Map([["term-live", "chunk 1 chunk 2"]]),
+      };
+      expect(areMessagePartHandlerPropsEqual(beforeFile, afterFile)).toBe(true);
+
+      const settledTermPart = {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "term-old",
+        state: "output-available",
+        input: { command: "id" },
+        output: { result: { output: "uid=0" } },
+      };
+      const beforeOld = {
+        ...props({ ...settledTermPart }),
+        terminalOutputByToolCallId: new Map([
+          ["term-old", "uid=0"],
+          ["term-live", "chunk 1"],
+        ]),
+      };
+      const afterOld = {
+        ...props({ ...settledTermPart }),
+        terminalOutputByToolCallId: new Map([
+          ["term-old", "uid=0"],
+          ["term-live", "chunk 1 chunk 2"],
+        ]),
+      };
+      expect(areMessagePartHandlerPropsEqual(beforeOld, afterOld)).toBe(true);
+
+      // Matching terminal part MUST re-render when its own streamed output grows,
+      // even if the part object reference itself is unchanged.
+      const liveTermPart = {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "term-live",
+        state: "input-available",
+        input: { command: "nmap" },
+      };
+      const beforeLive = {
+        ...props(liveTermPart),
+        terminalOutputByToolCallId: new Map([["term-live", "chunk 1"]]),
+      };
+      const afterLive = {
+        ...props(liveTermPart),
+        terminalOutputByToolCallId: new Map([["term-live", "chunk 1 chunk 2"]]),
+      };
+      expect(areMessagePartHandlerPropsEqual(beforeLive, afterLive)).toBe(
+        false,
+      );
+    });
+  });
 });
