@@ -69,6 +69,16 @@ function longDate(timestamp: number) {
   }).format(new Date(timestamp));
 }
 
+function usd(amount: number) {
+  return new Intl.NumberFormat(undefined, {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: Number.isInteger(amount) ? 0 : 2,
+  })
+    .format(amount)
+    .replace(/\s+/g, " ");
+}
+
 function retentionOffers(
   overrides: {
     pause?: boolean;
@@ -371,11 +381,15 @@ describe("CancelSubscriptionDialog", () => {
     // regular rate kept separate from the charge.
     const summary = screen.getByTestId("downgrade-renewal-summary");
     expect(summary).toHaveTextContent("Estimated next charge");
-    expect(summary).toHaveTextContent("$27.50");
+    expect(summary).toHaveTextContent(usd(27.5));
     expect(summary).toHaveTextContent(
       `Charged on${longDate(PAUSE_EFFECTIVE_AT)}`,
     );
-    expect(screen.getByText(/Pro is \$25\/month\./)).toBeVisible();
+    expect(
+      screen.getByText((content) =>
+        content.includes(`Pro is ${usd(25)}/month.`),
+      ),
+    ).toBeVisible();
     // Downgrade is listed first and preselected.
     expect(
       screen.getByRole("radio", { name: /switch to pro/i }),
@@ -454,7 +468,7 @@ describe("CancelSubscriptionDialog", () => {
       screen.getByText(/We cancel the unpaid Pro renewal so it isn't charged/),
     ).toBeVisible();
     const summary = screen.getByTestId("downgrade-renewal-summary");
-    expect(summary).toHaveTextContent("$25/month");
+    expect(summary).toHaveTextContent(`${usd(25)}/month`);
     expect(summary).toHaveTextContent("StartsToday");
     expect(mockCaptureAuthenticatedEvent).toHaveBeenCalledWith(
       PAID_FUNNEL_EVENTS.retentionOfferImpressed,
@@ -530,7 +544,7 @@ describe("CancelSubscriptionDialog", () => {
     });
     const summary = screen.getByTestId("downgrade-renewal-summary");
     expect(summary).toHaveTextContent("Pro regular price");
-    expect(summary).toHaveTextContent("$25/month");
+    expect(summary).toHaveTextContent(`${usd(25)}/month`);
     expect(summary).toHaveTextContent(`Starts${longDate(PAUSE_EFFECTIVE_AT)}`);
     expect(summary).not.toHaveTextContent("Estimated next charge");
     expect(
