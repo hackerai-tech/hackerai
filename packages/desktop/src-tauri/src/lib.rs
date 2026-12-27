@@ -1160,20 +1160,12 @@ fn handle_file_read_sync(req: FileReadRequest) -> Result<serde_json::Value, Stri
         }));
     }
 
-    // Empty file: validate range before opening (matching original precedence).
-    if size_bytes == 0 {
-        if range_start > 0 {
-            validate_file_read_range(range_start, range_end, 0)?;
-        }
-        let _file = fs::File::open(path).map_err(|e| format!("Open error: {}", e))?;
-        return Ok(serde_json::json!({
-            "path": req.path,
-            "sizeBytes": 0u64,
-            "totalLines": 0u64,
-            "content": "",
-            "startLine": start_line,
-            "truncated": false,
-        }));
+    // Explicit range on a 0-byte file: preserve existing validation precedence
+    // (range errors before open errors). Unranged 0-byte metadata still runs the
+    // bounded read below so virtual files like Linux /proc/version (metadata size
+    // 0 with readable content) return their contents instead of empty output.
+    if size_bytes == 0 && range_start > 0 {
+        validate_file_read_range(range_start, range_end, 0)?;
     }
 
     // Standard file (<= max_full_bytes): single open() + single read() + in-memory

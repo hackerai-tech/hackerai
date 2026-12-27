@@ -263,6 +263,21 @@ async fn file_read_handles_empty_and_large_streaming_paths() {
     assert_eq!(empty["totalLines"], 0);
     assert_eq!(empty["truncated"], false);
 
+    // Explicit range on an empty file keeps existing range validation error.
+    let empty_path = fixture.root.join("empty-ranged.txt");
+    std::fs::write(&empty_path, b"").unwrap();
+    let range_err = crate::handle_file_read(
+        &json!({
+            "path": empty_path,
+            "range_start": 1,
+            "range_end": 1,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap_err();
+    assert!(range_err.contains("Invalid start_line: 1. File has 0 lines"));
+
     // Trigger large-file path with small max_full_bytes: both tooLarge and ranged.
     let lines = (1..=200)
         .map(|i| format!("line-{i:04}-payload\n"))
@@ -286,4 +301,23 @@ async fn file_read_handles_empty_and_large_streaming_paths() {
     assert_eq!(ranged_large["startLine"], 150);
     assert_eq!(ranged_large["totalLines"], 0);
     assert_eq!(ranged_large["truncated"], false);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn file_read_reads_linux_proc_file_with_zero_metadata_size() {
+    let response = crate::handle_file_read(
+        &json!({
+            "path": "/proc/version",
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let parsed: Value = serde_json::from_str(&response).unwrap();
+    assert!(
+        !content(&parsed).is_empty(),
+        "expected /proc/version content even though metadata.len() == 0"
+    );
+    assert!(parsed["totalLines"].as_u64().unwrap_or(0) >= 1);
 }
