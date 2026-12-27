@@ -27,6 +27,7 @@ jobs:
     outputs:
       jest: ${{ steps.plan.outputs.jest }}
       typecheck: ${{ steps.plan.outputs.typecheck }}
+      build_check: ${{ steps.plan.outputs.build_check }}
       lint: ${{ steps.plan.outputs.lint }}
       lint_full: ${{ steps.plan.outputs.lint_full }}
       tooling: ${{ steps.plan.outputs.tooling }}
@@ -119,6 +120,9 @@ jobs:
           path: tsconfig.tsbuildinfo
           key: tsbuildinfo-v2-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'packages/local/tsconfig.json') }}-${{ github.sha }}
       - run: pnpm skills:sync:strix:check
+      - name: Verify build compiler isolation and failure gate
+        if: needs.changes.outputs.build_check == 'true'
+        run: node --test scripts/build.test.mjs
 
   jest:
     name: Jest (${{ matrix.shard }}/${{ needs.changes.outputs.shard_count }})
@@ -177,7 +181,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
-        if: matrix.suite == 'build' || matrix.suite == 'redis'
+        if: matrix.suite == 'redis'
       - name: Test pip bootstrap integrity
         if: matrix.suite == 'docker'
         run: python3 -B -m unittest discover -s docker -p 'test_pip_bootstrap.py' -v
@@ -234,10 +238,6 @@ jobs:
         timeout-minutes: 5
         # The test run has no network.
         run: docker run --rm --network none hackerai-egress-attribution-test
-
-      - name: Verify build compiler isolation and failure gate
-        if: matrix.suite == 'build'
-        run: node --test scripts/build.test.mjs
 
       - name: Verify Debian post-install helpers cannot hang installation
         if: matrix.suite == 'desktop-linux'
