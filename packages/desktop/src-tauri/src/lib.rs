@@ -1172,13 +1172,37 @@ fn handle_file_read_sync(req: FileReadRequest) -> Result<serde_json::Value, Stri
     // SWAR line count and range slice, avoiding a second open/read round-trip.
     let mut file = fs::File::open(path).map_err(|e| format!("Open error: {}", e))?;
     let mut bytes = Vec::with_capacity((size_bytes as usize).min(1024 * 1024));
-    let read_limit = max_full_bytes.saturating_add(1);
+    // Read up to 4 extra bytes for zero-metadata virtual files so any valid
+    // multi-byte UTF-8 character straddling max_full_bytes stays intact for
+    // push_lossy_utf8_within to drop cleanly rather than emitting U+FFFD.
+    let read_limit = if size_bytes == 0 {
+        max_full_bytes.saturating_add(4)
+    } else {
+        max_full_bytes.saturating_add(1)
+    };
     (&mut file)
         .take(read_limit)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Read error: {}", e))?;
 
     if (bytes.len() as u64) > max_full_bytes {
+        if size_bytes == 0 {
+            // Zero-metadata virtual files (e.g. Linux /proc/*) may be huge or
+            // unbounded streams; return bounded content without scanning to EOF.
+            let cap = usize::try_from(max_full_bytes)
+                .unwrap_or(usize::MAX)
+                .min(max_result_bytes);
+            let mut content = String::new();
+            let _ = push_lossy_utf8_within(&mut content, &bytes, cap);
+            return Ok(serde_json::json!({
+                "path": req.path,
+                "sizeBytes": size_bytes,
+                "totalLines": 0u64,
+                "content": content,
+                "startLine": start_line,
+                "truncated": true,
+            }));
+        }
         // File concurrently grew past max_full_bytes between stat and read.
         let total_lines = count_file_lines_from_reader(&mut file, &bytes)?;
         if range_start > 0 {

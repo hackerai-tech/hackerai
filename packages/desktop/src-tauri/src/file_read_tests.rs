@@ -320,4 +320,21 @@ async fn file_read_reads_linux_proc_file_with_zero_metadata_size() {
         "expected /proc/version content even though metadata.len() == 0"
     );
     assert!(parsed["totalLines"].as_u64().unwrap_or(0) >= 1);
+
+    // Zero-metadata virtual file larger than max_full_bytes must return bounded
+    // truncated content directly without scanning to EOF.
+    let capped_response = crate::handle_file_read(
+        &json!({
+            "path": "/proc/version",
+            "max_full_bytes": 16,
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    let capped: Value = serde_json::from_str(&capped_response).unwrap();
+    assert!(!content(&capped).is_empty());
+    assert!(content(&capped).len() <= 16);
+    assert_eq!(capped["truncated"], true);
+    assert_eq!(capped["totalLines"], 0);
 }
