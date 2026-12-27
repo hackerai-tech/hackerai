@@ -10,6 +10,33 @@ const byteLength = (value: unknown): number =>
   new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
 describe("Centrifugo transport fragmentation", () => {
+  it("emits standard Base64 directly from bytes when a native codec is available", () => {
+    const message = { type: "stdout", data: "漢🙂".repeat(6000) };
+    const encode = jest.spyOn(globalThis, "btoa");
+    try {
+      const fragments = fragmentCentrifugoMessage(message);
+      expect(encode.mock.calls.length).toBe(0);
+      expect(fragments.map((fragment) => fragment.data).join("")).toBe(
+        Buffer.from(JSON.stringify(message), "utf8").toString("base64"),
+      );
+    } finally {
+      encode.mockRestore();
+    }
+  });
+
+  it("rejects malformed Base64 even when the remaining bytes form valid JSON", () => {
+    const receiver = new CentrifugoMessageReassembler();
+    const data = Buffer.from('{"ok":true}').toString("base64");
+    const fragment = {
+      type: "transport_fragment",
+      transferId: "t",
+      index: 0,
+      total: 1,
+    };
+    expect(receiver.accept({ ...fragment, data: data + "!" })).toBeNull();
+    expect(receiver.accept({ ...fragment, data })).toEqual({ ok: true });
+  });
+
   it("keeps small messages backward compatible", () => {
     const message = {
       type: "stdout",
