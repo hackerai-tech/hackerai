@@ -388,10 +388,8 @@ async function blockFraudulentUser(
   if (!(await beginCustomerCleanup(eventId, claimToken, customerId))) {
     return { customerId, reason: "customer_has_restored_user" };
   }
-  await Promise.all([
-    expireOpenCheckoutSessions(customerId),
-    cancelAllSubscriptions(customerId),
-  ]);
+  await expireOpenCheckoutSessions(customerId);
+  await cancelAllSubscriptions(customerId);
   if (chargeId && !(await reportChargeFraudulent(chargeId, isLinkCharge))) {
     // Cleanup has started, so keep the claim in review rather than completing
     // or replaying it. Support decides the Link account disposition.

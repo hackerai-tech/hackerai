@@ -64,20 +64,57 @@ describe("s3Utils", () => {
       );
     });
 
-    it("reuses pooled S3 client for matching config and separates distinct configs", async () => {
+    it("reuses pooled S3 client for matching config and separates region and forcePathStyle independently", async () => {
       const { S3Client } = await import("@aws-sdk/client-s3");
       const { getS3Client } = await import("../s3Utils");
 
-      const first = getS3Client();
-      const second = getS3Client();
+      const usEastVirtual1 = getS3Client();
+      const usEastVirtual2 = getS3Client();
+      expect(usEastVirtual1).toBe(usEastVirtual2);
+
+      // Same style (virtual-hosted), different region -> distinct client.
+      const usWestVirtual = getS3Client({
+        region: "us-west-2",
+        bucket: "test-west-bucket",
+      });
+      expect(usWestVirtual).not.toBe(usEastVirtual1);
+
+      // Same region (eu-central-1), differing only in forcePathStyle -> distinct clients.
+      const euVirtual = getS3Client(
+        { region: "eu-central-1", bucket: "test-eu-bucket" },
+        { forcePathStyle: false },
+      );
       const euPathStyle = getS3Client(
         { region: "eu-central-1", bucket: "test-eu-bucket" },
         { forcePathStyle: true },
       );
+      expect(euPathStyle).not.toBe(euVirtual);
+      expect(euVirtual).not.toBe(usEastVirtual1);
 
-      expect(first).toBe(second);
-      expect(euPathStyle).not.toBe(first);
-      expect(S3Client).toHaveBeenCalledTimes(2);
+      expect(S3Client).toHaveBeenCalledTimes(4);
+      expect(S3Client).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ region: "us-east-1" }),
+      );
+      expect(S3Client).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ region: "us-west-2" }),
+      );
+      expect(S3Client).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({ region: "eu-central-1" }),
+      );
+      expect(S3Client).toHaveBeenNthCalledWith(
+        3,
+        expect.not.objectContaining({ forcePathStyle: true }),
+      );
+      expect(S3Client).toHaveBeenNthCalledWith(
+        4,
+        expect.objectContaining({
+          region: "eu-central-1",
+          forcePathStyle: true,
+        }),
+      );
     });
 
     it("should throw error if credentials are missing", async () => {

@@ -688,11 +688,12 @@ export async function processChatMessages({
     mode,
   );
 
-  // Moderation only inspects text parts of the last 3 user messages. When none
-  // of those recent user messages carries a file part, processMessageFiles will
-  // not add or alter any text part in them, so moderation can overlap S3/Convex
-  // file resolution for historical attachments.
-  let recentUserHasFiles = false;
+  // Moderation only inspects text parts of the last 3 retained user messages.
+  // Overlap moderation with processMessageFiles only when every one of the
+  // last 3 user messages has non-empty text and no file parts, guaranteeing
+  // that file processing and empty-message cleanup cannot drop or alter any
+  // turn in the moderation window.
+  let canOverlapModeration = true;
   let userSeen = 0;
   for (
     let i = messagesWithLimitedFiles.length - 1;
@@ -702,18 +703,23 @@ export async function processChatMessages({
     const msg = messagesWithLimitedFiles[i];
     if (msg?.role !== "user") continue;
     userSeen++;
-    if (
-      Array.isArray(msg.parts) &&
-      msg.parts.some((part: any) => part?.type === "file")
-    ) {
-      recentUserHasFiles = true;
+    const parts = Array.isArray(msg.parts) ? msg.parts : [];
+    const hasFilePart = parts.some((part: any) => part?.type === "file");
+    const hasNonEmptyText = parts.some(
+      (part: any) =>
+        part?.type === "text" &&
+        typeof part.text === "string" &&
+        part.text.trim().length > 0,
+    );
+    if (hasFilePart || !hasNonEmptyText) {
+      canOverlapModeration = false;
       break;
     }
   }
 
-  const earlyModerationPromise = recentUserHasFiles
-    ? null
-    : getModerationResult(messagesWithLimitedFiles, subscription !== "free");
+  const earlyModerationPromise = canOverlapModeration
+    ? getModerationResult(messagesWithLimitedFiles, subscription !== "free")
+    : null;
 
   // Process all file attachments: transform URLs, detect media/PDFs, and add document content
   const {
