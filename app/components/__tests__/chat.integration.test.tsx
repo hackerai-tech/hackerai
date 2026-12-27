@@ -4083,7 +4083,10 @@ describe("Chat Component Integration", () => {
   describe("Chat route transition rendering", () => {
     // Keep these source checks with the integration suite so related-test
     // selection includes them when chat.tsx changes.
-    const chatSource = readFileSync(require.resolve("../chat"), "utf8");
+    const chatSource = readFileSync(
+      require.resolve("../chat"),
+      "utf8",
+    ).replaceAll("\r\n", "\n");
 
     it("updates route ownership and replaces stale messages in layout effects", () => {
       const layoutEffects = Array.from(
