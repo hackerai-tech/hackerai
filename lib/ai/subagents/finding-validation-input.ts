@@ -25,7 +25,8 @@ const PRIVILEGES = {
   H: "an account with elevated privileges",
 } as const;
 
-const HTTP_METHOD_TOKEN = /^[A-Za-z][A-Za-z0-9_-]{0,15}$/;
+/** Matches bounded HTTP/WebDAV method tokens up to the 32-char report schema limit. */
+const HTTP_METHOD_TOKEN = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 
 const sanitizeMethod = (method?: string): string | undefined => {
   const trimmed = method?.trim();

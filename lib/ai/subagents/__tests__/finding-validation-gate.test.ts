@@ -143,27 +143,99 @@ describe("automatic finding check gate", () => {
     expect(key(" ")).toBe(findingCheckKey({ ...finding, cwe: undefined }));
   });
 
-  it("ignores embedded URL query values when classifying titles without a CWE", () => {
+  it("ignores embedded URL query values across URL forms when classifying titles without a CWE", () => {
     const xssKey = findingCheckKey({
       ...finding,
       cwe: undefined,
       title: "Reflected XSS in search",
     });
-    const ssrfWithQueryValue = {
+    for (const title of [
+      "SSRF at https://shop.example.com/fetch?url=xss",
+      "SSRF at https://shop.example.com/fetch?url=(ok)xss",
+      "SSRF at wss://shop.example.com/ws?url=xss",
+      "SSRF at shop.example.com/fetch?url=xss",
+    ]) {
+      const ssrfWithQueryValue = { ...finding, cwe: undefined, title };
+      expect(findingCheckKey(ssrfWithQueryValue)).not.toBe(xssKey);
+      expect(
+        decide({
+          finding: ssrfWithQueryValue,
+          startedCheckKeys: [xssKey],
+        }),
+      ).toEqual({
+        eligible: true,
+        key: findingCheckKey(ssrfWithQueryValue),
+      });
+    }
+  });
+
+  it("deduplicates CWE-tagged and untagged findings in the same category while keeping distinct CWEs separate", () => {
+    const sqliTagged = {
+      ...finding,
+      cwe: "CWE-89",
+      title: "SQL injection in search",
+    };
+    const sqliUntagged = {
       ...finding,
       cwe: undefined,
-      title: "SSRF at https://shop.example.com/fetch?url=xss",
+      title: "SQL injection in filters",
     };
-    expect(findingCheckKey(ssrfWithQueryValue)).not.toBe(xssKey);
+    const cmdInjection = {
+      ...finding,
+      cwe: "CWE-78",
+      title: "OS command injection in export",
+    };
+    const ssrf = {
+      ...finding,
+      cwe: "CWE-918",
+      title: "SSRF in webhook tester",
+    };
+    const csrf = {
+      ...finding,
+      cwe: "CWE-352",
+      title: "CSRF in profile update",
+    };
+    const xssUntagged = {
+      ...finding,
+      cwe: undefined,
+      title: "Reflected XSS in search",
+    };
+
+    // Mixed CWE-tagged and untagged in the same category deduplicate in either order.
     expect(
       decide({
-        finding: ssrfWithQueryValue,
-        startedCheckKeys: [xssKey],
+        finding: sqliUntagged,
+        startedCheckKeys: [findingCheckKey(sqliTagged)],
       }),
-    ).toEqual({
-      eligible: true,
-      key: findingCheckKey(ssrfWithQueryValue),
-    });
+    ).toEqual({ eligible: false, reason: "same_weakness_on_host" });
+    expect(
+      decide({
+        finding: sqliTagged,
+        startedCheckKeys: [findingCheckKey(sqliUntagged)],
+      }),
+    ).toEqual({ eligible: false, reason: "same_weakness_on_host" });
+
+    // Distinct explicit CWEs in the same broad category stay separate.
+    expect(
+      decide({
+        finding: cmdInjection,
+        startedCheckKeys: [findingCheckKey(sqliTagged)],
+      }),
+    ).toEqual({ eligible: true, key: findingCheckKey(cmdInjection) });
+    expect(
+      decide({
+        finding: csrf,
+        startedCheckKeys: [findingCheckKey(ssrf)],
+      }),
+    ).toEqual({ eligible: true, key: findingCheckKey(csrf) });
+
+    // Different categories never deduplicate.
+    expect(
+      decide({
+        finding: xssUntagged,
+        startedCheckKeys: [findingCheckKey(sqliTagged)],
+      }),
+    ).toEqual({ eligible: true, key: findingCheckKey(xssUntagged) });
   });
 
   it("groups by category without a CWE, but never groups uncategorized findings", () => {
@@ -175,19 +247,52 @@ describe("automatic finding check gate", () => {
     expect(key("Odd behavior A")).not.toBe(key("Odd behavior B"));
   });
 
-  it("keeps unsupported URL schemes apart and normalizes localhost with paths", () => {
+  it("extracts authorities for network URL schemes and excludes local file URIs", () => {
     const key = (target: string) =>
       findingCheckKey({ ...finding, endpoint: undefined, target });
+    // Same non-HTTP host across different paths deduplicates.
+    expect(key("ftp://files.example.test/a")).toBe(
+      key("ftp://files.example.test/b"),
+    );
+    expect(key("ftp://files.example.test:21/a")).toBe(
+      key("ftp://files.example.test/b"),
+    );
+    expect(key("ssh://bastion.example.test:22/a")).toBe(
+      key("ssh://bastion.example.test/b"),
+    );
+    expect(key("wss://shop.example.com:443/ws")).toBe(
+      key("https://shop.example.com/api"),
+    );
+    // Distinct hosts and non-default ports remain separate.
     expect(key("ftp://files-a.example.test")).not.toBe(
       key("ftp://files-b.example.test"),
+    );
+    expect(key("ftp://files.example.test:2121/a")).not.toBe(
+      key("ftp://files.example.test/a"),
     );
     expect(key("ssh://bastion-a.example.test")).not.toBe(
       key("ssh://bastion-b.example.test"),
     );
+    // Local file URIs have no network host and remain distinct by full path.
+    expect(key("file:///work/app-one")).not.toBe(key("file:///work/app-two"));
+  });
+
+  it("handles single-label hosts explicitly while keeping ambiguous label/path targets whole", () => {
+    const key = (target: string, endpoint?: string) =>
+      findingCheckKey({ ...finding, endpoint, target });
+    // Unambiguous single-label hosts normalize to the same host.
     expect(key("localhost/api/orders")).toBe(
       key("http://localhost/api/orders"),
     );
     expect(key("localhost/api/orders")).toBe(key("localhost/api/invoices"));
+    expect(key("intranet", "/api")).toBe(key("http://intranet/api"));
+    expect(key("intranet:80/api")).toBe(key("http://intranet/api"));
+    expect(key("intranet:8080/api")).toBe(key("http://intranet:8080/orders"));
+    expect(key("intranet:8080/api")).not.toBe(key("http://intranet/api"));
+    // Bare `label/path` without scheme or port is ambiguous with relative local
+    // paths (e.g. `services/auth` vs `services/billing`) and compares whole.
+    expect(key("intranet/api")).not.toBe(key("http://intranet/api"));
+    expect(key("services/auth")).not.toBe(key("services/billing"));
   });
 
   it("keeps targets without a host apart", () => {
