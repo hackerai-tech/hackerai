@@ -14,6 +14,9 @@ export const PROTECTED_TOOLS = new Set([
   "delete_note",
   "create_vulnerability_report",
   "update_vulnerability_report",
+  // User answers to wait_for_user can narrow authorized scope and must remain
+  // intact when checks verify the full user-authored scope.
+  "wait_for_user",
   // Delivery receipts are the model's record of what the user received and
   // resolve inline sandbox: links after reload. Each file adds a small receipt.
   "get_terminal_files",

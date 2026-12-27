@@ -1329,6 +1329,26 @@ describe("independent check", () => {
     expect(exposures()).toEqual([]);
   });
 
+  it("shows nothing for a closed finding with no prior check, but keeps a prior verdict", async () => {
+    await show(
+      { status: "not_checked", outdated: false },
+      { record: { ...finding, status: "closed" } },
+    );
+    expect(
+      screen.queryByRole("region", { name: "Independent check" }),
+    ).toBeNull();
+    expect(exposures()).toEqual([]);
+
+    await show(
+      { ...verdict, status: "confirmed" },
+      { record: { ...finding, status: "closed" } },
+    );
+    const region = await section();
+    expect(
+      within(region).getByText("Confirmed by independent check"),
+    ).toBeVisible();
+  });
+
   it("keeps the finding readable when the check cannot be loaded", async () => {
     await show(new Error("backend is older"));
     expect(screen.getByText(finding.impact)).toBeVisible();

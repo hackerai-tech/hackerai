@@ -260,4 +260,36 @@ describe("independent check in exports", () => {
     );
     expect(downloadFindingsReport).not.toHaveBeenCalled();
   });
+
+  it("exports nothing when getLatestCheck returns null for an unavailable finding", async () => {
+    rollout(true);
+    checks({ "f-1": null });
+    await exportAs([record]);
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Some findings are no longer available. Nothing was exported.",
+      ),
+    );
+    expect(downloadFindingsReport).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when checks were already enabled and the rollout re-check fails", async () => {
+    rollout(false, false);
+    render(
+      <FindingExportMenu
+        getFindings={async () => [record]}
+        knownChecksEnabled
+      />,
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Export report" }),
+    );
+    await userEvent.click(screen.getByRole("menuitem", { name: /Markdown/ }));
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Could not export report. Try again.",
+      ),
+    );
+    expect(downloadFindingsReport).not.toHaveBeenCalled();
+  });
 });

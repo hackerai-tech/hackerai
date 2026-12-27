@@ -67,18 +67,24 @@ const exportedCheck = ({
 
 /**
  * The findings with their independent check results, for a user who may see
- * them. An unreadable rollout means off. A check that cannot be read fails
- * the export instead: it could be a refutation the user must be warned about.
+ * them. An unreadable rollout means off unless checks were already enabled in
+ * this view. A check that cannot be read or is unavailable fails the export
+ * instead: it could be a refutation the user must be warned about.
  */
 async function withIndependentChecks(
   findings: FindingDetailRecord[],
   readCheck: (findingId: string) => Promise<FindingCheckView | null>,
+  knownChecksEnabled = false,
 ): Promise<FindingDetailRecord[]> {
-  if (!(await fetchFindingChecksEnabled().catch(() => false))) return findings;
+  const enabled = knownChecksEnabled
+    ? await fetchFindingChecksEnabled()
+    : await fetchFindingChecksEnabled().catch(() => false);
+  if (!enabled) return findings;
   return Promise.all(
     findings.map(async (finding) => {
       const check = await readCheck(finding.finding_id);
-      return check && hasFindingCheckResult(check)
+      if (!check) throw new FindingExportUnavailableError();
+      return hasFindingCheckResult(check)
         ? { ...finding, independent_check: exportedCheck(check) }
         : finding;
     }),
@@ -93,7 +99,9 @@ async function withIndependentChecks(
  */
 export function useFindingExport(
   getFindings: () => Promise<FindingDetailRecord[]>,
+  options: { knownChecksEnabled?: boolean } = {},
 ) {
+  const { knownChecksEnabled = false } = options;
   const convex = useConvex();
   const { confirmRefuted, refutedDialog } = useRefutedExportWarning();
   const [busyFormat, setBusyFormat] = useState<FindingExportFormat | null>(
@@ -117,10 +125,13 @@ export function useFindingExport(
       const selected = await getFindings();
       if (selected.length === 0) throw new FindingExportUnavailableError();
       resultCount = selected.length;
-      const findings = await withIndependentChecks(selected, (findingId) =>
-        convex.query(api.findingIndependentChecks.getLatestCheck, {
-          findingId,
-        }),
+      const findings = await withIndependentChecks(
+        selected,
+        (findingId) =>
+          convex.query(api.findingIndependentChecks.getLatestCheck, {
+            findingId,
+          }),
+        knownChecksEnabled,
       );
       const refuted = findings.filter(
         (finding) => finding.independent_check?.status === "refuted",
@@ -329,6 +340,7 @@ export function FindingExportMenu({
   align = "start",
   exporter: sharedExporter,
   bountyReport,
+  knownChecksEnabled = false,
 }: {
   getFindings: () => Promise<FindingDetailRecord[]>;
   label?: string;
@@ -339,8 +351,10 @@ export function FindingExportMenu({
   exporter?: FindingExporter;
   /** Offered first, as a link to the finding's bug bounty report. */
   bountyReport?: BountyReportEntry;
+  /** Whether independent checks are already known to be enabled in this view. */
+  knownChecksEnabled?: boolean;
 }) {
-  const ownExporter = useFindingExport(getFindings);
+  const ownExporter = useFindingExport(getFindings, { knownChecksEnabled });
   const exporter = sharedExporter ?? ownExporter;
   const { isBusy } = exporter;
 

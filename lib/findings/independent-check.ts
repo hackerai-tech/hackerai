@@ -74,7 +74,7 @@ export const findingCheckReason = ({
 }: Pick<FindingCheckView, "status" | "reason">): string | undefined =>
   reason === undefined
     ? undefined
-    : (REASONS[reason] ??
+    : ((Object.hasOwn(REASONS, reason) ? REASONS[reason] : undefined) ??
       (status === "not_checked"
         ? "The check ended before it had a result."
         : undefined));
@@ -86,6 +86,8 @@ export const FINDING_CHECK_REFUSALS: Record<string, string> = {
   not_requested:
     "A check starts only when you ask for it. Use Check independently on the finding.",
   already_checking: "A check of this finding is already running.",
+  already_checked_in_run:
+    "This finding was already checked in this task. Ask again in a new turn to check it again.",
   severity: "Only High and Critical findings can be checked independently.",
   free_plan: "Independent checks need a paid plan.",
   finding_missing: "The finding is not available in this chat.",

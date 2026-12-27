@@ -12,7 +12,7 @@ import type { FindingCheckStart } from "./finding-check";
 /** Starts a check of one saved finding for the call that names it. */
 export type StartFindingCheck = (
   context: ToolContext,
-  finding: { findingId: string; toolCallId: string },
+  finding: { findingId: string; toolCallId: string; abortSignal?: AbortSignal },
 ) => Promise<FindingCheckStart>;
 
 /** The user's Check independently request, run by a separate validator. */
@@ -26,11 +26,19 @@ export const createCheckFindingIndependently = (
       finding_id: z.string().trim().min(1).max(100),
     }),
     execute: async ({ finding_id }, { toolCallId, abortSignal }) => {
+      if (abortSignal?.aborted) {
+        return {
+          success: false as const,
+          error: "aborted",
+          message: FINDING_CHECK_NOT_STARTED,
+        };
+      }
       let result: FindingCheckStart;
       try {
         result = await startCheck(context, {
           findingId: finding_id,
           toolCallId,
+          abortSignal,
         });
       } catch (error) {
         if (abortSignal?.aborted) throw error;
@@ -39,6 +47,12 @@ export const createCheckFindingIndependently = (
         });
         result = { started: false, reason: "unavailable" };
       }
+      const refusalMessage = Object.hasOwn(
+        FINDING_CHECK_REFUSALS,
+        result.started ? "" : result.reason,
+      )
+        ? FINDING_CHECK_REFUSALS[result.started ? "" : result.reason]
+        : undefined;
       return result.started
         ? {
             success: true as const,
@@ -49,9 +63,7 @@ export const createCheckFindingIndependently = (
         : {
             success: false as const,
             error: result.reason,
-            message:
-              FINDING_CHECK_REFUSALS[result.reason] ??
-              FINDING_CHECK_NOT_STARTED,
+            message: refusalMessage ?? FINDING_CHECK_NOT_STARTED,
           };
     },
   });

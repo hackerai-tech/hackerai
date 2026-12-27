@@ -520,11 +520,12 @@ export function FindingDetail({
   const latestCheck = useFindingCheck(
     checksEnabled ? shownFindingId : undefined,
   );
-  // A severity that cannot be checked shows only a check made before an edit.
+  // A closed or non-checkable finding shows only a check already made for it.
   const check =
     latestCheck?.origin ||
     (persistedFinding &&
       !(persistedFinding instanceof Error) &&
+      persistedFinding.status === "active" &&
       isCheckableSeverity(persistedFinding.severity))
       ? latestCheck
       : undefined;
@@ -968,6 +969,7 @@ export function FindingDetail({
             huntState={huntState}
             bountyState={bountyState}
             check={check}
+            checksEnabled={checksEnabled}
             showSource={surface === "findings_page"}
             onCloseFinding={
               surface === "findings_page" && finding.status === "active"

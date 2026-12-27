@@ -176,6 +176,7 @@ export function FindingFollowupActions({
   huntState,
   bountyState,
   check,
+  checksEnabled,
   showSource,
   onCloseFinding,
 }: {
@@ -188,13 +189,18 @@ export function FindingFollowupActions({
   bountyState?: BountyReportState;
   /** The finding's independent check; absent unless the rollout is on. */
   check?: FindingCheckView;
+  /** Whether independent checks are already known to be enabled for this user. */
+  checksEnabled?: boolean;
   showSource: boolean;
   onCloseFinding?: () => void;
 }) {
   const { prepare, dialog } = useFindingFollowupDraft(finding);
+  const knownChecksEnabled = checksEnabled ?? check !== undefined;
   // One exporter for the toolbar menu and the export dialog: shared busy guard
   // and status, kept here so it survives the More menu closing.
-  const exporter = useFindingExport(async () => [finding]);
+  const exporter = useFindingExport(async () => [finding], {
+    knownChecksEnabled,
+  });
   const toolbarExport = useRef<HTMLDivElement>(null);
   const moreTrigger = useRef<HTMLButtonElement>(null);
   // The More menu is portaled outside the container query, so it offers

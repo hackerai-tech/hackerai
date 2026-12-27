@@ -2718,7 +2718,9 @@ export const agentLongTask = task({
         loadDecision: () =>
           getPostHogBooleanFlagDecisionsForUser(
             [
-              ...(subagentsEnabled && subscription !== "free"
+              ...(subagentsEnabled &&
+              subscription !== "free" &&
+              !payload.scheduledRun
                 ? [FINDING_INDEPENDENT_CHECK_FLAG]
                 : []),
               ...(hasSavedLoginRuntimeIsolation()
@@ -3611,19 +3613,34 @@ export const agentLongTask = task({
             };
             const startCheck =
               (origin: "automatic" | "on_demand"): StartFindingCheck =>
-              (toolContext, finding) =>
-                startFindingCheck(toolContext, delegationConfig(), {
+              async (toolContext, finding) => {
+                let handoffNoteTexts: string[] | undefined;
+                try {
+                  handoffNoteTexts = (await getBrowserHandoffNotes()).map(
+                    (note) => note.text,
+                  );
+                } catch {
+                  // Fail closed if takeover exit notes cannot be read:
+                  // they may narrow the user's authorized scope.
+                  handoffNoteTexts = undefined;
+                }
+                return startFindingCheck(toolContext, delegationConfig(), {
                   ...finding,
                   origin,
-                  userScope: findingCheckUserScope(
-                    messagesForProcessing,
-                    userFollowUps,
-                  ),
+                  userScope:
+                    handoffNoteTexts === undefined
+                      ? undefined
+                      : findingCheckUserScope(
+                          messagesForProcessing,
+                          [...userFollowUps, ...handoffNoteTexts],
+                          { historyTruncated: fetched.historyTruncated },
+                        ),
                   currentRequest: currentUserRequest(
                     messagesForProcessing,
                     userFollowUps,
                   ),
                 });
+              };
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3700,13 +3717,18 @@ export const agentLongTask = task({
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
                 // A run rescued by the daily free allowance has no budget left
-                // for a check on the paid model.
+                // for a check on the paid model; scheduled runs never start
+                // checks, and approval mode stays on demand only. On-demand
+                // checks stay available even when a fresh chat starts without
+                // finding keywords so mid-run steers can invoke them.
                 ...((await findingCheckAssignment) &&
-                  !paidDailyFreeAllowanceReservation && {
-                    checkCreatedFinding: startCheck("automatic"),
-                    ...(findingWorkflowToolsRelevant && {
-                      checkFindingOnDemand: startCheck("on_demand"),
+                  !paidDailyFreeAllowanceReservation &&
+                  !payload.scheduledRun && {
+                    ...((agentPermissionMode === "full_access" ||
+                      agentPermissionMode === "auto_review") && {
+                      checkCreatedFinding: startCheck("automatic"),
                     }),
+                    checkFindingOnDemand: startCheck("on_demand"),
                   }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {

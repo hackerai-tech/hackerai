@@ -19,8 +19,9 @@ const mockGetReport = jest.fn();
 jest.mock("@/lib/db/actions", () => ({
   getReport: (...args: unknown[]) => mockGetReport(...args),
 }));
+const mockGetSandbox = jest.fn(async () => ({ sandbox: {} }));
 jest.mock("@/lib/ai/tools/utils/sandbox-fallback", () => ({
-  getSandboxWithFallbackGuard: async () => ({ sandbox: {} }),
+  getSandboxWithFallbackGuard: (...args: unknown[]) => mockGetSandbox(...args),
 }));
 jest.mock("@/lib/ai/subagents/sandbox-identity", () => ({
   getSubagentSandboxIdentity: () => "e2b:sbx_1",
@@ -98,6 +99,7 @@ const request = {
 
 beforeEach(() => {
   jest.resetAllMocks();
+  mockGetSandbox.mockResolvedValue({ sandbox: {} });
   mockGetReport.mockResolvedValue({ success: true, report });
   mockMutation.mockResolvedValue({
     outcome: "created",
@@ -245,6 +247,64 @@ describe("startFindingCheck", () => {
     ).rejects.toThrow("findingCheck");
     expect(mockMutation).toHaveBeenCalledTimes(1);
   });
+
+  it("refuses free plan, ask_approval automatic checks, and aborted signals before booting a sandbox", async () => {
+    await expect(
+      startFindingCheck(
+        setup().context,
+        { ...config, subscription: "free" },
+        request,
+      ),
+    ).resolves.toEqual({ started: false, reason: "free_plan" });
+    await expect(
+      startFindingCheck(
+        setup().context,
+        { ...config, permissionMode: "ask_approval" },
+        request,
+      ),
+    ).resolves.toEqual({ started: false, reason: "ask_approval" });
+    const controller = new AbortController();
+    controller.abort();
+    await expect(
+      startFindingCheck(setup().context, config, {
+        ...request,
+        abortSignal: controller.signal,
+      }),
+    ).resolves.toEqual({ started: false, reason: "aborted" });
+    expect(mockGetReport).not.toHaveBeenCalled();
+    expect(mockGetSandbox).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("refuses a retried reservation whose existing check already ended, and preserves running status", async () => {
+    mockMutation.mockResolvedValueOnce({
+      outcome: "existing",
+      subagentId: "sa_done",
+      status: "completed",
+      triggerRunId: "child-run",
+    });
+    const first = setup();
+    await expect(
+      startFindingCheck(first.context, config, request),
+    ).resolves.toEqual({ started: false, reason: "completed" });
+    expect(first.write).not.toHaveBeenCalled();
+
+    mockMutation.mockResolvedValueOnce({
+      outcome: "existing",
+      subagentId: "sa_live",
+      status: "running",
+      triggerRunId: "child-run",
+    });
+    const second = setup();
+    await expect(
+      startFindingCheck(second.context, config, request),
+    ).resolves.toMatchObject({ started: true });
+    expect(second.write).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "running" }),
+      }),
+    );
+  });
 });
 
 describe("a check asked for in one turn", () => {
@@ -329,7 +389,14 @@ it("does not read a goal's automatic continuation as a new request", () => {
     role: "user",
     parts: [{ type: "text", text: "Goal: check finding-1" }],
   } as UIMessage;
+  const autoContinue = {
+    id: "auto-run-3",
+    role: "user",
+    metadata: { isAutoContinue: true },
+    parts: [{ type: "text", text: "Goal: check finding-1" }],
+  } as unknown as UIMessage;
   expect(currentUserRequest([continuation], [])).toBe("");
+  expect(currentUserRequest([autoContinue], [])).toBe("");
   expect(currentUserRequest([continuation], ["Check it"])).toBe("Check it");
 });
 
@@ -354,6 +421,11 @@ describe("check_finding_independently", () => {
 
   it.each([
     ["already_checking", { started: false, reason: "already_checking" }],
+    [
+      "already_checked_in_run",
+      { started: false, reason: "already_checked_in_run" },
+    ],
+    ["constructor", { started: false, reason: "constructor" }],
     ["unavailable", new Error("PRIVATE DETAIL")],
   ])("reports %s without claiming a check ran", async (error, result) => {
     const start = jest.fn(async () => {
@@ -422,5 +494,51 @@ describe("findingCheckUserScope", () => {
         [],
       ),
     ).toBe(SCOPE);
+  });
+
+  it("fails closed when chat history was truncated or a wait_for_user output was compacted", () => {
+    expect(
+      findingCheckUserScope([user(text(SCOPE))], [], {
+        historyTruncated: true,
+      }),
+    ).toBeUndefined();
+    expect(
+      findingCheckUserScope(
+        [
+          user(text(SCOPE)),
+          assistant({
+            type: "tool-wait_for_user",
+            state: "output-available",
+            output: "[Tool: wait_for_user completed]",
+          }),
+        ],
+        [],
+      ),
+    ).toBeUndefined();
+  });
+
+  it("excludes server-generated goal continuation messages from userScope", () => {
+    const scope = findingCheckUserScope(
+      [
+        user(text(SCOPE)),
+        {
+          id: "goal-continue:run-1",
+          role: "user",
+          parts: [
+            text("Continue from existing progress; do not repeat writes"),
+          ],
+        } as UIMessage,
+        {
+          id: "auto-1",
+          role: "user",
+          metadata: { isAutoContinue: true },
+          parts: [text("AUTO CONTINUATION TEXT")],
+        } as unknown as UIMessage,
+      ],
+      [],
+    );
+    expect(scope).toBe(SCOPE);
+    expect(scope).not.toContain("Continue from existing progress");
+    expect(scope).not.toContain("AUTO CONTINUATION TEXT");
   });
 });

@@ -539,16 +539,20 @@ function FindingsPageContent() {
       ? []
       : (findingsQuery.results ?? [])
   ) as FindingSummary[];
-  const checkStates = useFindingCheckStates(
-    findings,
-    useFindingChecksEnabled(),
-  );
+  const checksEnabled = useFindingChecksEnabled();
+  const checkStates = useFindingCheckStates(findings, checksEnabled);
   const checksShown = checkStates.size > 0;
+  const listChecksExposed = useRef(false);
   useEffect(() => {
-    if (!checksShown) return;
-    captureAuthenticatedEvent("finding_independent_check_viewed", {
-      surface: "findings_list",
-    });
+    if (!checksShown || listChecksExposed.current) return;
+    listChecksExposed.current = true;
+    try {
+      captureAuthenticatedEvent("finding_independent_check_viewed", {
+        surface: "findings_list",
+      });
+    } catch {
+      // Analytics cannot block the findings list.
+    }
   }, [checksShown]);
   const lastObservedSearch = useRef<string | null>(null);
   useEffect(() => {
@@ -810,11 +814,14 @@ function FindingsPageContent() {
     try {
       const filters = queryFilters;
       const exportedFindings: FindingSummary[] = [];
-      // An unreadable rollout means off. With it on, a failed read of the
-      // checks fails the export: one could be a refutation to warn about.
-      const withChecks = await fetchFindingChecksEnabled().catch(() => false);
+      // An unreadable rollout means off unless checks are already enabled in
+      // this view. With it on, a failed read of the checks fails the export:
+      // one could be a refutation to warn about.
+      const withChecks = checksEnabled
+        ? await fetchFindingChecksEnabled()
+        : await fetchFindingChecksEnabled().catch(() => false);
       const checkLabels = new Map<string, string>();
-      let refuted = 0;
+      const refutedIds = new Set<string>();
       let cursor: string | null = null;
       let isDone = false;
 
@@ -827,33 +834,39 @@ function FindingsPageContent() {
           ...filters,
           paginationOpts: { cursor, numItems: 25 },
         });
-        exportedFindings.push(...result.page);
-        if (withChecks) {
+        const remaining = 5_000 - exportedFindings.length;
+        const page = result.page.slice(0, remaining);
+        exportedFindings.push(...page);
+        if (withChecks && page.length > 0) {
           const checks = await convex.query(
             api.findingIndependentChecks.getCheckStates,
-            { findingIds: result.page.map(({ finding_id }) => finding_id) },
+            { findingIds: page.map(({ finding_id }) => finding_id) },
           );
           for (const check of checks) {
             checkLabels.set(check.finding_id, findingCheckResultLabel(check));
-            if (check.status === "refuted") refuted += 1;
+            if (check.status === "refuted") refutedIds.add(check.finding_id);
           }
         }
-        isDone = result.isDone || !result.continueCursor;
+        isDone =
+          (result.isDone || !result.continueCursor) &&
+          result.page.length <= remaining;
         cursor = result.continueCursor || null;
       }
 
-      const rows = exportedFindings
-        .slice(0, 5_000)
-        .map((finding) => [
-          finding.title,
-          finding.target,
-          FINDING_CATEGORY_LABELS[finding.category],
-          finding.severity,
-          finding.cvss_score.toFixed(1),
-          finding.status,
-          new Date(finding.created_at).toISOString(),
-          ...(withChecks ? [checkLabels.get(finding.finding_id) ?? ""] : []),
-        ]);
+      const exported = exportedFindings.slice(0, 5_000);
+      const refuted = exported.filter((finding) =>
+        refutedIds.has(finding.finding_id),
+      ).length;
+      const rows = exported.map((finding) => [
+        finding.title,
+        finding.target,
+        FINDING_CATEGORY_LABELS[finding.category],
+        finding.severity,
+        finding.cvss_score.toFixed(1),
+        finding.status,
+        new Date(finding.created_at).toISOString(),
+        ...(withChecks ? [checkLabels.get(finding.finding_id) ?? ""] : []),
+      ]);
       const csv = [
         [
           "Title",
@@ -1701,6 +1714,7 @@ function FindingsPageContent() {
                 variant="default"
                 align="end"
                 disabled={selectedIds.length === 0}
+                knownChecksEnabled={checksEnabled}
               />
             </div>
           </div>

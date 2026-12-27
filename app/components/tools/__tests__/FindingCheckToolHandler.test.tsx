@@ -30,8 +30,11 @@ it("links a started check to the finding that will show its result", () => {
 
 it.each([
   ["already_checking", /already running/],
+  ["already_checked_in_run", /already checked in this task/],
   ["not_requested", /Check independently/],
   ["something_new", /could not be started/],
+  ["constructor", /could not be started/],
+  ["toString", /could not be started/],
 ])("explains a refusal (%s) with fixed copy only", (error, copy) => {
   render(
     <FindingCheckToolHandler

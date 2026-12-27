@@ -31,7 +31,9 @@ export const FindingCheckToolHandler = memo(function FindingCheckToolHandler({
   if (state !== "output-available" && state !== "output-error") return null;
   if (state === "output-error" || result?.success !== true) {
     const refusal =
-      state === "output-available" && typeof result?.error === "string"
+      state === "output-available" &&
+      typeof result?.error === "string" &&
+      Object.hasOwn(FINDING_CHECK_REFUSALS, result.error)
         ? FINDING_CHECK_REFUSALS[result.error]
         : undefined;
     return (

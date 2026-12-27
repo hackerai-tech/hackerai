@@ -195,6 +195,7 @@ export const createCreateVulnerabilityReport = (
               earlier_chat_match: await earlierChatMatch(),
             });
             if (
+              !abortSignal?.aborted &&
               checkCreatedFinding &&
               !("occurrence_recorded" in result) &&
               (result.severity === "high" || result.severity === "critical")
@@ -203,6 +204,7 @@ export const createCreateVulnerabilityReport = (
               const check = await checkCreatedFinding(context, {
                 findingId: result.finding_id,
                 toolCallId,
+                abortSignal,
               }).catch(() => undefined);
               if (check?.started)
                 return {

@@ -653,7 +653,7 @@ describe("FindingsPage", () => {
 
     mockChecksEnabled = true;
     try {
-      render(<Page />);
+      const view = render(<Page />);
       expect(row("refuted")).toHaveTextContent("Refuted by independent check");
       // The refuted finding keeps its severity and its own review state.
       expect(row("refuted")).toHaveTextContent(/high.*Unreviewed/);
@@ -668,6 +668,27 @@ describe("FindingsPage", () => {
       ).toEqual([
         ["finding_independent_check_viewed", { surface: "findings_list" }],
       ]);
+
+      // Clearing and restoring results must not re-fire the list exposure event.
+      mockUsePaginatedQuery.mockReturnValue({
+        results: [],
+        status: "Exhausted",
+        loadMore: jest.fn(),
+      });
+      view.rerender(<Page />);
+      expect(screen.queryByText("Refuted by independent check")).toBeNull();
+      mockUsePaginatedQuery.mockReturnValue({
+        results: rows,
+        status: "Exhausted",
+        loadMore: jest.fn(),
+      });
+      view.rerender(<Page />);
+      expect(row("refuted")).toHaveTextContent("Refuted by independent check");
+      expect(
+        mockCapture.mock.calls.filter(
+          ([event]) => event === "finding_independent_check_viewed",
+        ),
+      ).toHaveLength(1);
     } finally {
       mockChecksEnabled = false;
     }
@@ -955,6 +976,36 @@ describe("FindingsPage", () => {
         ),
       );
       expect(mockDownloadFile).not.toHaveBeenCalled();
+    });
+
+    it("exports nothing when checks were already enabled and the rollout re-check fails", async () => {
+      const error = jest.spyOn(toast, "error");
+      mockChecksEnabled = true;
+      try {
+        global.fetch = jest.fn(async () => ({
+          ok: false,
+          json: async () => ({ enabled: false }),
+        })) as unknown as typeof fetch;
+        mockConvexQuery.mockResolvedValue({
+          page: [mockFinding],
+          isDone: true,
+          continueCursor: "",
+        });
+        render(<Page />);
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: "Export all matching findings as CSV",
+          }),
+        );
+        await waitFor(() =>
+          expect(error).toHaveBeenCalledWith(
+            "Could not export findings. Try again.",
+          ),
+        );
+        expect(mockDownloadFile).not.toHaveBeenCalled();
+      } finally {
+        mockChecksEnabled = false;
+      }
     });
 
     it("keeps the same columns with the flag off", async () => {

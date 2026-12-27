@@ -542,6 +542,7 @@ describe("reading and deleting checks", () => {
     ["title", "Invoice IDOR in exports"],
     ["evidence", "New capture"],
     ["cwe", "CWE-862"],
+    ["cve", "CVE-2026-12345"],
     ["cvss_vector", "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N"],
   ])(
     "marks the check outdated after its %s is edited, but not after the finding is closed",
@@ -645,5 +646,77 @@ describe("reading and deleting checks", () => {
     );
     await (deleteForFinding as any).handler(ctx, args);
     expect(tables.finding_independent_checks).toEqual([]);
+  });
+
+  it("stops rescheduling deleteForFinding when remaining rows belong to another user", async () => {
+    const tables = seed();
+    tables.finding_independent_checks = Array.from({ length: 51 }, (_, i) => ({
+      _id: `check-${i}`,
+      finding_id: "f1",
+      user_id: "user-2",
+    }));
+    const ctx = createCtx(tables);
+    await (deleteForFinding as any).handler(ctx, {
+      findingId: "f1",
+      userId: "user-1",
+    });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    expect(tables.finding_independent_checks).toHaveLength(51);
+  });
+
+  it("enforces validator isolation invariants and caps on-demand checks to one per finding per run", async () => {
+    const tables = seed(
+      finding("f1", { cwe: "CWE-89", title: "SQL injection in search" }),
+      finding("f2", {
+        target: "https://f1.example.test",
+        cwe: undefined,
+        title: "SQL injection in filters",
+      }),
+    );
+    const ctx = createCtx(tables);
+    // Unknown permissionMode fails closed for automatic checks.
+    await expect(
+      reserve(ctx, "f1", { permissionMode: "custom_mode" }),
+    ).resolves.toEqual({ outcome: "check_refused", reason: "ask_approval" });
+
+    // Caller attempting to pass general profile, inherited context, refs, or model override is forced isolated.
+    const first = await reserve(ctx, "f1", {
+      profile: "general",
+      inheritContext: true,
+      contextRefs: [{ kind: "message_part", message_id: "m1", part_index: 0 }],
+      selectedModelOverride: "hackerai-max",
+    });
+    expect(first.outcome).toBe("created");
+    expect(tables.subagent_runs[0]).toMatchObject({
+      profile: "security_validation",
+      inherit_context: false,
+      context_refs: [],
+      selected_model_override: undefined,
+    });
+
+    // Mixed CWE-89 + untagged SQL injection on same host deduplicates via PR 1 gate.
+    await expect(reserve(ctx, "f2")).resolves.toEqual({
+      outcome: "check_refused",
+      reason: "same_weakness_on_host",
+    });
+
+    // Finish the automatic check, then verify at most one on-demand check per finding per run.
+    await finish(ctx, first.subagentId);
+    const onDemand1 = await reserve(ctx, "f1", {
+      parentToolCallId: "tool-od-1",
+      check: { origin: "on_demand" },
+    });
+    expect(onDemand1.outcome).toBe("created");
+    await finish(ctx, onDemand1.subagentId);
+
+    await expect(
+      reserve(ctx, "f1", {
+        parentToolCallId: "tool-od-2",
+        check: { origin: "on_demand" },
+      }),
+    ).resolves.toEqual({
+      outcome: "check_refused",
+      reason: "already_checked_in_run",
+    });
   });
 });

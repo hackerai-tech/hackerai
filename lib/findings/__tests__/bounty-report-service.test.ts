@@ -1323,6 +1323,31 @@ describe("the independent check in a bug bounty report", () => {
       expect(JSON.stringify([view, download])).not.toContain(value);
   });
 
+  it("redacts raw credentials inside independent check bullet items and echoed values", async () => {
+    const basicCred = "dXNlcjpwYXNz";
+    const cookieVal = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const apiKey = "devkey_98765";
+    const bearer = "raw_bearer_token_98765";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Confirmed with Authorization: Bearer ${bearer}.\nEchoed ${bearer} and ${apiKey}.`,
+      steps: [
+        `Sent Authorization: Basic ${basicCred} to /api/admin`,
+        `Replayed Cookie: sid=${cookieVal} with X-Api-Key: ${apiKey}`,
+      ],
+      evidence_refs: ["/tmp/check/pair.txt"],
+      limitations: [`Follow-up echoed ${cookieVal}`],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [basicCred, cookieVal, apiKey, bearer, "/tmp/check"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
   it("downloads a refuted finding only with the user's confirmation", async () => {
     check = { ...check, status: "refuted" };
     await expect(renderBountyReportDownload(on)).resolves.toMatchObject({

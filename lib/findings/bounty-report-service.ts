@@ -34,9 +34,11 @@ import {
   type BountyStep,
 } from "./bounty-report";
 import type { Cvss40Basis, Cvss40Breakdown } from "./cvss40";
+import { hasFindingCheckResult } from "./independent-check";
 import { renderFindingCheckMarkdown } from "./markdown";
 import {
   collectCredentialValues,
+  createValueMatcher,
   findSecrets,
   redactSecrets,
   SecretScanLimitError,
@@ -536,15 +538,90 @@ const loadCheckedReport = async (
 /** The finding's independent check, as the page and the download show it. */
 export type BountyReportCheck = { refuted: boolean; markdown: string };
 
-/** Every likely secret goes, with the values `sources` label as credentials. */
-const redactCheck = (markdown: string, sources: readonly string[]) => {
+const INLINE_AUTH_HEADER =
+  /\b((?:proxy-)?authorization)[ \t]*:[ \t]*(bearer|basic|token|apikey)[ \t]+([^\s,;'"`)\]]{6,1024})/gi;
+const INLINE_COOKIE_HEADER =
+  /\b((?:set-)?cookie)[ \t]*:[ \t]*([A-Za-z0-9_.-]{1,64}=[^\s,;'"`)\]]{1,1024}(?:[ \t]*;[ \t]*[A-Za-z0-9_.-]{1,64}=[^\s,;'"`)\]]{1,1024}){0,32})/gi;
+const INLINE_TOKEN_HEADER =
+  /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*([^\s,;'"`)\]]{6,1024})/gi;
+
+const stripTrailingPunctuation = (value: string) =>
+  value.replace(/[.,;:!?]+$/, "");
+
+/**
+ * Validator summaries and steps are prose, so headers often appear mid-sentence
+ * rather than at line start. Lift inline credential headers into standalone
+ * lines so `collectCredentialValues` applies the same rules to them.
+ */
+const extractInlineCheckHeaderLines = (text: string): string[] => {
+  if (!text.includes(":")) return [];
+  const lines: string[] = [];
+  for (const match of text.matchAll(INLINE_AUTH_HEADER)) {
+    const token = stripTrailingPunctuation(match[3]);
+    if (token) lines.push(`${match[1]}: ${match[2]} ${token}`);
+  }
+  for (const match of text.matchAll(INLINE_COOKIE_HEADER)) {
+    const pairs = stripTrailingPunctuation(match[2]);
+    if (pairs) lines.push(`${match[1]}: ${pairs}`);
+  }
+  for (const match of text.matchAll(INLINE_TOKEN_HEADER)) {
+    const token = stripTrailingPunctuation(match[2]);
+    if (token) lines.push(`${match[1]}: ${token}`);
+  }
+  return lines;
+};
+
+/**
+ * Redact raw check text fields before renderFindingCheckMarkdown flattens
+ * newlines and adds list prefixes, so line-anchored header and multipart
+ * secret patterns still match. Also cross-matches credentials from the finding,
+ * inline prose headers, and across check fields.
+ */
+const redactCheckForBounty = (
+  check: NonNullable<
+    FunctionReturnType<
+      typeof api.findingIndependentChecks.getLatestCheckForBackend
+    >
+  >,
+  findingSources: readonly string[],
+): string | undefined => {
+  if (!hasFindingCheckResult(check)) return undefined;
   try {
-    const known = sources.flatMap(collectCredentialValues);
-    return redactSecrets(
-      markdown,
-      findSecrets(markdown, known),
-      () => "<REDACTED>",
+    const rawCheckSources = [
+      check.summary ?? "",
+      ...(check.steps ?? []),
+      ...(check.limitations ?? []),
+      ...(check.unverified_assumptions ?? []),
+    ];
+    const inlineHeaders = rawCheckSources.flatMap(
+      extractInlineCheckHeaderLines,
     );
+    const matcher = createValueMatcher(
+      [...findingSources, ...rawCheckSources, ...inlineHeaders].flatMap(
+        collectCredentialValues,
+      ),
+    );
+    const redactText = (text: string) =>
+      redactSecrets(text, findSecrets(text, matcher), () => "<REDACTED>");
+    const redactedCheck = {
+      ...check,
+      evidence_refs: [],
+      ...(check.summary !== undefined
+        ? { summary: redactText(check.summary) }
+        : {}),
+      ...(check.steps ? { steps: check.steps.map(redactText) } : {}),
+      ...(check.limitations
+        ? { limitations: check.limitations.map(redactText) }
+        : {}),
+      ...(check.unverified_assumptions
+        ? {
+            unverified_assumptions:
+              check.unverified_assumptions.map(redactText),
+          }
+        : {}),
+    };
+    const markdown = renderFindingCheckMarkdown(redactedCheck);
+    return markdown ? redactText(markdown) : undefined;
   } catch (error) {
     if (error instanceof SecretScanLimitError)
       return "Withheld: this result could not be scanned for secrets.";
@@ -566,16 +643,16 @@ const loadIndependentCheck = async (
     api.findingIndependentChecks.getLatestCheckForBackend,
     { serviceKey: serviceKey(), userId, findingId },
   );
-  const markdown =
-    check && renderFindingCheckMarkdown({ ...check, evidence_refs: [] });
-  if (!markdown) return undefined;
+  if (!check || !hasFindingCheckResult(check)) return undefined;
   const finding = await readFinding(userId, chatId, findingId);
+  const markdown = redactCheckForBounty(
+    check,
+    finding ? BOUNTY_RESTORE_FIELDS.map((field) => finding[field] ?? "") : [],
+  );
+  if (!markdown) return undefined;
   return {
     refuted: check.status === "refuted",
-    markdown: redactCheck(
-      markdown,
-      finding ? BOUNTY_RESTORE_FIELDS.map((field) => finding[field] ?? "") : [],
-    ),
+    markdown,
   };
 };
 

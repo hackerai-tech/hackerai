@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useQueries, type RequestForQueries } from "convex/react";
 import useSWR from "swr";
+import { useGlobalState } from "@/app/contexts/GlobalState";
 import { api } from "@/convex/_generated/api";
 import {
   isCheckableSeverity,
@@ -18,15 +19,17 @@ export async function fetchFindingChecksEnabled(): Promise<boolean> {
   return (await response.json()).enabled === true;
 }
 
-/** False while loading and after a failed read, so nothing gated is shown. */
+/** False while loading, on Free, and after a failed read, so nothing gated is shown. */
 export function useFindingChecksEnabled(): boolean {
   const { user } = useAuth();
+  const { subscription } = useGlobalState();
+  const isFree = subscription === "free";
   const { data } = useSWR(
-    user ? [ROUTE, user.id] : null,
+    user && !isFree ? [ROUTE, user.id, subscription ?? ""] : null,
     fetchFindingChecksEnabled,
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
-  return data === true;
+  return !isFree && data === true;
 }
 
 /**
