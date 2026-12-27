@@ -118,7 +118,8 @@ dynamic imports, and missing dependency links can escape automatic selection, so
 this is a feedback shortcut, not full acceptance. PR CI compares committed
 changes against the PR base, runs related frontend tests or the full suite for
 shared runtime changes, and falls back to all checks for unknown paths or missing
-history. Main and nightly CI run all checks with coverage. The required `CI` gate
+history. Main and nightly CI run all checks with coverage, except that a main push
+runs CodeQL only for the languages it changed. The required `CI` gate
 rejects failed, cancelled, missing, or unexpectedly skipped jobs, including
 server-side lint. The required `Review and security` status blocks new
 high/critical findings from selected CodeQL scans; inert documentation retains
