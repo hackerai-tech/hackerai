@@ -75,6 +75,31 @@ describe("assertAuthenticatedSession", () => {
     );
   });
 
+  it("opens a visible mobile drawer before checking its user menu", async () => {
+    const userMenuButton = {
+      or: jest.fn().mockReturnThis(),
+      isVisible: jest
+        .fn()
+        .mockResolvedValueOnce(false)
+        .mockResolvedValueOnce(true),
+    };
+    const openSidebarButton = {
+      isVisible: jest.fn().mockResolvedValue(true),
+      click: jest.fn().mockResolvedValue(undefined),
+    };
+    const openSidebar = {
+      count: jest.fn().mockResolvedValue(1),
+      nth: jest.fn().mockReturnValue(openSidebarButton),
+    };
+    const page = {
+      getByTestId: jest.fn().mockReturnValue(userMenuButton),
+      getByRole: jest.fn().mockReturnValue(openSidebar),
+    } as unknown as Page;
+
+    await expect(assertAuthenticatedSession(page)).resolves.toBeUndefined();
+    expect(openSidebarButton.click).toHaveBeenCalledTimes(1);
+  });
+
   it("fails before live actions when storage state is stale", async () => {
     await expect(assertAuthenticatedSession(createPage(false))).rejects.toThrow(
       E2EAuthConfigurationError,
