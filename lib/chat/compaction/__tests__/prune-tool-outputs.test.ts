@@ -2812,7 +2812,27 @@ describe("get_terminal_files delivery records", () => {
 
 describe("pruneModelMessages multi-step caching", () => {
   it("avoids O(S^2) re-serialization and re-tokenization of historical tool parts across steps", () => {
-    const checkpoint = createModelPruneCheckpointState();
+    const actualTokenUtils =
+      require("@/lib/token-utils") as typeof import("@/lib/token-utils");
+    const countTokensCalls: string[] = [];
+    let isolatedPruneModelMessages!: typeof pruneModelMessages;
+    let isolatedCreateCheckpoint!: typeof createModelPruneCheckpointState;
+
+    jest.isolateModules(() => {
+      jest.doMock("@/lib/token-utils", () => ({
+        ...actualTokenUtils,
+        safeCountTokens: (text: string) => {
+          countTokensCalls.push(text);
+          return actualTokenUtils.safeCountTokens(text);
+        },
+      }));
+      const mod =
+        require("../prune-tool-outputs") as typeof import("../prune-tool-outputs");
+      isolatedPruneModelMessages = mod.pruneModelMessages;
+      isolatedCreateCheckpoint = mod.createModelPruneCheckpointState;
+    });
+
+    const checkpoint = isolatedCreateCheckpoint();
     const rolling: Array<Record<string, unknown>> = [
       { role: "user", content: "Audit target" },
     ];
@@ -2851,31 +2871,42 @@ describe("pruneModelMessages multi-step caching", () => {
           ],
         });
 
-        lastResult = pruneModelMessages(rolling, 2_000, 1_000, checkpoint);
+        lastResult = isolatedPruneModelMessages(
+          rolling,
+          2_000,
+          1_000,
+          checkpoint,
+        );
       }
 
+      const placeholderTokenCalls = countTokensCalls.filter((text) =>
+        text.startsWith("[Terminal: ran '"),
+      ).length;
+
       // 25 tool results total. Without caching, 25 steps perform 25*26/2 = 325
-      // JSON.stringify calls on tool outputs (plus placeholder re-evaluations).
-      // With part-level caching, each distinct tool-result output is stringified once.
+      // JSON.stringify calls on tool outputs and hundreds of repeated
+      // placeholder tokenizations across subsequent steps.
+      // With part-level caching, each distinct output is stringified/tokenized
+      // once and each pruned placeholder is tokenized at most once.
       expect(stringifySpy.mock.calls.length).toBeLessThanOrEqual(35);
+      expect(placeholderTokenCalls).toBeGreaterThan(0);
+      expect(placeholderTokenCalls).toBeLessThanOrEqual(25);
+      expect(countTokensCalls.length).toBeLessThanOrEqual(60);
       expect(lastResult?.prunedCount).toBeGreaterThan(0);
       expect(lastResult?.tokensSaved).toBeGreaterThan(0);
       expect(lastResult?.skipReason).toBeNull();
     } finally {
       stringifySpy.mockRestore();
+      jest.dontMock("@/lib/token-utils");
     }
   });
 
-  it("recomputes cached metrics if a tool-call input or tool-result output reference changes", () => {
+  it("recomputes cached output metrics if a tool-result output reference changes", () => {
     const toolCallPart: Record<string, unknown> = {
       type: "tool-call",
       toolCallId: "call-mut",
-      toolName: "create_vulnerability_report",
-      input: {
-        title: "SQLi",
-        description: "d".repeat(12_000),
-        proof_of_concept: "p".repeat(12_000),
-      },
+      toolName: "run_terminal_cmd",
+      input: { command: "id" },
     };
     const toolResultPart: Record<string, unknown> = {
       type: "tool-result",
@@ -2883,7 +2914,7 @@ describe("pruneModelMessages multi-step caching", () => {
       toolName: "run_terminal_cmd",
       output: {
         type: "json",
-        value: { exitCode: 0, output: "a".repeat(8_000) },
+        value: { exitCode: 0, output: "alpha ".repeat(2_000) },
       },
     };
     const msgs: Array<Record<string, unknown>> = [
@@ -2905,7 +2936,7 @@ describe("pruneModelMessages multi-step caching", () => {
     const first = pruneModelMessages(msgs, 100, 1);
     toolResultPart.output = {
       type: "json",
-      value: { exitCode: 1, output: "short" },
+      value: { exitCode: 1, output: "beta ".repeat(500) },
     };
     const second = pruneModelMessages(msgs, 100, 1);
 
@@ -2914,5 +2945,60 @@ describe("pruneModelMessages multi-step caching", () => {
     );
     const updatedOutput = (second.messages[1].content as any[])[0].output.value;
     expect(updatedOutput).toContain("exit code 1");
+  });
+
+  it("recomputes cached input compaction if a tool-call input reference changes", () => {
+    const toolCallPart: Record<string, unknown> = {
+      type: "tool-call",
+      toolCallId: "call-report",
+      toolName: "create_vulnerability_report",
+      input: {
+        title: "SQLi",
+        description: "detail ".repeat(1_200),
+        proof_of_concept: "proof ".repeat(1_200),
+      },
+    };
+    const toolResultPart: Record<string, unknown> = {
+      type: "tool-result",
+      toolCallId: "call-report",
+      toolName: "create_vulnerability_report",
+      output: { type: "json", value: { ok: true } },
+    };
+    const msgs: Array<Record<string, unknown>> = [
+      { role: "assistant", content: [toolCallPart] },
+      { role: "tool", content: [toolResultPart] },
+      {
+        role: "tool",
+        content: [
+          {
+            type: "tool-result",
+            toolCallId: "call-keep",
+            toolName: "run_terminal_cmd",
+            output: { type: "text", value: "recent ".repeat(600) },
+          },
+        ],
+      },
+    ];
+
+    const first = pruneModelMessages(msgs, 100, 1);
+    const firstInput = (first.messages[0].content as any[])[0].input;
+    expect(firstInput.title).toBe("SQLi");
+    expect(firstInput.description).not.toBe(
+      (toolCallPart.input as Record<string, unknown>).description,
+    );
+
+    toolCallPart.input = {
+      title: "IDOR",
+      description: "updated ".repeat(3_000),
+      proof_of_concept: "evidence ".repeat(3_000),
+    };
+    const second = pruneModelMessages(msgs, 100, 1);
+    const secondInput = (second.messages[0].content as any[])[0].input;
+
+    expect(secondInput.title).toBe("IDOR");
+    expect(secondInput.description).not.toBe(
+      (toolCallPart.input as Record<string, unknown>).description,
+    );
+    expect(second.tokensSaved).toBeGreaterThan(first.tokensSaved);
   });
 });
