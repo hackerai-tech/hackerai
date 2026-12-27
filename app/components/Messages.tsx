@@ -738,32 +738,36 @@ export const Messages = memo(function Messages({
     [anchorMessageId],
   );
 
-  const anchoredEndSpace = useMemo(() => {
-    const anchorIndex = findMessageTimelineAnchorIndex(
-      timelineRows,
-      anchorMessageId,
-    );
-    return anchorIndex === undefined
-      ? undefined
-      : {
-          anchorIndex,
-          anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
-          onReady: handleAnchorReady,
-          onSizeChanged: handleAnchorSizeChanged,
-        };
-  }, [
-    anchorMessageId,
-    handleAnchorReady,
-    handleAnchorSizeChanged,
-    timelineRows,
-  ]);
+  const anchorIndex = useMemo(
+    () => findMessageTimelineAnchorIndex(timelineRows, anchorMessageId),
+    [timelineRows, anchorMessageId],
+  );
+  const anchoredEndSpace = useMemo(
+    () =>
+      anchorIndex === undefined
+        ? undefined
+        : {
+            anchorIndex,
+            anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
+            onReady: handleAnchorReady,
+            onSizeChanged: handleAnchorSizeChanged,
+          },
+    [anchorIndex, handleAnchorReady, handleAnchorSizeChanged],
+  );
 
   const { enabled: desktopWorkflow } = useDesktopWorkflow();
   const [foundId, setFoundId] = useState<string | null>(null);
+  const timelineRowsRef = useRef(timelineRows);
+  useEffect(() => {
+    timelineRowsRef.current = timelineRows;
+  }, [timelineRows]);
   const revealSourceMessage = useCallback(
     (messageId: string) => {
       setFoundId(null);
-      const index = findMessageTimelineAnchorIndex(timelineRows, messageId);
+      const index = findMessageTimelineAnchorIndex(
+        timelineRowsRef.current,
+        messageId,
+      );
       if (index === undefined || !timelineInstance) return false;
       window.dispatchEvent(new Event(STICKY_BOTTOM_ESCAPE_EVENT));
       void timelineInstance.scrollToIndex({
@@ -773,7 +777,7 @@ export const Messages = memo(function Messages({
       });
       return true;
     },
-    [timelineRows, timelineInstance],
+    [timelineInstance],
   );
   const sourceMessageId = useSourceMessageNavigation({
     chatId,
@@ -1041,12 +1045,15 @@ export const Messages = memo(function Messages({
     ],
   );
 
-  const timelineHeader =
-    paginationStatus === "LoadingMore" ? (
-      <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
-        <Loading size={6} />
-      </div>
-    ) : null;
+  const timelineHeader = useMemo(
+    () =>
+      paginationStatus === "LoadingMore" ? (
+        <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
+          <Loading size={6} />
+        </div>
+      ) : null,
+    [paginationStatus],
+  );
 
   // A manual-resume stop before the turn saved an assistant message has no
   // last-message notice to attach to, so its Resume notice renders here.

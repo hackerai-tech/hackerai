@@ -5,6 +5,7 @@ import { FileSourceDetails } from "./FileSourceDetails";
 import { ChatFilesPanel } from "./ChatFilesPanel";
 import { useGlobalState } from "../contexts/GlobalState";
 import {
+  memo,
   useCallback,
   useEffect,
   useRef,
@@ -241,7 +242,82 @@ export type WorkspaceFilesLocation = {
   workspaceGrid: boolean;
 };
 
-export function LiveWorkspaceFilesPanel({
+type SavedFileEntry = {
+  part: FilePart;
+  partIndex: number;
+  messageId: string;
+};
+
+type SavedFilesState = {
+  sources: Array<{ id: string; fileDetails: unknown }>;
+  value: SavedFileEntry[];
+};
+
+function savedFilesSourcesMatch(
+  prevSources: SavedFilesState["sources"],
+  messages: any[],
+): boolean {
+  let sourceIdx = 0;
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    const details = message?.fileDetails;
+    if (!details || details.length === 0) continue;
+    const prevSource = prevSources[sourceIdx];
+    if (
+      !prevSource ||
+      prevSource.id !== message.id ||
+      prevSource.fileDetails !== details
+    ) {
+      return false;
+    }
+    sourceIdx++;
+  }
+  return sourceIdx === prevSources.length;
+}
+
+function buildSavedFilesState(messages: any[]): SavedFilesState {
+  const sources: SavedFilesState["sources"] = [];
+  const value: SavedFileEntry[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    const message = messages[i];
+    const details = message?.fileDetails;
+    if (!details || details.length === 0) continue;
+    sources.push({ id: message.id, fileDetails: details });
+    for (let index = 0; index < details.length; index++) {
+      const file = details[index];
+      value.push({
+        part: {
+          ...file,
+          filename: file.name,
+          size: file.sizeBytes,
+        } as FilePart,
+        partIndex: index,
+        messageId: message.id,
+      });
+    }
+  }
+  return { sources, value };
+}
+
+/**
+ * Keeps `savedFiles` referentially stable across streaming updates when no
+ * message's `fileDetails` reference changed, avoiding AllFilesDialog refetches.
+ */
+function useStableSavedFiles(messages: any[]): SavedFileEntry[] {
+  const [state, setState] = useState<SavedFilesState>(() =>
+    buildSavedFilesState(messages),
+  );
+
+  if (!savedFilesSourcesMatch(state.sources, messages)) {
+    const next = buildSavedFilesState(messages);
+    setState(next);
+    return next.value;
+  }
+
+  return state.value;
+}
+
+export const LiveWorkspaceFilesPanel = memo(function LiveWorkspaceFilesPanel({
   messages,
   chatId,
   environment,
@@ -296,13 +372,7 @@ export function LiveWorkspaceFilesPanel({
   const { enabled: desktopEnabled } = useDesktopWorkflow();
   const isMobile = useIsMobile();
   const fileMenuEnabled = desktopEnabled && !isMobile;
-  const savedFiles = messages.flatMap((message) =>
-    (message.fileDetails ?? []).map((file: any, index: number) => ({
-      part: { ...file, filename: file.name, size: file.sizeBytes } as FilePart,
-      partIndex: index,
-      messageId: message.id,
-    })),
-  );
+  const savedFiles = useStableSavedFiles(messages);
 
   useEffect(() => {
     onNavigationChange?.({ path, tree, grid });
@@ -1231,9 +1301,9 @@ export function LiveWorkspaceFilesPanel({
       />
     </div>
   );
-}
+});
 
-export function WorkspaceFilesPanel({
+export const WorkspaceFilesPanel = memo(function WorkspaceFilesPanel({
   messages,
   chatId,
   onOpenCapturedFile,
@@ -1336,4 +1406,4 @@ export function WorkspaceFilesPanel({
       )}
     </div>
   );
-}
+});

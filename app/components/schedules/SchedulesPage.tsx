@@ -12,7 +12,7 @@ import {
 import { useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateActions } from "@/app/contexts/GlobalState";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -292,7 +292,7 @@ export function SchedulesPage() {
   const opener = useRef<HTMLButtonElement | null>(null);
   const newButton = useRef<HTMLButtonElement>(null);
   const router = useRouter();
-  const { setChatSidebarOpen } = useGlobalState();
+  const { setChatSidebarOpen } = useGlobalStateActions();
 
   // Exposure: the sidebar also loads this data, so count only this page.
   useEffect(() => {
