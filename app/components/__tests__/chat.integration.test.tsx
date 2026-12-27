@@ -119,6 +119,35 @@ jest.mock("@/app/contexts/GlobalState", () => {
       ...original.useGlobalState(),
       ...mockDesktopState,
     }),
+    useGlobalStateCore: () => ({
+      ...original.useGlobalStateCore(),
+      ...mockDesktopState,
+    }),
+    useSidebarVisibility: () => {
+      const visibility = original.useSidebarVisibility();
+      return {
+        sidebarOpen:
+          "sidebarOpen" in mockDesktopState
+            ? Boolean(mockDesktopState.sidebarOpen)
+            : visibility.sidebarOpen,
+        sidebarExplicitCloseCount:
+          "sidebarExplicitCloseCount" in mockDesktopState
+            ? (mockDesktopState.sidebarExplicitCloseCount ?? 0)
+            : visibility.sidebarExplicitCloseCount,
+        isGoalSidebar:
+          "sidebarContent" in mockDesktopState
+            ? Boolean(
+                mockDesktopState.sidebarContent &&
+                "kind" in mockDesktopState.sidebarContent &&
+                mockDesktopState.sidebarContent.kind === "goal",
+              )
+            : visibility.isGoalSidebar,
+      };
+    },
+    useGlobalStateActions: () => ({
+      ...original.useGlobalStateActions(),
+      ...mockDesktopState,
+    }),
   };
 });
 jest.mock("convex/react", () => {
