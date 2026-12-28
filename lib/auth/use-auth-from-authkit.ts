@@ -8,7 +8,6 @@ import {
   useMemo,
   useState,
 } from "react";
-import { usePathname } from "next/navigation";
 import { useAuth, useAccessToken } from "@workos-inc/authkit-nextjs/components";
 import { beginServerActionDiagnostic } from "@/lib/analytics/server-action-diagnostics";
 import { classifyServerActionUnavailable } from "@/lib/analytics/server-action-privacy";
@@ -38,11 +37,11 @@ const refreshMutex = new CrossTabMutex({
 });
 
 const REFRESH_COOLDOWN_MS = 10_000;
-// A refresh still rejected after a minute rarely recovers in this document (its
-// Server Action or session is gone), so a visible window then asks less often.
-// It never stops: a deployment rollback can bring the old action back.
-const PROMPT_RECOVERY_ATTEMPTS = 6;
-const SLOW_RECOVERY_RETRY_MS = 60_000;
+// Once the deployment has dropped this document's Server Action, only a reload
+// or a rollback can bring it back, so a visible window then asks less often.
+// Any other failure can clear by itself and keeps the prompt cadence.
+const PROMPT_STALE_ACTION_ATTEMPTS = 6;
+const STALE_ACTION_RETRY_MS = 60_000;
 const DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS = [
   10_000, 20_000, 40_000, 60_000,
 ] as const;
@@ -165,8 +164,6 @@ export function useAuthFromAuthKit(
     refreshAuth,
   } = deps.useAuth();
   const { getAccessToken, accessToken, refresh } = deps.useAccessToken();
-  const pathname = usePathname();
-  const retryPromptlyRef = useRef<(() => void) | undefined>(undefined);
   const accessTokenRef = useRef<string | undefined>(undefined);
   const heldTokenRef = useRef<HeldToken>({ since: 0 });
   const recoveryRequestRef = useRef<Promise<unknown> | null>(null);
@@ -360,7 +357,7 @@ export function useAuthFromAuthKit(
     let clearPendingStep: (() => void) | undefined;
     let refreshMismatchedToken = false;
     let hiddenDesktopFailureCount = 0;
-    let visibleRejectionCount = 0;
+    let staleActionCount = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
 
@@ -423,9 +420,7 @@ export function useAuthFromAuthKit(
           if (recoveryRequestRef.current === request)
             recoveryRequestRef.current = null;
         });
-        // Any answer ends the streak. One without a usable token may mean the
-        // session ended, so its session check keeps the prompt cadence.
-        visibleRejectionCount = 0;
+        staleActionCount = 0;
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
           return;
@@ -453,8 +448,10 @@ export function useAuthFromAuthKit(
           return;
         }
         settle("null");
-      } catch {
-        visibleRejectionCount += 1;
+      } catch (error) {
+        staleActionCount = isStaleServerActionRejection(error)
+          ? staleActionCount + 1
+          : 0;
         // A transport/provider failure is not evidence of sign-out.
         settle(
           cancelled || authContextRef.current !== recovery?.context
@@ -488,11 +485,11 @@ export function useAuthFromAuthKit(
               )
             ];
           hiddenDesktopFailureCount += 1;
-          visibleRejectionCount = 0;
+          staleActionCount = 0;
         } else {
           hiddenDesktopFailureCount = 0;
-          if (visibleRejectionCount >= PROMPT_RECOVERY_ATTEMPTS)
-            delayMs = SLOW_RECOVERY_RETRY_MS;
+          if (staleActionCount >= PROMPT_STALE_ACTION_ATTEMPTS)
+            delayMs = STALE_ACTION_RETRY_MS;
         }
         nextAttemptAt = now + delayMs;
         timer = setTimeout(retry, delayMs);
@@ -502,10 +499,10 @@ export function useAuthFromAuthKit(
     // Leave the slow cadence, but keep the cooldown since the last failure and
     // the hidden Desktop steps.
     const retryPromptly = () => {
-      if (visibleRejectionCount >= PROMPT_RECOVERY_ATTEMPTS)
+      if (staleActionCount >= PROMPT_STALE_ACTION_ATTEMPTS)
         nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
       // Keep -1: the extra first attempt may still be pending.
-      visibleRejectionCount = Math.min(visibleRejectionCount, 0);
+      staleActionCount = Math.min(staleActionCount, 0);
       void retry();
     };
 
@@ -514,14 +511,13 @@ export function useAuthFromAuthKit(
     if (heldToken && heldToken !== recovery?.failedToken) {
       nextAttemptAt = 0;
       // This attempt is extra: the prompt ones still cover the first minute.
-      visibleRejectionCount = -1;
+      staleActionCount = -1;
     }
     void retry();
     window.addEventListener("online", retryPromptly);
     window.addEventListener("focus", retryPromptly);
     window.addEventListener("pageshow", retryPromptly);
     document.addEventListener("visibilitychange", retryPromptly);
-    retryPromptlyRef.current = retryPromptly;
     return () => {
       cancelled = true;
       recoveryRequestRef.current = null;
@@ -532,7 +528,6 @@ export function useAuthFromAuthKit(
       window.removeEventListener("focus", retryPromptly);
       window.removeEventListener("pageshow", retryPromptly);
       document.removeEventListener("visibilitychange", retryPromptly);
-      retryPromptlyRef.current = undefined;
     };
   }, [
     isRecovering,
@@ -543,11 +538,6 @@ export function useAuthFromAuthKit(
     reconcileMissingToken,
     tokenDecisions,
   ]);
-
-  // Token calls post to the current URL, and the proxy lets an ended session's
-  // call reach AuthKit only on public pages. A navigation can therefore turn a
-  // rejected refresh into a confirmed sign-out.
-  useEffect(() => retryPromptlyRef.current?.(), [pathname]);
 
   const fetchAccessToken = useCallback(
     async ({
