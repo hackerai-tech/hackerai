@@ -1,5 +1,4 @@
 import { BoundedStringTail } from "../bounded-string-tail";
-import { utf8ByteLength } from "../utf8-byte-length";
 
 describe("BoundedStringTail", () => {
   it("matches rolling (acc + chunk).slice(-maxChars) across varied chunk sizes and unicode", () => {
@@ -42,42 +41,5 @@ describe("BoundedStringTail", () => {
     const zero = new BoundedStringTail(0);
     zero.append("ignored");
     expect(zero.toString()).toBe("");
-  });
-});
-
-describe("utf8ByteLength", () => {
-  const samples = [
-    "",
-    "plain ascii 1234567890",
-    "café naïve résumé",
-    "日本語テスト中文한국어",
-    "😀🚀🧪🔥",
-    "mix ASCII + café + 日本語 + 😀",
-    "\uD800", // lone high surrogate
-    "\uDC00", // lone low surrogate
-    "\uD800abc\uDC00",
-    "\uD83D\uD83D\uDE00", // lone high followed by valid pair
-    "a".repeat(8192),
-    "é".repeat(4096),
-  ];
-
-  it("matches TextEncoder byteLength in Node (Buffer path)", () => {
-    const encoder = new TextEncoder();
-    for (const sample of samples) {
-      expect(utf8ByteLength(sample)).toBe(encoder.encode(sample).byteLength);
-    }
-  });
-
-  it("matches TextEncoder byteLength in browser WebView fallback (without Buffer)", () => {
-    const encoder = new TextEncoder();
-    const originalBuffer = globalThis.Buffer;
-    try {
-      (globalThis as { Buffer?: unknown }).Buffer = undefined;
-      for (const sample of samples) {
-        expect(utf8ByteLength(sample)).toBe(encoder.encode(sample).byteLength);
-      }
-    } finally {
-      (globalThis as { Buffer?: unknown }).Buffer = originalBuffer;
-    }
   });
 });

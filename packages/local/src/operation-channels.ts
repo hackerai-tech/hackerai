@@ -3,7 +3,8 @@ import {
   isCentrifugoPublishTimeout,
   RelayOutputOverflowError,
 } from "./centrifugo-transport";
-import { utf8ByteLength } from "./utf8-byte-length";
+
+const TEXT_ENCODER = new TextEncoder();
 
 function snapshotJsonValue(
   value: unknown,
@@ -530,7 +531,7 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       if (route.fileResponse) return;
       const snapshot = snapshotJsonValue(message) as Message;
       const serialized = JSON.stringify(snapshot);
-      const bytes = utf8ByteLength(serialized);
+      const bytes = TEXT_ENCODER.encode(serialized).byteLength;
       if (bytes + this.retainedFileBytes > 4 * 1024 * 1024) {
         this.failOutput(message, publishLegacy);
         throw new RelayOutputOverflowError();

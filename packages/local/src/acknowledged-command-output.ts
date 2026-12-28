@@ -43,8 +43,7 @@ export interface AcknowledgedCommandSettlement {
   publishInFlightAgeMs: number | null;
 }
 
-import { utf8ByteLength } from "./utf8-byte-length";
-
+const TEXT_ENCODER = new TextEncoder();
 const INITIAL_REPLAY_DELAY_MS = 1_000;
 const MAX_REPLAY_DELAY_MS = 10_000;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
@@ -129,7 +128,9 @@ export class AcknowledgedCommandOutput {
     this.observedFrames++;
     if (chunk.type === "exit" || chunk.type === "error")
       this.terminalType = chunk.type;
-    const bytes = utf8ByteLength(chunk.data ?? chunk.message ?? "");
+    const bytes = TEXT_ENCODER.encode(
+      chunk.data ?? chunk.message ?? "",
+    ).byteLength;
     // Native pipe reads can arrive as thousands of tiny callbacks before the
     // broker replies. Combine only adjacent, never-published data so a small
     // burst doesn't consume the entire frame allowance. Sent sequence IDs and

@@ -995,7 +995,7 @@ describe("operation channels", () => {
     expect(jest.getTimerCount()).toBe(0);
   });
 
-  it("snapshots retained plain file responses without redundant JSON.parse or TextEncoder allocations", async () => {
+  it("snapshots retained plain file responses without a redundant JSON.parse", async () => {
     await router.dispatch(
       { ...request("snap", "file_read"), fileResponseAck: true },
       jest.fn(),
@@ -1005,7 +1005,6 @@ describe("operation channels", () => {
     });
 
     const parseSpy = jest.spyOn(JSON, "parse");
-    const encodeSpy = jest.spyOn(TextEncoder.prototype, "encode");
     try {
       const nestedMeta = { entries: ["a", undefined, Number.NaN] };
       const reply: Record<string, unknown> = {
@@ -1017,10 +1016,9 @@ describe("operation channels", () => {
       };
       await router.publish(reply);
 
-      // OperationChannelRouter.publish avoids its own JSON.parse and TextEncoder.encode
-      // passes (CentrifugoPublishQueue performs its own framing calls downstream).
+      // OperationChannelRouter.publish avoids its own JSON.parse pass
+      // (CentrifugoPublishQueue performs its own framing call downstream).
       expect(parseSpy).toHaveBeenCalledTimes(1);
-      expect(encodeSpy).toHaveBeenCalledTimes(2);
 
       // Mutating caller objects after publish must not affect retained replay payload.
       reply.content = "mutated";
@@ -1039,7 +1037,6 @@ describe("operation channels", () => {
       });
     } finally {
       parseSpy.mockRestore();
-      encodeSpy.mockRestore();
     }
   });
 
