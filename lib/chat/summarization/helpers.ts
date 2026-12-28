@@ -575,7 +575,6 @@ export const getRecentCompleteModelTail = (
   if (messages.length === 0 || maxTokens <= 0) return [];
 
   const suffixReversed: ModelMessage[] = [];
-  const serializedReversed: string[] = [];
   let canUseSerializedSuffix = true;
   let cumulativeMessageBytes = 0;
 
@@ -619,7 +618,6 @@ export const getRecentCompleteModelTail = (
         serializedMsg = undefined;
       }
       if (typeof serializedMsg === "string") {
-        serializedReversed.push(serializedMsg);
         cumulativeMessageBytes += utf8ByteLength(serializedMsg);
       } else {
         canUseSerializedSuffix = false;
@@ -629,21 +627,13 @@ export const getRecentCompleteModelTail = (
     // Exact JSON array byte length is "[" + items joined by "," + "]".
     // Because every BPE token encodes >= 1 UTF-8 byte, byteLength <= maxTokens
     // guarantees tokenCount <= maxTokens without invoking BPE.
-    let withinBudget = false;
-    if (canUseSerializedSuffix) {
-      const arrayByteLength =
-        2 + cumulativeMessageBytes + (suffixReversed.length - 1);
-      if (arrayByteLength <= maxTokens) {
-        withinBudget = true;
-      } else {
-        const candidateJson = `[${serializedReversed.slice().reverse().join(",")}]`;
-        withinBudget = safeCountTokens(candidateJson) <= maxTokens;
-      }
-    } else {
-      withinBudget =
-        estimateSummaryInputTokens(suffixReversed.slice().reverse()) <=
-        maxTokens;
-    }
+    const arrayByteLength =
+      2 + cumulativeMessageBytes + (suffixReversed.length - 1);
+    const withinBudget =
+      canUseSerializedSuffix && arrayByteLength <= maxTokens
+        ? true
+        : estimateSummaryInputTokens(suffixReversed.slice().reverse()) <=
+          maxTokens;
 
     if (!withinBudget) break;
     if (unmatchedToolIds === 0) bestCount = suffixReversed.length;
