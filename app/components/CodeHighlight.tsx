@@ -28,14 +28,23 @@ const exceedsLineLimit = (code: string, limit: number): boolean => {
   return false;
 };
 
+/**
+ * The fence's language token, so `c++` and `c#` are not cut down to `c`. A
+ * token that is not a known language keeps its leading word, which still
+ * highlights fences such as `ts:file.ts`.
+ */
+const getFenceLanguage = (className?: string): string | undefined => {
+  const token = className?.match(/(?:^|\s)language-(\S+)/)?.[1];
+  return isShikiLanguageSupported(token) ? token : token?.match(/^\w+/)?.[0];
+};
+
 const CodeHighlightImpl = ({
   className,
   children,
   node,
   ...props
 }: CodeHighlightProps) => {
-  const match = className?.match(/language-(\w+)/);
-  const language = match ? match[1] : undefined;
+  const language = getFenceLanguage(className);
   const codeContent = String(children);
 
   const [isWrapped, setIsWrapped] = useState(false);

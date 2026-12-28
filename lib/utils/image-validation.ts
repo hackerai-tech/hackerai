@@ -1,4 +1,8 @@
-import { inflateSync } from "node:zlib";
+import * as zlib from "node:zlib";
+
+const nativeCrc32 = (
+  zlib as typeof zlib & { crc32?: (data: Uint8Array) => number }
+).crc32;
 
 const PNG_SIGNATURE = new Uint8Array([
   0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
@@ -63,10 +67,13 @@ const getCrcTable = (): Uint32Array => {
 };
 
 const crc32 = (bytes: Uint8Array): number => {
+  if (typeof nativeCrc32 === "function") {
+    return nativeCrc32(bytes) >>> 0;
+  }
   const table = getCrcTable();
   let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc = table[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  for (let i = 0; i < bytes.length; i++) {
+    crc = table[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
   }
   return (crc ^ 0xffffffff) >>> 0;
 };
@@ -154,7 +161,9 @@ const validatePng = (bytes: Uint8Array): string | null => {
       if (!seenIhdr || seenIend) return "invalid_png_idat_order";
       seenIdat = true;
       if (length > 0) {
-        idatChunks.push(Buffer.from(bytes.subarray(dataStart, dataEnd)));
+        idatChunks.push(
+          Buffer.from(bytes.buffer, bytes.byteOffset + dataStart, length),
+        );
       }
     } else if (type === "IEND") {
       if (length !== 0) return "invalid_png_iend_length";
@@ -169,12 +178,16 @@ const validatePng = (bytes: Uint8Array): string | null => {
   if (!seenIhdr) return "missing_png_ihdr";
   if (!seenIdat || idatChunks.length === 0) return "missing_png_idat";
   if (!seenIend) return "missing_png_iend";
-  if (bytes.subarray(offset).some((byte) => byte !== 0)) {
-    return "unexpected_png_trailing_data";
+  for (let i = offset; i < bytes.length; i++) {
+    if (bytes[i] !== 0) {
+      return "unexpected_png_trailing_data";
+    }
   }
 
   try {
-    inflateSync(Buffer.concat(idatChunks), {
+    const idatData =
+      idatChunks.length === 1 ? idatChunks[0] : Buffer.concat(idatChunks);
+    zlib.inflateSync(idatData, {
       maxOutputLength: MAX_PNG_DECOMPRESSED_BYTES,
     });
   } catch {

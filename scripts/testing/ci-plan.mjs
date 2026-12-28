@@ -14,11 +14,10 @@ export const integrationSuites = [
   "docker",
   "benchmarks",
   "egress",
-  "build",
   "desktop-linux",
   "redis",
 ];
-const nodeIntegrationSuites = new Set(["build", "redis"]);
+const nodeIntegrationSuites = new Set(["redis"]);
 // Only suites verified to use Node built-ins alone may skip setup-ci-deps;
 // every other suite (and any future suite) fails closed to installing deps.
 const dependencyFreeToolingSuites = new Set(["desktop"]);
@@ -68,6 +67,7 @@ export function selectPlan(
   const complete = () => ({
     jest: "full",
     typecheck: true,
+    buildCheck: true,
     integrations: integrationSuites,
     lint: true,
     lintFull: true,
@@ -78,6 +78,7 @@ export function selectPlan(
   if (full || paths === null) return complete();
   let jest = "none";
   let typecheck = false;
+  let buildCheck = false;
   let lint = false;
   const integrations = new Set();
   const tooling = new Set();
@@ -153,7 +154,7 @@ export function selectPlan(
     ) {
       jest = "full";
       typecheck = true;
-      integrations.add("build");
+      buildCheck = true;
       if (!codeqlIgnoredJsTest.test(path))
         security.add("javascript-typescript");
       continue;
@@ -221,6 +222,7 @@ export function selectPlan(
   return {
     jest,
     typecheck,
+    buildCheck,
     integrations: integrationSuites.filter((name) => integrations.has(name)),
     lint,
     lintFull: false,
@@ -259,7 +261,8 @@ export function planOutputs(plan) {
   );
   return {
     jest: plan.jest,
-    typecheck: String(plan.typecheck),
+    typecheck: String(plan.typecheck || plan.buildCheck),
+    build_check: String(Boolean(plan.buildCheck)),
     integrations: String(plan.integrations.length > 0),
     integration_suites: JSON.stringify(plan.integrations),
     integration_matrix: JSON.stringify(
@@ -291,6 +294,7 @@ export function assertGate(needs) {
   const outputs = needs.changes.outputs;
   for (const name of [
     "typecheck",
+    "build_check",
     "integrations",
     "tooling",
     "security",
@@ -299,6 +303,8 @@ export function assertGate(needs) {
     if (!["true", "false"].includes(outputs?.[name]))
       throw new CIGateError("Invalid CI plan");
   }
+  if (outputs.build_check === "true" && outputs.typecheck !== "true")
+    throw new CIGateError("Invalid CI plan");
   if (!["none", "related", "full"].includes(outputs.jest))
     throw new CIGateError("Invalid Jest plan");
   if (outputs.integrations === "true") {

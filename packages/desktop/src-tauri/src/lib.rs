@@ -44,8 +44,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
 use tauri_plugin_updater::UpdaterExt;
 #[cfg(any(debug_assertions, test))]
-use tokio::io::AsyncWriteExt;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -689,35 +688,101 @@ struct FileStatRequest {
     path: String,
 }
 
-async fn count_file_lines(path: &std::path::Path, file_size: u64) -> Result<u64, String> {
-    if file_size == 0 {
-        return Ok(0);
+#[inline]
+fn count_newlines_swar(bytes: &[u8]) -> u64 {
+    const MASK_0A: u64 = 0x0a0a_0a0a_0a0a_0a0a;
+    const MASK_7F: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let mut count = 0u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let xored = word ^ MASK_0A;
+        // Borrow-free per-byte zero check: bit 7 is 1 iff the byte is 0x00.
+        let matches = !(((xored & MASK_7F) + MASK_7F) | xored | MASK_7F);
+        count += matches.count_ones() as u64;
     }
+    for &b in chunks.remainder() {
+        if b == b'\n' {
+            count += 1;
+        }
+    }
+    count
+}
 
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("Open error: {}", e))?;
-    let mut buf = [0u8; 64 * 1024];
-    let mut lines = 0u64;
-    let mut last_byte = 0u8;
+fn find_nth_newline_end(bytes: &[u8], target_newlines: u64) -> Option<usize> {
+    if target_newlines == 0 {
+        return Some(0);
+    }
+    let mut seen = 0u64;
+    let mut offset = 0usize;
+    const BLOCK: usize = 4096;
+    while offset < bytes.len() {
+        let end = (offset + BLOCK).min(bytes.len());
+        let block = &bytes[offset..end];
+        let in_block = count_newlines_swar(block);
+        if seen + in_block >= target_newlines {
+            for (idx, &b) in block.iter().enumerate() {
+                if b == b'\n' {
+                    seen += 1;
+                    if seen == target_newlines {
+                        return Some(offset + idx + 1);
+                    }
+                }
+            }
+        }
+        seen += in_block;
+        offset = end;
+    }
+    None
+}
+
+fn count_lines_in_slice(bytes: &[u8]) -> u64 {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let mut lines = count_newlines_swar(bytes);
+    if *bytes.last().unwrap() != b'\n' {
+        lines += 1;
+    }
+    lines
+}
+
+fn count_file_lines_from_reader<R: std::io::Read>(
+    reader: &mut R,
+    initial_bytes: &[u8],
+) -> Result<u64, String> {
+    let mut lines = count_newlines_swar(initial_bytes);
+    let mut last_byte = initial_bytes.last().copied();
+    let mut buf = vec![0u8; 256 * 1024];
 
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
-            .await
             .map_err(|e| format!("Read error: {}", e))?;
         if n == 0 {
             break;
         }
-        lines += buf[..n].iter().filter(|&&b| b == b'\n').count() as u64;
-        last_byte = buf[n - 1];
+        lines += count_newlines_swar(&buf[..n]);
+        last_byte = Some(buf[n - 1]);
     }
 
-    if last_byte != b'\n' {
-        lines += 1;
+    if let Some(last) = last_byte {
+        if last != b'\n' {
+            lines += 1;
+        }
     }
 
     Ok(lines)
+}
+
+fn count_file_lines_sync(path: &std::path::Path, file_size: u64) -> Result<u64, String> {
+    if file_size == 0 {
+        return Ok(0);
+    }
+    let mut file = fs::File::open(path).map_err(|e| format!("Open error: {}", e))?;
+    count_file_lines_from_reader(&mut file, &[])
 }
 
 fn scoped_mutation_target(path: &Path, allowed_root: &str) -> Result<(Dir, PathBuf), String> {
@@ -849,9 +914,9 @@ impl FileStatErrorKind {
 /// when it is a file_stat's own metadata read error.
 type ObservedFileError = (String, Option<FileStatErrorKind>);
 
-async fn handle_file_stat(body: &str) -> Result<String, ObservedFileError> {
-    let req: FileStatRequest =
-        serde_json::from_str(body).map_err(|e| (format!("Invalid JSON: {}", e), None))?;
+async fn handle_file_stat_req(
+    req: FileStatRequest,
+) -> Result<serde_json::Value, ObservedFileError> {
     let path = std::path::Path::new(&req.path);
 
     let payload = match tokio::fs::metadata(path).await {
@@ -874,7 +939,7 @@ async fn handle_file_stat(body: &str) -> Result<String, ObservedFileError> {
         }
     };
 
-    serde_json::to_string(&payload).map_err(|e| (e.to_string(), None))
+    Ok(payload)
 }
 
 /// Appends `bytes` decoded like `String::from_utf8_lossy` without letting `out`
@@ -906,7 +971,7 @@ fn push_lossy_utf8_within(out: &mut String, bytes: &[u8], max_len: usize) -> boo
 /// Reads at most `max_bytes` bytes of one line (through `b'\n'` or EOF) into
 /// `line`, preventing unbounded memory allocation on multi-GB single-line files.
 /// Returns `true` when the line still had unread bytes past `max_bytes`.
-async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+fn read_line_bounded_sync<R: std::io::BufRead>(
     reader: &mut R,
     line: &mut Vec<u8>,
     max_bytes: usize,
@@ -914,7 +979,7 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
     line.clear();
     let mut total = 0usize;
     loop {
-        let available = reader.fill_buf().await?;
+        let available = reader.fill_buf()?;
         if available.is_empty() {
             return Ok(false);
         }
@@ -938,7 +1003,7 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
             total += take;
             reader.consume(take);
             if total == max_bytes {
-                let next = reader.fill_buf().await?;
+                let next = reader.fill_buf()?;
                 return Ok(!next.is_empty());
             }
         } else {
@@ -949,99 +1014,76 @@ async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
-async fn handle_file_read(body: &str) -> Result<String, String> {
-    let req: FileReadRequest =
-        serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let path = std::path::Path::new(&req.path);
-    let metadata = tokio::fs::metadata(path)
-        .await
-        .map_err(|e| format!("Metadata error: {}", e))?;
-    if !metadata.is_file() {
-        return Err("Selected path is not a file".to_string());
+fn validate_file_read_range(
+    range_start: u64,
+    range_end: i64,
+    total_lines: u64,
+) -> Result<(), String> {
+    if range_end != -1 && range_end < range_start as i64 {
+        return Err(format!(
+            "Invalid range: start_line ({}) cannot be greater than end_line ({}).",
+            range_start, range_end
+        ));
     }
-
-    let range_start = req.range_start.unwrap_or(0);
-    let range_end = req.range_end.unwrap_or(-1);
-    let max_full_bytes = req.max_full_bytes.unwrap_or(1024 * 1024);
-    let max_result_bytes = req.max_result_bytes.unwrap_or(1024 * 1024);
-    let size_bytes = metadata.len();
-    let should_count_lines = range_start == 0 || size_bytes <= max_full_bytes;
-    let total_lines = if should_count_lines {
-        count_file_lines(path, size_bytes).await?
-    } else {
-        0
-    };
-
-    if range_start == 0 && size_bytes > max_full_bytes {
-        return serde_json::to_string(&serde_json::json!({
-            "path": req.path,
-            "sizeBytes": size_bytes,
-            "totalLines": total_lines,
-            "tooLarge": true,
-        }))
-        .map_err(|e| e.to_string());
+    if range_start > total_lines {
+        return Err(format!(
+            "Invalid start_line: {}. File has {} lines (1-indexed).",
+            range_start, total_lines
+        ));
     }
-
-    if range_start > 0 && should_count_lines {
-        if range_end != -1 && range_end < range_start as i64 {
-            return Err(format!(
-                "Invalid range: start_line ({}) cannot be greater than end_line ({}).",
-                range_start, range_end
-            ));
-        }
-        if range_start > total_lines {
-            return Err(format!(
-                "Invalid start_line: {}. File has {} lines (1-indexed).",
-                range_start, total_lines
-            ));
-        }
-        if range_end != -1 && range_end as u64 > total_lines {
-            return Err(format!(
-                "Invalid end_line: {}. File has {} lines (1-indexed).",
-                range_end, total_lines
-            ));
-        }
+    if range_end != -1 && range_end as u64 > total_lines {
+        return Err(format!(
+            "Invalid end_line: {}. File has {} lines (1-indexed).",
+            range_end, total_lines
+        ));
     }
+    Ok(())
+}
 
-    let file = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| format!("Open error: {}", e))?;
-    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, file);
+fn stream_file_read_range_sync(
+    file: fs::File,
+    range_start: u64,
+    range_end: i64,
+    max_result_bytes: usize,
+) -> Result<(String, bool), String> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::with_capacity(256 * 1024, file);
     let mut line_no = 0u64;
 
-    // Scan skipped prefix lines in fixed 64 KiB chunks counting `b'\n'`
-    // without allocating any per-line buffer.
     if range_start > 1 {
         let target_skips = range_start - 1;
         while line_no < target_skips {
             let available = reader
                 .fill_buf()
-                .await
                 .map_err(|e| format!("Read error: {}", e))?;
             if available.is_empty() {
                 break;
             }
-            let mut consumed = 0usize;
-            for (idx, &byte) in available.iter().enumerate() {
-                if byte == b'\n' {
-                    line_no += 1;
-                    consumed = idx + 1;
-                    if line_no == target_skips {
-                        break;
+            let remaining_skips = target_skips - line_no;
+            let in_chunk = count_newlines_swar(available);
+            if in_chunk < remaining_skips {
+                line_no += in_chunk;
+                let len = available.len();
+                reader.consume(len);
+            } else {
+                let mut consumed = available.len();
+                for (idx, &byte) in available.iter().enumerate() {
+                    if byte == b'\n' {
+                        line_no += 1;
+                        if line_no == target_skips {
+                            consumed = idx + 1;
+                            break;
+                        }
                     }
                 }
+                reader.consume(consumed);
             }
-            if line_no < target_skips {
-                consumed = available.len();
-            }
-            reader.consume(consumed);
         }
     }
 
     let mut line = Vec::<u8>::new();
     let mut content = String::new();
     let mut truncated = false;
-    let start_line = if range_start > 0 { range_start } else { 1 };
 
     loop {
         if range_start > 0 && range_end != -1 && line_no >= range_end as u64 {
@@ -1051,7 +1093,6 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
         // never falsely marked truncated.
         let available = reader
             .fill_buf()
-            .await
             .map_err(|e| format!("Read error: {}", e))?;
         if available.is_empty() {
             break;
@@ -1067,8 +1108,7 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
         // any valid UTF-8 scalar starting before the cap intact so it is dropped
         // whole rather than turned into a false replacement character.
         let cap = remaining.saturating_add(4);
-        let hit_cap = read_line_bounded(&mut reader, &mut line, cap)
-            .await
+        let hit_cap = read_line_bounded_sync(&mut reader, &mut line, cap)
             .map_err(|e| format!("Read error: {}", e))?;
         if !push_lossy_utf8_within(&mut content, &line, max_result_bytes) || hit_cap {
             truncated = true;
@@ -1076,7 +1116,159 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
         }
     }
 
-    serde_json::to_string(&serde_json::json!({
+    Ok((content, truncated))
+}
+
+fn handle_file_read_sync(req: FileReadRequest) -> Result<serde_json::Value, String> {
+    use std::io::Read;
+    let path = std::path::Path::new(&req.path);
+    let metadata = fs::metadata(path).map_err(|e| format!("Metadata error: {}", e))?;
+    if !metadata.is_file() {
+        return Err("Selected path is not a file".to_string());
+    }
+
+    let range_start = req.range_start.unwrap_or(0);
+    let range_end = req.range_end.unwrap_or(-1);
+    let max_full_bytes = req.max_full_bytes.unwrap_or(1024 * 1024);
+    let max_result_bytes = req.max_result_bytes.unwrap_or(1024 * 1024);
+    let size_bytes = metadata.len();
+    let start_line = if range_start > 0 { range_start } else { 1 };
+
+    // Large file without an explicit line range: count lines in one blocking pass.
+    if range_start == 0 && size_bytes > max_full_bytes {
+        let total_lines = count_file_lines_sync(path, size_bytes)?;
+        return Ok(serde_json::json!({
+            "path": req.path,
+            "sizeBytes": size_bytes,
+            "totalLines": total_lines,
+            "tooLarge": true,
+        }));
+    }
+
+    // Large file with an explicit line range: stream only the requested slice.
+    if size_bytes > max_full_bytes {
+        let file = fs::File::open(path).map_err(|e| format!("Open error: {}", e))?;
+        let (content, truncated) =
+            stream_file_read_range_sync(file, range_start, range_end, max_result_bytes)?;
+        return Ok(serde_json::json!({
+            "path": req.path,
+            "sizeBytes": size_bytes,
+            "totalLines": 0u64,
+            "content": content,
+            "startLine": start_line,
+            "truncated": truncated,
+        }));
+    }
+
+    // Explicit range on a 0-byte file: preserve existing validation precedence
+    // (range errors before open errors). Unranged 0-byte metadata still runs the
+    // bounded read below so virtual files like Linux /proc/version (metadata size
+    // 0 with readable content) return their contents instead of empty output.
+    if size_bytes == 0 && range_start > 0 {
+        validate_file_read_range(range_start, range_end, 0)?;
+    }
+
+    // Standard file (<= max_full_bytes): single open() + single read() + in-memory
+    // SWAR line count and range slice, avoiding a second open/read round-trip.
+    let mut file = fs::File::open(path).map_err(|e| format!("Open error: {}", e))?;
+    let mut bytes = Vec::with_capacity((size_bytes as usize).min(1024 * 1024));
+    // Read up to 4 extra bytes for zero-metadata virtual files so any valid
+    // multi-byte UTF-8 character straddling max_full_bytes stays intact for
+    // push_lossy_utf8_within to drop cleanly rather than emitting U+FFFD.
+    let read_limit = if size_bytes == 0 {
+        max_full_bytes.saturating_add(4)
+    } else {
+        max_full_bytes.saturating_add(1)
+    };
+    (&mut file)
+        .take(read_limit)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Read error: {}", e))?;
+
+    if (bytes.len() as u64) > max_full_bytes {
+        if size_bytes == 0 {
+            // Zero-metadata virtual files (e.g. Linux /proc/*) may be huge or
+            // unbounded streams; return bounded content without scanning to EOF.
+            let cap = usize::try_from(max_full_bytes)
+                .unwrap_or(usize::MAX)
+                .min(max_result_bytes);
+            let mut content = String::new();
+            let _ = push_lossy_utf8_within(&mut content, &bytes, cap);
+            return Ok(serde_json::json!({
+                "path": req.path,
+                "sizeBytes": size_bytes,
+                "totalLines": 0u64,
+                "content": content,
+                "startLine": start_line,
+                "truncated": true,
+            }));
+        }
+        // File concurrently grew past max_full_bytes between stat and read.
+        let total_lines = count_file_lines_from_reader(&mut file, &bytes)?;
+        if range_start > 0 {
+            validate_file_read_range(range_start, range_end, total_lines)?;
+        }
+        let fresh_file = fs::File::open(path).map_err(|e| format!("Open error: {}", e))?;
+        let (content, truncated) =
+            stream_file_read_range_sync(fresh_file, range_start, range_end, max_result_bytes)?;
+        return Ok(serde_json::json!({
+            "path": req.path,
+            "sizeBytes": size_bytes,
+            "totalLines": total_lines,
+            "content": content,
+            "startLine": start_line,
+            "truncated": truncated,
+        }));
+    }
+
+    let total_lines = count_lines_in_slice(&bytes);
+    if range_start > 0 {
+        validate_file_read_range(range_start, range_end, total_lines)?;
+    }
+
+    let slice_start = if range_start > 1 {
+        find_nth_newline_end(&bytes, range_start - 1).unwrap_or(bytes.len())
+    } else {
+        0
+    };
+    let slice_end = if range_start > 0 && range_end != -1 {
+        let target_end_lines = (range_end as u64).saturating_sub(range_start.saturating_sub(1));
+        find_nth_newline_end(&bytes[slice_start..], target_end_lines)
+            .map(|rel| slice_start + rel)
+            .unwrap_or(bytes.len())
+    } else {
+        bytes.len()
+    };
+
+    let (content, truncated) =
+        if slice_start == 0 && slice_end == bytes.len() && bytes.len() <= max_result_bytes {
+            match String::from_utf8(bytes) {
+                Ok(valid) => (valid, false),
+                Err(err) => {
+                    let raw = err.into_bytes();
+                    let mut out = String::with_capacity(raw.len().min(max_result_bytes));
+                    let all_fit = push_lossy_utf8_within(&mut out, &raw, max_result_bytes);
+                    (out, !all_fit)
+                }
+            }
+        } else {
+            let slice = &bytes[slice_start..slice_end];
+            if slice.is_empty() {
+                (String::new(), false)
+            } else if max_result_bytes == 0 {
+                (String::new(), true)
+            } else {
+                let mut out = String::with_capacity(slice.len().min(max_result_bytes));
+                let cap = max_result_bytes.saturating_add(4);
+                let prefix_len = slice.len().min(cap);
+                let hit_cap = prefix_len < slice.len();
+                let all_fit =
+                    push_lossy_utf8_within(&mut out, &slice[..prefix_len], max_result_bytes);
+                (out, !all_fit || hit_cap)
+            }
+        };
+
+    Ok(serde_json::json!({
         "path": req.path,
         "sizeBytes": size_bytes,
         "totalLines": total_lines,
@@ -1084,12 +1276,23 @@ async fn handle_file_read(body: &str) -> Result<String, String> {
         "startLine": start_line,
         "truncated": truncated,
     }))
-    .map_err(|e| e.to_string())
 }
 
-async fn handle_file_write(body: &str) -> Result<String, String> {
-    let req: FileWriteRequest =
+async fn handle_file_read_req(req: FileReadRequest) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || handle_file_read_sync(req))
+        .await
+        .map_err(|e| format!("Read task failed: {}", e))?
+}
+
+#[cfg(test)]
+async fn handle_file_read(body: &str) -> Result<String, String> {
+    let req: FileReadRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let payload = handle_file_read_req(req).await?;
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
+}
+
+async fn handle_file_write_req(req: FileWriteRequest) -> Result<serde_json::Value, String> {
     tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&req.path);
         if req.is_base64 {
@@ -1110,12 +1313,18 @@ async fn handle_file_write(body: &str) -> Result<String, String> {
     .await
     .map_err(|e| format!("Write task failed: {}", e))??;
 
-    Ok(r#"{"ok":true}"#.to_string())
+    Ok(serde_json::json!({ "ok": true }))
 }
 
-async fn handle_file_append(body: &str) -> Result<String, String> {
-    let req: FileAppendRequest =
+#[cfg(test)]
+async fn handle_file_write(body: &str) -> Result<String, String> {
+    let req: FileWriteRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let payload = handle_file_write_req(req).await?;
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
+}
+
+async fn handle_file_append_req(req: FileAppendRequest) -> Result<serde_json::Value, String> {
     tokio::task::spawn_blocking(move || {
         let path = PathBuf::from(&req.path);
         if req.is_base64 {
@@ -1136,13 +1345,19 @@ async fn handle_file_append(body: &str) -> Result<String, String> {
     .await
     .map_err(|e| format!("Append task failed: {}", e))??;
 
-    Ok(r#"{"ok":true}"#.to_string())
+    Ok(serde_json::json!({ "ok": true }))
 }
 
-async fn handle_file_remove(body: &str) -> Result<String, String> {
-    let _operation = update_safety::UPDATE_GATE.operation()?;
-    let req: FileRemoveRequest =
+#[cfg(test)]
+async fn handle_file_append(body: &str) -> Result<String, String> {
+    let req: FileAppendRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
+    let payload = handle_file_append_req(req).await?;
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
+}
+
+async fn handle_file_remove_req(req: FileRemoveRequest) -> Result<serde_json::Value, String> {
+    let _operation = update_safety::UPDATE_GATE.operation()?;
     let path = std::path::Path::new(&req.path);
 
     let metadata = tokio::fs::symlink_metadata(path)
@@ -1173,27 +1388,30 @@ async fn handle_file_remove(body: &str) -> Result<String, String> {
     };
     remove_result.map_err(|e| format!("Remove error: {}", e))?;
 
-    Ok(r#"{"ok":true}"#.to_string())
+    Ok(serde_json::json!({ "ok": true }))
 }
 
-async fn handle_file_list(body: &str) -> Result<String, String> {
-    let req: FileListRequest =
+#[cfg(test)]
+async fn handle_file_remove(body: &str) -> Result<String, String> {
+    let req: FileRemoveRequest =
         serde_json::from_str(body).map_err(|e| format!("Invalid JSON: {}", e))?;
-    let mut entries = Vec::new();
-    let mut dir = tokio::fs::read_dir(&req.path)
-        .await
-        .map_err(|e| format!("ReadDir error: {}", e))?;
+    let payload = handle_file_remove_req(req).await?;
+    serde_json::to_string(&payload).map_err(|e| e.to_string())
+}
 
-    while let Some(entry) = dir
-        .next_entry()
-        .await
-        .map_err(|e| format!("Entry error: {}", e))?
-    {
-        let name = entry.file_name().to_string_lossy().to_string();
-        entries.push(serde_json::json!({ "name": name }));
-    }
-
-    serde_json::to_string(&entries).map_err(|e| e.to_string())
+async fn handle_file_list_req(req: FileListRequest) -> Result<serde_json::Value, String> {
+    tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::new();
+        let dir = fs::read_dir(&req.path).map_err(|e| format!("ReadDir error: {}", e))?;
+        for entry_res in dir {
+            let entry = entry_res.map_err(|e| format!("Entry error: {}", e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            entries.push(serde_json::json!({ "name": name }));
+        }
+        Ok(serde_json::Value::Array(entries))
+    })
+    .await
+    .map_err(|e| format!("List task failed: {}", e))?
 }
 
 // ── Tauri IPC Commands ────────────────────────────────────────────────
@@ -1214,30 +1432,38 @@ async fn dispatch_desktop_file_request_observed(
     let request_type = request
         .get("type")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| ("Desktop file request is missing a type".to_string(), None))?;
-    let body = serde_json::to_string(&request).map_err(|error| {
-        (
-            format!("Failed to serialize desktop file request: {}", error),
-            None,
-        )
-    })?;
+        .ok_or_else(|| ("Desktop file request is missing a type".to_string(), None))?
+        .to_string();
 
     let unobserved = |error: String| (error, None);
-    let response = match request_type {
-        "file_stat" => handle_file_stat(&body).await,
-        "file_read" => handle_file_read(&body).await.map_err(unobserved),
-        "file_write" => handle_file_write(&body).await.map_err(unobserved),
-        "file_append" => handle_file_append(&body).await.map_err(unobserved),
-        "file_remove" => handle_file_remove(&body).await.map_err(unobserved),
-        "file_list" => handle_file_list(&body).await.map_err(unobserved),
+    fn parse_req<T: serde::de::DeserializeOwned>(
+        value: serde_json::Value,
+    ) -> Result<T, ObservedFileError> {
+        serde_json::from_value(value).map_err(|e| (format!("Invalid JSON: {}", e), None))
+    }
+
+    match request_type.as_str() {
+        "file_stat" => handle_file_stat_req(parse_req(request)?).await,
+        "file_read" => handle_file_read_req(parse_req(request)?)
+            .await
+            .map_err(unobserved),
+        "file_write" => handle_file_write_req(parse_req(request)?)
+            .await
+            .map_err(unobserved),
+        "file_append" => handle_file_append_req(parse_req(request)?)
+            .await
+            .map_err(unobserved),
+        "file_remove" => handle_file_remove_req(parse_req(request)?)
+            .await
+            .map_err(unobserved),
+        "file_list" => handle_file_list_req(parse_req(request)?)
+            .await
+            .map_err(unobserved),
         _ => Err(unobserved(format!(
             "Unsupported desktop file request type: {}",
             request_type
         ))),
-    }?;
-
-    serde_json::from_str(&response)
-        .map_err(|error| unobserved(format!("Failed to parse desktop file response: {}", error)))
+    }
 }
 
 /// The exact original rejection, as a string. Only with a literal `true`
@@ -1263,11 +1489,67 @@ async fn desktop_file_request(request: serde_json::Value) -> Result<serde_json::
     dispatch_desktop_file_request(request).await
 }
 
+struct Sha256Writer {
+    hasher: sha2::Sha256,
+    buf: [u8; 4096],
+    len: usize,
+}
+
+impl Sha256Writer {
+    fn new() -> Self {
+        use sha2::Digest;
+        Self {
+            hasher: sha2::Sha256::new(),
+            buf: [0u8; 4096],
+            len: 0,
+        }
+    }
+
+    fn finish(mut self) -> sha2::digest::Output<sha2::Sha256> {
+        use sha2::Digest;
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        self.hasher.finalize()
+    }
+}
+
+impl std::io::Write for Sha256Writer {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        if data.len() >= self.buf.len() {
+            if self.len > 0 {
+                self.hasher.update(&self.buf[..self.len]);
+                self.len = 0;
+            }
+            self.hasher.update(data);
+            return Ok(data.len());
+        }
+        if self.len + data.len() > self.buf.len() {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        use sha2::Digest;
+        if self.len > 0 {
+            self.hasher.update(&self.buf[..self.len]);
+            self.len = 0;
+        }
+        Ok(())
+    }
+}
+
 fn authorized_message_digest(message: &serde_json::Value) -> Result<String, String> {
-    use sha2::{Digest, Sha256};
-    let canonical =
-        serde_json::to_vec(message).map_err(|_| "Invalid Desktop operation".to_string())?;
-    Ok(format!("{:x}", Sha256::digest(&canonical)))
+    let mut writer = Sha256Writer::new();
+    serde_json::to_writer(&mut writer, message)
+        .map_err(|_| "Invalid Desktop operation".to_string())?;
+    Ok(format!("{:x}", writer.finish()))
 }
 
 fn desktop_authorization_endpoint(loaded_url: &url::Url) -> Result<String, String> {
@@ -1492,7 +1774,7 @@ async fn authorized_desktop_file_request<R: tauri::Runtime>(
     // metadata error's closed kind. Older frontends omit it.
     include_file_stat_error_kind: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, tauri::ipc::InvokeError> {
-    let message = redeem_authorized_message(&authorization_id, message, &window).await?;
+    let mut message = redeem_authorized_message(&authorization_id, message, &window).await?;
     let kind = authorized_operation_type(
         &message,
         &[
@@ -1503,30 +1785,48 @@ async fn authorized_desktop_file_request<R: tauri::Runtime>(
             "file_remove",
             "file_list",
         ],
-    )?;
-    let path = message.get("path").cloned().ok_or("File path is missing")?;
-    let request = match kind {
+    )?
+    .to_string();
+    let obj = message.as_object_mut().ok_or("Invalid Desktop operation")?;
+    let path = obj.remove("path").ok_or("File path is missing")?;
+    let mut req_map = serde_json::Map::new();
+    req_map.insert("type".to_string(), serde_json::Value::String(kind.clone()));
+    req_map.insert("path".to_string(), path);
+    match kind.as_str() {
         "file_read" => {
-            let range = message.get("range").and_then(serde_json::Value::as_array);
-            serde_json::json!({
-                "type": kind,
-                "path": path,
-                "range_start": range.and_then(|value| value.first()),
-                "range_end": range.and_then(|value| value.get(1)),
-                "max_full_bytes": message.get("maxFullBytes"),
-                "max_result_bytes": message.get("maxResultBytes"),
-            })
+            if let Some(serde_json::Value::Array(mut range)) = obj.remove("range") {
+                if !range.is_empty() {
+                    let first = range.remove(0);
+                    req_map.insert("range_start".to_string(), first);
+                    if !range.is_empty() {
+                        let second = range.remove(0);
+                        req_map.insert("range_end".to_string(), second);
+                    }
+                }
+            }
+            if let Some(max_full) = obj.remove("maxFullBytes") {
+                req_map.insert("max_full_bytes".to_string(), max_full);
+            }
+            if let Some(max_result) = obj.remove("maxResultBytes") {
+                req_map.insert("max_result_bytes".to_string(), max_result);
+            }
         }
-        "file_write" | "file_append" => serde_json::json!({
-            "type": kind,
-            "path": path,
-            "content": message.get("content"),
-            "is_base64": message.get("isBase64").and_then(serde_json::Value::as_bool).unwrap_or(false),
-            "allowed_root": message.get("allowedRoot"),
-        }),
-        _ => serde_json::json!({ "type": kind, "path": path }),
-    };
-    dispatch_desktop_file_request_observed(request)
+        "file_write" | "file_append" => {
+            if let Some(content) = obj.remove("content") {
+                req_map.insert("content".to_string(), content);
+            }
+            let is_base64 = obj
+                .remove("isBase64")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            req_map.insert("is_base64".to_string(), serde_json::Value::Bool(is_base64));
+            if let Some(allowed_root) = obj.remove("allowedRoot") {
+                req_map.insert("allowed_root".to_string(), allowed_root);
+            }
+        }
+        _ => {}
+    }
+    dispatch_desktop_file_request_observed(serde_json::Value::Object(req_map))
         .await
         .map_err(|error| authorized_file_rejection(error, &include_file_stat_error_kind))
 }
@@ -4449,11 +4749,7 @@ mod tests {
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
         let cmd = platform::build_command("exit 0", None, None);
-        match state
-            .launch(state.admit(), "released", cmd)
-            .await
-            .unwrap()
-        {
+        match state.launch(state.admit(), "released", cmd).await.unwrap() {
             stream_lifecycle::Launch::Started(mut owned) => match stop_failure {
                 Some((failure, detail)) => {
                     owned
@@ -4484,11 +4780,7 @@ mod tests {
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
         let cmd = platform::build_command("exit 0", None, None);
-        match state
-            .launch(state.admit(), "released", cmd)
-            .await
-            .unwrap()
-        {
+        match state.launch(state.admit(), "released", cmd).await.unwrap() {
             stream_lifecycle::Launch::Started(owned) => {
                 owned.release_stop_after(failure, tree, source).await
             }
@@ -4529,11 +4821,7 @@ mod tests {
         let state =
             StreamCommandState::new(stream_lifecycle::StreamLifecycle::with_update_gate(gate));
         let cmd = platform::build_command("exit 0", None, None);
-        match state
-            .launch(state.admit(), "timed-out", cmd)
-            .await
-            .unwrap()
-        {
+        match state.launch(state.admit(), "timed-out", cmd).await.unwrap() {
             stream_lifecycle::Launch::Started(owned) => owned.release_timeout(killed).await,
             stream_lifecycle::Launch::Canceled => panic!("the owner must launch"),
         }
@@ -6341,7 +6629,9 @@ mod tests {
         let default_fallback = fallback_url_for_blank_reload(Some(&blank), None)
             .expect("expected default fallback URL");
         assert!(
-            default_fallback.as_str().starts_with("http://localhost:3000")
+            default_fallback
+                .as_str()
+                .starts_with("http://localhost:3000")
                 || default_fallback.as_str().starts_with("https://hackerai.co")
         );
     }
@@ -6355,10 +6645,8 @@ mod tests {
             &url::Url::parse("https://hackerai.co/c/task-123").unwrap()
         ));
         assert!(!is_recoverable_trusted_main_url(
-            &url::Url::parse(
-                "https://hackerai.co/desktop-callback?token=secret&desktop_state=abc"
-            )
-            .unwrap()
+            &url::Url::parse("https://hackerai.co/desktop-callback?token=secret&desktop_state=abc")
+                .unwrap()
         ));
         assert!(!is_recoverable_trusted_main_url(
             &url::Url::parse("https://hackerai.co/desktop-login").unwrap()
@@ -6541,10 +6829,7 @@ pub fn run() {
         // before initializing other plugins or heavy runtime state.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             // Handle deep links passed as CLI args (Linux/Windows)
-            log::info!(
-                "Single instance callback with {} argument(s)",
-                args.len()
-            );
+            log::info!("Single instance callback with {} argument(s)", args.len());
             for arg in args.iter().skip(1) {
                 if let Ok(url) = url::Url::parse(arg) {
                     if url.scheme() == "hackerai" {
@@ -6565,8 +6850,16 @@ pub fn run() {
         }))
         .menu(|app| {
             let menu = tauri::menu::Menu::default(app)?;
-            if let Some(tauri::menu::MenuItemKind::Submenu(help)) = menu.get(tauri::menu::HELP_SUBMENU_ID) {
-                help.append(&tauri::menu::MenuItem::with_id(app, "check-for-updates", "Check for Updates…", true, None::<&str>)?)?;
+            if let Some(tauri::menu::MenuItemKind::Submenu(help)) =
+                menu.get(tauri::menu::HELP_SUBMENU_ID)
+            {
+                help.append(&tauri::menu::MenuItem::with_id(
+                    app,
+                    "check-for-updates",
+                    "Check for Updates…",
+                    true,
+                    None::<&str>,
+                )?)?;
             }
             Ok(menu)
         })

@@ -3,7 +3,10 @@
 import { useEffect } from "react";
 import { ChevronUp } from "lucide-react";
 import type { ChatStatus } from "@/types";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarVisibilityCompat,
+} from "@/app/contexts/sidebar-selectors";
 import {
   SharedTodoItem,
   getStatusIcon,
@@ -20,8 +23,8 @@ export const TodoPanel = ({ status, placement = "chat" }: TodoPanelProps) => {
     todos,
     isTodoPanelExpanded: isExpanded,
     setIsTodoPanelExpanded,
-    sidebarOpen,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { sidebarOpen } = useSidebarVisibilityCompat();
 
   const viewState = getTodoPanelViewState(todos, status);
   const {

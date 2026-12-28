@@ -61,8 +61,9 @@ export function prepareReplayAuthorization(
   while (
     boundary < messages.length &&
     boundary < trustedPrefix.length &&
-    JSON.stringify(messages[boundary]) ===
-      JSON.stringify(trustedPrefix[boundary])
+    (messages[boundary] === trustedPrefix[boundary] ||
+      JSON.stringify(messages[boundary]) ===
+        JSON.stringify(trustedPrefix[boundary]))
   )
     boundary++;
   return [
@@ -169,14 +170,18 @@ export function restoreModelHistory(
   source: ModelMessage[],
   prepared: ModelMessage[],
 ): ModelMessage[] | undefined {
-  if (!snapshot || snapshot.identity !== identity || !snapshot.source.length)
+  if (
+    !snapshot ||
+    snapshot.identity !== identity ||
+    !snapshot.source.length ||
+    source.length !== prepared.length ||
+    snapshot.source.length > source.length
+  )
     return;
   // Require one fingerprint per message to keep the slice boundary unambiguous.
   const digests = sourceMessageDigests(source);
   if (
     digests.length !== source.length ||
-    source.length !== prepared.length ||
-    snapshot.source.length > digests.length ||
     !snapshot.source.every((value, index) => value === digests[index])
   )
     return;
@@ -194,9 +199,13 @@ export class ModelHistoryReplay {
       : raw;
   }
 
-  commit(messages: ModelMessage[], rawCursor: number): void {
+  commit(
+    messages: ModelMessage[],
+    rawCursor: number,
+    options?: { clone?: boolean },
+  ): void {
     this.checkpoint = {
-      messages: structuredClone(messages),
+      messages: options?.clone === false ? messages : structuredClone(messages),
       cursor: rawCursor,
     };
   }

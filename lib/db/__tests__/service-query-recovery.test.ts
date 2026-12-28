@@ -1640,10 +1640,12 @@ describe("the Agent worker's first access check", () => {
     );
 
   it("is the worker's one startup check, before goal claim or any setup", () => {
-    const source = fs.readFileSync(
-      path.resolve(__dirname, "../../../trigger/agent-long.ts"),
-      "utf8",
-    );
+    const source = fs
+      .readFileSync(
+        path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+        "utf8",
+      )
+      .replaceAll("\r\n", "\n");
     expect(
       source.match(/runWithStartupSuspensionReadRecovery\(/g),
     ).toHaveLength(1);
@@ -2116,10 +2118,12 @@ describe("the Agent worker's first access check", () => {
       ).not.toMatch(/PRIVATE|owner|synthetic-read-recovery|fixture\.convex/);
 
     it("labels each of the worker's five checks at its own call site", () => {
-      const source = fs.readFileSync(
-        path.resolve(__dirname, "../../../trigger/agent-long.ts"),
-        "utf8",
-      );
+      const source = fs
+        .readFileSync(
+          path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+          "utf8",
+        )
+        .replaceAll("\r\n", "\n");
       // The startup helper, matched above, applies its own label.
       expect(
         source.match(/assertUserCanMakeCostIncurringRequest\(/g),
