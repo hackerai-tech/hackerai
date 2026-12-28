@@ -3584,6 +3584,7 @@ export const agentLongTask = task({
             }> = [];
             let runScopeUpdateSeq = 0;
             const seenHandoffNoteIds = new Set<string>();
+            let steerClaimIncomplete = false;
             const recordRunScopeUpdate = (text: string, createdAt?: number) => {
               const orderTime =
                 typeof createdAt === "number" && Number.isFinite(createdAt)
@@ -3669,11 +3670,16 @@ export const agentLongTask = task({
                 return startFindingCheck(toolContext, delegationConfig(), {
                   ...finding,
                   origin,
-                  userScope: !handoffNotesReadable
-                    ? undefined
-                    : findingCheckUserScope(messagesForProcessing, followUps, {
-                        historyTruncated: fetched.historyTruncated,
-                      }),
+                  userScope:
+                    !handoffNotesReadable || steerClaimIncomplete
+                      ? undefined
+                      : findingCheckUserScope(
+                          messagesForProcessing,
+                          followUps,
+                          {
+                            historyTruncated: fetched.historyTruncated,
+                          },
+                        ),
                   currentRequest: currentUserRequest(
                     messagesForProcessing,
                     followUps,
@@ -3828,7 +3834,8 @@ export const agentLongTask = task({
                           : "wait_for_user",
                       ),
                     revalidateAfterSuspend: revalidateAfterUserWait,
-                    onReply: (text) => recordRunScopeUpdate(text, Date.now()),
+                    onReply: (text, submittedAt) =>
+                      recordRunScopeUpdate(text, submittedAt),
                   }),
                   ...(subagentsEnabled
                     ? (() => {
@@ -4657,14 +4664,16 @@ export const agentLongTask = task({
               userId,
               chatId,
               runId: ctx.run.id,
-              onError: (error) =>
+              onError: (error) => {
+                steerClaimIncomplete = true;
                 triggerLogger.warn("[agent-long] steer claim failed", {
                   event: "agent_steer_claim_failed",
                   chatId,
                   runId: ctx.run.id,
                   error_name:
                     error instanceof Error ? error.name : "UnknownError",
-                }),
+                });
+              },
               onClaimed: (steers) => {
                 for (const steer of steers)
                   recordRunScopeUpdate(steer.text, steer.createdAt);
@@ -4677,6 +4686,9 @@ export const agentLongTask = task({
                   dedupeKey: steers.map((steer) => steer.id).join(","),
                   followUpIds: steers.map((steer) => steer.id),
                 });
+              },
+              onClaimSuccess: () => {
+                steerClaimIncomplete = false;
               },
             });
             const budgetFinishAssignment = await budgetFinishDecision;

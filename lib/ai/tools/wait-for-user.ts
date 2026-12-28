@@ -16,6 +16,7 @@ type UserReply = {
   toolCallId: string;
   replyId: string;
   text: string;
+  submittedAt?: number;
 };
 
 /** Where an acquired wait failed. Closed values only: never error or reply data. */
@@ -61,8 +62,8 @@ export const createWaitForUserTool = (
       toolCallId: string,
       markCheck: (check: WaitRevalidationCheck) => void,
     ) => Promise<void>;
-    /** The user's accepted answer, in their own words. */
-    onReply?: (text: string) => void;
+    /** The user's accepted answer, in their own words, with its submission time. */
+    onReply?: (text: string, submittedAt?: number) => void;
   } = {},
 ) =>
   tool({
@@ -197,6 +198,7 @@ export const createWaitForUserTool = (
           await stopCompletion.settle();
         }
         stage = "resume";
+        const receivedAt = Date.now();
         options.resumeActiveTime?.();
         activeTimePaused = false;
         if (waitLeaseSuspended) {
@@ -245,7 +247,12 @@ export const createWaitForUserTool = (
           trigger_run_id: runId,
         });
         replied = true;
-        options.onReply?.(reply.text);
+        const replySubmittedAt =
+          typeof reply.submittedAt === "number" &&
+          Number.isFinite(reply.submittedAt)
+            ? reply.submittedAt
+            : receivedAt;
+        options.onReply?.(reply.text, replySubmittedAt);
         return {
           success: true,
           wait_outcome: "message_arrived",
