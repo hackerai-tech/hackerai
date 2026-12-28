@@ -23,6 +23,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
@@ -935,6 +936,13 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     const original = "value = 'old' 😀\r\n".repeat(20_000);
     const targetPath = join(workDir, "full-disk-edit.py");
     writeFileSync(targetPath, original, "utf8");
+    chmodSync(targetPath, 0o600);
+    // Writing a new file and renaming it would change the file's identity.
+    const identity = () => {
+      const { ino, uid, mode } = statSync(targetPath);
+      return { ino, uid, mode };
+    };
+    const before = identity();
 
     const { sandbox, run } = makeRealBashE2BSandbox(workDir);
     const realRun = run.getMockImplementation()!;
@@ -953,11 +961,13 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
 
     expect((await edit("'a much longer value'")).error).toBeTruthy();
     expect(readFileSync(targetPath, "utf8")).toBe(original);
+    expect(identity()).toEqual(before);
 
     expect((await edit("1")).error).toBeUndefined();
     expect(readFileSync(targetPath, "utf8")).toBe(
       original.replaceAll("'old'", "1"),
     );
+    expect(identity()).toEqual(before);
   });
 
   test("encodes unpaired UTF-16 surrogates safely before opening target file for write (never truncating file)", async () => {
