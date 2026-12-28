@@ -746,6 +746,7 @@ export function watchLocalRunConnection({
         ...(unknownOutcomeOperations > 0 && { unknownOutcomeOperations }),
       }),
     isReady: () => ready,
+    readinessEpoch: () => epoch,
     waitUntilReady,
     confirmReady: (signal?: AbortSignal) => {
       if (terminal !== undefined) return Promise.reject(terminal);
