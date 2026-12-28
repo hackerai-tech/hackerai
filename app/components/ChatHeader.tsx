@@ -5,7 +5,10 @@ import dynamic from "next/dynamic";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { PanelLeft, Sparkle, SquarePen, Split, Share } from "lucide-react";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarActionsCompat,
+} from "../contexts/sidebar-selectors";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { redirectToPricing } from "../hooks/usePricingDialog";
 import { useRouter } from "next/navigation";
@@ -70,10 +73,10 @@ const ChatHeader: React.FC<ChatHeaderProps> = ({
     subscription,
     isCheckingProPlan,
     initializeNewChat,
-    closeSidebar,
     setChatSidebarOpen,
     setOptimisticChatId,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { closeSidebar } = useSidebarActionsCompat();
   const router = useRouter();
   const isMobile = useIsMobile();
   const [shareDialogChatId, setShareDialogChatId] = useState<string | null>(

@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { useState } from "react";
 import { ImageViewer } from "../ImageViewer";
 
 jest.mock("next/image", () => ({
@@ -305,5 +306,69 @@ describe("ImageViewer wheel zoom", () => {
 
     wheelOverImage({ ctrlKey: true, deltaX: 0, deltaY: -2 });
     expect(zoomLabel()).toHaveTextContent("150%");
+  });
+});
+
+describe("ImageViewer focus", () => {
+  function Gallery({ showOpener = true }: { showOpener?: boolean }) {
+    const [isOpen, setIsOpen] = useState(false);
+    return (
+      <>
+        {showOpener && (
+          <button type="button" onClick={() => setIsOpen(true)}>
+            View screenshot
+          </button>
+        )}
+        <input aria-label="Message" />
+        <ImageViewer
+          isOpen={isOpen}
+          onClose={() => setIsOpen(false)}
+          imageSrc="https://files.example/screenshot.png"
+          imageAlt="Screenshot"
+        />
+      </>
+    );
+  }
+
+  function openPreview() {
+    const view = render(<Gallery />);
+    const opener = screen.getByRole("button", { name: "View screenshot" });
+    opener.focus();
+    fireEvent.click(opener);
+    expect(screen.getByRole("dialog")).toHaveFocus();
+    return { ...view, opener };
+  }
+
+  it("returns focus to the image after Escape", () => {
+    const { opener } = openPreview();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+  });
+
+  it("returns focus to the image after the close button", () => {
+    const { opener } = openPreview();
+    const close = screen.getByRole("button", { name: /close/i });
+    close.focus();
+    fireEvent.click(close);
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(opener).toHaveFocus();
+  });
+
+  it("leaves focus where the user already moved it", () => {
+    openPreview();
+    const message = screen.getByRole("textbox", { name: "Message" });
+    message.focus();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(message).toHaveFocus();
+  });
+
+  it("closes cleanly when the opener is gone", () => {
+    const { rerender } = openPreview();
+    rerender(<Gallery showOpener={false} />);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(document.body).toHaveFocus();
   });
 });

@@ -11,8 +11,36 @@ const sharedAction = jest.fn();
 const sharedPhEvent = jest.fn();
 const sharedModerate = jest.fn();
 const sharedCompactMessageForStorage = jest.fn();
+const actualMessagePersistenceDiagnostics = jest.requireActual<
+  typeof import("../message-persistence-diagnostics")
+>("../message-persistence-diagnostics");
+const actualConvexValueSanitizer = jest.requireActual<
+  typeof import("../convex-value-sanitizer")
+>("../convex-value-sanitizer");
+const sharedGetMessagePersistenceDiagnostics = jest.fn(
+  actualMessagePersistenceDiagnostics.getMessagePersistenceDiagnostics,
+);
+const sharedSanitizeForConvexValue = jest.fn(
+  actualConvexValueSanitizer.sanitizeForConvexValue,
+);
 
 jest.mock("server-only", () => ({}), { virtual: true });
+jest.mock("../message-persistence-diagnostics", () => ({
+  getMessagePersistenceDiagnostics: (...args: unknown[]) =>
+    sharedGetMessagePersistenceDiagnostics(
+      ...(args as Parameters<
+        typeof actualMessagePersistenceDiagnostics.getMessagePersistenceDiagnostics
+      >),
+    ),
+}));
+jest.mock("../convex-value-sanitizer", () => ({
+  sanitizeForConvexValue: (...args: unknown[]) =>
+    sharedSanitizeForConvexValue(
+      ...(args as Parameters<
+        typeof actualConvexValueSanitizer.sanitizeForConvexValue
+      >),
+    ),
+}));
 jest.mock("@/lib/moderation", () => ({
   getModerationResult: (...args: unknown[]) => sharedModerate(...args),
 }));
@@ -54,6 +82,14 @@ const loadSaveMessageWithMocks = async () => {
     allowsFreeAbliteration: false,
     moderationText: "",
   });
+  sharedGetMessagePersistenceDiagnostics
+    .mockReset()
+    .mockImplementation(
+      actualMessagePersistenceDiagnostics.getMessagePersistenceDiagnostics,
+    );
+  sharedSanitizeForConvexValue
+    .mockReset()
+    .mockImplementation(actualConvexValueSanitizer.sanitizeForConvexValue);
   sharedCompactMessageForStorage
     .mockReset()
     .mockImplementation((message: any) => {
@@ -1533,9 +1569,11 @@ describe("getChatById", () => {
     "<html><title>502 Bad Gateway</title><body>unrelated host</body></html>",
     "<html><title>403 Forbidden</title><body>cloudflare</body></html>",
     "Cloudflare 502 Bad Gateway",
-  ])("does not add retries for an unrelated error page: %s", async (page) => {
+    "[Request ID: 7f4291c0] ArgumentValidationError: Object is missing a field",
+    "Value is too large (1429551 bytes > maximum size 1048576 bytes)",
+  ])("does not add retries for an unrelated failure: %s", async (message) => {
     const { getChatById, mockQuery } = await loadSaveMessageWithMocks();
-    mockQuery.mockRejectedValue(new Error(page) as never);
+    mockQuery.mockRejectedValue(new Error(message) as never);
     const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
     const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
     try {
@@ -1593,6 +1631,29 @@ describe("getChatById", () => {
       warnSpy.mockRestore();
     }
   });
+
+  it.each(["429 Too Many Requests", "HTTP 429", '{"status":429}'])(
+    "retries a rate limited chat read: %s",
+    async (message) => {
+      const { getChatById, mockQuery } = await loadSaveMessageWithMocks();
+      mockQuery
+        .mockRejectedValueOnce(new Error(message) as never)
+        .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" } as never);
+      const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+
+      try {
+        await expect(getChatById({ id: "chat-1" })).resolves.toMatchObject({
+          id: "chat-1",
+        });
+        expect(JSON.parse(String(warnSpy.mock.calls[0][0]))).toMatchObject({
+          event: "chat_fetch_retry_scheduled",
+          retry_reason: "convex_rate_limited",
+        });
+      } finally {
+        warnSpy.mockRestore();
+      }
+    },
+  );
 
   it("retries Convex queue saturation failures before returning a chat", async () => {
     const { getChatById, mockQuery } = await loadSaveMessageWithMocks();
@@ -4772,6 +4833,175 @@ describe("saveMessage cancellation", () => {
       warn.mockRestore();
       error.mockRestore();
       jest.useRealTimers();
+    }
+  });
+});
+
+describe("saveMessage lazy diagnostics and sanitization fast path", () => {
+  it("skips persistence diagnostics and duplicate part sanitization on normal assistant and user saves", async () => {
+    const { saveMessage } = await loadSaveMessageWithMocks();
+    const assistantParts = [
+      { type: "text", text: "normal assistant response" },
+    ] as any;
+    await saveMessage({
+      chatId: "chat-fast",
+      userId: "user-fast",
+      message: {
+        id: "msg-assistant",
+        role: "assistant",
+        parts: assistantParts,
+      },
+    });
+
+    expect(sharedGetMessagePersistenceDiagnostics).not.toHaveBeenCalled();
+    expect(
+      sharedSanitizeForConvexValue.mock.calls.filter(([arg]) =>
+        Array.isArray(arg),
+      ),
+    ).toHaveLength(1);
+
+    sharedGetMessagePersistenceDiagnostics.mockClear();
+    sharedSanitizeForConvexValue.mockClear();
+
+    await saveMessage({
+      chatId: "chat-fast",
+      userId: "user-fast",
+      message: {
+        id: "msg-user",
+        role: "user",
+        parts: [{ type: "text", text: "normal user prompt" }] as any,
+      },
+    });
+
+    expect(sharedGetMessagePersistenceDiagnostics).not.toHaveBeenCalled();
+    expect(
+      sharedSanitizeForConvexValue.mock.calls.filter(([arg]) =>
+        Array.isArray(arg),
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("still re-sanitizes compacted parts and warns when assistant payload exceeds 850 KiB", async () => {
+    const { saveMessage, mockCompactMessageForStorage } =
+      await loadSaveMessageWithMocks();
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const infoSpy = jest.spyOn(console, "info").mockImplementation(() => {});
+
+    const oversizedText = "x".repeat(860 * 1024);
+    mockCompactMessageForStorage.mockImplementationOnce((message: any) => {
+      const compactedParts = [{ type: "text", text: oversizedText }];
+      const afterSizeBytes = Buffer.byteLength(
+        JSON.stringify(compactedParts),
+        "utf-8",
+      );
+      return {
+        message: { ...message, parts: compactedParts },
+        compacted: true,
+        beforeSizeBytes: afterSizeBytes + 1024,
+        afterSizeBytes,
+        strippedUiOnlyFields: false,
+        prunedCount: 1,
+      };
+    });
+
+    try {
+      await saveMessage({
+        chatId: "chat-large",
+        userId: "user-large",
+        message: {
+          id: "msg-large",
+          role: "assistant",
+          parts: [{ type: "text", text: "seed" }] as any,
+        },
+      });
+
+      expect(sharedGetMessagePersistenceDiagnostics).toHaveBeenCalledTimes(1);
+      expect(
+        sharedSanitizeForConvexValue.mock.calls.filter(([arg]) =>
+          Array.isArray(arg),
+        ),
+      ).toHaveLength(2);
+      const warnEvents = warnSpy.mock.calls
+        .map(([line]) => {
+          try {
+            return JSON.parse(String(line));
+          } catch {
+            return null;
+          }
+        })
+        .filter((payload) => payload?.event === "large_message_save_attempt");
+      expect(warnEvents).toHaveLength(1);
+      expect(warnEvents[0].parts_size_bytes).toBeGreaterThan(850 * 1024);
+    } finally {
+      warnSpy.mockRestore();
+      infoSpy.mockRestore();
+    }
+  });
+
+  it("computes diagnostics once lazily on retry and reuses them through final failure", async () => {
+    const { saveMessage, mockMutation } = await loadSaveMessageWithMocks();
+    const warnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockMutation.mockRejectedValue(new TypeError("fetch failed") as never);
+
+    try {
+      const caught = await saveMessage({
+        chatId: "chat-retry",
+        userId: "user-retry",
+        message: {
+          id: "msg-retry",
+          role: "assistant",
+          parts: [{ type: "text", text: "retry payload" }] as any,
+        },
+      }).catch((error) => error);
+
+      expect(caught).toBeDefined();
+      expect(sharedGetMessagePersistenceDiagnostics).toHaveBeenCalledTimes(1);
+      const retryEvents = warnSpy.mock.calls
+        .map(([line]) => {
+          try {
+            return JSON.parse(String(line));
+          } catch {
+            return null;
+          }
+        })
+        .filter((payload) => payload?.event === "message_save_retry_scheduled");
+      expect(retryEvents).toHaveLength(2);
+      expect(retryEvents[0].part_count).toBe(1);
+      expect(retryEvents[1].part_count).toBe(1);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it("still computes fallback diagnostics when preparation throws before partsForSave updates", async () => {
+    const { saveMessage, mockCompactMessageForStorage } =
+      await loadSaveMessageWithMocks();
+    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    mockCompactMessageForStorage.mockImplementationOnce(() => {
+      throw new Error("compaction boom");
+    });
+
+    try {
+      const originalParts = [{ type: "text", text: "original parts" }] as any;
+      const caught = await saveMessage({
+        chatId: "chat-boom",
+        userId: "user-boom",
+        message: {
+          id: "msg-boom",
+          role: "assistant",
+          parts: originalParts,
+        },
+      }).catch((error) => error);
+
+      expect(caught).toBeDefined();
+      expect(sharedGetMessagePersistenceDiagnostics).toHaveBeenCalledTimes(1);
+      expect(sharedGetMessagePersistenceDiagnostics).toHaveBeenCalledWith(
+        originalParts,
+      );
+    } finally {
+      errorSpy.mockRestore();
     }
   });
 });

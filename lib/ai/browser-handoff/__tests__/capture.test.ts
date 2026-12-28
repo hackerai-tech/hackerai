@@ -4385,7 +4385,7 @@ function runDaemonHelper(command: string, line: string) {
   let stdout = "";
   runInNewContext(BROWSER_DAEMON_PROGRAM, {
     require: (name: string) => {
-      if (name === "node:path") return path;
+      if (name === "node:path") return path.posix;
       if (name === "node:crypto") return { createHash };
       if (name === "node:net") return { createConnection: () => socket };
       if (name === "node:fs")

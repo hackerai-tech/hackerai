@@ -263,3 +263,35 @@ it("finds off-screen messages, wraps, searches older pages on demand and closes 
   expect(stop).not.toHaveBeenCalled();
   expect(highlight).toHaveBeenLastCalledWith(null);
 });
+
+it("finds uppercase text when the browser language is Turkish", () => {
+  const lower = String.prototype.toLocaleLowerCase;
+  const spy = jest
+    .spyOn(String.prototype, "toLocaleLowerCase")
+    .mockImplementation(function (this: string) {
+      return lower.call(this, "tr");
+    });
+  try {
+    render(
+      <TaskFind
+        messages={["INFO: scan done", "other", "IŞIK"].map((text, i) => ({
+          id: String(i),
+          role: "user",
+          parts: [{ type: "text", text }],
+        }))}
+        reveal={jest.fn(() => true)}
+        highlight={jest.fn()}
+        loadMore={jest.fn()}
+        paginationStatus="Exhausted"
+      />,
+    );
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const input = screen.getByRole("textbox", { name: "Find in task" });
+    fireEvent.change(input, { target: { value: "info" } });
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+    fireEvent.change(input, { target: { value: "ışık" } });
+    expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
+  } finally {
+    spy.mockRestore();
+  }
+});

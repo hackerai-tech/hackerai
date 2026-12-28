@@ -7,13 +7,7 @@ export const PROJECT_CREATE_AUTH_DIAGNOSTIC = defineMutationAuthDiagnostic({
   guardMessage: "Not authenticated",
 });
 
-export const PROJECT_CREATE_AUTH_DIAGNOSTIC_EVENT =
-  PROJECT_CREATE_AUTH_DIAGNOSTIC.event;
-export const PROJECT_CREATE_AUTH_DIAGNOSTIC_VERSION =
-  PROJECT_CREATE_AUTH_DIAGNOSTIC.version;
 export const isProjectCreateUnauthorizedRejection =
   PROJECT_CREATE_AUTH_DIAGNOSTIC.isRejection;
-export const projectCreateAuthDiagnosticFields =
-  PROJECT_CREATE_AUTH_DIAGNOSTIC.fields;
 export const sanitizeProjectCreateAuthDiagnosticEvent =
   PROJECT_CREATE_AUTH_DIAGNOSTIC.sanitize;

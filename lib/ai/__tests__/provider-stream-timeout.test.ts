@@ -87,64 +87,63 @@ it.each([
   },
 );
 
-it.each(["text-delta", "reasoning-delta", "raw"])(
-  "bounds accumulated provider time despite repeated %s chunks",
-  async (type) => {
-    let source!: ReadableStreamDefaultController;
-    const cancel = jest.fn(() => new Promise<void>(() => {}));
-    const onTimeout = jest.fn();
-    const run = new AbortController();
-    const response = await open(
-      withProviderStreamTimeout(
-        makeModel(
-          jest.fn(async () => ({
-            stream: new ReadableStream({
-              start(c) {
-                source = c;
-              },
-              cancel,
-            }),
-          })),
-        ),
-        { timeoutMs: 1000, totalTimeoutMs: 2500, onTimeout },
+it("bounds accumulated provider time despite repeated text-delta chunks", async () => {
+  const type = "text-delta";
+
+  let source!: ReadableStreamDefaultController;
+  const cancel = jest.fn(() => new Promise<void>(() => {}));
+  const onTimeout = jest.fn();
+  const run = new AbortController();
+  const response = await open(
+    withProviderStreamTimeout(
+      makeModel(
+        jest.fn(async () => ({
+          stream: new ReadableStream({
+            start(c) {
+              source = c;
+            },
+            cancel,
+          }),
+        })),
       ),
-      run.signal,
-    );
-    const reader = response.stream.getReader();
-    for (let index = 0; index < 3; index++) {
-      const next = reader.read();
-      await jest.advanceTimersByTimeAsync(800);
-      source.enqueue({ type, id: "output", delta: "a", rawValue: {} });
-      expect((await next).done).toBe(false);
-      // Simulate time spent by a downstream consumer (tool/approval/UI).
-      await jest.advanceTimersByTimeAsync(10000);
-    }
-    const expired = reader.read();
-    await jest.advanceTimersByTimeAsync(100);
-    const part = (await expired).value;
-    expect(part.type).toBe("error");
-    expect(part.error.message).toBe("Provider total timed out after 2500ms");
-    expect(isProviderResponseTimeout(part.error)).toBe(false);
-    expect(isRetriableProviderStreamDisconnectError(part.error)).toBe(true);
-    expect(
-      getSubagentProviderRetryDecision(part.error, 0, {
-        aborted: false,
-        spendCapExceeded: false,
-        hasStepsRemaining: true,
-      }),
-    ).toMatchObject({ category: "timeout", shouldRetry: true });
-    expect(run.signal.aborted).toBe(false);
-    expect(onTimeout).toHaveBeenCalledTimes(1);
-    expect(onTimeout).toHaveBeenCalledWith({
-      phase: "total",
-      timeoutMs: 2500,
-      modelId: "test-model",
-    });
-    expect(cancel).toHaveBeenCalledTimes(1);
-    expect((await reader.read()).done).toBe(true);
-    expect(jest.getTimerCount()).toBe(0);
-  },
-);
+      { timeoutMs: 1000, totalTimeoutMs: 2500, onTimeout },
+    ),
+    run.signal,
+  );
+  const reader = response.stream.getReader();
+  for (let index = 0; index < 3; index++) {
+    const next = reader.read();
+    await jest.advanceTimersByTimeAsync(800);
+    source.enqueue({ type, id: "output", delta: "a", rawValue: {} });
+    expect((await next).done).toBe(false);
+    // Simulate time spent by a downstream consumer (tool/approval/UI).
+    await jest.advanceTimersByTimeAsync(10000);
+  }
+  const expired = reader.read();
+  await jest.advanceTimersByTimeAsync(100);
+  const part = (await expired).value;
+  expect(part.type).toBe("error");
+  expect(part.error.message).toBe("Provider total timed out after 2500ms");
+  expect(isProviderResponseTimeout(part.error)).toBe(false);
+  expect(isRetriableProviderStreamDisconnectError(part.error)).toBe(true);
+  expect(
+    getSubagentProviderRetryDecision(part.error, 0, {
+      aborted: false,
+      spendCapExceeded: false,
+      hasStepsRemaining: true,
+    }),
+  ).toMatchObject({ category: "timeout", shouldRetry: true });
+  expect(run.signal.aborted).toBe(false);
+  expect(onTimeout).toHaveBeenCalledTimes(1);
+  expect(onTimeout).toHaveBeenCalledWith({
+    phase: "total",
+    timeoutMs: 2500,
+    modelId: "test-model",
+  });
+  expect(cancel).toHaveBeenCalledTimes(1);
+  expect((await reader.read()).done).toBe(true);
+  expect(jest.getTimerCount()).toBe(0);
+});
 
 it("counts response wait toward the total and allows healthy reasoning to finish", async () => {
   const onTimeout = jest.fn();

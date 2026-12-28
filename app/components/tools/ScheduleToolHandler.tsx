@@ -10,6 +10,9 @@ import {
   isScheduleRejectionReason,
   type ScheduleRejectionReason,
 } from "@/lib/schedules/rejections";
+import { validateSchedule } from "@/lib/schedules/recurrence";
+import { scheduleTaskCardTarget } from "@/lib/schedules/task-card";
+import { ScheduleTaskCard, type ScheduleTaskPreview } from "./ScheduleTaskCard";
 import { ToolErrorHandler } from "./ToolErrorHandler";
 
 const WORKING: Record<string, string> = {
@@ -148,6 +151,16 @@ function failureContent(
   };
 }
 
+/** The saved task as the tool reported it; stored output is unchecked. */
+function taskPreview(schedule: any): ScheduleTaskPreview | undefined {
+  if (typeof schedule?.prompt !== "string") return undefined;
+  try {
+    return { ...validateSchedule(schedule), prompt: schedule.prompt };
+  } catch {
+    return undefined;
+  }
+}
+
 /** A real link, so Schedules can open in a new tab or be copied. */
 function SchedulesLink({
   label,
@@ -178,6 +191,7 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
   const result = output?.result ?? output;
   const icon = <CalendarClock aria-hidden="true" />;
   const action = typeof input?.action === "string" ? input.action : "";
+  const card = scheduleTaskCardTarget(part);
 
   if (state === "input-streaming" || state === "input-available")
     return status === "streaming" ? (
@@ -190,8 +204,8 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
   if (
     state === "output-error" ||
     (state === "output-available" && result?.success !== true)
-  )
-    return (
+  ) {
+    const failure = (
       <ToolErrorHandler
         content={failureContent(
           toolCallId,
@@ -200,6 +214,12 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
         )}
       />
     );
+    return card ? (
+      <ScheduleTaskCard scheduleId={card.scheduleId} fallback={failure} />
+    ) : (
+      failure
+    );
+  }
   if (state !== "output-available") return null;
 
   if (action === "list") {
@@ -217,7 +237,7 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
 
   const name =
     typeof result.schedule?.name === "string" ? result.schedule.name : "";
-  return (
+  const receipt = (
     <SchedulesLink
       label={`${DONE[action] ?? "Schedule saved"}. Open Schedules`}
     >
@@ -227,5 +247,14 @@ export const ScheduleToolHandler = memo(function ScheduleToolHandler({
         target={name || undefined}
       />
     </SchedulesLink>
+  );
+  return card ? (
+    <ScheduleTaskCard
+      scheduleId={card.scheduleId}
+      preview={taskPreview(result.schedule)}
+      fallback={receipt}
+    />
+  ) : (
+    receipt
   );
 });

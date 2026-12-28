@@ -196,21 +196,15 @@ describe("ComputerSidebar reconnect behavior", () => {
     expect(mockCloseSidebar).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
   });
-  it.each([
-    [false, "deleted"],
-    [true, "deleted"],
-    [false, "achieved"],
-    [true, "achieved"],
-  ] as const)(
-    "closes the viewed goal editor (overlay=%s, outcome=%s)",
-    (overlay, outcome) => {
+  it.each(["deleted", "achieved"] as const)(
+    "closes the viewed goal editor (outcome=%s)",
+    (outcome) => {
       const workspace = {
         activeTab: "files",
         filesSource: "workspace",
         workspacePath: "reports",
       } as const;
       writeChatComputerSidebarState("chat", workspace);
-      mockComputerSidebarOverlay = overlay;
       mockSidebarContent = { kind: "goal", chatId: "chat" };
       const goal = {
         _id: "goal",
@@ -2176,4 +2170,26 @@ it.each([
     expect(link.querySelector("img, image")).toBeNull();
   }
   expect(screen.getByText("Result excerpt")).toBeInTheDocument();
+});
+
+it.each([
+  ["failed", "Search failed"],
+  ["stopped", "Search stopped"],
+  [undefined, "No results found"],
+] as const)("explains an empty search panel (%s)", (failure, text) => {
+  render(
+    <ComputerSidebarBase
+      sidebarOpen
+      sidebarContent={{
+        query: "test",
+        results: [],
+        isSearching: false,
+        failure,
+        toolCallId: "search",
+      }}
+      closeSidebar={mockCloseSidebar}
+      status="ready"
+    />,
+  );
+  expect(screen.getByText(text)).toBeVisible();
 });

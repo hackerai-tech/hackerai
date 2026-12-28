@@ -58,6 +58,12 @@ const fitToBytes = <T extends SubagentStructuredResult>(
     ["next_steps" in result ? result.next_steps : [], 0],
     ["reproduction_steps" in result ? result.reproduction_steps : [], 0],
     [result.limitations, noticeCount], // Keep the server's own notices.
+    [
+      "unverified_assumptions" in result
+        ? (result.unverified_assumptions ?? [])
+        : [],
+      0,
+    ],
     ["artifacts" in result ? result.artifacts : [], 0],
     [result.evidence_refs, 0],
   ];
@@ -163,6 +169,9 @@ export const buildPartialSubagentResult = async ({
           : {}),
         reproduction_steps: bounded.reproduction_steps ?? [],
         limitations: [notice, ...bounded.limitations].slice(0, MAX_LIMITATIONS),
+        ...(bounded.unverified_assumptions
+          ? { unverified_assumptions: bounded.unverified_assumptions }
+          : {}),
         recommended_severity: bounded.recommended_severity ?? "info",
       },
       maxBytes,

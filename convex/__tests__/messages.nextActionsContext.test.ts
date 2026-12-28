@@ -74,7 +74,6 @@ function buildHeavyMessages() {
   const largeRawSnapshot = "\x1b[32mraw-ansi-\x1b[0m".repeat(8_000); // ~144 KB
   const makeAssistant = (id: string, text: string, goalAchieved?: number) => ({
     _id: `doc-${id}` as Id<"messages">,
-    _creationTime: 2_000,
     id,
     chat_id: CHAT_ID,
     user_id: USER_ID,
@@ -102,7 +101,6 @@ function buildHeavyMessages() {
   });
   const makeUser = (id: string, text: string) => ({
     _id: `doc-${id}` as Id<"messages">,
-    _creationTime: 1_000,
     id,
     chat_id: CHAT_ID,
     user_id: USER_ID,
@@ -110,7 +108,7 @@ function buildHeavyMessages() {
     parts: [{ type: "text", text }],
   });
 
-  // Newest-first (6 turns, ~720 KB raw)
+  // Newest-first (~720 KB raw). msg-0 is outside the six-message window.
   return [
     makeAssistant("msg-6", "Completed port enumeration and found open 8443."),
     makeUser("msg-5", "Check TLS configuration on port 8443."),
@@ -118,7 +116,8 @@ function buildHeavyMessages() {
     makeUser("msg-3", "Run service detection on the authorized lab host."),
     makeAssistant("msg-2", "Lab environment is ready for enumeration."),
     makeUser("msg-1", "Let's test the lab target."),
-  ];
+    makeAssistant("msg-0", "Which target is in scope?"),
+  ].map((message, index) => ({ ...message, _creationTime: 2_000 - index }));
 }
 
 function buildHeavyChat(overrides: Record<string, unknown> = {}) {
@@ -156,7 +155,8 @@ function createMockCtx({
   messages: Array<Record<string, unknown>>;
   predictionsEnabled?: boolean;
 }) {
-  const messageTakeCalls: number[] = [];
+  // Convex charges every returned document, even one already read by the query.
+  const messageReads: Record<string, number> = {};
   const ctx = {
     db: {
       query: jest.fn((table: string) => {
@@ -178,14 +178,34 @@ function createMockCtx({
         }
         if (table === "messages") {
           return {
-            withIndex: jest.fn().mockReturnValue({
-              order: jest.fn().mockReturnValue({
-                first: jest.fn<any>().mockResolvedValue(messages[0] ?? null),
-                take: jest.fn<any>().mockImplementation(async (n: number) => {
-                  messageTakeCalls.push(n);
-                  return messages.slice(0, n);
-                }),
-              }),
+            withIndex: jest.fn((_index: string, range: (q: any) => unknown) => {
+              let rows = messages;
+              const q = {
+                eq: (field: string, value: unknown) => {
+                  rows = rows.filter((row) => row[field] === value);
+                  return q;
+                },
+                lt: (field: string, value: number) => {
+                  rows = rows.filter((row) => (row[field] as number) < value);
+                  return q;
+                },
+              };
+              range(q);
+              const take = async (n: number) => {
+                const page = rows.slice(0, n);
+                for (const { id } of page as Array<{ id: string }>)
+                  messageReads[id] = (messageReads[id] ?? 0) + 1;
+                return page;
+              };
+              return {
+                order: (direction: "asc" | "desc") => {
+                  if (direction === "asc") rows = [...rows].reverse();
+                  return {
+                    first: async () => (await take(1))[0] ?? null,
+                    take,
+                  };
+                },
+              };
             }),
           };
         }
@@ -197,7 +217,7 @@ function createMockCtx({
       }),
     },
   };
-  return { ctx: ctx as any, messageTakeCalls };
+  return { ctx: ctx as any, messageReads };
 }
 
 describe("next-actions projected Convex queries", () => {
@@ -222,7 +242,7 @@ describe("next-actions projected Convex queries", () => {
     };
     const chat = buildHeavyChat({ next_actions: savedState });
     const messages = buildHeavyMessages();
-    const { ctx, messageTakeCalls } = createMockCtx({ chat, messages });
+    const { ctx, messageReads } = createMockCtx({ chat, messages });
 
     const { getNextActionsContextForBackend } = await import("../messages");
     const result = await getNextActionsContextForBackend.handler(ctx, {
@@ -235,8 +255,8 @@ describe("next-actions projected Convex queries", () => {
       includeSources: false,
     });
 
-    // Only inspected the single newest message; never loaded messages 2..6.
-    expect(messageTakeCalls).toEqual([1]);
+    // Only inspected the single newest message; never loaded older ones.
+    expect(messageReads).toEqual({ "msg-6": 1 });
     expect(result.preferenceEnabled).toBe(true);
     expect(result.latestMessage).toEqual({
       id: "msg-6",
@@ -263,7 +283,7 @@ describe("next-actions projected Convex queries", () => {
   it("fresh generation projects bounded sources (<=12k chars) without raw tool outputs and cuts wire bytes by >98%", async () => {
     const chat = buildHeavyChat();
     const messages = buildHeavyMessages();
-    const { ctx, messageTakeCalls } = createMockCtx({ chat, messages });
+    const { ctx, messageReads } = createMockCtx({ chat, messages });
 
     const { getNextActionsContextForBackend } = await import("../messages");
     const result = await getNextActionsContextForBackend.handler(ctx, {
@@ -277,8 +297,22 @@ describe("next-actions projected Convex queries", () => {
       minFinishedAt: 1_700_000_000_000 - 60_000,
     });
 
-    expect(messageTakeCalls).toEqual([1, 6]);
-    expect(result.sources.length).toBe(6);
+    expect(messageReads).toEqual({
+      "msg-6": 1,
+      "msg-5": 1,
+      "msg-4": 1,
+      "msg-3": 1,
+      "msg-2": 1,
+      "msg-1": 1,
+    });
+    expect(result.sources.map(({ id }: { id: string }) => id).sort()).toEqual([
+      "msg-1",
+      "msg-2",
+      "msg-3",
+      "msg-4",
+      "msg-5",
+      "msg-6",
+    ]);
     const totalSourceChars = result.sources.reduce(
       (sum, item) => sum + item.text.length,
       0,
@@ -306,6 +340,101 @@ describe("next-actions projected Convex queries", () => {
     const projectedWireBytes = Buffer.byteLength(serialized, "utf8");
     expect(1 - projectedWireBytes / legacyWireBytes).toBeGreaterThan(0.98);
   });
+
+  it("looks past a hidden newest message without widening the six-message window", async () => {
+    const [newest, ...older] = buildHeavyMessages();
+    const { ctx, messageReads } = createMockCtx({
+      chat: buildHeavyChat(),
+      messages: [
+        { ...newest, id: "hidden", _creationTime: 2_001, is_hidden: true },
+        newest,
+        ...older,
+      ],
+    });
+
+    const { getNextActionsContextForBackend } = await import("../messages");
+    const result = await getNextActionsContextForBackend.handler(ctx, {
+      serviceKey: SERVICE_KEY,
+      userId: USER_ID,
+      chatId: CHAT_ID,
+      messageId: "msg-6",
+      includeSaved: true,
+      includeSources: true,
+      minFinishedAt: 1_700_000_000_000 - 60_000,
+    });
+
+    expect(messageReads).toEqual({
+      hidden: 1,
+      "msg-6": 1,
+      "msg-5": 1,
+      "msg-4": 1,
+      "msg-3": 1,
+      "msg-2": 1,
+    });
+    expect(result.latestMessage).toEqual({
+      id: "msg-6",
+      role: "assistant",
+      goalAchieved: false,
+    });
+    expect(result.hasLatestSourceContext).toBe(true);
+    expect(result.sources.map(({ id }: { id: string }) => id).sort()).toEqual([
+      "msg-2",
+      "msg-3",
+      "msg-4",
+      "msg-5",
+      "msg-6",
+    ]);
+  });
+
+  it.each([
+    {
+      name: "a stale request",
+      args: { messageId: "msg-4" },
+      goal: undefined,
+      expected: { goalAchieved: false, hasLatestSourceContext: false },
+    },
+    {
+      name: "an expired answer",
+      args: { minFinishedAt: 1_700_000_000_001 },
+      goal: undefined,
+      expected: { goalAchieved: false, hasLatestSourceContext: true },
+    },
+    {
+      name: "a finished goal",
+      args: {},
+      goal: { achievedElapsedMs: 12_345 },
+      expected: { goalAchieved: true, hasLatestSourceContext: false },
+    },
+  ])(
+    "reads only the newest message for $name",
+    async ({ args, goal, expected }) => {
+      const [newest, ...older] = buildHeavyMessages();
+      const { ctx, messageReads } = createMockCtx({
+        chat: buildHeavyChat(),
+        messages: [{ ...newest, ...(goal ? { goal } : {}) }, ...older],
+      });
+
+      const { getNextActionsContextForBackend } = await import("../messages");
+      const result = await getNextActionsContextForBackend.handler(ctx, {
+        serviceKey: SERVICE_KEY,
+        userId: USER_ID,
+        chatId: CHAT_ID,
+        messageId: "msg-6",
+        includeSaved: true,
+        includeSources: true,
+        minFinishedAt: 1_700_000_000_000 - 60_000,
+        ...args,
+      });
+
+      expect(messageReads).toEqual({ "msg-6": 1 });
+      expect(result).toMatchObject({
+        latestMessage: { id: "msg-6", goalAchieved: expected.goalAchieved },
+        hasLatestSourceContext: expected.hasLatestSourceContext,
+        saved: null,
+        sources: [],
+      });
+    },
+  );
 
   it("withholds saved batch when user is suspended or deletion-fenced", async () => {
     const savedState = {

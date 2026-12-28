@@ -311,6 +311,18 @@ export async function readLocalFile(
   }
 }
 
+function decodePreviewBytes(base64: string): Uint8Array<ArrayBuffer> {
+  if (typeof Uint8Array.fromBase64 === "function") {
+    return Uint8Array.fromBase64(base64);
+  }
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
 /** Preview reads stay on-device and are bounded again by the native command. */
 export async function readLocalPreviewFile(path: string): Promise<File> {
   if (!detectTauri()) throw new Error("Local previews require Desktop");
@@ -318,9 +330,7 @@ export async function readLocalPreviewFile(path: string): Promise<File> {
   const data = await invoke<LocalFileData>("read_local_preview_file", {
     path,
   });
-  const bytes = Uint8Array.from(atob(data.base64), (char) =>
-    char.charCodeAt(0),
-  );
+  const bytes = decodePreviewBytes(data.base64);
   return new File([bytes], data.name, {
     type: data.mediaType,
     lastModified: data.lastModified,

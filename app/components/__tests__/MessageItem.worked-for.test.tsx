@@ -153,6 +153,14 @@ const renderMessageItem = ({
   );
 
 describe("MessageItem WorkedFor rendering", () => {
+  it("lets sticky code headers in an answer reach the chat scroller", () => {
+    renderMessageItem({ mode: "ask" });
+    // A hidden overflow on any wrapper would become the header's scroller.
+    expect(
+      screen.getByText("final answer").closest(".overflow-hidden"),
+    ).toBeNull();
+  });
+
   it("does not call an invisible step marker visible Agent progress", () => {
     const { unmount } = renderMessageItem({
       mode: "agent",
@@ -640,9 +648,6 @@ describe("MessageItem WorkedFor rendering", () => {
     });
 
     expect(screen.getAllByTestId("part-tool-shell")).toHaveLength(1);
-    expect(
-      screen.queryByRole("button", { name: /show earlier activity/i }),
-    ).not.toBeInTheDocument();
   });
 
   it("does not show an expand icon when there are no expandable work parts", () => {

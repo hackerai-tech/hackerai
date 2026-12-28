@@ -1,6 +1,7 @@
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { accessLocalWorkspaceFiles } from "@/lib/sandbox/local-workspace-files";
+import { isEnvironmentPreference } from "@/lib/sandbox/environment";
 import { resolveProjectExecutionContext } from "@/lib/chat/project-context";
 import { NextRequest, NextResponse } from "next/server";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
@@ -96,11 +97,17 @@ async function authorize(
   chatId: string,
   progress: { stage: Stage } = { stage: "auth" },
   historyAccess?: Parameters<typeof assertUserCanAccessChatHistory>[1],
+  options: { requireSubscription?: boolean } = {},
 ) {
   progress.stage = "auth";
-  let session;
+  let session: { userId: string; subscription?: string };
   try {
-    session = await getUserIDAndPro(req);
+    session =
+      options.requireSubscription === false
+        ? await getUserIDAndPro(req, undefined, undefined, {
+            skipEntitlements: true,
+          })
+        : await getUserIDAndPro(req);
   } catch {
     throw new AuthorizationRejection("unauthorized", 401, "unauthenticated");
   }
@@ -520,11 +527,17 @@ export async function GET(req: NextRequest) {
     // Read-only capability probe: it may retry one transport failure or plain
     // HTTP 503 of the history read. POST keeps the single read before any
     // sandbox access.
-    await authorize(req, chatId, undefined, {
-      retryNetworkFailure: true,
-      retryServiceUnavailable: true,
-      signal: req.signal,
-    });
+    await authorize(
+      req,
+      chatId,
+      undefined,
+      {
+        retryNetworkFailure: true,
+        retryServiceUnavailable: true,
+        signal: req.signal,
+      },
+      { requireSubscription: false },
+    );
     return json({ enabled: true });
   } catch (error) {
     return failure(error);
@@ -593,7 +606,11 @@ export async function POST(req: NextRequest) {
         return reject("rate_limited", 429, { reason: "rate_limited" });
     }
     let normalizedPreference = preference;
-    if (local) {
+    if (
+      local &&
+      preference !== "desktop" &&
+      !isEnvironmentPreference(preference)
+    ) {
       progress.stage = "environment";
       const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
       if (!serviceKey)

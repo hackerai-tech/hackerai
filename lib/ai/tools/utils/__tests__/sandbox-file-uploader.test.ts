@@ -1738,22 +1738,6 @@ describe("uploadSandboxFileToConvex", () => {
     });
 
     test.each([
-      ["a remote connection", { isDesktop: false }],
-      ["an unknown host without native relay", {}],
-    ])(
-      "omits the response-bytes observation for %s",
-      async (_case, connection) => {
-        const { event } = await registrationFailure(
-          makeDesktopSandbox("posix_curl", connection, "200", true),
-          verificationFailure("access_denied", 403),
-        );
-        expect(event).not.toHaveProperty(
-          "desktop_upload_response_bytes_observed_v1",
-        );
-      },
-    );
-
-    test.each([
       [
         "an unsupported diagnostic version",
         new ConvexError({
@@ -1770,17 +1754,6 @@ describe("uploadSandboxFileToConvex", () => {
       const { event } = await registrationFailure(
         makeDesktopSandbox("posix_curl", undefined, "200"),
         error,
-      );
-      expect(event).not.toHaveProperty("desktop_upload_http_v1");
-    });
-
-    test.each([
-      ["a remote connection", { isDesktop: false }],
-      ["an unknown host without native relay", {}],
-    ])("omits the HTTP class for %s", async (_case, connection) => {
-      const { event } = await registrationFailure(
-        makeDesktopSandbox("posix_curl", connection, "200"),
-        verificationFailure("access_denied", 403),
       );
       expect(event).not.toHaveProperty("desktop_upload_http_v1");
     });

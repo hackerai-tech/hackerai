@@ -788,7 +788,9 @@ describe("userResearch.completeRun", () => {
       const result = completeRun.handler(ctx as never, {
         serviceKey: "service-key",
         analysisId: "analysis-1",
-        report: { coverage: { profilesFailed: 0 } } as never,
+        report: {
+          coverage: { usersAnalyzed: profileCount, profilesFailed: 0 },
+        } as never,
         model: "x-ai/grok-4.6",
         promptVersion: "user-research-v4",
       });
@@ -812,4 +814,42 @@ describe("userResearch.completeRun", () => {
       }
     },
   );
+
+  it("rejects a report whose analyzed count no longer matches stored profiles", async () => {
+    const insert = jest.fn();
+    const patch = jest.fn();
+    const ctx = {
+      db: {
+        query: jest.fn((table: string) => ({
+          withIndex: jest.fn(() => ({
+            unique: jest.fn(async () =>
+              table === "research_runs"
+                ? { _id: "run-1", status: "running" }
+                : null,
+            ),
+            take: jest.fn(async () => [
+              { _id: "profile-1", input_tokens: 10, output_tokens: 5 },
+            ]),
+          })),
+        })),
+        insert,
+        patch,
+      },
+    };
+    const { completeRun } = await import("../userResearch");
+
+    await expect(
+      completeRun.handler(ctx as never, {
+        serviceKey: "service-key",
+        analysisId: "analysis-1",
+        report: {
+          coverage: { usersAnalyzed: 2, profilesFailed: 0 },
+        } as never,
+        model: "x-ai/grok-4.6",
+        promptVersion: "user-research-v4",
+      }),
+    ).rejects.toThrow("Research profiles changed");
+    expect(insert).not.toHaveBeenCalled();
+    expect(patch).not.toHaveBeenCalled();
+  });
 });

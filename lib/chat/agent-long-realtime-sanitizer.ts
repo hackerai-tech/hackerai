@@ -121,19 +121,13 @@ const compactValueForRealtime = (
 const compactErrorText = (value: unknown): unknown =>
   typeof value === "string" ? truncateMiddle(value, 4_000) : value;
 
-const splitString = (
+const splitOversizedString = (
   value: string,
-  getCandidateBytes?: (candidate: string) => number,
+  getCandidateBytes: (candidate: string) => number,
 ): string[] | null => {
-  const candidateFits = (candidate: string) => {
-    const bytes =
-      getCandidateBytes?.(candidate) ?? encoder.encode(candidate).byteLength;
-    return bytes <= AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES;
-  };
-
-  if (candidateFits(value)) {
-    return [value];
-  }
+  if (value.length === 0) return null;
+  const candidateFits = (candidate: string) =>
+    getCandidateBytes(candidate) <= AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES;
 
   const parts: string[] = [];
   let index = 0;
@@ -166,11 +160,10 @@ const withSplitStringField = (
   const value = chunk[field];
   if (typeof value !== "string") return null;
 
-  const parts = splitString(value, (candidate) =>
+  const parts = splitOversizedString(value, (candidate) =>
     getSerializedBytes({ ...chunk, [field]: candidate }),
   );
-  if (!parts) return null;
-  if (parts.length === 1) return null;
+  if (!parts || parts.length <= 1) return null;
 
   return parts.map((part) => ({
     ...chunk,
@@ -191,7 +184,7 @@ const withSplitNestedStringField = (
   const value = (container as Record<string, unknown>)[field];
   if (typeof value !== "string") return null;
 
-  const parts = splitString(value, (candidate) =>
+  const parts = splitOversizedString(value, (candidate) =>
     getSerializedBytes({
       ...chunk,
       [containerField]: {
@@ -200,8 +193,7 @@ const withSplitNestedStringField = (
       },
     }),
   );
-  if (!parts) return null;
-  if (parts.length === 1) return null;
+  if (!parts || parts.length <= 1) return null;
 
   const baseId = typeof chunk.id === "string" ? chunk.id : chunk.type;
   return parts.map((part, index) => ({
@@ -309,6 +301,11 @@ const minimalKnownChunk = (
 export const sanitizeAgentLongRealtimeChunk = (
   chunk: AgentLongStreamChunk,
 ): AgentLongStreamChunk[] => {
+  const originalBytes = getSerializedBytes(chunk);
+  if (originalBytes <= AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES) {
+    return [chunk];
+  }
+
   const splitDelta =
     (chunk.type === "text-delta" || chunk.type === "reasoning-delta") &&
     withSplitStringField(chunk, "delta");
@@ -323,11 +320,6 @@ export const sanitizeAgentLongRealtimeChunk = (
     chunk.type === "data-terminal" &&
     withSplitNestedStringField(chunk, "data", "terminal");
   if (splitTerminal) return splitTerminal;
-
-  const originalBytes = getSerializedBytes(chunk);
-  if (originalBytes <= AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES) {
-    return [chunk];
-  }
 
   const compacted = compactKnownOversizedChunk(chunk);
   if (getSerializedBytes(compacted) <= AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES) {

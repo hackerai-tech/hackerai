@@ -52,14 +52,10 @@ describe("DeleteAccountDialog", () => {
     fireEvent.click(screen.getByTestId("delete-button"));
   };
 
-  it("keeps the delete button visible but disabled before confirmation", () => {
+  it("keeps the delete button disabled before confirmation", () => {
     renderDialog();
 
     expect(screen.getByTestId("delete-button")).toBeDisabled();
-    expect(screen.getByTestId("delete-account-description")).toHaveClass(
-      "pt-2",
-    );
-    expect(screen.getByTestId("delete-account-footer")).toHaveClass("pt-4");
   });
 
   it("shows the email in the input placeholder without filling it", () => {

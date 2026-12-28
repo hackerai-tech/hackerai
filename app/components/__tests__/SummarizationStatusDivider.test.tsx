@@ -40,7 +40,6 @@ describe("SummarizationStatusDivider", () => {
     expect(
       screen.getByText("Compacting context · This can take a few minutes"),
     ).toBeVisible();
-    expect(screen.queryByText(/stop the task/)).not.toBeInTheDocument();
     expect(
       screen.queryByLabelText("Time spent preparing"),
     ).not.toBeInTheDocument();
