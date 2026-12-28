@@ -1428,6 +1428,28 @@ describe("the independent check in a bug bounty report", () => {
     }
   });
 
+  it("redacts late inline Cookie pairs past 33 pairs and Digest values containing double quotes", async () => {
+    const prefix = Array.from({ length: 34 }, (_, i) => `c${i}=x`).join("; ");
+    const lateCookie = "cookie_late_778899";
+    const quotedInnerNonce = 'nonce "with quotes" 778899';
+    const quotedInnerResp = 'resp "inner" 554433';
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Cookie: ${prefix}; sid="${lateCookie}". Echoed ${lateCookie}.`,
+      steps: [
+        `Sent Authorization: Digest nonce='${quotedInnerNonce}', response=\`${quotedInnerResp}\`. Echoed ${quotedInnerNonce} and ${quotedInnerResp}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [lateCookie, quotedInnerNonce, quotedInnerResp]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
   it("downloads a refuted finding only with the user's confirmation", async () => {
     check = { ...check, status: "refuted" };
     await expect(renderBountyReportDownload(on)).resolves.toMatchObject({

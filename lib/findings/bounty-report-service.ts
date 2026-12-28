@@ -540,73 +540,99 @@ export type BountyReportCheck = { refuted: boolean; markdown: string };
 
 const INLINE_AUTH_HEADER =
   /\b((?:proxy-)?authorization)[ \t]*:[ \t]*["'`]?(bearer|basic|token|negotiate|ntlm|apikey)[ \t]+["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
-const INLINE_DIGEST_HEADER =
-  /\b((?:proxy-)?authorization)[ \t]*:[ \t]*["'`]?(digest)[ \t]+([A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*(?:"[^"\r\n]{0,1024}"|'[^'\r\n]{0,1024}'|`[^`\r\n]{0,1024}`|[^\s,;'"`)\]]{1,1024})(?:[ \t]*,[ \t]*[A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*(?:"[^"\r\n]{0,1024}"|'[^'\r\n]{0,1024}'|`[^`\r\n]{0,1024}`|[^\s,;'"`)\]]{1,1024})){0,32})/gi;
-const INLINE_COOKIE_HEADER =
-  /\b((?:set-)?cookie)[ \t]*:[ \t]*["'`]?([A-Za-z0-9_.-]{1,64}=(?:(?:"[^";\r\n]{0,1024}")|(?:'[^';\r\n]{0,1024}')|(?:`[^`;\r\n]{0,1024}`)|[^\s,;'"`)\]]{0,1024})(?:[ \t]*;[ \t]*[A-Za-z0-9_.-]{1,64}=(?:(?:"[^";\r\n]{0,1024}")|(?:'[^';\r\n]{0,1024}')|(?:`[^`;\r\n]{0,1024}`)|[^\s,;'"`)\]]{0,1024})){0,32})["'`]?/gi;
+const INLINE_DIGEST_START =
+  /\b(?:proxy-)?authorization[ \t]*:[ \t]*["'`]?digest[ \t]+/gi;
+const DIGEST_PARAM_STICKY =
+  /([A-Za-z0-9_.-]{1,64})[ \t]*=[ \t]*(?:"([^"\r\n]{0,1024})"|'([^'\r\n]{0,1024})'|`([^`\r\n]{0,1024})`|([^\s,;'"`)\]]{0,1024}))/y;
+const DIGEST_SEP_STICKY = /[ \t]*,[ \t]*/y;
+const DIGEST_SENSITIVE_PARAM = /^(?:response|nonce|cnonce)$/i;
+const INLINE_COOKIE_START = /\b((?:set-)?cookie)[ \t]*:[ \t]*["'`]?/gi;
+const COOKIE_PAIR_STICKY =
+  /([A-Za-z0-9_.-]{1,64})=(?:"([^";\r\n]{0,1024})"|'([^';\r\n]{0,1024})'|`([^`;\r\n]{0,1024})`|([^\s,;'"`)\]]{0,1024}))/y;
+const COOKIE_SEP_STICKY = /[ \t]*;[ \t]*/y;
 const INLINE_TOKEN_HEADER =
   /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 
 const stripTrailingPunctuation = (value: string) =>
   value.replace(/[.,;:!?]+$/, "");
 
-const normalizeInlineDigestParams = (raw: string): string =>
-  stripTrailingPunctuation(raw).replace(
-    /(\b[A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*)(?:"[^"\r\n]{0,1024}"|'([^'\r\n]{0,1024})'|`([^`\r\n]{0,1024})`)/g,
-    (full, prefix: string, singleVal?: string, backtickVal?: string) => {
-      const inner = singleVal ?? backtickVal;
-      if (inner === undefined || inner.includes('"')) return full;
-      return `${prefix}"${inner}"`;
-    },
-  );
-
-const normalizeInlineCookiePairs = (raw: string): string =>
-  raw
-    .split(";")
-    .map((pair) => {
-      const eq = pair.indexOf("=");
-      if (eq <= 0) return "";
-      const name = pair.slice(0, eq).trim();
-      let value = pair.slice(eq + 1).trim();
-      if (value.length >= 2 && value.startsWith("`") && value.endsWith("`")) {
-        value = value.slice(1, -1);
-      } else if (!(
-        value.length >= 2 &&
-        ((value.startsWith('"') && value.endsWith('"')) ||
-          (value.startsWith("'") && value.endsWith("'")))
-      )) {
-        value = stripTrailingPunctuation(value);
-      }
-      return `${name}=${value}`;
-    })
-    .filter(Boolean)
-    .join("; ");
+const addDecodedVariant = (values: string[], raw: string) => {
+  const value = raw.trim();
+  if (!value) return;
+  values.push(value);
+  if (/%[0-9A-Fa-f]{2}/.test(value)) {
+    try {
+      const decoded = decodeURIComponent(value);
+      if (decoded !== value) values.push(decoded);
+    } catch {
+      // Not valid percent-encoding: keep the raw value.
+    }
+  }
+};
 
 /**
  * Validator summaries and steps are prose, so headers often appear mid-sentence
- * rather than at line start. Lift inline credential headers into standalone
- * lines so `collectCredentialValues` applies the same rules to them.
+ * rather than at line start. Scan inline credential headers linearly without
+ * pair-count caps so late Cookie pairs and quoted Digest parameters (including
+ * values containing spaces or double quotes) are always captured.
  */
-const extractInlineCheckHeaderLines = (text: string): string[] => {
-  if (!text.includes(":")) return [];
-  const lines: string[] = [];
+const extractInlineCheckCredentials = (
+  text: string,
+): { headerLines: string[]; values: string[] } => {
+  if (!text.includes(":")) return { headerLines: [], values: [] };
+  const headerLines: string[] = [];
+  const values: string[] = [];
   for (const match of text.matchAll(INLINE_AUTH_HEADER)) {
     const token = stripTrailingPunctuation(match[3]);
-    if (token) lines.push(`${match[1]}: ${match[2]} ${token}`);
+    if (token) headerLines.push(`${match[1]}: ${match[2]} ${token}`);
   }
-  for (const match of text.matchAll(INLINE_DIGEST_HEADER)) {
-    const params = normalizeInlineDigestParams(match[3]);
-    if (params) lines.push(`${match[1]}: ${match[2]} ${params}`);
+  for (const match of text.matchAll(INLINE_DIGEST_START)) {
+    let pos = (match.index ?? 0) + match[0].length;
+    while (pos < text.length) {
+      DIGEST_PARAM_STICKY.lastIndex = pos;
+      const param = DIGEST_PARAM_STICKY.exec(text);
+      if (!param) break;
+      pos = DIGEST_PARAM_STICKY.lastIndex;
+      if (DIGEST_SENSITIVE_PARAM.test(param[1])) {
+        const quoted = param[2] ?? param[3] ?? param[4];
+        const raw =
+          quoted !== undefined ? quoted : stripTrailingPunctuation(param[5]);
+        addDecodedVariant(values, raw);
+      }
+      DIGEST_SEP_STICKY.lastIndex = pos;
+      const sep = DIGEST_SEP_STICKY.exec(text);
+      if (!sep) break;
+      pos = DIGEST_SEP_STICKY.lastIndex;
+    }
   }
-  for (const match of text.matchAll(INLINE_COOKIE_HEADER)) {
-    const pairs = normalizeInlineCookiePairs(match[2]);
-    if (pairs) lines.push(`${match[1]}: ${pairs}`);
+  for (const match of text.matchAll(INLINE_COOKIE_START)) {
+    let pos = (match.index ?? 0) + match[0].length;
+    const isSetCookie = match[1].toLowerCase() === "set-cookie";
+    let pairIndex = 0;
+    while (pos < text.length) {
+      COOKIE_PAIR_STICKY.lastIndex = pos;
+      const pair = COOKIE_PAIR_STICKY.exec(text);
+      if (!pair) break;
+      pos = COOKIE_PAIR_STICKY.lastIndex;
+      if (!isSetCookie || pairIndex === 0) {
+        const quoted = pair[2] ?? pair[3] ?? pair[4];
+        const raw =
+          quoted !== undefined ? quoted : stripTrailingPunctuation(pair[5]);
+        addDecodedVariant(values, raw);
+      }
+      pairIndex++;
+      if (isSetCookie) break;
+      COOKIE_SEP_STICKY.lastIndex = pos;
+      const sep = COOKIE_SEP_STICKY.exec(text);
+      if (!sep) break;
+      pos = COOKIE_SEP_STICKY.lastIndex;
+    }
   }
   for (const match of text.matchAll(INLINE_TOKEN_HEADER)) {
     const token = stripTrailingPunctuation(match[2]);
-    if (token) lines.push(`${match[1]}: ${token}`);
+    if (token) headerLines.push(`${match[1]}: ${token}`);
   }
-  return lines;
+  return { headerLines, values };
 };
 
 /**
@@ -631,14 +657,15 @@ const redactCheckForBounty = (
       ...(check.limitations ?? []),
       ...(check.unverified_assumptions ?? []),
     ];
-    const inlineHeaders = rawCheckSources.flatMap(
-      extractInlineCheckHeaderLines,
-    );
-    const matcher = createValueMatcher(
-      [...findingSources, ...rawCheckSources, ...inlineHeaders].flatMap(
+    const inline = rawCheckSources.map(extractInlineCheckCredentials);
+    const inlineHeaders = inline.flatMap((entry) => entry.headerLines);
+    const inlineValues = inline.flatMap((entry) => entry.values);
+    const matcher = createValueMatcher([
+      ...[...findingSources, ...rawCheckSources, ...inlineHeaders].flatMap(
         collectCredentialValues,
       ),
-    );
+      ...inlineValues,
+    ]);
     const redactText = (text: string) =>
       redactSecrets(text, findSecrets(text, matcher), () => "<REDACTED>");
     const redactedCheck = {

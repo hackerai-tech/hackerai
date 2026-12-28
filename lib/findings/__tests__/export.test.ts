@@ -294,10 +294,24 @@ describe("independent check in an exported finding", () => {
       tildeAndComment.indexOf("## Independent check"),
       tildeAndComment.indexOf("## Description"),
     );
-    expect(sec).toContain("\\~\\~\\~summary \\<!-- hidden");
-    expect(sec).toContain("1. \\<!-- step comment");
+    expect(sec).toContain("\\~\\~\\~summary <\\!-- hidden");
+    expect(sec).toContain("1. \\<\\!-- step comment");
     expect(sec).not.toMatch(/(^|\n)~~~(\s|$)/);
     expect(tildeAndComment).toContain("## Description");
+
+    const linkAndImage = renderFindingsMarkdown(
+      withCheck({
+        ...check,
+        summary: "see ![x](http://host/a) and [y](https://example.test)",
+      }),
+    );
+    const mediaSec = linkAndImage.slice(
+      linkAndImage.indexOf("## Independent check"),
+      linkAndImage.indexOf("## Description"),
+    );
+    expect(mediaSec).toContain(
+      "see \\!\\[x\\](http://host/a) and \\[y\\](https://example.test)",
+    );
   });
 
   it("preserves literal Windows backslashes in HTML and PDF while escaping them in Markdown", async () => {
