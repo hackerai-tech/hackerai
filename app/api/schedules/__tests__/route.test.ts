@@ -814,11 +814,22 @@ describe("GET /api/schedules list read over the signed service transport", () =>
   const clear = success(null);
   const current = [{ id: "schedule-current", name: "Current" }];
   // Request sent, no headers, and the transport ignores its abort signal.
+  // A release delivers the late reply.
   const releases: (() => void)[] = [];
-  const stalled: Reply = () =>
-    new Promise<Response>((resolve) =>
-      releases.push(() => resolve(success(null)())),
-    );
+  const stall =
+    (late: Reply = clear): Reply =>
+    () =>
+      new Promise<Response>((resolve) => releases.push(() => resolve(late())));
+  const stalled = stall();
+  // Resolves once the transport receives this read, after real WebCrypto.
+  const received = (reply: Reply) => {
+    const dispatched = Promise.withResolvers<void>();
+    const tracked: Reply = () => {
+      dispatched.resolve();
+      return reply();
+    };
+    return { dispatched: dispatched.promise, reply: tracked };
+  };
   const replies = new Map<string, Reply[]>();
   const transport = jest.fn<Promise<Response>, Parameters<typeof fetch>>(
     async (_input, init) => {
@@ -917,6 +928,186 @@ describe("GET /api/schedules list read over the signed service transport", () =>
       warnSpy.mockRestore();
       infoSpy.mockRestore();
     }
+  });
+
+  it("retries a list read without headers after 10s and ignores its late reply", async () => {
+    arrange(HISTORY, clear);
+    const first = received(stall(success([{ id: "schedule-stale" }])));
+    const retry = received(success(current));
+    arrange(LIST, first.reply, retry.reply);
+
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the first list read", first.dispatched, pending);
+    await jest.advanceTimersByTimeAsync(9_999);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+    await jest.advanceTimersByTimeAsync(1);
+    await beforeResponse("the list retry", started, pending);
+    // The aborted first transport replies anyway, during the backoff.
+    for (const release of releases.splice(0)) release();
+    await jest.advanceTimersByTimeAsync(250);
+    await beforeResponse("the retried list read", retry.dispatched, pending);
+    const response = await pending;
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({
+      enabled: true,
+      agentEnabled: true,
+      visible: true,
+      schedules: current,
+    });
+    expect(reads()).toEqual([HISTORY, LIST, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([
+      {
+        event: "schedules_list_read_retry",
+        reason: "deadline_exceeded",
+        retry_limit: 1,
+        retry_window_ms: 4_000,
+      },
+    ]);
+    expect(logs(infoSpy, "schedules_list_read_retry_result")).toEqual([
+      expect.objectContaining({
+        reason: "deadline_exceeded",
+        outcome: "read_succeeded",
+      }),
+    ]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a late first reply from classifying a failed retry", async () => {
+    arrange(HISTORY, clear);
+    const first = received(stall(status(502)));
+    const retry = received(status(503));
+    arrange(LIST, first.reply, retry.reply);
+
+    const started = retryStarted();
+    const pending = get();
+    await beforeResponse("the first list read", first.dispatched, pending);
+    await jest.advanceTimersByTimeAsync(10_000);
+    await beforeResponse("the list retry", started, pending);
+    for (const release of releases.splice(0)) release();
+    await jest.advanceTimersByTimeAsync(250);
+    await beforeResponse("the retried list read", retry.dispatched, pending);
+    const response = await pending;
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry_result")).toEqual([
+      expect.objectContaining({
+        reason: "deadline_exceeded",
+        outcome: "exhausted",
+      }),
+    ]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        {
+          errorType: "Error",
+          schedules_get_stage_v1: "load_schedules",
+          schedules_list_initial_response_v1: "unobserved",
+        },
+      ],
+    ]);
+  });
+
+  it("does not retry a stalled list read once the request is canceled", async () => {
+    arrange(HISTORY, clear);
+    const first = received(stalled);
+    arrange(LIST, first.reply, success(current));
+
+    const pending = get();
+    await beforeResponse("the first list read", first.dispatched, pending);
+    await jest.advanceTimersByTimeAsync(5_000);
+    requestController.abort();
+    const response = await pending;
+    await jest.advanceTimersByTimeAsync(10_000);
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        {
+          // The request's own abort reason, not a list deadline.
+          errorType: expect.not.stringMatching(/^TimeoutError$/),
+          schedules_get_stage_v1: "load_schedules",
+          schedules_list_initial_response_v1: "unobserved",
+        },
+      ],
+    ]);
+  });
+
+  it("ends a stalled list read at 10s once the history retry spent the budget", async () => {
+    arrange(HISTORY, status(502), clear);
+    const first = received(stalled);
+    arrange(LIST, first.reply, success(current));
+
+    const started = retryStarted("history_access_gate_read_retry");
+    const pending = get();
+    await beforeResponse("the history retry", started, pending);
+    await jest.advanceTimersByTimeAsync(250);
+    await beforeResponse("the stalled list read", first.dispatched, pending);
+    // Past a retry's backoff, so a wrongful retry returns its schedules.
+    await jest.advanceTimersByTimeAsync(10_250);
+    const response = await pending;
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        {
+          errorType: "TimeoutError",
+          schedules_get_stage_v1: "load_schedules",
+          schedules_list_initial_response_v1: "unobserved",
+        },
+      ],
+    ]);
+  });
+
+  it("does not retry a list read whose body stalls after headers", async () => {
+    arrange(HISTORY, clear);
+    // The body is requested only after the headers reach the observer.
+    const bodyRequested = Promise.withResolvers<void>();
+    const stalledBody = () =>
+      new Response(
+        new ReadableStream(
+          {
+            start(controller) {
+              releases.push(() => controller.close());
+            },
+            pull() {
+              bodyRequested.resolve();
+              return new Promise<void>(() => {});
+            },
+          },
+          { highWaterMark: 0 },
+        ),
+      );
+    arrange(LIST, stalledBody, success(current));
+
+    const pending = get();
+    await beforeResponse("the list body read", bodyRequested.promise, pending);
+    // Past a retry's backoff, so a wrongful retry returns its schedules.
+    await jest.advanceTimersByTimeAsync(10_250);
+    const response = await pending;
+
+    expect(response.status).toBe(500);
+    expect(reads()).toEqual([HISTORY, LIST]);
+    expect(logs(warnSpy, "schedules_list_read_retry")).toEqual([]);
+    expect(errorSpy.mock.calls).toEqual([
+      [
+        "Finding report schedules request failed",
+        {
+          errorType: "TimeoutError",
+          schedules_get_stage_v1: "load_schedules",
+          schedules_list_initial_response_v1: "http_200",
+        },
+      ],
+    ]);
   });
 
   it.each([
@@ -1108,17 +1299,14 @@ describe("GET /api/schedules list read over the signed service transport", () =>
 
   it("ends a stalled retry 4s after the first 502, backoff included", async () => {
     arrange(HISTORY, clear);
-    const dispatched = Promise.withResolvers<void>();
-    arrange(LIST, status(502), () => {
-      dispatched.resolve();
-      return stalled();
-    });
+    const retry = received(stalled);
+    arrange(LIST, status(502), retry.reply);
 
     const started = retryStarted();
     const pending = get();
     await beforeResponse("the list retry", started, pending);
     await jest.advanceTimersByTimeAsync(250);
-    await beforeResponse("the stalled list read", dispatched.promise, pending);
+    await beforeResponse("the stalled list read", retry.dispatched, pending);
     let responded = false;
     void pending.then(() => {
       responded = true;
