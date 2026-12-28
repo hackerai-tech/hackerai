@@ -2834,7 +2834,12 @@ export const useChatHandlers = ({
       }
       await waitForStopInProgress();
 
+      // The row stays editable and removable during the waits above.
+      const latest = messageQueueRef.current.find(
+        (item) => item.id === messageId,
+      );
       if (
+        !latest ||
         sendDisabledReasonRef.current ||
         currentChatIdRef.current !== chatId ||
         stopGenerationRef.current !== stopGeneration
@@ -2861,12 +2866,12 @@ export const useChatHandlers = ({
       }
 
       // Send the queued message immediately
-      const validFiles = message.files || [];
+      const validFiles = latest.files || [];
       const messagePayload: any = {};
 
       // Only add text if it exists
-      if (message.text) {
-        messagePayload.text = message.text;
+      if (latest.text) {
+        messagePayload.text = latest.text;
       }
 
       // Only add files if they exist
@@ -2874,7 +2879,7 @@ export const useChatHandlers = ({
         messagePayload.files = validFiles;
       }
 
-      messagePayload.metadata = { createdAt: message.timestamp };
+      messagePayload.metadata = { createdAt: latest.timestamp };
       const body = {
         mode: chatModeRef.current,
         sandboxPreference,

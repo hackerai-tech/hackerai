@@ -48,16 +48,26 @@ describe("noteStoppedRequests", () => {
   });
 
   it("marks the request when the stopped reply only held thinking the model never sees", () => {
-    const [request] = noteStoppedRequests(
-      [
-        user("u1", "Run the first command"),
-        reply("a1", [thinking], true),
-        user("u2", "Run the second command"),
-      ],
-      false,
-    );
+    const next = user("u2", "Run the second command");
 
-    expect(request.parts.at(-1)).toEqual(note);
+    expect(
+      noteStoppedRequests(
+        [
+          user("u1", "Run the first command"),
+          reply("a1", [thinking], true),
+          next,
+        ],
+        false,
+      ),
+    ).toEqual([
+      {
+        id: "u1",
+        role: "user",
+        parts: [{ type: "text", text: "Run the first command" }, note],
+      },
+      reply("a1", [thinking]),
+      next,
+    ]);
   });
 
   it("puts the note after partial work, as the user's words", async () => {
