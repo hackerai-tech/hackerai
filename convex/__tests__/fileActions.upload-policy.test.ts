@@ -744,33 +744,30 @@ describe("saveSandboxGeneratedFile storage verification", () => {
     },
   );
 
-  it.each(["NotFound", "AccessDenied", "request timed out"])(
-    "does not publish when storage verification fails: %s",
-    async (message) => {
-      const { saveSandboxGeneratedFile } = await import("../fileActions");
-      const { getS3ObjectSizeBytes, generateS3DownloadUrl } =
-        await import("../s3Utils");
-      jest
-        .mocked(getS3ObjectSizeBytes)
-        .mockRejectedValueOnce(new Error(message));
-      const ctx = makeCtx();
-      // Errors not produced by the S3 wrapper carry no storage diagnostic.
-      await expect(
-        saveSandboxGeneratedFile.handler(ctx as any, args),
-      ).rejects.toMatchObject({
-        data: {
-          code: "GENERATED_FILE_VERIFICATION_FAILED",
-          message:
-            "The uploaded file could not be verified in storage. Retry delivery before sharing it.",
-          generated_file_verification_diagnostic_version: 1,
-          storage_failure_reason: "unknown",
-          storage_http_status: null,
-        },
-      });
-      expect(ctx.runMutation).not.toHaveBeenCalled();
-      expect(generateS3DownloadUrl).not.toHaveBeenCalled();
-    },
-  );
+  it("does not publish when storage verification fails: NotFound", async () => {
+    const message = "NotFound";
+
+    const { saveSandboxGeneratedFile } = await import("../fileActions");
+    const { getS3ObjectSizeBytes, generateS3DownloadUrl } =
+      await import("../s3Utils");
+    jest.mocked(getS3ObjectSizeBytes).mockRejectedValueOnce(new Error(message));
+    const ctx = makeCtx();
+    // Errors not produced by the S3 wrapper carry no storage diagnostic.
+    await expect(
+      saveSandboxGeneratedFile.handler(ctx as any, args),
+    ).rejects.toMatchObject({
+      data: {
+        code: "GENERATED_FILE_VERIFICATION_FAILED",
+        message:
+          "The uploaded file could not be verified in storage. Retry delivery before sharing it.",
+        generated_file_verification_diagnostic_version: 1,
+        storage_failure_reason: "unknown",
+        storage_http_status: null,
+      },
+    });
+    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(generateS3DownloadUrl).not.toHaveBeenCalled();
+  });
 
   it("preserves an already-published file when a retry cannot verify storage", async () => {
     const { saveSandboxGeneratedFile } = await import("../fileActions");

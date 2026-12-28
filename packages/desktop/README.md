@@ -52,7 +52,7 @@ pnpm install
 pnpm dev
 ```
 
-This opens the desktop app pointing to `https://hackerai.co`.
+This opens the desktop app pointing to `http://localhost:3000`.
 
 ### Run with local web server
 
@@ -62,8 +62,8 @@ To develop against a local Next.js server:
 # Terminal 1: Start the web app (from repo root)
 pnpm dev
 
-# Terminal 2: Start the desktop app with dev config
-pnpm dev --config src-tauri/tauri.dev.conf.json
+# Terminal 2: Start the desktop app with dev config (from repo root)
+pnpm --dir packages/desktop dev
 ```
 
 ## Building
@@ -71,10 +71,10 @@ pnpm dev --config src-tauri/tauri.dev.conf.json
 ### Development build
 
 ```bash
-pnpm build
+pnpm build:dev
 ```
 
-Outputs to `src-tauri/target/release/bundle/`.
+The debug bundle in `src-tauri/target/debug/bundle/` loads `http://localhost:3000`. The build hook renders the loader into `dist/index.html` from the tracked template. A plain `pnpm build` defaults to `https://hackerai.co`.
 
 ### Production build with signing
 

@@ -146,16 +146,20 @@ describe("verify-local-dependencies", () => {
 });
 
 describe("development entry-point dependency isolation", () => {
-  test.each(["dev:convex", "dev:trigger"])(
+  test.each(["dev:convex", "dev:trigger", "dev:all"])(
     "%s cannot start with missing worktree dependencies",
     (command) => {
       const { readFileSync, existsSync } = require("node:fs");
-      const scripts = JSON.parse(readFileSync("package.json", "utf8")).scripts;
+      const { scripts, packageManager } = JSON.parse(
+        readFileSync("package.json", "utf8"),
+      );
       const root = createProject({ createNodeModules: false });
       try {
         writeFileSync(
           path.join(root, "package.json"),
           JSON.stringify({
+            // Without a pin, corepack downloads the latest pnpm.
+            packageManager,
             dependencies: { next: "test" },
             scripts: {
               "check:local-dependencies": `node ${JSON.stringify(scriptPath)}`,
@@ -164,7 +168,7 @@ describe("development entry-point dependency isolation", () => {
             },
           }),
         );
-        const result = spawnSync("corepack", ["pnpm", "run", command], {
+        const result = spawnSync("pnpm", ["run", command], {
           cwd: root,
           encoding: "utf8",
           timeout: 10000,
@@ -177,4 +181,14 @@ describe("development entry-point dependency isolation", () => {
       }
     },
   );
+
+  test("dev:all checks local dependencies once instead of re-invoking dev:trigger", () => {
+    const { readFileSync } = require("node:fs");
+    const { scripts } = JSON.parse(readFileSync("package.json", "utf8"));
+
+    expect(scripts["predev:all"]).toBe("pnpm run check:local-dependencies");
+    expect(scripts["predev:trigger"]).toBe("pnpm run check:local-dependencies");
+    expect(scripts["dev:all"]).toContain(scripts["dev:trigger"]);
+    expect(scripts["dev:all"]).not.toMatch(/\bpnpm\s+(?:run\s+)?dev:trigger\b/);
+  });
 });

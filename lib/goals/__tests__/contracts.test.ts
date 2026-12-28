@@ -47,7 +47,6 @@ describe("goal completion and limits", () => {
     expect(resolveGoalOutcome({ ...base, judgment: undefined })).toBe("queued");
     for (const finishReason of ["step-limit", "length", "elapsed-timeout"])
       expect(resolveGoalOutcome({ ...base, finishReason })).toBe("queued");
-    expect(resolveGoalOutcome({ ...base, judgment: undefined })).toBe("queued");
     expect(resolveGoalOutcome({ ...base, canceled: true })).toBe("paused");
     expect(resolveGoalOutcome({ ...base, usageExhausted: true })).toBe(
       "usage_exhausted",

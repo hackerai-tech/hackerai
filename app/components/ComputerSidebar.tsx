@@ -438,6 +438,7 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
     canGoPrev,
     canGoNext,
   } = useSidebarNavigation({
+    enabled: sidebarOpen,
     // Shared views have no status, so their run state stays unknown.
     isRunActive:
       status === undefined
@@ -494,20 +495,20 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
     return (live ?? sidebarContent) as typeof sidebarContent;
   }, [sidebarContent, toolExecutions]);
 
-  const capturedFiles = useMemo(
-    () => (capturedFilesEnabled ? collectChatFiles(messages) : []),
-    [capturedFilesEnabled, messages],
-  );
-  const capturedFile =
+  const needsCapturedFile =
+    sidebarOpen &&
     capturedFilesEnabled &&
-    resolvedFile &&
+    !!resolvedFile &&
     resolvedFile.action !== "viewing" &&
     !resolvedFile.isExecuting &&
-    !resolvedFile.error
-      ? capturedFiles.find(
-          (file) => file.toolCallId === resolvedFile.toolCallId,
-        )
-      : undefined;
+    !resolvedFile.error;
+  const capturedFiles = useMemo(
+    () => (needsCapturedFile ? collectChatFiles(messages) : []),
+    [needsCapturedFile, messages],
+  );
+  const capturedFile = needsCapturedFile
+    ? capturedFiles.find((file) => file.toolCallId === resolvedFile.toolCallId)
+    : undefined;
 
   // Initialize tool count ref on mount
   useEffect(() => {
@@ -1119,7 +1120,9 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
                                 ) : sidebarContent.results.length === 0 ? (
                                   <div className="flex items-center justify-center py-8">
                                     <div className="text-muted-foreground text-sm">
-                                      No results found
+                                      {sidebarContent.failure
+                                        ? `Search ${sidebarContent.failure}`
+                                        : "No results found"}
                                     </div>
                                   </div>
                                 ) : (

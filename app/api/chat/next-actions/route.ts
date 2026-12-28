@@ -27,6 +27,29 @@ import {
 } from "@/lib/chat/next-actions/delivery";
 
 export const maxDuration = 20;
+/**
+ * Until when each user and plan can skip the flag lookup after PostHog said
+ * "on". Assignments can be user-specific, so a process-global positive cache
+ * would let a control user inherit another user's enabled result.
+ */
+const FLAG_CACHE_TTL_MS = 60_000;
+const MAX_FLAG_CACHE_ENTRIES = 1_000;
+const flagOnUntilByUser = new Map<string, number>();
+
+const rememberFlagForUser = (key: string, until: number) => {
+  flagOnUntilByUser.set(key, until);
+  // Expire old entries first, then bound the process-local cache if many users
+  // pass through one server instance.
+  const now = Date.now();
+  for (const [cachedKey, cachedUntil] of flagOnUntilByUser) {
+    if (cachedUntil <= now) flagOnUntilByUser.delete(cachedKey);
+  }
+  while (flagOnUntilByUser.size > MAX_FLAG_CACHE_ENTRIES) {
+    const oldest = flagOnUntilByUser.keys().next().value;
+    if (oldest === undefined) break;
+    flagOnUntilByUser.delete(oldest);
+  }
+};
 const empty = (status = 200, reason?: NextActionsDeliveryReason) =>
   NextResponse.json(
     { suggestions: [] },
@@ -156,15 +179,24 @@ async function handlePost(req: NextRequest, progress: { stage: PostStage }) {
     const { chatId, messageId } = parsed.data;
     if (!posthog) return empty(200, "analytics_unavailable");
     progress.stage = "eligibility";
-    const assignment = await getPostHogFlagWithoutExposure(
-      posthog,
-      NEXT_ACTIONS_FLAG,
-      userId,
-      { subscription_tier: subscription },
-    );
-    const enabled = assignment === true || assignment === "test";
-    // A disabled flag is not a randomized control assignment.
-    if (!enabled && assignment !== "control") return empty(200, "not_offered");
+    const flagCacheKey = `${userId}:${subscription}`;
+    let enabled = (flagOnUntilByUser.get(flagCacheKey) ?? 0) > Date.now();
+    if (!enabled) {
+      flagOnUntilByUser.delete(flagCacheKey);
+      const askedAt = Date.now();
+      const assignment = await getPostHogFlagWithoutExposure(
+        posthog,
+        NEXT_ACTIONS_FLAG,
+        userId,
+        { subscription_tier: subscription },
+      );
+      enabled = assignment === true || assignment === "test";
+      // A disabled flag is not a randomized control assignment.
+      if (!enabled && assignment !== "control")
+        return empty(200, "not_offered");
+      if (enabled)
+        rememberFlagForUser(flagCacheKey, askedAt + FLAG_CACHE_TTL_MS);
+    }
     const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
     const convex = getConvexClient(signal);
     const restoreOnly = parsed.data.restoreOnly === true;

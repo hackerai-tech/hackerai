@@ -3708,7 +3708,6 @@ async function handleSubscriptionWebhook(
     );
   }
 
-  // Handle events
   diagnostic.phase = "ignored_event";
   switch (event.type) {
     case "checkout.session.completed": {

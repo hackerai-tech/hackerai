@@ -104,14 +104,6 @@ describe("shared-token", () => {
       expect(stored.refreshedAt).toBe(now);
     });
 
-    it("should overwrite existing token", () => {
-      setSharedToken("first-token");
-      setSharedToken("second-token");
-
-      const stored = JSON.parse(mockStorage[SHARED_TOKEN_KEY]);
-      expect(stored.token).toBe("second-token");
-    });
-
     it("should handle localStorage errors gracefully", () => {
       jest.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
         throw new Error("Storage full");

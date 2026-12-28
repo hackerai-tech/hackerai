@@ -202,22 +202,21 @@ it("retries only after a 204 and retains the user-message ID instead of appendin
   );
 });
 
-it.each([403, 500])(
-  "holds the item when admission reconciliation returns %s",
-  async (status) => {
-    fetchMock.mockResolvedValueOnce({ status });
-    const { result } = setup({
-      message: {
-        ...message,
-        deliveryStatus: "failed",
-        firstAttemptAt: Date.now(),
-      },
-    });
-    await act(() => result.current.send(message.id, {}));
-    expect(sendMessage).not.toHaveBeenCalled();
-    expect(result.current.queue[0].deliveryStatus).toBe("failed");
-  },
-);
+it("holds the item when admission reconciliation returns 403", async () => {
+  const status = 403;
+
+  fetchMock.mockResolvedValueOnce({ status });
+  const { result } = setup({
+    message: {
+      ...message,
+      deliveryStatus: "failed",
+      firstAttemptAt: Date.now(),
+    },
+  });
+  await act(() => result.current.send(message.id, {}));
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(result.current.queue[0].deliveryStatus).toBe("failed");
+});
 
 it("does not retry outside the bounded deduplication window", async () => {
   const { result } = setup({

@@ -145,15 +145,15 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       );
     }
 
-    const user = await workos.userManagement.getUser(userId);
-
-    // Verify billing permissions in the active organization from the session.
-    const existingMemberships =
-      await workos.userManagement.listOrganizationMemberships({
+    const [user, existingMemberships] = await Promise.all([
+      workos.userManagement.getUser(userId),
+      // Verify billing permissions in the active organization from the session.
+      workos.userManagement.listOrganizationMemberships({
         userId,
         organizationId,
         statuses: ["active"],
-      });
+      }),
+    ]);
 
     if (!existingMemberships.data || existingMemberships.data.length === 0) {
       return NextResponse.json(
@@ -170,14 +170,27 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       );
     }
 
-    const organization =
-      await workos.organizations.getOrganization(organizationId);
+    // Start target price lookup concurrently with organization/customer reads
+    // while keeping customer-missing/blocked errors strictly higher precedence.
+    const targetPricesOutcomePromise = Promise.resolve()
+      .then(() =>
+        stripe.prices.list({
+          lookup_keys: [targetPlan],
+        }),
+      )
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
 
-    // Find Stripe customer
-    const customers = await stripe.customers.list({
-      email: user.email,
-      limit: 10,
-    });
+    const [organization, customers] = await Promise.all([
+      workos.organizations.getOrganization(organizationId),
+      // Find Stripe customer
+      stripe.customers.list({
+        email: user.email,
+        limit: 10,
+      }),
+    ]);
 
     const matchingCustomer = ultra
       ? uniqueUpgradeCustomer(
@@ -207,9 +220,11 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     }
 
     // Get target price
-    const targetPrices = await stripe.prices.list({
-      lookup_keys: [targetPlan],
-    });
+    const targetPricesResult = await targetPricesOutcomePromise;
+    if (!targetPricesResult.ok) {
+      throw targetPricesResult.error;
+    }
+    const targetPrices = targetPricesResult.value;
 
     if (!targetPrices.data || targetPrices.data.length === 0) {
       return NextResponse.json(
@@ -342,95 +357,49 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       const priceTier = subscriptionTierFromPrice(currentPrice);
       const productId = currentPrice?.product;
       if (priceTier) planType = priceTier;
-      else if (productId && typeof productId === "string") {
-        try {
-          const product = await stripe.products.retrieve(productId);
-          const productName = product.name?.toLowerCase() || "";
-          const productMetadata = product.metadata || {};
-          if (productName.includes("ultra") || productMetadata.plan === "ultra")
-            planType = "ultra";
-          else if (
-            productName.includes("team") ||
-            productMetadata.plan === "team"
-          )
-            planType = "team";
-          else if (
-            productName.includes("pro-plus") ||
-            productMetadata.plan === "pro-plus"
-          )
-            planType = "pro-plus";
-          else if (
-            productName.includes("pro") ||
-            productMetadata.plan === "pro"
-          )
-            planType = "pro";
-        } catch {}
-      }
 
-      // Load payment method like in GET
+      // Load product metadata (if needed), payment method, and preview invoice
+      // concurrently to avoid serial Stripe round-trips.
       const defaultPaymentMethod = subscription.default_payment_method as any;
-      try {
-        if (defaultPaymentMethod) {
-          let pm: any = defaultPaymentMethod;
-          if (typeof defaultPaymentMethod === "string") {
-            pm = await stripe.paymentMethods.retrieve(defaultPaymentMethod);
-          }
-          if (pm?.type === "card" && pm.card) {
-            const brand = (pm.card.brand || "").toUpperCase();
-            const last4 = pm.card.last4 || "";
-            paymentMethodInfo = `${brand} *${last4}`;
-          }
-        }
-      } catch {}
+      const productPromise =
+        !priceTier && productId && typeof productId === "string"
+          ? Promise.resolve()
+              .then(() => stripe.products.retrieve(productId))
+              .catch(() => null)
+          : Promise.resolve(null);
+      const paymentMethodPromise =
+        typeof defaultPaymentMethod === "string"
+          ? Promise.resolve()
+              .then(() => stripe.paymentMethods.retrieve(defaultPaymentMethod))
+              .catch(() => null)
+          : Promise.resolve(defaultPaymentMethod ?? null);
+      const previewOutcomePromise = Promise.resolve()
+        .then(() =>
+          // Use Stripe's Create Preview Invoice API via the SDK to get EXACT prorated amounts
+          stripe.invoices.createPreview({
+            customer: matchingCustomer.id,
+            subscription: subscription.id,
+            subscription_details: {
+              items: [
+                {
+                  id: subscription.items.data[0].id,
+                  price: targetPrice.id,
+                  quantity: quantity,
+                },
+              ],
+              proration_behavior: "always_invoice",
+              proration_date: Math.floor(Date.now() / 1000),
+            },
+          }),
+        )
+        .then(
+          (value) => ({ ok: true as const, value }),
+          (error: unknown) => ({ ok: false as const, error }),
+        );
 
-      try {
-        // Use Stripe's Create Preview Invoice API via the SDK to get EXACT prorated amounts
-        const previewInvoice = await stripe.invoices.createPreview({
-          customer: matchingCustomer.id,
-          subscription: subscription.id,
-          subscription_details: {
-            items: [
-              {
-                id: subscription.items.data[0].id,
-                price: targetPrice.id,
-                quantity: quantity,
-              },
-            ],
-            proration_behavior: "always_invoice",
-            proration_date: Math.floor(Date.now() / 1000),
-          },
-        });
-
-        // Use Stripe's exact amount_due for precision
-        totalDue = Math.max(0, (previewInvoice.amount_due || 0) / 100);
-
-        // Extract actual proration amounts from Stripe's line items
-        let proratedCharge = 0;
-        let creditFromOldPlan = 0;
-
-        for (const line of previewInvoice.lines.data) {
-          if (line.amount < 0) {
-            // Negative = credit from old subscription
-            creditFromOldPlan += Math.abs(line.amount) / 100;
-          } else if (line.amount > 0) {
-            // Positive = prorated charge for new subscription
-            proratedCharge += line.amount / 100;
-          }
-        }
-
-        // Use the actual credit amount from Stripe (not calculated)
-        proratedCredit = creditFromOldPlan;
-        proratedAmount = proratedCharge; // actual charge for remaining time
-
-        additionalCredit = 0; // Will add to balance if credit > charge
-        if (creditFromOldPlan > proratedCharge) {
-          additionalCredit = creditFromOldPlan - proratedCharge;
-        }
-
-        // Next invoice will be the full target amount times quantity (no proration on renewal)
-        nextInvoiceAmountEstimate = targetAmount * quantity;
-      } catch (invoiceError) {
-        console.error("Error fetching invoice preview:", invoiceError);
+      const previewOutcome = await previewOutcomePromise;
+      if (!previewOutcome.ok) {
+        console.error("Error fetching invoice preview:", previewOutcome.error);
         return NextResponse.json(
           {
             error:
@@ -439,6 +408,67 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
           { status: 503 },
         );
       }
+
+      const [product, pm] = await Promise.all([
+        productPromise,
+        paymentMethodPromise,
+      ]);
+
+      if (!priceTier && product) {
+        const productName = product.name?.toLowerCase() || "";
+        const productMetadata = product.metadata || {};
+        if (productName.includes("ultra") || productMetadata.plan === "ultra")
+          planType = "ultra";
+        else if (
+          productName.includes("team") ||
+          productMetadata.plan === "team"
+        )
+          planType = "team";
+        else if (
+          productName.includes("pro-plus") ||
+          productMetadata.plan === "pro-plus"
+        )
+          planType = "pro-plus";
+        else if (productName.includes("pro") || productMetadata.plan === "pro")
+          planType = "pro";
+      }
+
+      if (pm?.type === "card" && pm.card) {
+        const brand = (pm.card.brand || "").toUpperCase();
+        const last4 = pm.card.last4 || "";
+        paymentMethodInfo = `${brand} *${last4}`;
+      }
+
+      const previewInvoice = previewOutcome.value;
+
+      // Use Stripe's exact amount_due for precision
+      totalDue = Math.max(0, (previewInvoice.amount_due || 0) / 100);
+
+      // Extract actual proration amounts from Stripe's line items
+      let proratedCharge = 0;
+      let creditFromOldPlan = 0;
+
+      for (const line of previewInvoice.lines.data) {
+        if (line.amount < 0) {
+          // Negative = credit from old subscription
+          creditFromOldPlan += Math.abs(line.amount) / 100;
+        } else if (line.amount > 0) {
+          // Positive = prorated charge for new subscription
+          proratedCharge += line.amount / 100;
+        }
+      }
+
+      // Use the actual credit amount from Stripe (not calculated)
+      proratedCredit = creditFromOldPlan;
+      proratedAmount = proratedCharge; // actual charge for remaining time
+
+      additionalCredit = 0; // Will add to balance if credit > charge
+      if (creditFromOldPlan > proratedCharge) {
+        additionalCredit = creditFromOldPlan - proratedCharge;
+      }
+
+      // Next invoice will be the full target amount times quantity (no proration on renewal)
+      nextInvoiceAmountEstimate = targetAmount * quantity;
 
       // If confirm flag is true, actually update the subscription
       if (confirm) {

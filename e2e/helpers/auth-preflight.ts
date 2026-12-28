@@ -66,9 +66,25 @@ export async function assertAuthenticatedSession(page: Page): Promise<void> {
   const userMenuButton = page
     .getByTestId("user-menu-button")
     .or(page.getByTestId("user-menu-button-collapsed"));
-  const isAuthenticated = await userMenuButton
+  let isAuthenticated = await userMenuButton
     .isVisible({ timeout: AUTH_SHELL_TIMEOUT_MS })
     .catch(() => false);
+  if (!isAuthenticated) {
+    const openSidebar = page.getByRole("button", {
+      name: "Open sidebar",
+      exact: true,
+    });
+    for (let index = 0; index < (await openSidebar.count()); index += 1) {
+      const candidate = openSidebar.nth(index);
+      if (await candidate.isVisible().catch(() => false)) {
+        await candidate.click();
+        break;
+      }
+    }
+    isAuthenticated = await userMenuButton
+      .isVisible({ timeout: AUTH_SHELL_TIMEOUT_MS })
+      .catch(() => false);
+  }
   if (isAuthenticated) return;
 
   throw new E2EAuthConfigurationError(

@@ -111,6 +111,11 @@ type FindingCheckRequest = {
   abortSignal?: AbortSignal;
 };
 
+export type FindingCheckRuntimeConfig = SubagentToolsRuntimeConfig & {
+  /** Runs before a child can exist, even if the reservation reply is lost. */
+  onBeforeReserve: () => void;
+};
+
 /**
  * Start one independent check of a saved finding and return without waiting
  * for it. Automatic checks and checks the user asks for both start here; the
@@ -119,7 +124,7 @@ type FindingCheckRequest = {
  */
 export async function startFindingCheck(
   context: ToolContext,
-  config: SubagentToolsRuntimeConfig,
+  config: FindingCheckRuntimeConfig,
   request: FindingCheckRequest,
 ): Promise<FindingCheckStart> {
   const result = await reserveAndStart(context, config, request);
@@ -135,7 +140,7 @@ export async function startFindingCheck(
 
 async function reserveAndStart(
   context: ToolContext,
-  config: SubagentToolsRuntimeConfig,
+  config: FindingCheckRuntimeConfig,
   {
     findingId,
     origin,
@@ -187,6 +192,7 @@ async function reserveAndStart(
     },
     userScope,
   });
+  config.onBeforeReserve();
   const reservation = await reserveSubagent({
     ...input,
     subagentId: createSubagentId(),

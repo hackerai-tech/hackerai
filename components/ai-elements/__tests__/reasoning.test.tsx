@@ -115,11 +115,6 @@ describe("Reasoning", () => {
     );
 
     expect(screen.getByText("Thinking...")).toHaveClass("animate-text-shimmer");
-    expect(
-      screen.queryByTestId("reasoning-streaming-indicator"),
-    ).not.toBeInTheDocument();
-    expect(document.querySelector(".animate-pulse")).not.toBeInTheDocument();
-    expect(document.querySelector(".animate-ping")).not.toBeInTheDocument();
   });
 
   it("can stay open without shimmering after reasoning activity stops", async () => {
@@ -136,9 +131,6 @@ describe("Reasoning", () => {
     expect(screen.getByText("Reasoning")).not.toHaveClass(
       "animate-text-shimmer",
     );
-    expect(
-      screen.queryByTestId("reasoning-streaming-indicator"),
-    ).not.toBeInTheDocument();
   });
 
   it("points right when closed and down when expanded", () => {

@@ -952,10 +952,12 @@ describe("runtime validation", () => {
 });
 
 describe("report size bounds", () => {
+  // CPU time, because other Jest workers can stall the wall clock past a budget.
   const within = (budgetMs: number, run: () => void) => {
-    const started = performance.now();
+    const started = process.cpuUsage();
     run();
-    expect(performance.now() - started).toBeLessThan(budgetMs);
+    const { user, system } = process.cpuUsage(started);
+    expect((user + system) / 1000).toBeLessThan(budgetMs);
   };
 
   it("renders a 1 MiB response with thousands of tokens from a bounded window", () => {
@@ -1075,7 +1077,7 @@ describe("report size bounds", () => {
       .map((value, index) => `token${index}=${value}`)
       .join("&");
     const impact = "eyJhbG!".repeat(Math.ceil((512 * 1024) / 7));
-    within(200, () => {
+    within(1_000, () => {
       const markdown = renderBountyReportMarkdown({
         ...report,
         impact,

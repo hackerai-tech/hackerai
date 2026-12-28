@@ -38,7 +38,6 @@ import {
 } from "@/lib/workspace-preview/chat-files";
 import {
   extractAllSidebarContent,
-  extractSidebarContentFromMessage,
   isSameSidebarContent,
 } from "@/lib/utils/sidebar-utils";
 import type { PersistedChatComputerSidebarState } from "@/lib/utils/client-storage";
@@ -302,6 +301,7 @@ export function ComputerWorkspace({
   const backButton = useRef<HTMLButtonElement>(null);
   const pickedPreviewId = useRef<string | null>(null);
   const skipInitialFocusRef = useRef(Boolean(initialWorkspaceState));
+  const openerRef = useRef<HTMLElement | null>(null);
   const [lastRequest, setLastRequest] = useState<number | null>(() =>
     initialWorkspaceState ? openRequest : null,
   );
@@ -348,12 +348,8 @@ export function ComputerWorkspace({
       }
       return activityExecutions.at(-1) ?? null;
     }
-    for (let index = messages.length - 1; index >= 0; index -= 1) {
-      const content = extractSidebarContentFromMessage(messages[index]);
-      if (content.length) return content.at(-1) ?? null;
-    }
-    return null;
-  }, [open, activity, activityExecutions, messages, restoredActivityTarget]);
+    return activityExecutions.at(-1) ?? null;
+  }, [open, activity, activityExecutions, restoredActivityTarget]);
 
   const { enabled: desktopEnabled } = useDesktopWorkflow();
   const [tabMenu, setTabMenu] = useState<{
@@ -648,6 +644,16 @@ export function ComputerWorkspace({
   // Phone previews show one file or subagent with back navigation instead of the tab strip.
   const phonePreview = phone && (!!activeFile || !!activeSubagent);
 
+  // Runs before the next effect moves focus into the panel.
+  useEffect(() => {
+    const focused = document.activeElement;
+    if (!open || frame.current?.contains(focused)) return;
+    openerRef.current =
+      focused instanceof HTMLElement && focused !== document.body
+        ? focused
+        : null;
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     if (skipInitialFocusRef.current) {
@@ -840,6 +846,13 @@ export function ComputerWorkspace({
     focusTab(closing.has(active) ? focusId : active);
   };
 
+  const closePanel = () => {
+    onClose();
+    // The overlay returns focus itself. Do not scroll the chat to the opener.
+    if (!overlay && openerRef.current?.isConnected)
+      openerRef.current.focus({ preventScroll: true });
+  };
+
   return (
     <div
       ref={frame}
@@ -860,7 +873,7 @@ export function ComputerWorkspace({
           )
             return;
           if (fullscreen) setExpanded(false);
-          else onClose();
+          else closePanel();
         }
         if (fullscreen && event.key === "Tab") {
           const elements = Array.from(
@@ -1136,7 +1149,7 @@ export function ComputerWorkspace({
           )}
           <button
             aria-label={overlay ? "Close Computer" : "Minimize sidebar"}
-            onClick={onClose}
+            onClick={closePanel}
             className="mb-1 shrink-0 rounded-md p-2 max-sm:min-h-11 max-sm:min-w-11 hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
           >
             {overlay ? <X size={20} /> : <PanelRight size={16} />}

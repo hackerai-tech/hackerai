@@ -75,6 +75,7 @@ const setup = (preference = "e2b", context: Record<string, unknown> = {}) => {
     } as any,
   };
 };
+const onBeforeReserve = jest.fn();
 const config = {
   permissionMode: "full_access",
   subscription: "pro",
@@ -82,6 +83,7 @@ const config = {
   // The parent runs a far more expensive model than a check may use.
   parentModel: "model-opus",
   parentSelectedModel: "hackerai-max",
+  onBeforeReserve,
 } as any;
 const request = {
   findingId: "finding-1",
@@ -262,6 +264,41 @@ describe("startFindingCheck", () => {
         data: expect.objectContaining({ status: "running" }),
       }),
     );
+  });
+
+  it("calls onBeforeReserve before reserving, even if the reservation reply is lost", async () => {
+    const order: string[] = [];
+    const before = jest.fn(() => {
+      order.push("onBeforeReserve");
+    });
+    mockMutation.mockImplementationOnce(async () => {
+      order.push("reserveSubagent");
+      throw new Error("fetch failed");
+    });
+
+    await expect(
+      startFindingCheck(
+        setup().context,
+        { ...config, onBeforeReserve: before },
+        request,
+      ),
+    ).rejects.toThrow("fetch failed");
+    expect(order).toEqual(["onBeforeReserve", "reserveSubagent"]);
+  });
+
+  it("does not call onBeforeReserve when refusing before reservation", async () => {
+    await expect(
+      startFindingCheck(setup().context, config, {
+        ...request,
+        userScope: undefined,
+      }),
+    ).resolves.toEqual({ started: false, reason: "scope_unavailable" });
+    mockGetReport.mockResolvedValueOnce({ success: false });
+    await expect(
+      startFindingCheck(setup().context, config, request),
+    ).resolves.toEqual({ started: false, reason: "finding_missing" });
+    expect(onBeforeReserve).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
   });
 });
 

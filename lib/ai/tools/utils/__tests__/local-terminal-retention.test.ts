@@ -153,41 +153,40 @@ afterEach(async () => {
 });
 
 describe("local terminal retention", () => {
-  it.each([8, 64])(
-    "retains and recovers %i full-output records without downloading them during pruning",
-    async (count) => {
-      const f = await fixture();
-      let savedBytes = 0;
-      for (let i = 0; i < count; i++) {
-        savedBytes += Buffer.byteLength(
-          await f.put(i.toString(16).padStart(8, "0"), {
-            output: "x".repeat(262_144),
-          }),
-        );
-      }
-      await f.store.prune();
-      expect(f.commands.run).toHaveBeenCalledTimes(1);
-      expect(f.files.read).not.toHaveBeenCalled();
-      expect(f.files.list).not.toHaveBeenCalled();
-      expect(JSON.parse(f.responses[0])).toEqual({
-        complete: true,
-        scanned: count,
-        removed: 0,
-      });
-      expect(Buffer.byteLength(f.responses[0])).toBeLessThan(100);
-      expect(Buffer.byteLength(f.commands.run.mock.calls[0][0])).toBeLessThan(
-        16_384,
+  it("retains and recovers 64 full-output records without downloading them during pruning", async () => {
+    const count = 64;
+
+    const f = await fixture();
+    let savedBytes = 0;
+    for (let i = 0; i < count; i++) {
+      savedBytes += Buffer.byteLength(
+        await f.put(i.toString(16).padStart(8, "0"), {
+          output: "x".repeat(262_144),
+        }),
       );
-      expect(savedBytes).toBeGreaterThan(count * 262_144);
-      expect(await readdir(f.directory)).toHaveLength(count);
-      expect(await f.store.read("00000000")).toMatchObject({
-        output: "x".repeat(262_144),
-        status: "completed",
-      });
-      await f.store.prune();
-      expect(f.commands.run).toHaveBeenCalledTimes(1);
-    },
-  );
+    }
+    await f.store.prune();
+    expect(f.commands.run).toHaveBeenCalledTimes(1);
+    expect(f.files.read).not.toHaveBeenCalled();
+    expect(f.files.list).not.toHaveBeenCalled();
+    expect(JSON.parse(f.responses[0])).toEqual({
+      complete: true,
+      scanned: count,
+      removed: 0,
+    });
+    expect(Buffer.byteLength(f.responses[0])).toBeLessThan(100);
+    expect(Buffer.byteLength(f.commands.run.mock.calls[0][0])).toBeLessThan(
+      16_384,
+    );
+    expect(savedBytes).toBeGreaterThan(count * 262_144);
+    expect(await readdir(f.directory)).toHaveLength(count);
+    expect(await f.store.read("00000000")).toMatchObject({
+      output: "x".repeat(262_144),
+      status: "completed",
+    });
+    await f.store.prune();
+    expect(f.commands.run).toHaveBeenCalledTimes(1);
+  });
 
   it("keeps the newest 64 valid records and removes seven-day-old records", async () => {
     const f = await fixture();

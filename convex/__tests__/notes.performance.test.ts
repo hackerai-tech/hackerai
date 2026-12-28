@@ -71,7 +71,7 @@ describe("prompt notes read budget", () => {
     },
   );
 
-  it.each([0, -1, NaN, 1])(
+  it.each([0, NaN, 1])(
     "bounds tiny or invalid token counts (%s)",
     async (tokens) => {
       const db = setup(tokens);

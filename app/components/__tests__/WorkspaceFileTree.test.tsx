@@ -165,3 +165,31 @@ it("cancels a collapsed folder read, ignores its late result and retries on reop
     screen.queryByRole("button", { name: "Preview stale.txt" }),
   ).not.toBeInTheDocument();
 });
+
+it("filters uppercase file names when the browser language is Turkish", () => {
+  const lower = String.prototype.toLocaleLowerCase;
+  const spy = jest
+    .spyOn(String.prototype, "toLocaleLowerCase")
+    .mockImplementation(function (this: string) {
+      return lower.call(this, "tr");
+    });
+  try {
+    render(
+      <WorkspaceFileTree
+        initial={listing([entry("INFO.txt"), entry("notes.txt")])}
+        load={jest.fn()}
+        onFile={jest.fn()}
+        filter="info"
+        busy={false}
+      />,
+    );
+    expect(
+      screen.getByRole("button", { name: "Preview INFO.txt" }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Preview notes.txt" }),
+    ).not.toBeInTheDocument();
+  } finally {
+    spy.mockRestore();
+  }
+});

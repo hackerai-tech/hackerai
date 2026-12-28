@@ -388,7 +388,9 @@ export default defineSchema({
     .index("by_user_and_updated", ["user_id", "updated_at"])
     .index("by_user_and_pinned", ["user_id", "pinned_at"]),
 
-  agent_goals: defineTable(goalFields).index("by_chatId", ["chatId"]),
+  agent_goals: defineTable(goalFields)
+    .index("by_chatId", ["chatId"])
+    .index("by_userId_and_state", ["userId", "state"]),
 
   // Deprecated scope data remains schema-compatible until all historical
   // rows have been removed through normal chat/account deletion.

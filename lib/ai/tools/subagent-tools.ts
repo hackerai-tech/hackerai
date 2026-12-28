@@ -216,7 +216,10 @@ export const triggerReservedSubagent = async ({
 
 export const createDelegateTaskTool = (
   context: ToolContext,
-  config: SubagentToolsRuntimeConfig,
+  config: SubagentToolsRuntimeConfig & {
+    /** Runs before a child can exist, even if the reservation reply is lost. */
+    onBeforeReserve: () => void;
+  },
 ) =>
   tool({
     description:
@@ -384,6 +387,7 @@ export const createDelegateTaskTool = (
           complexity: parsed.complexity,
         },
       );
+      config.onBeforeReserve();
       const reservation = await reserveSubagent({
         subagentId: proposedSubagentId,
         userId: context.userID,
