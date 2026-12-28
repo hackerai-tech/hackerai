@@ -5,6 +5,7 @@ import {
   screen,
   waitFor,
 } from "@testing-library/react";
+import { useAction } from "convex/react";
 import { toast } from "sonner";
 import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
 import { FileContentViewer } from "../FileContentViewer";
@@ -70,6 +71,7 @@ describe("FileContentViewer", () => {
   beforeEach(() => {
     jest.mocked(isTauriEnvironment).mockReset().mockReturnValue(false);
     jest.mocked(saveBinaryFileToLocal).mockReset();
+    jest.mocked(useAction({} as never)).mockClear();
     jest.mocked(toast.error).mockClear();
     jest.mocked(toast.success).mockClear();
     createObjectURL = jest.fn(() => "blob:preview-pdf");
@@ -368,6 +370,64 @@ describe("FileContentViewer", () => {
       expect(open).not.toHaveBeenCalled();
     } finally {
       global.fetch = originalFetch;
+      open.mockRestore();
+      jest.mocked(console.error).mockRestore();
+    }
+  });
+
+  it("shows that a restored file is being fetched, reports a failure and allows a retry", async () => {
+    jest.spyOn(console, "error").mockImplementation(() => undefined);
+    const open = jest.spyOn(window, "open").mockImplementation(() => null);
+    const getFileUrl = jest.mocked(useAction({} as never));
+    let failLink: (error: Error) => void = () => undefined;
+    getFileUrl
+      .mockReturnValueOnce(
+        new Promise((_resolve, reject) => {
+          failLink = reject;
+        }),
+      )
+      .mockResolvedValueOnce("https://s3.example/a.zip?sig=2");
+    try {
+      render(
+        <FileContentViewer
+          isOpen
+          onClose={() => undefined}
+          file={{
+            name: "a.zip",
+            type: "application/zip",
+            size: 8,
+            lastModified: 0,
+          }}
+          fileName="a.zip"
+          fileId="file-1"
+        />,
+      );
+      const download = await screen.findByRole("button", {
+        name: "Download file",
+      });
+      expect(download).not.toHaveAttribute("aria-busy");
+
+      fireEvent.click(download);
+      expect(download).toHaveAttribute("aria-busy", "true");
+      expect(download).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(download);
+      expect(getFileUrl).toHaveBeenCalledTimes(1);
+
+      await act(async () => failLink(new Error("offline")));
+      expect(toast.error).toHaveBeenCalledWith("Failed to download file");
+      expect(open).not.toHaveBeenCalled();
+      expect(download).not.toHaveAttribute("aria-busy");
+
+      await act(async () => {
+        fireEvent.click(download);
+      });
+      expect(open).toHaveBeenCalledWith(
+        "https://s3.example/a.zip?sig=2",
+        "_blank",
+        "noopener,noreferrer",
+      );
+      expect(download).not.toHaveAttribute("aria-busy");
+    } finally {
       open.mockRestore();
       jest.mocked(console.error).mockRestore();
     }
