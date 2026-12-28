@@ -1,12 +1,27 @@
 import "@testing-library/jest-dom";
-import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  afterAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  jest,
+} from "@jest/globals";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { SWRConfig } from "swr";
 
 const mockCapture = jest.fn<any>();
 const mockToastError = jest.fn<any>();
 jest.mock("@/lib/analytics/client", () => ({
   captureQueuedAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
+  getPermittedAnalyticsScope: () => "scope",
+  subscribeAuthenticatedAnalytics: () => () => {},
 }));
 jest.mock("sonner", () => ({
   toast: { error: (...args: unknown[]) => mockToastError(...args) },
@@ -40,16 +55,34 @@ const task = (extra: Record<string, unknown> = {}) => ({
 let schedules: ReturnType<typeof task>[];
 let onPost: (body: any) => { status: number; body: unknown };
 let posts: any[];
+let failReads: boolean;
+/** Scrolls every observed element into view. */
+let scrollIntoView: () => void;
+const originalObserver = global.IntersectionObserver;
+afterAll(() => {
+  global.IntersectionObserver = originalObserver;
+});
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockCapture.mockReturnValue(true);
+  failReads = false;
+  const observers = new Set<(entries: any[]) => void>();
+  scrollIntoView = () =>
+    observers.forEach((notify) =>
+      notify([{ isIntersecting: true, intersectionRatio: 1 }]),
+    );
+  global.IntersectionObserver = jest.fn((notify: any) => ({
+    observe: () => observers.add(notify),
+    disconnect: () => observers.delete(notify),
+  })) as any;
   schedules = [task()];
   posts = [];
   onPost = () => ({ status: 200, body: { ok: true } });
   global.fetch = jest.fn(async (_url: any, init?: any) => {
     if (init?.method !== "POST")
       return {
-        ok: true,
+        ok: !failReads,
         json: async () => ({
           visible: true,
           enabled: true,
@@ -102,6 +135,9 @@ describe("scheduled Agent task card", () => {
     expect(screen.getByText(PROMPT)).toBeVisible();
     expect(activate()).toBeDisabled();
     await waitFor(() => expect(activate()).toBeEnabled());
+    // Rendered above or below the visible part of the chat isn't seen.
+    expect(mockCapture).not.toHaveBeenCalled();
+    act(() => scrollIntoView());
 
     // Both clicks land before React re-renders the disabled button.
     fireEvent.click(activate()!);
@@ -132,8 +168,20 @@ describe("scheduled Agent task card", () => {
     expect(await screen.findByText("Edited in another tab")).toBeVisible();
     expect(mockToastError).toHaveBeenCalledWith("Review the latest task.");
     await waitFor(() => expect(activate()).toBeEnabled());
+    onPost = () => {
+      schedules = [
+        task({
+          prompt: "Edited in another tab",
+          state: "active",
+          nextAt: Date.now() + 86_400_000,
+          revision: 10,
+        }),
+      ];
+      return { status: 200, body: { ok: true } };
+    };
     fireEvent.click(activate()!);
-    await waitFor(() => expect(posts.at(-1).revision).toBe(9));
+    expect(await screen.findByRole("button", { name: "Pause" })).toBeEnabled();
+    expect(posts.map((body) => body.revision)).toEqual([3, 9]);
   });
 
   it("finds a task saved after the list was first loaded", async () => {
@@ -146,6 +194,25 @@ describe("scheduled Agent task card", () => {
       return (serve as any)(...args);
     }) as any;
     show();
+    await waitFor(() => expect(activate()).toBeEnabled());
+  });
+
+  it("offers Retry, not a deleted task, when that second look fails", async () => {
+    const saved = schedules;
+    schedules = [];
+    const serve = global.fetch;
+    let reads = 0;
+    global.fetch = jest.fn(async (...args: any[]) => {
+      failReads = ++reads === 2;
+      return (serve as any)(...args);
+    }) as any;
+    show();
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(screen.getByText(PROMPT)).toBeVisible();
+
+    schedules = saved;
+    await waitFor(() => expect(retry).toBeEnabled());
+    fireEvent.click(retry);
     await waitFor(() => expect(activate()).toBeEnabled());
   });
 
@@ -165,6 +232,7 @@ describe("scheduled Agent task card", () => {
     show();
     expect(await screen.findByText(/This time has passed/)).toBeVisible();
     expect(activate()).toBeNull();
+    act(() => scrollIntoView());
     expect(mockCapture).not.toHaveBeenCalled();
   });
 

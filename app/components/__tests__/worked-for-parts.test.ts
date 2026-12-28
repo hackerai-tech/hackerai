@@ -863,7 +863,9 @@ describe("scheduled Agent tasks", () => {
       { success: false, reason: "agent_interval" },
     ],
   ])("leaves %s in the work", (_label, input, output) => {
-    const result = splitWorkedForParts([schedule(input, output), text]);
+    const receipt = schedule(input, output);
+    const result = splitWorkedForParts([receipt, text]);
     expect(result.savedResults).toEqual([]);
+    expect(result.workParts).toEqual([receipt]);
   });
 });

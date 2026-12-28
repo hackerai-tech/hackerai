@@ -380,6 +380,7 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(events("schedule_operation")[1][1]).toMatchObject({
       operation: "resume",
       outcome: "success",
+      kind: "agent",
       surface: "chat",
     });
   });

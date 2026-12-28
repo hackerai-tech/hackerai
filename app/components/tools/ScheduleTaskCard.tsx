@@ -8,17 +8,13 @@ import {
   updateFindingReport,
   useFindingReports,
 } from "@/app/hooks/useFindingReports";
-import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import {
   describeTiming,
   formatNextRun,
   nextScheduledTime,
   type ScheduleDefinition,
 } from "@/lib/schedules/recurrence";
-import {
-  SCHEDULE_EVENT,
-  scheduleEventProperties,
-} from "@/lib/schedules/telemetry";
+import { observeTaskCard } from "@/lib/schedules/result-visibility";
 
 /** The task as the Agent saved it, shown until its current state loads. */
 export type ScheduleTaskPreview = ScheduleDefinition & { prompt: string };
@@ -46,6 +42,8 @@ export function ScheduleTaskCard({
   const refreshed = useRef<string | undefined>(undefined);
   const [confirmedMissing, setConfirmedMissing] = useState<string>();
   const missing = data !== undefined && saved === undefined;
+  // A failed refresh says nothing about the task, so it isn't gone yet.
+  const gone = missing && !error && confirmedMissing === scheduleId;
   useEffect(() => {
     if (!missing || refreshed.current === scheduleId) return;
     refreshed.current = scheduleId;
@@ -71,27 +69,13 @@ export function ScheduleTaskCard({
     agentEnabled &&
     !past;
 
-  // How many people see an Activate button, to compare with how many use it.
+  const card = useRef<HTMLElement>(null);
   useEffect(() => {
-    if (!canActivate) return;
-    captureQueuedAuthenticatedEvent({
-      event: SCHEDULE_EVENT,
-      properties: scheduleEventProperties({
-        operation: "view_task_card",
-        outcome: "success",
-        kind: "agent",
-        surface: "chat",
-      }),
-      dedupeKey: `view_task_card:${scheduleId}`,
-    });
+    if (canActivate && card.current)
+      return observeTaskCard(card.current, scheduleId);
   }, [canActivate, scheduleId]);
 
-  if (
-    !task ||
-    task.prompt === undefined ||
-    saved?.state === "archived" ||
-    (missing && confirmedMissing === scheduleId)
-  )
+  if (!task || task.prompt === undefined || saved?.state === "archived" || gone)
     return fallback;
 
   const change = async (action: "resume" | "pause") => {
@@ -124,6 +108,7 @@ export function ScheduleTaskCard({
 
   return (
     <section
+      ref={card}
       aria-label={`Scheduled task: ${task.name}`}
       className="not-prose rounded-xl border border-border"
     >
@@ -181,7 +166,7 @@ export function ScheduleTaskCard({
               Edit
             </Link>
           </Button>
-          {error && !data ? (
+          {error && !saved ? (
             <Button
               variant="outline"
               size="sm"
