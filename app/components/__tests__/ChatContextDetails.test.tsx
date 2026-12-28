@@ -131,6 +131,7 @@ describe("ChatContextDetails", () => {
     expect(visibleTokens).toBeVisible();
     // The tooltip role already speaks the summary; the lines must not repeat it.
     expect(isInaccessible(visibleTokens)).toBe(true);
+    expect(isInaccessible(screen.getByText("62%"))).toBe(true);
     expect(screen.queryByText(/compactions/i)).not.toBeInTheDocument();
 
     await user.keyboard("{Enter}");
