@@ -9,7 +9,6 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { Loader2, X } from "lucide-react";
 import { useGlobalState } from "../contexts/GlobalState";
 import { useUpgrade } from "../hooks/useUpgrade";
-import { useKeepMountedWhileClosing } from "../hooks/useKeepMountedWhileClosing";
 import { useBillingRecoveryStatus } from "../hooks/useBillingRecoveryStatus";
 import { BillingRecoveryPanel } from "./BillingRecoveryPanel";
 import {
@@ -253,12 +252,11 @@ function DelayedBillingStatus() {
   );
 }
 
-const PricingDialogContent: React.FC<
-  PricingDialogProps & {
-    showConfirmDialog: boolean;
-    setShowConfirmDialog: React.Dispatch<React.SetStateAction<boolean>>;
-  }
-> = ({ isOpen, onClose, context, showConfirmDialog, setShowConfirmDialog }) => {
+const PricingDialog: React.FC<PricingDialogProps> = ({
+  isOpen,
+  onClose,
+  context,
+}) => {
   const { user, organizationId, loading: authLoading } = useAuth();
   const { subscription, isCheckingProPlan, setTeamPricingDialogOpen } =
     useGlobalState();
@@ -319,6 +317,7 @@ const PricingDialogContent: React.FC<
     }
   }, [isOpen, context?.billing]);
   const capturedPricingCtaImpressionRef = React.useRef(false);
+  const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
   const [pendingUpgrade, setPendingUpgrade] = React.useState<{
     plan: string;
     planName: string;
@@ -914,24 +913,5 @@ const PricingDialogContent: React.FC<
     </>
   );
 };
-
-const PricingDialog: React.FC<PricingDialogProps> = React.memo(
-  function PricingDialog(props) {
-    const [showConfirmDialog, setShowConfirmDialog] = React.useState(false);
-    const shouldMountContent = useKeepMountedWhileClosing(
-      props.isOpen || showConfirmDialog,
-    );
-    if (!shouldMountContent) {
-      return null;
-    }
-    return (
-      <PricingDialogContent
-        {...props}
-        showConfirmDialog={showConfirmDialog}
-        setShowConfirmDialog={setShowConfirmDialog}
-      />
-    );
-  },
-);
 
 export default PricingDialog;

@@ -10,7 +10,6 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useUpgrade } from "../hooks/useUpgrade";
-import { useKeepMountedWhileClosing } from "../hooks/useKeepMountedWhileClosing";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalState } from "../contexts/GlobalState";
 import UpgradeConfirmationDialog from "./UpgradeConfirmationDialog";
@@ -46,18 +45,11 @@ interface TeamPricingDialogProps {
   initialPlan?: "monthly" | "yearly";
 }
 
-const TeamPricingDialogContent: React.FC<
-  TeamPricingDialogProps & {
-    showUpgradeConfirmation: boolean;
-    setShowUpgradeConfirmation: React.Dispatch<React.SetStateAction<boolean>>;
-  }
-> = ({
+const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
   isOpen,
   onClose,
   initialSeats = 2,
   initialPlan = "monthly",
-  showUpgradeConfirmation,
-  setShowUpgradeConfirmation,
 }) => {
   const { user } = useAuth();
   const { subscription } = useGlobalState();
@@ -67,6 +59,8 @@ const TeamPricingDialogContent: React.FC<
   >(initialPlan);
   const [seats, setSeats] = React.useState(initialSeats);
   const [isInitialized, setIsInitialized] = React.useState(false);
+  const [showUpgradeConfirmation, setShowUpgradeConfirmation] =
+    React.useState(false);
   const [targetPlanForConfirmation, setTargetPlanForConfirmation] =
     React.useState<string>("");
   const lastUrlSyncAtRef = React.useRef<number | null>(null);
@@ -217,6 +211,12 @@ const TeamPricingDialogContent: React.FC<
 
       setIsInitialized(true);
     } else if (!isOpen && isInitialized) {
+      // Clean up URL when dialog closes
+      const url = new URL(window.location.href);
+      url.searchParams.delete("numSeats");
+      url.searchParams.delete("selectedPlan");
+      url.hash = "";
+      replaceTeamUrl(url, "team_close_cleanup");
       setIsInitialized(false);
     }
   }, [isOpen, isInitialized, initialSeats, initialPlan, minSeats, maxSeats]);
@@ -693,41 +693,5 @@ const TeamPricingDialogContent: React.FC<
     </>
   );
 };
-
-const TeamPricingDialog: React.FC<TeamPricingDialogProps> = React.memo(
-  function TeamPricingDialog(props) {
-    const [showUpgradeConfirmation, setShowUpgradeConfirmation] =
-      React.useState(false);
-    const shouldMountContent = useKeepMountedWhileClosing(
-      props.isOpen || showUpgradeConfirmation,
-    );
-    const wasOpenRef = React.useRef(false);
-
-    React.useEffect(() => {
-      if (props.isOpen) {
-        wasOpenRef.current = true;
-      } else if (wasOpenRef.current) {
-        wasOpenRef.current = false;
-        const url = new URL(window.location.href);
-        url.searchParams.delete("numSeats");
-        url.searchParams.delete("selectedPlan");
-        url.hash = "";
-        replaceTeamUrl(url, "team_close_cleanup");
-      }
-    }, [props.isOpen]);
-
-    if (!shouldMountContent) {
-      return null;
-    }
-
-    return (
-      <TeamPricingDialogContent
-        {...props}
-        showUpgradeConfirmation={showUpgradeConfirmation}
-        setShowUpgradeConfirmation={setShowUpgradeConfirmation}
-      />
-    );
-  },
-);
 
 export default TeamPricingDialog;

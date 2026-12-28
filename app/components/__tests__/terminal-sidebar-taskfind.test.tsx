@@ -1,18 +1,10 @@
 import "@testing-library/jest-dom";
 import React from "react";
-import {
-  act,
-  createEvent,
-  fireEvent,
-  render,
-  screen,
-} from "@testing-library/react";
+import { createEvent, fireEvent, render, screen } from "@testing-library/react";
 import { stripAgentOnlyTerminalGuidance } from "@/app/components/tools/shell-tool-utils";
 import { SidebarProvider, useSidebar } from "@/components/ui/sidebar";
 import { SidebarResizer } from "@/app/components/SidebarResizer";
-import { ProjectCreateDialog } from "@/app/components/ProjectCreateDialog";
 import { TaskFind } from "@/app/components/TaskFind";
-import { useGlobalState } from "@/app/contexts/GlobalState";
 import type { ChatMessage } from "@/types";
 
 jest.mock("@/hooks/use-mobile", () => ({
@@ -26,20 +18,8 @@ jest.mock("@/app/contexts/DesktopWorkflow", () => ({
   }),
   recordDesktopAction: jest.fn(),
 }));
-jest.mock("@/app/contexts/GlobalState", () => ({
-  useGlobalState: jest.fn(() => ({
-    desktopBridgeActive: false,
-    subscription: "pro",
-  })),
-}));
-jest.mock("@/app/hooks/useProjects", () => ({
-  useCreateProject: () => jest.fn(),
-}));
-jest.mock("convex/react", () => ({
-  useConvexAuth: () => ({ isAuthenticated: true, isLoading: false }),
-}));
 
-describe("Round 6 streaming, sidebar resize, closed dialogs, and TaskFind optimizations", () => {
+describe("Terminal guidance, sidebar resize, and TaskFind", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     window.localStorage.clear();
@@ -115,70 +95,6 @@ describe("Round 6 streaming, sidebar resize, closed dialogs, and TaskFind optimi
 
     expect(separator).toHaveAttribute("aria-valuenow", "380");
     expect(sidebarConsumerRenders).toHaveBeenCalledTimes(baseline);
-  });
-
-  it("does not subscribe closed ProjectCreateDialog to useGlobalState, and keeps shell mounted during close animation", () => {
-    jest.useFakeTimers();
-    try {
-      const mockGlobal = useGlobalState as jest.Mock;
-      const { rerender } = render(
-        <ProjectCreateDialog
-          open={false}
-          onOpenChange={jest.fn()}
-          onCreated={jest.fn()}
-        />,
-      );
-      expect(mockGlobal).not.toHaveBeenCalled();
-
-      rerender(
-        <ProjectCreateDialog
-          open={true}
-          onOpenChange={jest.fn()}
-          onCreated={jest.fn()}
-        />,
-      );
-      expect(mockGlobal).toHaveBeenCalled();
-
-      mockGlobal.mockClear();
-      rerender(
-        <ProjectCreateDialog
-          open={false}
-          onOpenChange={jest.fn()}
-          onCreated={jest.fn()}
-        />,
-      );
-      // Shell remains mounted throughout the 250ms close animation window.
-      expect(mockGlobal).toHaveBeenCalled();
-
-      act(() => {
-        jest.advanceTimersByTime(249);
-      });
-      mockGlobal.mockClear();
-      rerender(
-        <ProjectCreateDialog
-          open={false}
-          onOpenChange={jest.fn()}
-          onCreated={jest.fn()}
-        />,
-      );
-      expect(mockGlobal).toHaveBeenCalled();
-
-      // Once the 250ms close delay elapses, the subscribed content unmounts.
-      act(() => {
-        jest.advanceTimersByTime(1);
-      });
-      mockGlobal.mockClear();
-      rerender(
-        <ProjectCreateDialog
-          open={false}
-          onOpenChange={jest.fn()}
-          onCreated={jest.fn()}
-        />,
-      );
-      expect(mockGlobal).not.toHaveBeenCalled();
-    } finally {
-      jest.useRealTimers();
-    }
   });
 
   it("invalidates TaskFind search cache when streaming mutates a text part in place", () => {

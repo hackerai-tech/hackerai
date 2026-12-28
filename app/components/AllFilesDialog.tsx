@@ -22,7 +22,6 @@ import { useFileUrlCacheContext } from "@/app/contexts/FileUrlCacheContext";
 import type { FilePart } from "@/types/file";
 import { toast } from "sonner";
 import { isTauriEnvironment, openDownloadsFolder } from "@/app/hooks/useTauri";
-import { useKeepMountedWhileClosing } from "@/app/hooks/useKeepMountedWhileClosing";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
 import { startBlobDownload, titleToFileStem } from "@/lib/utils/file-download";
 
@@ -126,7 +125,7 @@ const FileItem = ({
   );
 };
 
-const AllFilesDialogContent = ({
+const AllFilesDialog = ({
   open,
   onOpenChange,
   files,
@@ -541,13 +540,5 @@ const AllFilesDialogContent = ({
     </Dialog>
   );
 };
-
-const AllFilesDialog = React.memo(function AllFilesDialog(
-  props: AllFilesDialogProps,
-) {
-  const shouldMountContent = useKeepMountedWhileClosing(props.open);
-  if (!shouldMountContent) return null;
-  return <AllFilesDialogContent {...props} />;
-});
 
 export { AllFilesDialog };

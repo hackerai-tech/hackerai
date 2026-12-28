@@ -1,6 +1,6 @@
 "use client";
 
-import { memo, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import dynamic from "next/dynamic";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import {
@@ -21,7 +21,6 @@ import { PersonalizationTab } from "@/app/components/PersonalizationTab";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useSavedLogins } from "@/app/hooks/useSavedLogins";
-import { useKeepMountedWhileClosing } from "@/app/hooks/useKeepMountedWhileClosing";
 import { SavedLoginsTab } from "@/app/components/saved-logins/SavedLoginsTab";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 
@@ -162,18 +161,18 @@ interface SettingsDialogProps {
   initialTab?: string | null;
 }
 
-const SettingsDialogContent = ({
+const SettingsDialog = ({
   open,
   onOpenChange,
   initialTab,
-  onCustomInstructions,
-  onManageNotes,
-}: SettingsDialogProps & {
-  onCustomInstructions: () => void;
-  onManageNotes: () => void;
-}) => {
+}: SettingsDialogProps) => {
   const [activeTab, setActiveTab] = useState("Personalization");
   const [prevOpen, setPrevOpen] = useState(false);
+  const [showCustomizeDialog, setShowCustomizeDialog] = useState(false);
+  const [hasOpenedCustomizeDialog, setHasOpenedCustomizeDialog] =
+    useState(false);
+  const [showNotesDialog, setShowNotesDialog] = useState(false);
+  const [hasOpenedNotesDialog, setHasOpenedNotesDialog] = useState(false);
   const isMobile = useIsMobile();
   const { subscription } = useGlobalState();
   const { user, organizationId, role, roles } = useAuth();
@@ -301,13 +300,19 @@ const SettingsDialogContent = ({
     setPrevOpen(open);
   }
 
-  const handleCustomInstructions = onCustomInstructions;
+  const handleCustomInstructions = () => {
+    setHasOpenedCustomizeDialog(true);
+    setShowCustomizeDialog(true);
+  };
 
   // const handleManageMemories = () => {
   //   setShowMemoriesDialog(true);
   // };
 
-  const handleManageNotes = onManageNotes;
+  const handleManageNotes = () => {
+    setHasOpenedNotesDialog(true);
+    setShowNotesDialog(true);
+  };
 
   return (
     <>
@@ -452,39 +457,6 @@ const SettingsDialogContent = ({
           </div>
         </DialogContent>
       </Dialog>
-    </>
-  );
-};
-
-const SettingsDialog = memo(function SettingsDialog(
-  props: SettingsDialogProps,
-) {
-  const shouldMountContent = useKeepMountedWhileClosing(props.open);
-  const [showCustomizeDialog, setShowCustomizeDialog] = useState(false);
-  const [hasOpenedCustomizeDialog, setHasOpenedCustomizeDialog] =
-    useState(false);
-  const [showNotesDialog, setShowNotesDialog] = useState(false);
-  const [hasOpenedNotesDialog, setHasOpenedNotesDialog] = useState(false);
-
-  const handleCustomInstructions = () => {
-    setHasOpenedCustomizeDialog(true);
-    setShowCustomizeDialog(true);
-  };
-
-  const handleManageNotes = () => {
-    setHasOpenedNotesDialog(true);
-    setShowNotesDialog(true);
-  };
-
-  return (
-    <>
-      {shouldMountContent && (
-        <SettingsDialogContent
-          {...props}
-          onCustomInstructions={handleCustomInstructions}
-          onManageNotes={handleManageNotes}
-        />
-      )}
 
       {hasOpenedNotesDialog && (
         <ManageNotesDialog
@@ -502,6 +474,6 @@ const SettingsDialog = memo(function SettingsDialog(
       )}
     </>
   );
-});
+};
 
 export { SettingsDialog };

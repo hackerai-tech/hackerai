@@ -20,7 +20,6 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useCreateProject } from "@/app/hooks/useProjects";
-import { useKeepMountedWhileClosing } from "@/app/hooks/useKeepMountedWhileClosing";
 import { isTauriEnvironment, pickLocalFolder } from "@/app/hooks/useTauri";
 
 interface ProjectCreateDialogProps {
@@ -35,7 +34,7 @@ const getFolderName = (path: string): string => {
   return trimmed.split(/[\\/]/).pop() || "New project";
 };
 
-function ProjectCreateDialogContent({
+export function ProjectCreateDialog({
   open,
   onOpenChange,
   onCreated,
@@ -225,10 +224,4 @@ function ProjectCreateDialogContent({
       </DialogContent>
     </Dialog>
   );
-}
-
-export function ProjectCreateDialog(props: ProjectCreateDialogProps) {
-  const shouldMountContent = useKeepMountedWhileClosing(props.open);
-  if (!shouldMountContent) return null;
-  return <ProjectCreateDialogContent {...props} />;
 }
