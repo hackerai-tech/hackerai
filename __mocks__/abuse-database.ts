@@ -56,7 +56,6 @@ export function database() {
           descending = value === "desc";
           return chain;
         },
-        // Supports q.eq(q.field(name), value), the only filter in use.
         filter(build: (query: any) => (row: any) => boolean) {
           const operand = (value: any, row: any) =>
             value && typeof value === "object" && "field" in value
@@ -67,6 +66,12 @@ export function database() {
               field: (name: string) => ({ field: name }),
               eq: (a: unknown, b: unknown) => (row: any) =>
                 operand(a, row) === operand(b, row),
+              neq: (a: unknown, b: unknown) => (row: any) =>
+                operand(a, row) !== operand(b, row),
+              and:
+                (...checks: ((row: any) => boolean)[]) =>
+                (row: any) =>
+                  checks.every((check) => check(row)),
             }),
           );
           return chain;

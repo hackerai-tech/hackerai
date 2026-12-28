@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
@@ -9,6 +9,7 @@ import {
   rmSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { syncBuiltinESMExports } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -21,6 +22,7 @@ import {
   planOutputs,
 } from "./ci-plan.mjs";
 import { jestArgs, main } from "./ci.mjs";
+import { changedFiles } from "./run-tooling.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const env = {
@@ -65,6 +67,24 @@ function repository(t) {
   return { cwd, git, put, commit };
 }
 
+test("both Git readers preserve embedded newlines in NUL-delimited paths", (t) => {
+  const paths = ["app/with\nnewline.ts", "scripts/with spaces.mjs", "end\n"];
+  const git = t.mock.method(childProcess, "execFileSync", (command, args) => {
+    assert.equal(command, "git");
+    if (args[0] === "cat-file") return "commit\n";
+    assert.ok(args.includes("-z"));
+    return paths.join("\0") + "\0";
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.deepEqual(changedSince("a".repeat(40)), paths);
+    assert.deepEqual(changedFiles(), paths);
+  } finally {
+    git.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
 test("committed PR changes are selected on a clean checkout, including deleted and renamed paths", (t) => {
   const fixture = repository(t);
   fixture.put("app/old.ts");
@@ -72,17 +92,16 @@ test("committed PR changes are selected on a clean checkout, including deleted a
   const base = fixture.commit();
   renameSync(join(fixture.cwd, "app/old.ts"), join(fixture.cwd, "app/new.ts"));
   rmSync(join(fixture.cwd, "app/deleted.ts"));
-  fixture.put("app/with\nnewline.ts");
+  const specialPath =
+    process.platform !== "win32"
+      ? "app/with\nnewline.ts"
+      : "app/with spaces [draft] #1.ts";
+  fixture.put(specialPath);
   fixture.commit();
   assert.equal(fixture.git("status", "--porcelain"), "");
   assert.deepEqual(
     changedSince(base, fixture.cwd).sort(),
-    [
-      "app/deleted.ts",
-      "app/new.ts",
-      "app/old.ts",
-      "app/with\nnewline.ts",
-    ].sort(),
+    ["app/deleted.ts", "app/new.ts", "app/old.ts", specialPath].sort(),
   );
   // A removed module can break consumers no longer represented by Jest's graph.
   assert.equal(
@@ -223,8 +242,11 @@ test("components, hooks, snapshots, scripts, and inert README/doc assets avoid u
   assert.deepEqual(egressChange.languages, ["python"]);
 
   const buildChange = selectPlan(["scripts/build.mjs"]);
-  assert.deepEqual(buildChange.integrations, ["build"]);
-  assert.equal(planOutputs(buildChange).integration_needs_node, "true");
+  assert.equal(buildChange.typecheck, true);
+  assert.equal(buildChange.buildCheck, true);
+  assert.deepEqual(buildChange.integrations, []);
+  assert.equal(planOutputs(buildChange).build_check, "true");
+  assert.equal(planOutputs(buildChange).integration_needs_node, "false");
   assert.deepEqual(buildChange.languages, ["javascript-typescript"]);
 
   const desktopWeb = selectPlan(["packages/desktop/scripts/build.js"]);
@@ -397,6 +419,14 @@ test("the aggregate gate rejects each missing or unsuccessful prerequisite and i
   const emptyIntegrations = results(all);
   emptyIntegrations.changes.outputs.integration_suites = "[]";
   rejects(emptyIntegrations);
+  const buildWithoutTypecheck = results(all);
+  buildWithoutTypecheck.changes.outputs.build_check = "true";
+  buildWithoutTypecheck.changes.outputs.typecheck = "false";
+  buildWithoutTypecheck.typecheck.result = "skipped";
+  rejects(buildWithoutTypecheck);
+  const missingBuildCheck = results(all);
+  delete missingBuildCheck.changes.outputs.build_check;
+  rejects(missingBuildCheck);
 });
 
 test("the aggregate CLI accepts intentional skips and reports failures with safe diagnostics", () => {
@@ -467,4 +497,32 @@ test("workflow fetch-depth expressions use truthy string '0' instead of falsy nu
   );
   assert.doesNotMatch(workflow, /fetch-depth:.*&&\s*0\s*\|\|/);
   assert.match(workflow, /fetch-depth:.*&&\s*'0'\s*\|\|\s*'1'/);
+});
+
+test("build compiler isolation runs on the typecheck runner instead of a separate integration runner", () => {
+  const workflow = readFileSync(
+    resolve(root, ".github/workflows/test.yml"),
+    "utf8",
+  ).replaceAll("\r\n", "\n");
+  assert.equal(integrationSuites.includes("build"), false);
+  assert.equal(all.buildCheck, true);
+  assert.match(
+    workflow,
+    /build_check:\s*\$\{\{\s*steps\.plan\.outputs\.build_check\s*\}\}/,
+  );
+  const typecheckBlock = workflow.match(
+    /^  typecheck:\n([\s\S]*?)^  jest:/m,
+  )?.[1];
+  assert.ok(typecheckBlock, "typecheck job must exist");
+  assert.match(
+    typecheckBlock,
+    /needs\.changes\.outputs\.build_check == 'true'/,
+  );
+  assert.match(typecheckBlock, /node --test scripts\/build\.test\.mjs/);
+  const integrationsBlock = workflow.match(
+    /^  integrations:\n([\s\S]*?)^  codeql:/m,
+  )?.[1];
+  assert.ok(integrationsBlock, "integrations job must exist");
+  assert.doesNotMatch(integrationsBlock, /matrix\.suite == 'build'/);
+  assert.doesNotMatch(integrationsBlock, /scripts\/build\.test\.mjs/);
 });

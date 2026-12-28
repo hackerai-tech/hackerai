@@ -6,9 +6,13 @@ const mockSuspended = jest.fn<() => Promise<boolean>>();
 const mockRetrieveCustomer = jest.fn<() => Promise<unknown>>();
 const mockResuming = jest.fn<() => Promise<boolean>>();
 const mockAtRisk = jest.fn<() => Promise<boolean>>();
+const mockListCharges = jest.fn<(params: unknown) => Promise<unknown>>();
 
 jest.mock("@/app/api/stripe", () => ({
-  stripe: { customers: { retrieve: mockRetrieveCustomer } },
+  stripe: {
+    customers: { retrieve: mockRetrieveCustomer },
+    charges: { list: mockListCharges },
+  },
 }));
 jest.mock("@/lib/billing/retention-offers.server", () => ({
   getRetentionOfferFlagState: mockFlagState,
@@ -40,6 +44,9 @@ const evaluation = (overrides: Record<string, unknown> = {}) => ({
   },
   ...overrides,
 });
+const latestCharge = (type: string, reason: string) => ({
+  data: [{ outcome: { type, reason } }],
+});
 const evaluate = () =>
   evaluateRenewalSwitch({ userId: "user_1", stripeCustomerId: "cus_1" });
 
@@ -51,6 +58,7 @@ describe("evaluateRenewalSwitch", () => {
     mockRetrieveCustomer.mockResolvedValue({ id: "cus_1", metadata: {} });
     mockResuming.mockResolvedValue(false);
     mockAtRisk.mockResolvedValue(false);
+    mockListCharges.mockResolvedValue({ data: [] });
   });
 
   it("offers Pro+ at its live price for a failed Ultra renewal", async () => {
@@ -116,6 +124,13 @@ describe("evaluateRenewalSwitch", () => {
     ],
     ["resume_in_progress", () => mockResuming.mockResolvedValue(true)],
     ["previous_renewal_needs_review", () => mockAtRisk.mockResolvedValue(true)],
+    [
+      "payment_blocked",
+      () =>
+        mockListCharges.mockResolvedValue(
+          latestCharge("blocked", "highest_risk_level"),
+        ),
+    ],
   ])(
     "withholds the switch when checkout would refuse: %s",
     async (reason, arrange) => {
@@ -123,4 +138,22 @@ describe("evaluateRenewalSwitch", () => {
       await expect(evaluate()).resolves.toEqual({ eligible: false, reason });
     },
   );
+
+  // Checkout asks for a new card, so a refused old one does not matter.
+  it.each([
+    ["the bank declined", "issuer_declined", "generic_decline"],
+    ["Stripe will not retry", "blocked", "previously_declined_do_not_retry"],
+  ])("still offers the switch for a card %s", async (_label, type, reason) => {
+    mockListCharges.mockResolvedValue(latestCharge(type, reason));
+    await expect(evaluate()).resolves.toMatchObject({ eligible: true });
+    expect(mockListCharges).toHaveBeenCalledWith({
+      customer: "cus_1",
+      limit: 1,
+    });
+  });
+
+  it("does not guess when the latest payment cannot be read", async () => {
+    mockListCharges.mockRejectedValue(new Error("unavailable"));
+    await expect(evaluate()).rejects.toThrow("unavailable");
+  });
 });

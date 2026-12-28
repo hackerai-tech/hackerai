@@ -22,6 +22,12 @@ type AgentActivityRowProps = {
 };
 
 const EMPTY_TERMINAL_OUTPUT_MAP = new Map<string, string>();
+const TERMINAL_OUTPUT_PART_TYPES = new Set([
+  "data-terminal",
+  "tool-shell",
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+]);
 
 export const AgentActivityRow = memo(function AgentActivityRow({
   deferReasoningCollapseUntilParent,
@@ -37,14 +43,21 @@ export const AgentActivityRow = memo(function AgentActivityRow({
   terminalChunksByToolCallId,
 }: AgentActivityRowProps) {
   const terminalOutputByToolCallId = useMemo(() => {
+    const partType = (part as { type?: unknown }).type;
+    if (
+      typeof partType !== "string" ||
+      !TERMINAL_OUTPUT_PART_TYPES.has(partType)
+    ) {
+      return EMPTY_TERMINAL_OUTPUT_MAP;
+    }
     const toolCallId =
       (part as { data?: { toolCallId?: unknown } }).data?.toolCallId ??
       (part as { toolCallId?: unknown }).toolCallId;
     if (typeof toolCallId !== "string") return EMPTY_TERMINAL_OUTPUT_MAP;
+    const chunks = terminalChunksByToolCallId.get(toolCallId);
+    if (!chunks || chunks.length === 0) return EMPTY_TERMINAL_OUTPUT_MAP;
 
-    return new Map([
-      [toolCallId, (terminalChunksByToolCallId.get(toolCallId) ?? []).join("")],
-    ]);
+    return new Map([[toolCallId, chunks.join("")]]);
   }, [part, terminalChunksByToolCallId]);
 
   const groupedPartValues = useMemo(

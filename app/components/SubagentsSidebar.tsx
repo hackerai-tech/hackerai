@@ -53,7 +53,7 @@ import {
 } from "@/lib/ai/subagents/contracts";
 import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import { extractMessageText } from "@/lib/utils/message-utils";
-import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
+import { extractSidebarContentFromMessage } from "@/lib/utils/sidebar-utils";
 import { useVisibleSecondTick } from "@/lib/utils/visual-activity";
 import {
   projectAgentWorkParts,
@@ -442,15 +442,24 @@ const SubagentMessageActions = memo(function SubagentMessageActions({
 
 const SubagentTranscriptParts = memo(function SubagentTranscriptParts({
   active,
+  completed,
   isLastMessage,
+  isParentUpdate,
   message,
-  parts,
 }: {
   active: boolean;
+  completed: boolean;
   isLastMessage: boolean;
+  isParentUpdate: boolean;
   message: TranscriptMessage;
-  parts: UIMessage["parts"];
 }) {
+  const parts = useMemo(
+    () =>
+      isParentUpdate
+        ? message.parts
+        : getVisibleAssistantParts(message.parts, completed),
+    [completed, isParentUpdate, message.parts],
+  );
   const visibleMessage = useMemo(
     () => ({ ...message, parts }) as ChatMessage,
     [message, parts],
@@ -657,32 +666,38 @@ const Transcript = memo(function Transcript({
       shown && !!child.trigger_run_id && (active || shouldReplayTerminalStream),
   });
 
-  const messages = useMemo(() => {
-    const saved = (persisted ?? []).map((message): TranscriptMessage => ({
-      id: `${child.subagent_id}-${message.sequence}`,
-      role: message.role,
-      parts: message.parts as UIMessage["parts"],
-      persistedMessageId: message.message_id,
-      feedbackType: message.feedback_type,
-      createdAt: message.created_at,
-      messageSource: message.message_source,
-      messageType: message.message_type,
-      priority: message.priority,
-      // The runtime reserves the final sequence of each continuation for its
-      // evidence notice. Keep these persisted notices out of response feedback.
-      isEvidenceWarning:
-        message.role === "assistant" &&
-        message.sequence % 10_000 === 9_999 &&
-        (message.parts as UIMessage["parts"]).some(
-          (part) =>
-            part.type === "text" &&
-            part.text.startsWith("Evidence verification warning:"),
-        ),
-    }));
-    return liveMessage && !hasPersistedAssistant
-      ? [...saved, liveMessage as TranscriptMessage]
-      : saved;
-  }, [child.subagent_id, hasPersistedAssistant, liveMessage, persisted]);
+  const savedMessages = useMemo(
+    () =>
+      (persisted ?? []).map((message): TranscriptMessage => ({
+        id: `${child.subagent_id}-${message.sequence}`,
+        role: message.role,
+        parts: message.parts as UIMessage["parts"],
+        persistedMessageId: message.message_id,
+        feedbackType: message.feedback_type,
+        createdAt: message.created_at,
+        messageSource: message.message_source,
+        messageType: message.message_type,
+        priority: message.priority,
+        // The runtime reserves the final sequence of each continuation for its
+        // evidence notice. Keep these persisted notices out of response feedback.
+        isEvidenceWarning:
+          message.role === "assistant" &&
+          message.sequence % 10_000 === 9_999 &&
+          (message.parts as UIMessage["parts"]).some(
+            (part) =>
+              part.type === "text" &&
+              part.text.startsWith("Evidence verification warning:"),
+          ),
+      })),
+    [child.subagent_id, persisted],
+  );
+  const messages = useMemo(
+    () =>
+      liveMessage && !hasPersistedAssistant
+        ? [...savedMessages, liveMessage as TranscriptMessage]
+        : savedMessages,
+    [hasPersistedAssistant, liveMessage, savedMessages],
+  );
   const visibleMessages = useMemo(
     () =>
       messages.filter(
@@ -694,21 +709,29 @@ const Transcript = memo(function Transcript({
       ),
     [messages],
   );
-  const liveToolCallId = useMemo(
-    () =>
-      active
-        ? extractAllSidebarContent(visibleMessages).at(-1)?.toolCallId
-        : undefined,
-    [active, visibleMessages],
-  );
-  const latestResponseId = visibleMessages
-    .filter(
-      (message) =>
-        message.role === "assistant" &&
-        !message.isEvidenceWarning &&
-        extractMessageText(message.parts).trim().length > 0,
-    )
-    .at(-1)?.id;
+  const liveToolCallId = useMemo(() => {
+    if (!active) return undefined;
+    for (let index = visibleMessages.length - 1; index >= 0; index--) {
+      const items = extractSidebarContentFromMessage(visibleMessages[index]);
+      if (items.length > 0) {
+        return items[items.length - 1]?.toolCallId;
+      }
+    }
+    return undefined;
+  }, [active, visibleMessages]);
+  const latestResponseId = useMemo(() => {
+    for (let index = visibleMessages.length - 1; index >= 0; index--) {
+      const candidate = visibleMessages[index];
+      if (
+        candidate.role === "assistant" &&
+        !candidate.isEvidenceWarning &&
+        extractMessageText(candidate.parts).trim().length > 0
+      ) {
+        return candidate.id;
+      }
+    }
+    return undefined;
+  }, [visibleMessages]);
   const toolSidebarOrigin = useMemo<SidebarSubagentOrigin>(
     () => ({
       kind: "subagent",
@@ -966,13 +989,13 @@ const Transcript = memo(function Transcript({
               );
             }
             const isParentUpdate = message.messageSource === "parent_update";
-            const visibleParts = isParentUpdate
-              ? message.parts
-              : getVisibleAssistantParts(
-                  message.parts,
-                  child.status === "completed",
-                );
-            const messageText = extractMessageText(visibleParts);
+            const isCompleted = child.status === "completed";
+            const messageText =
+              !isParentUpdate && message.persistedMessageId
+                ? extractMessageText(
+                    getVisibleAssistantParts(message.parts, isCompleted),
+                  )
+                : "";
             const isLastMessage =
               message === visibleMessages[visibleMessages.length - 1];
             return (
@@ -994,9 +1017,10 @@ const Transcript = memo(function Transcript({
                 <div className="min-w-0 space-y-2 overflow-hidden text-sm text-foreground">
                   <SubagentTranscriptParts
                     active={active}
+                    completed={isCompleted}
                     isLastMessage={isLastMessage}
+                    isParentUpdate={isParentUpdate}
                     message={message}
-                    parts={visibleParts}
                   />
                 </div>
                 {!isParentUpdate &&

@@ -4,7 +4,8 @@
  * each grounded in in-range citations of the user's own messages. Convex
  * imports this file, so it depends only on the dependency-free policy file.
  * Facts describe requests, never what ran, and never affect a label,
- * disposition, threshold or enforcement decision.
+ * disposition or threshold. Confirmation checks the original objective and
+ * authorization in memory before any automatic action.
  */
 import {
   NEW_PAYER_REQUEST_DETAILS,

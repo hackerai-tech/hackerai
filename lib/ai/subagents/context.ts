@@ -18,6 +18,7 @@ import {
 } from "@/lib/chat/summarization";
 import { CompactionModelPolicy } from "@/lib/chat/summarization/compaction-policy";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
+import { estimateSummaryInputTokens } from "@/lib/chat/summarization/helpers";
 import {
   buildCompactedRollingBase,
   buildRollingModelMessages,
@@ -303,7 +304,6 @@ export function createSubagentModelContext(
         | {
             messages: ModelMessage[];
             elidedImageKeys: Set<string>;
-            serialized: string;
             serializedBytes: number;
             exactTokens?: number;
           }
@@ -322,17 +322,18 @@ export function createSubagentModelContext(
             undefined,
             estimateImageCheckpoint,
           ).messages as ModelMessage[];
-          const serialized = serializeMessages(imageLimitedMessages);
-          const serializedBytes = utf8ByteLength(serialized);
+          const serializedBytes = utf8ByteLength(
+            serializeMessages(imageLimitedMessages),
+          );
           let exactTokens: number | undefined;
           if (serializedBytes + overheadTokens > budget.thresholdTokens) {
-            exactTokens = safeCountTokens(serialized) + overheadTokens;
+            exactTokens =
+              estimateSummaryInputTokens(imageLimitedMessages) + overheadTokens;
             shouldCompact = exactTokens > budget.thresholdTokens;
           }
           precomputedImageLimited = {
             messages: imageLimitedMessages,
             elidedImageKeys: estimateImageCheckpoint.elidedImageKeys,
-            serialized,
             serializedBytes,
             exactTokens,
           };
@@ -443,12 +444,9 @@ export function createSubagentModelContext(
         canReusePrecomputed && pruneResult.messages === imageLimitedMessages
           ? precomputedImageLimited
           : undefined;
-      const preparedSerialized = reusablePrecomputed
-        ? reusablePrecomputed.serialized
-        : serializeMessages(prepared);
       const preparedBytes = reusablePrecomputed
         ? reusablePrecomputed.serializedBytes
-        : utf8ByteLength(preparedSerialized);
+        : utf8ByteLength(serializeMessages(prepared));
 
       let preparedTokens: number | undefined = reusablePrecomputed
         ? reusablePrecomputed.exactTokens
@@ -457,7 +455,8 @@ export function createSubagentModelContext(
         attempts.pendingVerdict ||
         preparedBytes + overheadTokens > budget.maxTokens
       ) {
-        preparedTokens ??= safeCountTokens(preparedSerialized) + overheadTokens;
+        preparedTokens ??=
+          estimateSummaryInputTokens(prepared) + overheadTokens;
       }
       if (attempts.pendingVerdict && preparedTokens !== undefined)
         attempts.pendingInputEstimate = preparedTokens;

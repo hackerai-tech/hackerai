@@ -34,14 +34,15 @@ type SidebarContextProps = {
   setOpenMobile: (open: boolean) => void;
   isMobile: boolean;
   toggleSidebar: () => void;
-  /** User-chosen expanded desktop width in pixels; null uses the default. */
-  width: number | null;
+  /** User-chosen expanded desktop width in pixels; read via useSidebarWidth. */
+  width?: number | null;
   setWidth: (width: number | null) => void;
   /** Suspends width transitions so a drag follows the pointer. */
   setResizing: (resizing: boolean) => void;
 };
 
 const SidebarContext = React.createContext<SidebarContextProps | null>(null);
+const SidebarWidthContext = React.createContext<number | null>(null);
 
 function useSidebar() {
   const context = React.useContext(SidebarContext);
@@ -50,6 +51,10 @@ function useSidebar() {
   }
 
   return context;
+}
+
+function useSidebarWidth() {
+  return React.useContext(SidebarWidthContext);
 }
 
 function SidebarProvider({
@@ -140,45 +145,37 @@ function SidebarProvider({
       openMobile,
       setOpenMobile,
       toggleSidebar,
-      width,
       setWidth,
       setResizing,
     }),
-    [
-      state,
-      open,
-      setOpen,
-      isMobile,
-      openMobile,
-      setOpenMobile,
-      toggleSidebar,
-      width,
-    ],
+    [state, open, setOpen, isMobile, openMobile, setOpenMobile, toggleSidebar],
   );
 
   return (
     <SidebarContext.Provider value={contextValue}>
-      <TooltipProvider delayDuration={0}>
-        <div
-          data-slot="sidebar-wrapper"
-          data-resizing={resizing ? "true" : undefined}
-          style={
-            {
-              "--sidebar-width":
-                width !== null && !isMobile ? `${width}px` : SIDEBAR_WIDTH,
-              "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
-              ...style,
-            } as React.CSSProperties
-          }
-          className={cn(
-            "group/sidebar-wrapper has-data-[variant=inset]:bg-sidebar flex min-h-svh w-full",
-            className,
-          )}
-          {...props}
-        >
-          {children}
-        </div>
-      </TooltipProvider>
+      <SidebarWidthContext.Provider value={width}>
+        <TooltipProvider delayDuration={0}>
+          <div
+            data-slot="sidebar-wrapper"
+            data-resizing={resizing ? "true" : undefined}
+            style={
+              {
+                "--sidebar-width":
+                  width !== null && !isMobile ? `${width}px` : SIDEBAR_WIDTH,
+                "--sidebar-width-icon": SIDEBAR_WIDTH_ICON,
+                ...style,
+              } as React.CSSProperties
+            }
+            className={cn(
+              "group/sidebar-wrapper has-data-[variant=inset]:bg-sidebar flex min-h-svh w-full",
+              className,
+            )}
+            {...props}
+          >
+            {children}
+          </div>
+        </TooltipProvider>
+      </SidebarWidthContext.Provider>
     </SidebarContext.Provider>
   );
 }
@@ -419,4 +416,5 @@ export {
   SidebarProvider,
   SidebarRail,
   useSidebar,
+  useSidebarWidth,
 };

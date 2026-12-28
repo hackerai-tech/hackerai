@@ -256,6 +256,7 @@ export function createServiceFetch(
           url.pathname === "/api/query" &&
           (browserHandoffRead ||
             functionName === "subagents:getForBackend" ||
+            functionName === "subagents:getAuthSnapshotForBackend" ||
             functionName === "projects:getProjectForBackend"))
       ) {
         const issuedAt = Date.now();
