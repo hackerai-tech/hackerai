@@ -676,6 +676,33 @@ export const getForBackend = query({
   },
 });
 
+export const getAuthSnapshotForBackend = query({
+  args: { serviceKey: v.string(), subagentId: v.string() },
+  returns: v.union(
+    v.object({
+      status: statusValidator,
+      parent_trigger_run_id: v.string(),
+      trigger_run_id: v.optional(v.string()),
+    }),
+    v.null(),
+  ),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const row = await ctx.db
+      .query("subagent_runs")
+      .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
+      .first();
+    if (!row) return null;
+    return {
+      status: row.status,
+      parent_trigger_run_id: row.parent_trigger_run_id,
+      ...(row.trigger_run_id !== undefined
+        ? { trigger_run_id: row.trigger_run_id }
+        : {}),
+    };
+  },
+});
+
 export const listActiveForParentBackend = query({
   args: { serviceKey: v.string(), parentTriggerRunId: v.string() },
   returns: v.array(v.any()),
@@ -891,6 +918,19 @@ export const consumePendingMessagesForBackend = mutation({
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
+    // Check pending messages first: most subagent steps have none, avoiding a
+    // full `subagent_runs` read and OCC contention on the run row.
+    const pending = await ctx.db
+      .query("subagent_messages")
+      .withIndex("by_subagent_and_delivery_status", (q) =>
+        q.eq("subagent_id", args.subagentId).eq("delivery_status", "pending"),
+      )
+      .order("asc")
+      .take(8);
+    if (pending.length === 0) {
+      return [];
+    }
+
     const run = await ctx.db
       .query("subagent_runs")
       .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
@@ -903,13 +943,6 @@ export const consumePendingMessagesForBackend = mutation({
       return [];
     }
 
-    const pending = await ctx.db
-      .query("subagent_messages")
-      .withIndex("by_subagent_and_delivery_status", (q) =>
-        q.eq("subagent_id", args.subagentId).eq("delivery_status", "pending"),
-      )
-      .order("asc")
-      .take(8);
     const now = Date.now();
     await Promise.all(
       pending.map((message) =>
