@@ -2737,6 +2737,93 @@ describe("saveMessage", () => {
 });
 
 describe("getMessagesByChatId", () => {
+  it.each([
+    { mode: "agent" as const, saved: true },
+    { mode: "ask" as const, saved: false },
+  ])(
+    "tells $mode that the request behind the new message was stopped",
+    async ({ mode, saved }) => {
+      const { getMessagesByChatId, mockQuery } =
+        await loadSaveMessageWithMocks();
+      const next = {
+        id: "next",
+        role: "user" as const,
+        parts: [{ type: "text" as const, text: "Run the second command" }],
+      };
+      // The stopped request and its thinking-only reply sit on separate pages.
+      mockQuery
+        .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+        .mockResolvedValueOnce({
+          page: [
+            ...(saved ? [next] : []),
+            {
+              id: "stopped-reply",
+              role: "assistant",
+              parts: [{ type: "reasoning", text: "Starting." }],
+              user_stopped: true,
+            },
+          ],
+          isDone: false,
+          continueCursor: "next-page",
+        })
+        .mockResolvedValueOnce({
+          page: [
+            {
+              id: "stopped",
+              role: "user",
+              parts: [{ type: "text", text: "Run the first command" }],
+            },
+          ],
+          isDone: true,
+          continueCursor: null,
+        });
+
+      const { truncatedMessages } = await getMessagesByChatId({
+        chatId: "chat-1",
+        userId: "user-1",
+        subscription: "pro",
+        mode,
+        newMessages: saved ? [] : [next],
+      });
+
+      expect(truncatedMessages[0].parts).toEqual([
+        { type: "text", text: "Run the first command" },
+        {
+          type: "text",
+          text: expect.stringContaining("The user stopped this request"),
+        },
+      ]);
+      expect(truncatedMessages.at(-1)).toEqual(next);
+    },
+  );
+
+  it("regenerates a stopped request without calling it stopped", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const request = {
+      id: "stopped",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "Run the command" }],
+    };
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [{ ...request, user_stopped: true }],
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const { truncatedMessages } = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      mode: "agent",
+      regenerate: true,
+      newMessages: [request],
+    });
+
+    expect(truncatedMessages).toEqual([request]);
+  });
+
   it.each(["ask", "agent"] as const)(
     "regenerates %s from the saved user turn when discarded answers exceed the history budget",
     async (mode) => {

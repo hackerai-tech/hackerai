@@ -55,6 +55,10 @@ import { buildUserMessageContext } from "@/lib/chat/summarization/user-message-c
 import { buildRuntimeContext } from "@/lib/chat/summarization/runtime-context";
 import { hasVisibleAssistantContent } from "@/lib/chat/abort-persistence";
 import {
+  noteStoppedRequests,
+  type SavedHistoryMessage,
+} from "@/lib/chat/stopped-request-note";
+import {
   projectMessagesToTokenBudget,
   projectRetainedTailFromMessages,
   type RetainedTailMetadata,
@@ -785,7 +789,7 @@ const databaseError = (
 };
 
 type MessagesPageForBackendResult = {
-  page: UIMessage[];
+  page: SavedHistoryMessage[];
   abliterationHistory?: AbliterationHistoryEntry[];
   fileTokens?: Array<{ fileId: Id<"files">; tokenSize: number }>;
   isDone: boolean;
@@ -2140,6 +2144,7 @@ export async function getMessagesByChatId({
         const retryBudget = { used: 0 };
         let cursor: string | null = null;
         let pagesFetched = 0;
+        let savedDesc: SavedHistoryMessage[] = [];
         let fetchedDesc: UIMessage[] = [];
         let truncatedFromLoop: UIMessage[] | null = null;
         let fileTokensFromLoop: Record<Id<"files">, number> = {};
@@ -2149,7 +2154,7 @@ export async function getMessagesByChatId({
 
         while (pagesFetched < MAX_PAGES) {
           const pageResult: {
-            page: UIMessage[];
+            page: SavedHistoryMessage[];
             abliterationHistory?: AbliterationHistoryEntry[];
             fileTokens?: Array<{
               fileId: Id<"files">;
@@ -2178,7 +2183,13 @@ export async function getMessagesByChatId({
           // Regeneration may replace an answer, so it never inherits history.
           if (!regenerate)
             abliterationHistory.push(...(pageResult.abliterationHistory ?? []));
-          fetchedDesc = fetchedDesc.concat(page);
+          savedDesc = savedDesc.concat(page);
+          const savedChrono = [...savedDesc].reverse();
+          fetchedDesc = noteStoppedRequests(
+            savedChrono,
+            !regenerate &&
+              appendNewClientMessages(savedChrono).length > savedChrono.length,
+          ).reverse();
           pagesFetched++;
 
           if (!skipFileTokens) {
