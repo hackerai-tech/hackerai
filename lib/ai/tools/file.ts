@@ -38,9 +38,9 @@ import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls"
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
 import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
-  getE2BErrorKind,
   getUserFacingE2BErrorMessage,
   isE2BFileNotFoundError,
+  TimeoutError,
 } from "./utils/e2b-errors";
 import {
   getSandboxWithFallbackGuard,
@@ -1541,13 +1541,16 @@ async function getSandboxFileState(
       if (isE2BFileNotFoundError(error)) {
         return { kind: "missing", path };
       }
-      // A stopped or unresponsive sandbox cannot run the script either. Report
-      // it now instead of waiting through a second timeout.
-      if (getE2BErrorKind(error) === "timeout") {
+      // A stopped, unreachable or unresponsive sandbox cannot run the script
+      // either. Report it now instead of waiting through a second timeout. The
+      // SDK raises all three as TimeoutError subclasses.
+      if (error instanceof TimeoutError) {
         return {
           kind: "unknown",
           path,
-          error: getUserFacingE2BErrorMessage(error) ?? "Sandbox timed out.",
+          error:
+            getUserFacingE2BErrorMessage(error) ??
+            "Sandbox could not be reached. Please try again.",
         };
       }
       // Fall through to FILE_STATE_SCRIPT for permission/transient edge cases.

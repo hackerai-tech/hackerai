@@ -33,6 +33,7 @@ import { deflateSync } from "node:zlib";
 import {
   FileNotFoundError,
   SandboxNotRunningError,
+  SandboxUnreachableError,
   TimeoutError,
 } from "@e2b/code-interpreter";
 import { createFile } from "../file";
@@ -1299,47 +1300,36 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     expect(readFileSync(filePath, "utf8")).toBe("alpha\ndelta\ngamma\n");
   });
 
-  test("falls back to python FILE_STATE_SCRIPT when files.getInfo reports a symlink", async () => {
-    const filePath = join(workDir, "symlink-target.txt");
-    writeFileSync(filePath, "hello world\n", "utf8");
+  test("edits the target of a symlink instead of reporting it as not a file", async () => {
+    const targetPath = join(workDir, "symlink-target.txt");
+    const linkPath = join(workDir, "symlink.txt");
+    writeFileSync(targetPath, "hello world\n", "utf8");
+    symlinkSync(targetPath, linkPath);
 
-    const { sandbox } = makeRealBashE2BSandbox(workDir);
-    const getInfo = jest.fn(async () => ({
-      name: "symlink-target.txt",
+    const { sandbox, run } = makeRealBashE2BSandbox(workDir);
+    (sandbox.files as Record<string, unknown>).getInfo = jest.fn(async () => ({
+      name: "symlink.txt",
       type: "symlink" as const,
-      path: filePath,
-      size: 12,
+      path: linkPath,
+      size: Buffer.byteLength(targetPath, "utf8"),
       mode: 0o777,
       permissions: "lrwxrwxrwx",
       owner: "user",
       group: "user",
-      symlinkTarget: filePath,
+      symlinkTarget: targetPath,
     }));
-    const runSpy = jest.fn(async () => ({
-      stdout: JSON.stringify({
-        kind: "file",
-        path: filePath,
-        sizeBytes: Buffer.byteLength("hello world\n", "utf8"),
-      }),
-      stderr: "",
-      exitCode: 0,
-    }));
-    (sandbox.files as Record<string, unknown>).getInfo = getInfo;
-    sandbox.commands.run = runSpy as never;
 
-    const tool = createFile(makeContext(sandbox));
-    const result = (await runFileTool(tool, {
+    const result = (await runFileTool(createFile(makeContext(sandbox)), {
       action: "edit",
-      path: filePath,
+      path: linkPath,
       brief: "Edit through symlink",
       edits: [{ find: "hello", replace: "hi" }],
     })) as { content?: string };
 
     expect(result.content).toContain("Multi-edit completed");
-    expect(getInfo).toHaveBeenCalledTimes(1);
-    // Symlink falls back to python FILE_STATE_SCRIPT so symlink-following semantics match.
-    expect(runSpy).toHaveBeenCalledTimes(1);
-    expect(readFileSync(filePath, "utf8")).toBe("hi world\n");
+    // The link's own size is not the file's size, so the script resolves it.
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(readFileSync(targetPath, "utf8")).toBe("hi world\n");
   });
 
   test("reports a missing file when E2B says the path does not exist", async () => {
@@ -1369,6 +1359,13 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
       state: "hung",
       error: new TimeoutError("[canceled] This operation was aborted"),
       message: "Sandbox operation timed out.",
+    },
+    {
+      state: "unreachable",
+      error: new SandboxUnreachableError("The sandbox could not be reached", {
+        cause: new Error("read ECONNRESET"),
+      }),
+      message: "Sandbox could not be reached.",
     },
   ])(
     "reports a $state sandbox instead of a missing file, after one attempt",
