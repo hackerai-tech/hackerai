@@ -50,6 +50,7 @@ export type PersistedSubagent = {
   continuation_prompt?: string;
   candidate?: SecurityValidationCandidate;
   candidate_fingerprint: string;
+  finding_check?: { finding_id: string; key?: string };
   context_refs: SubagentContextRef[];
   sandbox_preference?: string;
   sandbox_identity?: string;

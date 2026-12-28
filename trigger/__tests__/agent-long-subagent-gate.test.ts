@@ -77,6 +77,7 @@ const mockReservedObjectives: string[] = [];
 let mockProgressBeforeFinish = 0;
 let mockProgressLeft = 0;
 let mockLoseReservationReply = false;
+let mockPreferNonDeferredCompletion = false;
 const mockLookups = jest.fn();
 const mockActive = (row: PersistedSubagent) =>
   row.status === "queued" || row.status === "running";
@@ -86,6 +87,11 @@ jest.mock("@/lib/db/subagents", () => ({
     name: string;
     profile?: string;
     objective?: string;
+    findingCheck?: {
+      findingId: string;
+      origin: "automatic" | "on_demand";
+      expectedUpdatedAt: number;
+    };
   }) => {
     mockProgressLeft = mockProgressBeforeFinish;
     if (args.objective) mockReservedObjectives.push(args.objective);
@@ -95,6 +101,14 @@ jest.mock("@/lib/db/subagents", () => ({
       profile: args.profile ?? "general",
       status: "queued",
       parent_message_id: "run_parent",
+      ...(args.findingCheck && {
+        finding_check: {
+          finding_id: args.findingCheck.findingId,
+          ...(args.findingCheck.origin === "automatic"
+            ? { key: `${args.findingCheck.findingId}:${args.subagentId}` }
+            : {}),
+        },
+      }),
     } as PersistedSubagent);
     if (mockLoseReservationReply) throw new Error("fetch failed");
     return {
@@ -120,7 +134,10 @@ jest.mock("@/lib/db/subagents", () => ({
     return mockRows;
   },
   consumeSubagentEventsForParent: async () => {
-    const row = mockRows.find(mockActive);
+    const row = mockPreferNonDeferredCompletion
+      ? (mockRows.find((r) => mockActive(r) && !r.finding_check?.key) ??
+        mockRows.find(mockActive))
+      : mockRows.find(mockActive);
     if (!row) return [];
     if (mockProgressLeft-- > 0)
       return [
@@ -148,14 +165,22 @@ jest.mock("@/lib/db/subagents", () => ({
     deliveryClaimId: string;
   }) => {
     const pending = mockRows.filter(
-      (row) => !mockActive(row) && !row.parent_result_consumed_at,
+      (row) =>
+        !mockActive(row) &&
+        !row.parent_result_consumed_at &&
+        (!row.parent_delivery_claim_id ||
+          row.parent_delivery_claim_id === args.deliveryClaimId),
     );
+    const terminal = pending[0] ?? null;
+    if (terminal) terminal.parent_delivery_claim_id = args.deliveryClaimId;
     return {
-      terminal: pending[0] ?? null,
+      terminal,
       active: mockRows.filter(mockActive),
       unmatchedTargetAgentIds: [],
-      pendingDeliveryCount: pending.length,
-      deliveryClaimId: pending[0] && args.deliveryClaimId,
+      pendingDeliveryCount: mockRows.filter(
+        (row) => !mockActive(row) && !row.parent_result_consumed_at,
+      ).length,
+      deliveryClaimId: terminal && args.deliveryClaimId,
     };
   },
 }));
@@ -259,6 +284,7 @@ const body = ts.transpileModule(
     ...otherTools,
     record_follow_up: createFollowUpTool(recordRunScopeUpdate),
     create_vulnerability_report: createFindingTool(checkCreatedFinding),
+    check_finding_independently: createOnDemandFindingCheckTool(config),
     ${property("delegate_task")},
     ${property("continue_agent")},
   };
@@ -291,6 +317,10 @@ const createFinding: Call = {
   tool: "create_vulnerability_report",
   input: {},
 };
+const onDemandCheck: Call = {
+  tool: "check_finding_independently",
+  input: {},
+};
 const recordFollowUp = (text: string, createdAt?: number): Call => ({
   tool: "record_follow_up",
   input: { text, ...(createdAt !== undefined ? { createdAt } : {}) },
@@ -317,6 +347,7 @@ function startRun(
     sawFailedStart: boolean;
   }> = [];
   const models: string[] = [];
+  const executedTools: string[] = [];
   const pending = [...script];
   const model = (modelId: string) =>
     new MockLanguageModelV3({
@@ -453,9 +484,21 @@ function startRun(
     otherTools: {
       work: {
         inputSchema: jsonSchema({ type: "object", properties: {} }),
-        execute: async () => "done",
+        execute: async () => {
+          executedTools.push("work");
+          return "done";
+        },
       },
-      wait_for_agents: createWaitForAgentsTool(toolContext),
+      wait_for_agents: (() => {
+        const real = createWaitForAgentsTool(toolContext);
+        return {
+          ...real,
+          execute: async (input: unknown, execution: unknown) => {
+            executedTools.push("wait_for_agents");
+            return (real.execute as any)(input, execution);
+          },
+        };
+      })(),
     },
     createDelegateTaskTool,
     createContinueAgentTool,
@@ -497,11 +540,27 @@ function startRun(
     ) => ({
       inputSchema: jsonSchema({ type: "object", properties: {} }),
       execute: async (_input: unknown, execution: { toolCallId: string }) => {
+        executedTools.push("create_vulnerability_report");
         const check = await checkCreatedFinding(toolContext, {
           findingId: "finding-1",
           toolCallId: execution.toolCallId,
         }).catch(() => undefined);
         return { success: true, finding_id: "finding-1", check };
+      },
+    }),
+    createOnDemandFindingCheckTool: (
+      cfg: Parameters<typeof startFindingCheck>[1],
+    ) => ({
+      inputSchema: jsonSchema({ type: "object", properties: {} }),
+      execute: async (_input: unknown, execution: { toolCallId: string }) => {
+        executedTools.push("check_finding_independently");
+        const check = await startFindingCheck(toolContext, cfg, {
+          findingId: "finding-1",
+          origin: "on_demand",
+          toolCallId: execution.toolCallId,
+          userScope: "Go",
+        }).catch(() => undefined);
+        return { success: true, check };
       },
     }),
     startFindingCheck,
@@ -569,7 +628,15 @@ function startRun(
     const result = await worker.createStream(modelName);
     await result.consumeStream({ onError: () => undefined });
   };
-  return { ...worker, ...settled, stream, state, requests, models };
+  return {
+    ...worker,
+    ...settled,
+    stream,
+    state,
+    requests,
+    models,
+    executedTools,
+  };
 }
 
 const MODEL = "model-deepseek-v4.1-flash-1214-pro";
@@ -585,6 +652,7 @@ beforeEach(() => {
   mockMaxSteps = 500;
   mockProgressBeforeFinish = 0;
   mockLoseReservationReply = false;
+  mockPreferNonDeferredCompletion = false;
   jest.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => jest.restoreAllMocks());
@@ -647,24 +715,178 @@ describe("the parent waits for its subagent", () => {
     expect(mockRows[0].parent_result_consumed_at).toBeDefined();
   });
 
-  it("after an automatic finding check starts", async () => {
-    const run = startRun([work(1), createFinding]);
+  it("after an automatic finding check starts, lets the Agent keep working and waits only at finish", async () => {
+    const run = startRun([createFinding, work(1), createFinding]);
     await run.stream();
-    expect(forced(run)).toEqual([undefined, undefined, WAIT, undefined]);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      "create_vulnerability_report",
+      WAIT,
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      WAIT,
+      undefined,
+    ]);
     expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows).toHaveLength(2);
+    expect(
+      mockRows.every((row) => row.parent_result_consumed_at !== undefined),
+    ).toBe(true);
+  });
+
+  it("keeps waiting at finish when an automatic finding check reports progress before finishing", async () => {
+    mockProgressBeforeFinish = 1;
+    const run = startRun([createFinding, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      WAIT,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("does not pause work when an automatic finding check already finished mid-run, then delivers it at finish", async () => {
+    const run = startRun([createFinding, work(1)]);
+    const origList =
+      jest.requireMock("@/lib/db/subagents").listSubagentsForParent;
+    let firstSawRow = false;
+    jest
+      .spyOn(jest.requireMock("@/lib/db/subagents"), "listSubagentsForParent")
+      .mockImplementation(async () => {
+        const rows = await origList();
+        if (!firstSawRow && rows.length > 0) {
+          firstSawRow = true;
+          Object.assign(rows[0], {
+            status: "completed",
+            summary: "CHILD RESULT",
+          });
+        }
+        return rows;
+      });
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("waits for an automatic finding check at the step limit within the reserve", async () => {
+    mockMaxSteps = 2;
+    mockProgressBeforeFinish = 1;
+    const run = startRun([createFinding, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, WAIT, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
   });
 
   it("when a finding check reservation was saved but its reply was lost", async () => {
     mockLoseReservationReply = true;
-    const run = startRun([createFinding]);
+    const run = startRun([createFinding, work(1)]);
     await run.stream();
-    expect(forced(run)).toEqual([undefined, WAIT, undefined]);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, undefined, undefined]);
     expect(run.requests.at(-1)?.sawResult).toBe(false);
     expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
     expect(mockRows[0]).toMatchObject({
       status: "failed",
       failure_code: "queue_timeout",
     });
+  });
+
+  it("waits for an automatic finding check at finish across a fallback model takeover", async () => {
+    const run = startRun([createFinding, work(1), work(2)], 2);
+    await run.stream();
+    resetAgentStreamStateForRetry(run.state);
+    await run.stream(FALLBACK_MODEL);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+    ]);
+    expect(run.models).toEqual([
+      MODEL,
+      MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("still blocks immediately for an on-demand finding check", async () => {
+    const run = startRun([onDemandCheck, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "check_finding_independently",
+      WAIT,
+      "work",
+    ]);
+    expect(forced(run)).toEqual([undefined, WAIT, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("gates delegated subagents immediately while letting automatic checks wait until finish", async () => {
+    mockPreferNonDeferredCompletion = true;
+    const run = startRun([createFinding, delegate, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      WAIT,
+      "work",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      WAIT,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows).toHaveLength(2);
+    expect(
+      mockRows.every((row) => row.parent_result_consumed_at !== undefined),
+    ).toBe(true);
   });
 
   it("preserves chronological order between browser handoff notes and later user follow-ups", async () => {
@@ -748,7 +970,13 @@ describe("the parent waits for its subagent", () => {
     // First finding refused (scope_unavailable); second ran after recovery.
     expect(mockReservedObjectives).toHaveLength(1);
     expect(mockReservedObjectives[0]).toContain(recoveredSteer);
-    expect(forced(run)).toEqual([undefined, undefined, WAIT, undefined]);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "create_vulnerability_report",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
   });
 
   it("never looks up subagents when a finding check refuses before reserving", async () => {

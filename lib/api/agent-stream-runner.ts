@@ -280,7 +280,9 @@ import {
   SUBAGENT_PARENT_GATE_EXTRA_STEPS,
   type SubagentDeliveryClaim,
   type SubagentParentCompletionGate,
+  type SubagentParentCompletionState,
 } from "@/lib/ai/subagents/parent-delivery";
+import { waitForPendingSubagentsOnFinish } from "@/lib/ai/subagents/parent-finish-wait";
 import {
   isIncompletePostSummarizationStop,
   POST_SUMMARIZATION_CONTINUATION_PROMPT,
@@ -1318,18 +1320,26 @@ export async function createAgentStream(
   const toolCallRunNamespace = randomUUID().replaceAll("-", "").slice(0, 8);
   const stepUsageCostIndexes: Array<number | undefined> = [];
   let pendingDeliveryClaims: SubagentDeliveryClaim[] = [];
+  let stepInjectedClaims: SubagentDeliveryClaim[] = [];
+  let stepHasDeferredSubagents = false;
+  let finishingDeferredSubagents = false;
   let hasObservedSubagents = false;
   const parentGateReminder =
     "A delegated subagent is still active or has an unconsumed result. Call wait_for_agents now. You cannot finish this response until every delegated result has been incorporated.";
   const resolveParentGate = async (
     toolResults: readonly unknown[],
+    options?: { includeDeferred?: boolean },
   ): Promise<{
     blocked: boolean;
+    hasDeferredPending: boolean;
+    completionState?: SubagentParentCompletionState;
     reminder?: string;
     toolChoice?: { type: "tool"; toolName: "wait_for_agents" };
   }> => {
+    stepInjectedClaims = [];
+    stepHasDeferredSubagents = false;
     const gate = ctx.subagentCompletionGate;
-    if (!gate) return { blocked: false };
+    if (!gate) return { blocked: false, hasDeferredPending: false };
 
     const claims = extractSubagentDeliveryClaims(toolResults);
     let injectedClaims: SubagentDeliveryClaim[] = [];
@@ -1339,6 +1349,7 @@ export async function createAgentStream(
         await gate.markInjected(claims);
         pendingDeliveryClaims = claims;
         injectedClaims = claims;
+        stepInjectedClaims = claims;
       } catch {
         console.warn(
           JSON.stringify({
@@ -1354,6 +1365,7 @@ export async function createAgentStream(
         );
         return {
           blocked: true,
+          hasDeferredPending: false,
           reminder: parentGateReminder,
           toolChoice: { type: "tool", toolName: "wait_for_agents" },
         };
@@ -1365,19 +1377,44 @@ export async function createAgentStream(
       hasObservedSubagents ||=
         completionState.activeCount > 0 ||
         completionState.unconsumedSubagentIds.length > 0;
+      const hasAnyPending = requiresSubagentParentGate(
+        completionState,
+        injectedClaims,
+        { includeDeferred: true },
+      );
+      if (!hasAnyPending) {
+        finishingDeferredSubagents = false;
+        return { blocked: false, hasDeferredPending: false, completionState };
+      }
+      const includeDeferred =
+        Boolean(options?.includeDeferred) || finishingDeferredSubagents;
       const blocked = requiresSubagentParentGate(
         completionState,
         injectedClaims,
+        { includeDeferred },
       );
-      if (!blocked) return { blocked: false };
+      if (!blocked) {
+        stepHasDeferredSubagents = true;
+        return { blocked: false, hasDeferredPending: true, completionState };
+      }
+      if (
+        includeDeferred &&
+        !requiresSubagentParentGate(completionState, injectedClaims)
+      ) {
+        finishingDeferredSubagents = true;
+      }
       gate.onBlocked?.(completionState);
       return {
         blocked: true,
+        hasDeferredPending: false,
+        completionState,
         reminder: parentGateReminder,
         toolChoice: { type: "tool", toolName: "wait_for_agents" },
       };
     } catch {
-      if (!hasObservedSubagents) return { blocked: false };
+      if (!hasObservedSubagents) {
+        return { blocked: false, hasDeferredPending: false };
+      }
       console.warn(
         JSON.stringify({
           timestamp: new Date().toISOString(),
@@ -1391,9 +1428,40 @@ export async function createAgentStream(
       );
       return {
         blocked: true,
+        hasDeferredPending: false,
         reminder: parentGateReminder,
         toolChoice: { type: "tool", toolName: "wait_for_agents" },
       };
+    }
+  };
+  const shouldWaitForDeferredSubagentsOnFinish = async (): Promise<boolean> => {
+    const gate = ctx.subagentCompletionGate;
+    if (!gate || !stepHasDeferredSubagents) return false;
+    try {
+      const completionState = await gate.getState();
+      const pending = requiresSubagentParentGate(
+        completionState,
+        stepInjectedClaims,
+        { includeDeferred: true },
+      );
+      if (!pending) return false;
+      finishingDeferredSubagents = true;
+      gate.onBlocked?.(completionState);
+      return true;
+    } catch {
+      console.warn(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: "warn",
+          event: "subagent_parent_gate_lookup_failed",
+          service: "agent-stream",
+          environment:
+            process.env.TRIGGER_ENV ?? process.env.NODE_ENV ?? "unknown",
+          request_id: ctx.chatId,
+        }),
+      );
+      finishingDeferredSubagents = true;
+      return true;
     }
   };
   const getActiveToolsWithExclusions = async (
@@ -1615,16 +1683,25 @@ export async function createAgentStream(
       },
       maxToolCalls: MAX_PROVIDER_TOOL_CALLS_PER_RESPONSE,
     });
-    return namespaceLanguageModelToolCalls(
+    const handoffRecoveredModel =
       ctx.mode === "agent" &&
-        ctx.canRecoverBrowserHandoff &&
-        stepIndex + 1 < configuredMaxSteps
+      ctx.canRecoverBrowserHandoff &&
+      stepIndex + 1 < configuredMaxSteps
         ? recoverBrowserHandoffCompletion(guardedModel, {
             state: (state.browserHandoffRecovery ??= {}),
             canRecover: ctx.canRecoverBrowserHandoff,
             goalObjective: ctx.browserHandoffGoalObjective,
           })
-        : guardedModel,
+        : guardedModel;
+    const subagentCompletionGuardedModel =
+      ctx.subagentCompletionGate &&
+      stepIndex < configuredMaxSteps + SUBAGENT_PARENT_GATE_EXTRA_STEPS
+        ? waitForPendingSubagentsOnFinish(handoffRecoveredModel, {
+            shouldWait: shouldWaitForDeferredSubagentsOnFinish,
+          })
+        : handoffRecoveredModel;
+    return namespaceLanguageModelToolCalls(
+      subagentCompletionGuardedModel,
       `r${toolCallRunNamespace}c${ctx.summarizationTracker.summarizationCount}s${stepIndex}`,
     );
   };
@@ -2226,6 +2303,7 @@ export async function createAgentStream(
   // Request-only instruction for the current finish phase. Never part of a
   // replay commit or compaction checkpoint.
   let budgetFinishNotice: string | undefined;
+  let lateParentGateNotice: string | undefined;
   const limitWrapUpNotes = () =>
     limitWrapUpNotice
       ? [{ id: AGENT_LIMIT_WRAPUP_NOTE_ID, text: limitWrapUpNotice }]
@@ -3010,6 +3088,7 @@ export async function createAgentStream(
       preparedBudgetFinish = undefined;
       finishReserve = undefined;
       budgetFinishNotice = undefined;
+      lateParentGateNotice = undefined;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
       // Keep admission outside preparation recovery: an exhausted shared ledger
@@ -3198,6 +3277,9 @@ export async function createAgentStream(
         ...(budgetFinishNotice
           ? [{ role: "user" as const, content: budgetFinishNotice }]
           : []),
+        ...(lateParentGateNotice
+          ? [{ role: "user" as const, content: lateParentGateNotice }]
+          : []),
       ];
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
@@ -3226,7 +3308,14 @@ export async function createAgentStream(
           undefined,
           modelPruneCheckpoint,
         ).messages as ModelMessage[];
-      const parentGate = await resolveParentGate(toolResults);
+      const forceFinishStep =
+        budgetFinishDecision !== undefined ||
+        generationStepIndex >= configuredMaxSteps ||
+        (limitWrapUpNotice !== undefined &&
+          generationStepIndex + 1 >= configuredMaxSteps);
+      let parentGate = await resolveParentGate(toolResults, {
+        includeDeferred: forceFinishStep,
+      });
       // A blocked parent must still call wait_for_agents; finish afterwards.
       if (parentGate.blocked) budgetFinishDecision = undefined;
       if (budgetFinishDecision)
@@ -3253,6 +3342,23 @@ export async function createAgentStream(
               runtimePromptTokens
             : finishInputTokens;
           budgetFinishDecision = forecastFinish(inputTokens, cost, modelName);
+        }
+        if (budgetFinishDecision && parentGate.hasDeferredPending) {
+          budgetFinishDecision = undefined;
+          checkpointNotice = undefined;
+          finishingDeferredSubagents = true;
+          stepHasDeferredSubagents = false;
+          if (parentGate.completionState) {
+            ctx.subagentCompletionGate?.onBlocked?.(parentGate.completionState);
+          }
+          parentGate = {
+            ...parentGate,
+            blocked: true,
+            hasDeferredPending: false,
+            reminder: parentGateReminder,
+            toolChoice: { type: "tool", toolName: "wait_for_agents" },
+          };
+          lateParentGateNotice = parentGateReminder;
         }
         if (budgetFinishDecision) {
           if (
