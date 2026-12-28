@@ -46,6 +46,8 @@ const privateHeaders = { "Cache-Control": "private, no-store" };
 // GET reads only. Two bounded history reads plus the gate's 250ms backoff
 // settle within ~8.25s; POST keeps its single read before any writes.
 const SCHEDULES_GET_HISTORY_READ_ATTEMPT_TIMEOUT_MS = 4_000;
+// The list's first read; expiry before response headers may spend the retry.
+const SCHEDULES_LIST_INITIAL_READ_TIMEOUT_MS = 10_000;
 // The list's one retry, backoff included, ends within this window.
 const SCHEDULES_LIST_RETRY_WINDOW_MS = 4_000;
 const SCHEDULES_LIST_RETRY_BACKOFF_MS = 250;
@@ -78,21 +80,44 @@ async function context(
   };
 }
 
-/** Raised only when the list retry's own window expires. */
-class SchedulesListRetryDeadlineError extends Error {
+/** Raised only by the list's own deadlines, never by caller cancellation. */
+class SchedulesListDeadlineError extends Error {
   override name = "TimeoutError";
-  constructor() {
-    super("Schedules list retry deadline exceeded");
-  }
 }
 
 type ScheduleOwner = { serviceKey: string; userId: string };
 
 /**
- * GET's schedule list. The first read keeps its original timing. Only a raw
- * HTTP 502 or 520 without Retry-After, observed by this read's signed transport
- * and surfaced by the SDK as a plain Error, may spend the request's single
- * retry. The retry, backoff included, is bounded and ends with `signal`.
+ * One list read that aborts its transport at `signal` and settles then even
+ * when the transport ignores cancellation, so a late reply is never used.
+ */
+async function readList(
+  owner: ScheduleOwner,
+  signal: AbortSignal,
+  observe?: ServiceQueryResponseObserver,
+) {
+  signal.throwIfAborted();
+  let onAbort: (() => void) | undefined;
+  try {
+    const aborted = new Promise<never>((_resolve, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    return await Promise.race([
+      getConvexClient(signal, observe).query(api.findingReports.list, owner),
+      aborted,
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
+ * GET's schedule list. The first read has its own deadline. The request's
+ * single shared retry may be spent only when that deadline expires before
+ * response headers, or on a raw HTTP 502 or 520 without Retry-After, observed
+ * by this read's signed transport and surfaced by the SDK as a plain Error.
+ * The retry, backoff included, is bounded and ends with `signal`.
  */
 async function listSchedules(
   owner: ScheduleOwner,
@@ -100,36 +125,66 @@ async function listSchedules(
   reserveRetry: () => boolean,
   observeInitialStatus: (status: number) => void,
 ) {
+  let observed = false;
+  let initialSettled = false;
   let retryStatus: 502 | 520 | undefined;
   const observe: ServiceQueryResponseObserver = ({ status, hasRetryAfter }) => {
+    // A late first reply cannot classify the request or authorize a retry.
+    if (initialSettled) return;
+    observed = true;
     retryStatus =
       !hasRetryAfter && (status === 502 || status === 520) ? status : undefined;
     observeInitialStatus(status);
   };
+  const initialDeadline = new AbortController();
+  const initialTimer = setTimeout(
+    () =>
+      initialDeadline.abort(
+        new SchedulesListDeadlineError(
+          "Schedules list initial read deadline exceeded",
+        ),
+      ),
+    SCHEDULES_LIST_INITIAL_READ_TIMEOUT_MS,
+  );
+  let reason: "deadline_exceeded" | "bad_gateway" | "http_520" | undefined;
   try {
-    return await getConvexClient(undefined, observe).query(
-      api.findingReports.list,
+    return await readList(
       owner,
+      AbortSignal.any([signal, initialDeadline.signal]),
+      observe,
     );
   } catch (error) {
-    if (
-      retryStatus === undefined ||
-      !(error instanceof Error) ||
-      error.constructor !== Error ||
-      signal.aborted ||
-      !reserveRetry()
-    )
-      throw error;
+    if (!signal.aborted) {
+      if (
+        initialDeadline.signal.aborted &&
+        error === initialDeadline.signal.reason
+      ) {
+        if (!observed) reason = "deadline_exceeded";
+      } else if (
+        retryStatus !== undefined &&
+        error instanceof Error &&
+        error.constructor === Error
+      )
+        reason = retryStatus === 520 ? "http_520" : "bad_gateway";
+    }
+    if (!reason || !reserveRetry()) throw error;
+  } finally {
+    initialSettled = true;
+    clearTimeout(initialTimer);
   }
   const deadline = new AbortController();
   const retrySignal = AbortSignal.any([signal, deadline.signal]);
   const timer = setTimeout(
-    () => deadline.abort(new SchedulesListRetryDeadlineError()),
+    () =>
+      deadline.abort(
+        new SchedulesListDeadlineError(
+          "Schedules list retry deadline exceeded",
+        ),
+      ),
     SCHEDULES_LIST_RETRY_WINDOW_MS,
   );
-  let onAbort: (() => void) | undefined;
   const fields = {
-    reason: retryStatus === 520 ? "http_520" : "bad_gateway",
+    reason,
     retry_limit: 1,
     retry_window_ms: SCHEDULES_LIST_RETRY_WINDOW_MS,
   };
@@ -138,16 +193,7 @@ async function listSchedules(
       JSON.stringify({ event: "schedules_list_read_retry", ...fields }),
     );
     await abortableDelay(SCHEDULES_LIST_RETRY_BACKOFF_MS, retrySignal);
-    retrySignal.throwIfAborted();
-    // Bound the read even when the transport ignores cancellation.
-    const aborted = new Promise<never>((_resolve, reject) => {
-      onAbort = () => reject(retrySignal.reason);
-      retrySignal.addEventListener("abort", onAbort, { once: true });
-    });
-    const schedules = await Promise.race([
-      getConvexClient(retrySignal).query(api.findingReports.list, owner),
-      aborted,
-    ]);
+    const schedules = await readList(owner, retrySignal);
     console.info(
       JSON.stringify({
         event: "schedules_list_read_retry_result",
@@ -171,7 +217,6 @@ async function listSchedules(
     throw retryError;
   } finally {
     clearTimeout(timer);
-    if (onAbort) retrySignal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -393,6 +438,10 @@ async function handlePost(
         userId,
         operation: action as Tracked["operation"],
         ...(action === "run" && { trigger: "manual" as const }),
+        ...(body.surface === "chat" && {
+          surface: "chat" as const,
+          kind: "agent" as const,
+        }),
         ...(action === "save" && {
           created: !id,
           ...(["once", "interval", "weekly"].includes(cadence) && { cadence }),

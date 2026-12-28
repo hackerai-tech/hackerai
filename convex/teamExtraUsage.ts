@@ -897,17 +897,22 @@ export const getTeamExtraUsageStateForBackend = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
 
-    const team = await ctx.db
-      .query("team_extra_usage")
-      .withIndex("by_org", (q) => q.eq("organization_id", args.organizationId))
-      .first();
-
-    const member = await ctx.db
-      .query("team_member_usage")
-      .withIndex("by_org_user", (q) =>
-        q.eq("organization_id", args.organizationId).eq("user_id", args.userId),
-      )
-      .first();
+    const [team, member] = await Promise.all([
+      ctx.db
+        .query("team_extra_usage")
+        .withIndex("by_org", (q) =>
+          q.eq("organization_id", args.organizationId),
+        )
+        .first(),
+      ctx.db
+        .query("team_member_usage")
+        .withIndex("by_org_user", (q) =>
+          q
+            .eq("organization_id", args.organizationId)
+            .eq("user_id", args.userId),
+        )
+        .first(),
+    ]);
 
     const thresholdPoints = team?.auto_reload_threshold_points;
     const currentMonth = getWalletUsageMonth();
@@ -1002,15 +1007,20 @@ export const getTeamExtraUsageAdminView = query({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
 
-    const team = await ctx.db
-      .query("team_extra_usage")
-      .withIndex("by_org", (q) => q.eq("organization_id", args.organizationId))
-      .first();
-
-    const members = await ctx.db
-      .query("team_member_usage")
-      .withIndex("by_org", (q) => q.eq("organization_id", args.organizationId))
-      .collect();
+    const [team, members] = await Promise.all([
+      ctx.db
+        .query("team_extra_usage")
+        .withIndex("by_org", (q) =>
+          q.eq("organization_id", args.organizationId),
+        )
+        .first(),
+      ctx.db
+        .query("team_member_usage")
+        .withIndex("by_org", (q) =>
+          q.eq("organization_id", args.organizationId),
+        )
+        .collect(),
+    ]);
 
     const currentMonth = getWalletUsageMonth();
 

@@ -1,6 +1,7 @@
 import type { FindingDetailRecord } from "@/types/finding";
+import { findingCheckRequest } from "./independent-check";
 
-export type FindingFollowupIntent = "verify" | "retest" | "hunt";
+export type FindingFollowupIntent = "verify" | "retest" | "hunt" | "check";
 
 /** The saved report a follow-up refers to; the Agent reads its content. */
 type FollowupFinding = Pick<FindingDetailRecord, "finding_id" | "updated_at">;
@@ -24,6 +25,12 @@ function huntPrompt(finding: FollowupFinding): string {
   ].join("\n\n");
 }
 
+/** Asks for a check by a separate Agent. The validator receives this text with
+ * the user's other messages as its scope, so it names no result and gives no
+ * testing instruction. The tool reads the saved report itself. */
+const checkPrompt = (finding: FollowupFinding) =>
+  `Run an independent check of this saved finding: call ${findingCheckRequest(finding.finding_id)}. Stay within the targets, accounts and limits I already authorized in this chat. When the check ends, tell me what it shows and keep the report as it is.`;
+
 /** Keep the handoff bounded to a saved report. Its content is retrieved through
  * the existing owner-and-current-chat checked get_report tool, not a URL prompt.
  * With recordRetest, the Agent saves its judgment to the report's retest
@@ -34,6 +41,7 @@ export function findingFollowupPrompt(
   { recordRetest = false }: { recordRetest?: boolean } = {},
 ): string {
   if (intent === "hunt") return huntPrompt(finding);
+  if (intent === "check") return checkPrompt(finding);
   const recorded = intent === "retest" && recordRetest;
   return [
     intent === "verify"

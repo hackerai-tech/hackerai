@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo, useMemo, useRef } from "react";
 import {
   AGENT_STEER_PART_TYPE,
   isAgentSteerPart,
@@ -20,6 +20,7 @@ import {
 import { FileToolsHandler } from "./tools/FileToolsHandler";
 import { FileHandler } from "./tools/FileHandler";
 import { TerminalToolHandler } from "./tools/TerminalToolHandler";
+import { getStreamedAgentAutoReviewLifecycle } from "./tools/ToolApprovalControls";
 import { HttpRequestToolHandler } from "./tools/HttpRequestToolHandler";
 import { WebToolHandler } from "./tools/WebToolHandler";
 import { TodoToolHandler } from "./tools/TodoToolHandler";
@@ -35,6 +36,7 @@ import {
   type FindingHuntToolName,
 } from "./tools/FindingHuntToolHandler";
 import { FindingBountyReportToolHandler } from "./tools/FindingBountyReportToolHandler";
+import { FindingCheckToolHandler } from "./tools/FindingCheckToolHandler";
 import { ScheduleToolHandler } from "./tools/ScheduleToolHandler";
 import { ToolValidationErrorHandler } from "./tools/ToolErrorHandler";
 import { FindingCard } from "./findings/FindingCard";
@@ -75,28 +77,42 @@ const SUBAGENT_TOOL_PART_TYPES = new Set([
   "tool-cancel_agent",
 ]);
 
+const TERMINAL_OUTPUT_PART_TYPES = new Set([
+  "data-terminal",
+  "tool-shell",
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+]);
+
+const AUTO_REVIEW_LIFECYCLE_PART_TYPES = new Set([
+  "tool-shell",
+  "tool-run_terminal_cmd",
+  "tool-interact_terminal_session",
+  "tool-file",
+  "tool-file_edit",
+  "tool-file_write",
+]);
+
 const subagentLifecycleSignature = (
   message: UIMessage,
   toolCallId: unknown,
 ): string => {
   if (typeof toolCallId !== "string") return "";
-  return (message.parts as any[])
-    .filter(
-      (candidate) =>
-        candidate?.type === "data-subagent-lifecycle" &&
-        candidate?.data?.parent_tool_call_id === toolCallId,
-    )
-    .map((candidate) => {
-      const data = candidate.data ?? {};
-      return [
-        data.subagent_id,
-        data.parent_message_id,
-        data.agent_name,
-        data.event,
-        data.status,
-      ].join(":");
-    })
-    .join("|");
+  const parts = message.parts as any[];
+  let signature = "";
+  for (let index = 0; index < parts.length; index++) {
+    const candidate = parts[index];
+    if (
+      candidate?.type !== "data-subagent-lifecycle" ||
+      candidate?.data?.parent_tool_call_id !== toolCallId
+    ) {
+      continue;
+    }
+    const data = candidate.data ?? {};
+    const entry = `${data.subagent_id}:${data.parent_message_id}:${data.agent_name}:${data.event}:${data.status}`;
+    signature = signature ? `${signature}|${entry}` : entry;
+  }
+  return signature;
 };
 
 // Memoized user text component - avoids re-renders for unchanged text
@@ -116,12 +132,20 @@ function AssistantTextPart({
   sharedFileDetails?: FileDetails[];
 }) {
   const hasSandboxLinkCandidate = mayContainSandboxAttachmentLink(text);
+  const deliveryReceiptSignature = hasSandboxLinkCandidate
+    ? sandboxDeliveryReceiptSignature(message.parts)
+    : "";
+  const latestPartsRef = useRef(message.parts);
+  latestPartsRef.current = message.parts;
   const sandboxAttachments = useMemo(
     () =>
       hasSandboxLinkCandidate
-        ? resolveSandboxAttachments(message.parts, sharedFileDetails)
+        ? resolveSandboxAttachments(latestPartsRef.current, sharedFileDetails)
         : null,
-    [hasSandboxLinkCandidate, message.parts, sharedFileDetails],
+    // Keep the context Map referentially stable while text streams unless
+    // delivery receipts or sharedFileDetails actually change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [hasSandboxLinkCandidate, deliveryReceiptSignature, sharedFileDetails],
   );
 
   // Always render the provider so a link appearing mid-stream does not change
@@ -216,7 +240,13 @@ export function areMessagePartHandlerPropsEqual(
   )
     return false;
 
-  if (SUBAGENT_TOOL_PART_TYPES.has(prevProps.part?.type)) {
+  if (
+    SUBAGENT_TOOL_PART_TYPES.has(prevProps.part?.type) &&
+    (prevProps.message !== nextProps.message ||
+      prevProps.part?.toolCallId !== nextProps.part?.toolCallId) &&
+    (prevProps.message.parts !== nextProps.message.parts ||
+      prevProps.part?.toolCallId !== nextProps.part?.toolCallId)
+  ) {
     const previousLifecycle = subagentLifecycleSignature(
       prevProps.message,
       prevProps.part?.toolCallId,
@@ -226,6 +256,61 @@ export function areMessagePartHandlerPropsEqual(
       nextProps.part?.toolCallId,
     );
     if (previousLifecycle !== nextLifecycle) return false;
+  }
+
+  // Scope terminal output equality strictly to terminal parts and to this
+  // part's own toolCallId so unrelated sibling parts keep React.memo hits.
+  if (TERMINAL_OUTPUT_PART_TYPES.has(prevProps.part?.type)) {
+    const prevToolCallId =
+      (prevProps.part as any)?.data?.toolCallId ??
+      prevProps.part?.toolCallId ??
+      "";
+    const nextToolCallId =
+      (nextProps.part as any)?.data?.toolCallId ??
+      nextProps.part?.toolCallId ??
+      "";
+    if (
+      (prevProps.terminalOutputByToolCallId?.get(prevToolCallId) ?? "") !==
+      (nextProps.terminalOutputByToolCallId?.get(nextToolCallId) ?? "")
+    ) {
+      return false;
+    }
+  }
+
+  // Auto-review lifecycle events arrive as separate message parts while a
+  // terminal or file tool remains `input-available`. Compare this tool's own
+  // lifecycle entry before memoizing so "Reviewing" starts and clears promptly.
+  if (
+    AUTO_REVIEW_LIFECYCLE_PART_TYPES.has(prevProps.part?.type) &&
+    (prevProps.message.parts !== nextProps.message.parts ||
+      prevProps.part?.toolCallId !== nextProps.part?.toolCallId)
+  ) {
+    const prevToolCallId =
+      typeof prevProps.part?.toolCallId === "string"
+        ? prevProps.part.toolCallId
+        : "";
+    const nextToolCallId =
+      typeof nextProps.part?.toolCallId === "string"
+        ? nextProps.part.toolCallId
+        : "";
+    if (prevToolCallId !== nextToolCallId) return false;
+    if (prevToolCallId) {
+      const prevLifecycle = getStreamedAgentAutoReviewLifecycle({
+        parts: prevProps.message.parts,
+        toolCallId: prevToolCallId,
+      });
+      const nextLifecycle = getStreamedAgentAutoReviewLifecycle({
+        parts: nextProps.message.parts,
+        toolCallId: nextToolCallId,
+      });
+      if (
+        prevLifecycle?.approvalId !== nextLifecycle?.approvalId ||
+        prevLifecycle?.startedAt !== nextLifecycle?.startedAt ||
+        prevLifecycle?.status !== nextLifecycle?.status
+      ) {
+        return false;
+      }
+    }
   }
 
   // Auto review metadata arrives immediately before the approval request. Keep
@@ -238,13 +323,6 @@ export function areMessagePartHandlerPropsEqual(
 
   // Check part reference - if same reference, no changes
   if (prevProps.part === nextProps.part) return true;
-
-  // Pre-computed terminal map reference change should re-render
-  if (
-    prevProps.terminalOutputByToolCallId !==
-    nextProps.terminalOutputByToolCallId
-  )
-    return false;
 
   if (prevProps.part?.type === AGENT_STEER_PART_TYPE) {
     return deepEqual(prevProps.part.data, nextProps.part?.data);
@@ -536,6 +614,9 @@ export const MessagePartHandler = memo(function MessagePartHandler({
           toolName={part.type.slice("tool-".length) as FindingHuntToolName}
         />
       );
+
+    case "tool-check_finding_independently":
+      return <FindingCheckToolHandler part={part} status={status} />;
 
     case "tool-compose_bounty_report":
       return <FindingBountyReportToolHandler part={part} status={status} />;

@@ -293,7 +293,7 @@ export function AgentApprovalPrompt({
             {request.title}
           </div>
           {purpose ? (
-            <p className="text-[15px] leading-6 text-foreground/80">
+            <p dir="auto" className="text-[15px] leading-6 text-foreground/80">
               {purpose}
             </p>
           ) : null}
@@ -324,7 +324,10 @@ export function AgentApprovalPrompt({
                   : "This action needs your approval"}
               </span>
             </div>
-            <p className="mt-1 text-sm leading-5 text-muted-foreground">
+            <p
+              dir="auto"
+              className="mt-1 text-sm leading-5 text-muted-foreground"
+            >
               {request.autoReview.rationale}
             </p>
             <div className="mt-1 text-xs capitalize text-muted-foreground/80">

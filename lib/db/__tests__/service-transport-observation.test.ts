@@ -295,8 +295,18 @@ it("observes real Node fetch on a reused socket reset and correlates an HTTP 520
     transport_request_count: 1,
     socket_connection_age_ms: expect.any(Number),
     node_version: expect.stringMatching(/^\d+\.\d+\.\d+$/),
-    node_bundled_undici_version: expect.stringMatching(/^\d+\.\d+\.\d+$/),
   });
+  // Some Node distributions provide fetch without a bundled Undici version.
+  if (process.versions.undici) {
+    expect(result.logs[0].node_bundled_undici_version).toMatch(
+      /^\d+\.\d+\.\d+$/,
+    );
+    expect(result.logs[0].node_bundled_undici_version).toBe(
+      process.versions.undici,
+    );
+  } else {
+    expect(result.logs[0]).not.toHaveProperty("node_bundled_undici_version");
+  }
   expect(result.logs[1]).toMatchObject({
     reason: "http_5xx",
     cf_ray: "9abc1234def56789-IAD",

@@ -1939,7 +1939,13 @@ export async function buildExtraUsageConfig(args: {
  * schemas can't be computed here (they depend on sandboxManager), so we
  * approximate: ~1500 for agent (~8 tools), ~500 for ask (~4 tools).
  */
-export async function estimatePreflightInputTokens(args: {
+export interface PreflightInputEstimate {
+  estimatedInputTokens: number;
+  systemPromptText: string | null;
+  systemPromptTokens: number;
+}
+
+export async function estimatePreflightInputDetails(args: {
   mode: ChatMode;
   subscription: SubscriptionTier;
   userId: string;
@@ -1947,7 +1953,8 @@ export async function estimatePreflightInputTokens(args: {
   selectedModelOverride?: SelectedModel;
   userCustomization: UserCustomization | null | undefined;
   truncatedMessages: UIMessage[];
-}): Promise<number> {
+  cloudSandboxProvider?: "e2b";
+}): Promise<PreflightInputEstimate> {
   const {
     mode,
     subscription,
@@ -1956,8 +1963,15 @@ export async function estimatePreflightInputTokens(args: {
     selectedModelOverride,
     userCustomization,
     truncatedMessages,
+    cloudSandboxProvider,
   } = args;
-  if (!isAgentMode(mode) && subscription === "free") return 0;
+  if (!isAgentMode(mode) && subscription === "free") {
+    return {
+      estimatedInputTokens: 0,
+      systemPromptText: null,
+      systemPromptTokens: 0,
+    };
+  }
 
   const messageTokens = countMessagesTokens(truncatedMessages);
   const estimatedSystemPrompt = await systemPrompt(
@@ -1969,12 +1983,29 @@ export async function estimatePreflightInputTokens(args: {
     null,
     "full_access",
     false,
-    undefined,
+    cloudSandboxProvider,
     selectedModelOverride,
   );
   const systemTokens = safeCountTokens(estimatedSystemPrompt);
   const toolSchemaOverhead = isAgentMode(mode) ? 1500 : 500;
-  return messageTokens + systemTokens + toolSchemaOverhead;
+  return {
+    estimatedInputTokens: messageTokens + systemTokens + toolSchemaOverhead,
+    systemPromptText: estimatedSystemPrompt,
+    systemPromptTokens: systemTokens,
+  };
+}
+
+export async function estimatePreflightInputTokens(args: {
+  mode: ChatMode;
+  subscription: SubscriptionTier;
+  userId: string;
+  selectedModel: ModelName;
+  selectedModelOverride?: SelectedModel;
+  userCustomization: UserCustomization | null | undefined;
+  truncatedMessages: UIMessage[];
+}): Promise<number> {
+  const { estimatedInputTokens } = await estimatePreflightInputDetails(args);
+  return estimatedInputTokens;
 }
 
 /**

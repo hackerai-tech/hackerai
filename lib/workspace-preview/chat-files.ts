@@ -135,119 +135,263 @@ export function mergeSavedFileMessages(
   ];
 }
 
+type CachedMessageFiles = {
+  id: string | undefined;
+  parts: readonly any[] | undefined;
+  partsLength: number;
+  lastPart: unknown;
+  fileDetails: readonly FilePart[] | undefined;
+  fileDetailsLength: number;
+  lastFileDetail: unknown;
+  files: CapturedFile[];
+};
+
+const settledMessageFilesCache = new WeakMap<FileMessage, CachedMessageFiles>();
+
+function collectFilesFromMessage(message: FileMessage): CapturedFile[] {
+  if (message.role !== "assistant" || !message.id) return [];
+  const files: CapturedFile[] = [];
+  for (const part of message.parts ?? []) {
+    if (
+      part.state !== "output-available" ||
+      !part.toolCallId ||
+      !part.input ||
+      typeof part.input !== "object" ||
+      part.output?.error
+    )
+      continue;
+    const input = part.input as Record<string, unknown>;
+    const output = part.output;
+    const action = actionOf(part.type, input);
+    if (!action) continue;
+    const path = text(input.path ?? input.file_path ?? input.target_file);
+    if (!path) continue;
+    let content: string | undefined;
+    let originalText: string | undefined;
+    let partial = false;
+    if (action === "write")
+      content = text(input.text ?? input.contents ?? input.content);
+    else if (action === "read") {
+      content = extractFileReadContent(output);
+      // Older tool output can include formatting and truncation; keep it as captured.
+      if (content === undefined) {
+        content = text(output?.result?.content ?? output?.result);
+        partial = true;
+      }
+      partial ||= !!input.range || !!input.offset || !!input.limit;
+    } else if (action === "edit" || action === "append") {
+      originalText = text(output?.originalContent);
+      content = text(output?.modifiedContent);
+      if (content === undefined && action === "append") {
+        const added = text(input.text);
+        content =
+          originalText !== undefined && added !== undefined
+            ? originalText + added
+            : added;
+        partial = originalText === undefined;
+      }
+    }
+    partial ||=
+      (action !== "write" && truncated(content)) ||
+      (action === "read" && isRangeTruncatedFileReadOutput(output)) ||
+      truncated(originalText);
+    const snapshot = output?.fileSnapshot;
+    const source = sourceLabel(snapshot?.environment);
+    const previews =
+      action === "view" && Array.isArray(output?.previewFiles)
+        ? output.previewFiles
+        : [];
+    if (content === undefined && previews.length === 0) continue;
+    const base = {
+      messageId: message.id,
+      toolCallId: part.toolCallId,
+      path,
+      name: nameOf(path),
+      source,
+      sourceId: text(snapshot?.identity) ?? "unknown",
+      action,
+      capturedAt:
+        typeof snapshot?.capturedAt === "number"
+          ? snapshot.capturedAt
+          : undefined,
+      partial,
+      detail: Array.isArray(input.range)
+        ? `Captured lines ${input.range[0]}–${input.range[1] === -1 ? "end" : input.range[1]}`
+        : partial
+          ? "Partial capture"
+          : "Captured tool result",
+    };
+    if (content !== undefined)
+      files.push({
+        ...base,
+        id: `${message.id}:${part.toolCallId}`,
+        text: content,
+        originalText,
+      });
+    previews.forEach((saved: FilePart, index: number) =>
+      files.push({
+        ...base,
+        id: `${message.id}:${part.toolCallId}:${index}`,
+        name:
+          previews.length > 1
+            ? `${nameOf(path)} · page ${index + 1}`
+            : nameOf(path),
+        saved,
+        detail: "Saved preview",
+        partial: true,
+      }),
+    );
+  }
+  for (const [index, saved] of (message.fileDetails ?? []).entries()) {
+    if (!saved.fileId && !saved.s3Key && !saved.url) continue;
+    const name = text(saved.name ?? saved.filename) ?? "Saved file";
+    files.push({
+      id: `${message.id}:saved:${saved.fileId ?? index}`,
+      messageId: message.id,
+      name,
+      path: name,
+      source: "Saved files",
+      sourceId: "saved",
+      action: "delivered",
+      partial: false,
+      detail: "Saved with this chat",
+      saved: { ...saved, filename: name },
+    });
+  }
+  return files;
+}
+
+function getSettledMessageFiles(message: FileMessage): CapturedFile[] {
+  const parts = message.parts;
+  const partsLength = parts?.length ?? 0;
+  const lastPart = partsLength > 0 ? parts![partsLength - 1] : undefined;
+  const fileDetails = message.fileDetails;
+  const fileDetailsLength = fileDetails?.length ?? 0;
+  const lastFileDetail =
+    fileDetailsLength > 0 ? fileDetails![fileDetailsLength - 1] : undefined;
+
+  const cached = settledMessageFilesCache.get(message);
+  if (
+    cached &&
+    cached.id === message.id &&
+    cached.parts === parts &&
+    cached.partsLength === partsLength &&
+    cached.lastPart === lastPart &&
+    cached.fileDetails === fileDetails &&
+    cached.fileDetailsLength === fileDetailsLength &&
+    cached.lastFileDetail === lastFileDetail
+  ) {
+    return cached.files;
+  }
+
+  const files = collectFilesFromMessage(message);
+  settledMessageFilesCache.set(message, {
+    id: message.id,
+    parts,
+    partsLength,
+    lastPart,
+    fileDetails,
+    fileDetailsLength,
+    lastFileDetail,
+    files,
+  });
+  return files;
+}
+
+function messageHasChatFiles(message: FileMessage): boolean {
+  if (message.role !== "assistant" || !message.id) return false;
+  for (const saved of message.fileDetails ?? []) {
+    if (saved.fileId || saved.s3Key || saved.url) return true;
+  }
+  for (const part of message.parts ?? []) {
+    if (
+      part.state !== "output-available" ||
+      !part.toolCallId ||
+      !part.input ||
+      typeof part.input !== "object" ||
+      part.output?.error
+    )
+      continue;
+    const input = part.input as Record<string, unknown>;
+    const output = part.output;
+    const action = actionOf(part.type, input);
+    if (!action) continue;
+    const path = text(input.path ?? input.file_path ?? input.target_file);
+    if (!path) continue;
+    if (action === "view") {
+      if (Array.isArray(output?.previewFiles) && output.previewFiles.length > 0)
+        return true;
+      continue;
+    }
+    if (action === "write") {
+      if (text(input.text ?? input.contents ?? input.content) !== undefined)
+        return true;
+      continue;
+    }
+    if (action === "read") {
+      if (
+        extractFileReadContent(output) !== undefined ||
+        text(output?.result?.content ?? output?.result) !== undefined
+      )
+        return true;
+      continue;
+    }
+    if (action === "edit" || action === "append") {
+      if (text(output?.modifiedContent) !== undefined) return true;
+      if (action === "append" && text(input.text) !== undefined) return true;
+    }
+  }
+  return false;
+}
+
+/** Fast boolean check equivalent to `collectChatFiles(messages).length > 0`. */
+export function hasChatFiles(messages: readonly FileMessage[]): boolean {
+  const lastIndex = messages.length - 1;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    if (index < lastIndex) {
+      const cached = settledMessageFilesCache.get(message);
+      if (
+        cached &&
+        cached.id === message.id &&
+        cached.parts === message.parts &&
+        cached.partsLength === (message.parts?.length ?? 0) &&
+        cached.lastPart ===
+          (message.parts?.length
+            ? message.parts[message.parts.length - 1]
+            : undefined) &&
+        cached.fileDetails === message.fileDetails &&
+        cached.fileDetailsLength === (message.fileDetails?.length ?? 0) &&
+        cached.lastFileDetail ===
+          (message.fileDetails?.length
+            ? message.fileDetails[message.fileDetails.length - 1]
+            : undefined)
+      ) {
+        if (cached.files.length > 0) return true;
+        continue;
+      }
+    }
+    if (messageHasChatFiles(message)) return true;
+  }
+  return false;
+}
+
 /** Index only persisted results. Never read a current filesystem to fill a gap. */
 export function collectChatFiles(
   messages: readonly FileMessage[],
 ): CapturedFile[] {
   const files: CapturedFile[] = [];
-  for (const message of messages) {
-    if (message.role !== "assistant" || !message.id) continue;
-    for (const part of message.parts ?? []) {
-      if (
-        part.state !== "output-available" ||
-        !part.toolCallId ||
-        !part.input ||
-        typeof part.input !== "object" ||
-        part.output?.error
-      )
-        continue;
-      const input = part.input as Record<string, unknown>;
-      const output = part.output;
-      const action = actionOf(part.type, input);
-      if (!action) continue;
-      const path = text(input.path ?? input.file_path ?? input.target_file);
-      if (!path) continue;
-      let content: string | undefined;
-      let originalText: string | undefined;
-      let partial = false;
-      if (action === "write")
-        content = text(input.text ?? input.contents ?? input.content);
-      else if (action === "read") {
-        content = extractFileReadContent(output);
-        // Older tool output can include formatting and truncation; keep it as captured.
-        if (content === undefined) {
-          content = text(output?.result?.content ?? output?.result);
-          partial = true;
-        }
-        partial ||= !!input.range || !!input.offset || !!input.limit;
-      } else if (action === "edit" || action === "append") {
-        originalText = text(output?.originalContent);
-        content = text(output?.modifiedContent);
-        if (content === undefined && action === "append") {
-          const added = text(input.text);
-          content =
-            originalText !== undefined && added !== undefined
-              ? originalText + added
-              : added;
-          partial = originalText === undefined;
-        }
-      }
-      partial ||=
-        (action !== "write" && truncated(content)) ||
-        (action === "read" && isRangeTruncatedFileReadOutput(output)) ||
-        truncated(originalText);
-      const snapshot = output?.fileSnapshot;
-      const source = sourceLabel(snapshot?.environment);
-      const previews =
-        action === "view" && Array.isArray(output?.previewFiles)
-          ? output.previewFiles
-          : [];
-      if (content === undefined && previews.length === 0) continue;
-      const base = {
-        messageId: message.id,
-        toolCallId: part.toolCallId,
-        path,
-        name: nameOf(path),
-        source,
-        sourceId: text(snapshot?.identity) ?? "unknown",
-        action,
-        capturedAt:
-          typeof snapshot?.capturedAt === "number"
-            ? snapshot.capturedAt
-            : undefined,
-        partial,
-        detail: Array.isArray(input.range)
-          ? `Captured lines ${input.range[0]}–${input.range[1] === -1 ? "end" : input.range[1]}`
-          : partial
-            ? "Partial capture"
-            : "Captured tool result",
-      };
-      if (content !== undefined)
-        files.push({
-          ...base,
-          id: `${message.id}:${part.toolCallId}`,
-          text: content,
-          originalText,
-        });
-      previews.forEach((saved: FilePart, index: number) =>
-        files.push({
-          ...base,
-          id: `${message.id}:${part.toolCallId}:${index}`,
-          name:
-            previews.length > 1
-              ? `${nameOf(path)} · page ${index + 1}`
-              : nameOf(path),
-          saved,
-          detail: "Saved preview",
-          partial: true,
-        }),
-      );
-    }
-    for (const [index, saved] of (message.fileDetails ?? []).entries()) {
-      if (!saved.fileId && !saved.s3Key && !saved.url) continue;
-      const name = text(saved.name ?? saved.filename) ?? "Saved file";
-      files.push({
-        id: `${message.id}:saved:${saved.fileId ?? index}`,
-        messageId: message.id,
-        name,
-        path: name,
-        source: "Saved files",
-        sourceId: "saved",
-        action: "delivered",
-        partial: false,
-        detail: "Saved with this chat",
-        saved: { ...saved, filename: name },
-      });
+  const lastIndex = messages.length - 1;
+  for (let index = 0; index < messages.length; index++) {
+    const message = messages[index];
+    // Never cache the trailing message because live streaming can mutate its
+    // parts in place. Earlier settled messages reuse cached CapturedFile entries.
+    const messageFiles =
+      index < lastIndex
+        ? getSettledMessageFiles(message)
+        : collectFilesFromMessage(message);
+    for (const file of messageFiles) {
+      files.push(file);
     }
   }
   return files;

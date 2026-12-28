@@ -10,6 +10,7 @@ const DEFAULT_ROOTS = [
   "/tmp/terminal_execution_records",
   "/tmp/terminal_full_output",
 ];
+const HARDEN_FILE_CONCURRENCY = 16;
 
 const openDirectoryNoFollow = (directory: string) =>
   open(
@@ -26,7 +27,9 @@ const hardenOwnedDirectory = async (
   try {
     const stats = await handle.stat();
     if (!stats.isDirectory() || stats.uid !== uid) return false;
-    await handle.chmod(0o700);
+    if ((stats.mode & 0o7777) !== 0o700) {
+      await handle.chmod(0o700);
+    }
     return true;
   } finally {
     await handle.close();
@@ -54,7 +57,13 @@ const hardenOwnedFile = async (
   );
   try {
     const stats = await handle.stat();
-    if (stats.isFile() && stats.uid === uid) await handle.chmod(0o600);
+    if (
+      stats.isFile() &&
+      stats.uid === uid &&
+      (stats.mode & 0o7777) !== 0o600
+    ) {
+      await handle.chmod(0o600);
+    }
   } finally {
     await handle.close();
   }
@@ -89,14 +98,28 @@ export async function hardenExistingTerminalArtifacts(
         try {
           if (!(await hardenOwnedDirectory(scopePath, uid))) continue;
           const entries = await readdir(scopePath, { withFileTypes: true });
+          const filePaths: string[] = [];
           for (const entry of entries) {
             if (!entry.isFile() || entry.isSymbolicLink()) continue;
-            try {
-              await hardenOwnedFile(path.join(scopePath, entry.name), uid);
-            } catch {
-              // A concurrently replaced or inaccessible entry stays untouched.
-            }
+            filePaths.push(path.join(scopePath, entry.name));
           }
+          let nextIndex = 0;
+          const workerCount = Math.min(
+            HARDEN_FILE_CONCURRENCY,
+            filePaths.length,
+          );
+          await Promise.all(
+            Array.from({ length: workerCount }, async () => {
+              while (nextIndex < filePaths.length) {
+                const filePath = filePaths[nextIndex++];
+                try {
+                  await hardenOwnedFile(filePath, uid);
+                } catch {
+                  // A concurrently replaced or inaccessible entry stays untouched.
+                }
+              }
+            }),
+          );
         } catch {
           // Ignore unsafe or concurrently replaced scope directories.
         }

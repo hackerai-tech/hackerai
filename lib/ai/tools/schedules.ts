@@ -73,7 +73,7 @@ const manageSchedulesInputSchema = z
       .max(MAX_AGENT_PROMPT_LENGTH)
       .optional()
       .describe(
-        "Creates a paused Agent task for this chat. Write a self-contained request naming the exact targets. Only the user can edit or activate it in /schedules. Omit for a read-only Findings report.",
+        "Creates a paused Agent task for this chat. Write a self-contained request naming the exact targets. Only the user can activate it, from the card this shows in chat, or edit it in /schedules. Omit for a read-only Findings report.",
       ),
     cadence: z
       .enum(["once", "interval", "weekly"])
@@ -123,7 +123,7 @@ const manageSchedulesTool = {
   description: `Manage the user's schedules. Two kinds:
 - Agent task (with prompt): each run sends the prompt to this chat and starts a full, unattended Agent run in the cloud sandbox with Full access. It costs usage like any run and stops at a $${SCHEDULED_RUN_CAP_DOLLARS} per-run cap. Repeats at most every 6 hours; at most 3 can be active. Before creating one, confirm with the user the exact targets, that they are authorized to test them on that schedule, and the timing.
 - Findings report (no prompt): periodically posts a read-only summary of the user's saved Findings into its own chat. It runs no Agent work and never contacts targets.
-Agent tasks are created paused. Only the user can edit or activate them in /schedules. Tell the user to review the task there and select Resume to activate it.
+Agent tasks are created paused. Only the user can activate them. Creating one shows the user a card in this chat with the task and an Activate button. Tell them to review it and press Activate; nothing runs until they do. Edits happen in /schedules.
 Use it only when the user asks to see, create, change, pause or resume a schedule. Call list first to get schedule ids. The user can also manage schedules at /schedules.`,
   inputSchema: manageSchedulesInputSchema,
 };
@@ -304,7 +304,7 @@ export const createManageSchedules = (
           if (action !== "create")
             return reject(
               "requires_user_confirmation",
-              "Only the user can edit or resume an Agent task in /schedules.",
+              "Only the user can change an Agent task. This chat now shows them its card: they can press Activate there, or edit the task in /schedules.",
             );
           // The run passes no template unless it uses the cloud sandbox with
           // Full access; which setting differs is not known here.
@@ -378,7 +378,7 @@ export const createManageSchedules = (
           ...(saved && { schedule: describeSchedule(saved) }),
           ...(isAgent &&
             action === "create" && {
-              note: `Saved paused. The user must review this task in /schedules and select Resume. Each run posts here and costs up to $${SCHEDULED_RUN_CAP_DOLLARS}.`,
+              note: "Saved paused. This chat now shows the user a card with the task. They must review it and press Activate before it can run. Each run posts here and uses their plan's usage.",
             }),
           manage_url: "/schedules",
         };

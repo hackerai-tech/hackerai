@@ -792,7 +792,13 @@ export const saveExitNoteForBackend = mutation({
 /** The owning runner re-reads saved notes at model boundaries; no destructive consumption. */
 export const getExitNotesForBackend = query({
   args: serviceSessionArgs,
-  returns: v.array(v.object({ id: v.string(), text: v.string() })),
+  returns: v.array(
+    v.object({
+      id: v.string(),
+      text: v.string(),
+      createdAt: v.optional(v.number()),
+    }),
+  ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     // Browser replacement revokes control, but saved instructions still belong
@@ -815,7 +821,13 @@ export const getExitNotesForBackend = query({
       message?.user_id === row.user_id &&
       message.chat_id === row.chat_id &&
       message.content
-        ? [{ id: message.id, text: message.content }]
+        ? [
+            {
+              id: message.id,
+              text: message.content,
+              createdAt: message.update_time ?? message._creationTime,
+            },
+          ]
         : [],
     );
   },

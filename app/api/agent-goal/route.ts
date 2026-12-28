@@ -121,7 +121,9 @@ type GoalControlStage =
 export async function POST(req: NextRequest) {
   let failureStage: GoalControlStage = "auth_lookup";
   try {
-    const { userId } = await getUserIDAndPro(req);
+    const { userId } = await getUserIDAndPro(req, undefined, undefined, {
+      skipEntitlements: true,
+    });
     failureStage = "parse_request";
     const parsed = controlRequest.safeParse(await req.json().catch(() => null));
     if (!parsed.success)

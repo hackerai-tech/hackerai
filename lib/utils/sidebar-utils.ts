@@ -23,6 +23,7 @@ import {
   createToolInputErrorContent,
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
+import { getWebToolFailure } from "@/lib/chat/web-tool-failure";
 import { parseAgentAutoReviewLifecycle } from "@/types";
 import { extractFileReadContent } from "@/lib/utils/file-read-content";
 import {
@@ -156,6 +157,9 @@ function extractSidebarContentFromMessageInternal(
     string,
     { originalContent: string; modifiedContent: string }
   >();
+  // Index first data-subagent-lifecycle per parent tool call once (O(P)) instead
+  // of scanning message.parts per subagent tool call (O(P^2)).
+  const subagentLifecycleMap = new Map<string, any>();
 
   parts.forEach((part) => {
     if (part.type === "data-terminal" && part.data?.toolCallId) {
@@ -186,12 +190,28 @@ function extractSidebarContentFromMessageInternal(
         modifiedContent: part.data.modifiedContent || "",
       });
     }
+    if (
+      part.type === "data-subagent-lifecycle" &&
+      part.data?.parent_tool_call_id &&
+      !subagentLifecycleMap.has(part.data.parent_tool_call_id)
+    ) {
+      subagentLifecycleMap.set(part.data.parent_tool_call_id, part);
+    }
   });
 
-  const terminalDataMap = new Map<string, string>();
-  for (const [toolCallId, chunks] of terminalChunksMap) {
-    terminalDataMap.set(toolCallId, chunks.join(""));
-  }
+  // Lazily join data-terminal chunks only for tool calls whose rendering branch
+  // actually reads streaming output (completed non-interactive calls already
+  // have final output or sessionSnapshot).
+  const terminalDataCache = new Map<string, string>();
+  const getStreamingOutput = (toolCallId: string): string => {
+    if (!toolCallId) return "";
+    const cached = terminalDataCache.get(toolCallId);
+    if (cached !== undefined) return cached;
+    const chunks = terminalChunksMap.get(toolCallId);
+    const joined = chunks && chunks.length > 0 ? chunks.join("") : "";
+    terminalDataCache.set(toolCallId, joined);
+    return joined;
+  };
 
   message.parts.forEach((part) => {
     // Hold tool entries back until the LLM finishes generating tool input.
@@ -239,11 +259,7 @@ function extractSidebarContentFromMessageInternal(
       part.toolCallId &&
       typeof message.id === "string"
     ) {
-      const lifecycle = message.parts?.find(
-        (candidate: any) =>
-          candidate?.type === "data-subagent-lifecycle" &&
-          candidate?.data?.parent_tool_call_id === part.toolCallId,
-      ) as any;
+      const lifecycle = subagentLifecycleMap.get(part.toolCallId) as any;
       const selectedSubagentId =
         lifecycle?.data?.subagent_id ??
         part.output?.agent_id ??
@@ -298,8 +314,9 @@ function extractSidebarContentFromMessageInternal(
         sendDisplay || (action === "wait" ? "" : action),
       );
 
-      // Get streaming output from data-terminal parts
-      const streamingOutput = terminalDataMap.get(part.toolCallId || "") || "";
+      // Get streaming output from data-terminal parts only if needed
+      const readStreamingOutput = () =>
+        getStreamingOutput(part.toolCallId || "");
 
       // Extract output from result object (handles both new and legacy formats)
       const result = part.output?.result;
@@ -331,10 +348,10 @@ function extractSidebarContentFromMessageInternal(
         // Prefer cleaned sessionSnapshot when available (works for all action types)
         sessionSnapshot ||
         // For interactive actions, prefer live streaming output
-        (isInteractive ? streamingOutput : null) ||
+        (isInteractive ? readStreamingOutput() : null) ||
         // Fallback chain
         output ||
-        streamingOutput ||
+        readStreamingOutput() ||
         part.output?.output ||
         resultError ||
         "";
@@ -347,8 +364,8 @@ function extractSidebarContentFromMessageInternal(
       const effectiveRawBytes = isInteractive
         ? isComplete
           ? rawSnapshot ||
-            (sessionSnapshot ? undefined : streamingOutput || undefined)
-          : streamingOutput || rawSnapshot || undefined
+            (sessionSnapshot ? undefined : readStreamingOutput() || undefined)
+          : readStreamingOutput() || rawSnapshot || undefined
         : undefined;
       contentList.push({
         command,
@@ -412,14 +429,15 @@ function extractSidebarContentFromMessageInternal(
       // Skip if no command/brief available yet
       if (!command) return;
 
-      // Get streaming output from data-terminal parts
-      const streamingOutput = terminalDataMap.get(part.toolCallId || "") || "";
+      // Get streaming output from data-terminal parts only if needed
+      const readStreamingOutput = () =>
+        getStreamingOutput(part.toolCallId || "");
 
       // Shell tool returns { output: string } directly (not nested in result)
       const directOutput =
         typeof part.output?.output === "string" ? part.output.output : "";
 
-      const finalOutput = directOutput || streamingOutput || "";
+      const finalOutput = directOutput || readStreamingOutput() || "";
 
       // Only feed rawBytes (→ xterm renderer) for interactive PTY actions.
       // Plain `exec` output is line-oriented and renders fine via shiki.
@@ -431,7 +449,7 @@ function extractSidebarContentFromMessageInternal(
       const effectiveRawBytes = isInteractiveShellPart
         ? isComplete && rawSnapshot
           ? rawSnapshot
-          : streamingOutput || rawSnapshot || undefined
+          : readStreamingOutput() || rawSnapshot || undefined
         : undefined;
 
       contentList.push({
@@ -457,16 +475,14 @@ function extractSidebarContentFromMessageInternal(
       const url = part.input.url;
       const command = `${method} ${url}`;
 
-      // Get streaming output from data-terminal parts (HTTP uses same streaming mechanism)
-      const streamingOutput = terminalDataMap.get(part.toolCallId || "") || "";
-
       // Extract output from result
       let output = "";
       if (part.output) {
         output = part.output.output || part.output.error || "";
       }
 
-      const finalOutput = output || streamingOutput || "";
+      const finalOutput =
+        output || getStreamingOutput(part.toolCallId || "") || "";
       const executionPhase = getTerminalExecutionPhase({
         toolState: part.state,
         autoReviewStatus: autoReviewStatusByToolCallId.get(
@@ -521,6 +537,7 @@ function extractSidebarContentFromMessageInternal(
         query,
         results,
         isSearching: false,
+        failure: getWebToolFailure(part.output),
         toolCallId: part.toolCallId || "",
       });
     }

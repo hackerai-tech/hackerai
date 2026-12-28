@@ -217,4 +217,91 @@ describe("suspensionGuards", () => {
       isUserBlockedFromChatHistory(allowed.ctx, "user_123"),
     ).resolves.toBe(false);
   });
+
+  it("uses a single index prefix probe when the user has no active suspensions", async () => {
+    const { getActiveChatAccessBlockingSuspension } =
+      await import("../lib/chatAccessSuspensions");
+    const empty = makeMockCtx([]);
+    await expect(
+      getActiveChatAccessBlockingSuspension(empty.ctx, "user_123"),
+    ).resolves.toBeNull();
+    expect(empty.withIndex).toHaveBeenCalledTimes(1);
+
+    const resolvedOnly = makeMockCtx([
+      makeSuspension({ status: "resolved", category: "dispute_fraudulent" }),
+    ]);
+    await expect(
+      getActiveChatAccessBlockingSuspension(resolvedOnly.ctx, "user_123"),
+    ).resolves.toBeNull();
+    expect(resolvedOnly.withIndex).toHaveBeenCalledTimes(1);
+  });
+
+  it("queries the three blocking categories concurrently and returns the newest blocking suspension", async () => {
+    const { getActiveChatAccessBlockingSuspension } =
+      await import("../lib/chatAccessSuspensions");
+    const rows = [
+      makeSuspension({
+        _id: "s-billing",
+        category: "dispute_billing_hold",
+        source_created_at: 9_000,
+      }),
+      makeSuspension({
+        _id: "s-fraud",
+        category: "dispute_fraudulent",
+        source_created_at: 2_000,
+      }),
+      makeSuspension({
+        _id: "s-abuse",
+        category: "security_abuse",
+        source: "support",
+        source_created_at: 5_000,
+      }),
+    ];
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let callCount = 0;
+    const withIndex = jest.fn((_indexName: string, predicate: any) => {
+      const filters: Record<string, unknown> = {};
+      const q = {
+        eq: jest.fn((field: string, value: unknown) => {
+          filters[field] = value;
+          return q;
+        }),
+      };
+      predicate(q);
+      const isPrefixProbe = callCount++ === 0;
+      return {
+        order: jest.fn((direction: "asc" | "desc") => ({
+          first: async () => {
+            if (!isPrefixProbe) {
+              inFlight++;
+              maxInFlight = Math.max(maxInFlight, inFlight);
+              await new Promise((resolve) => setTimeout(resolve, 5));
+              inFlight--;
+            }
+            const matching = rows
+              .filter((row) =>
+                Object.entries(filters).every(
+                  ([field, value]) =>
+                    row[field as keyof SuspensionRow] === value,
+                ),
+              )
+              .sort(
+                (a, b) =>
+                  (a.source_created_at ?? 0) - (b.source_created_at ?? 0),
+              );
+            if (direction === "desc") matching.reverse();
+            return matching[0] ?? null;
+          },
+        })),
+      };
+    });
+
+    const ctx = { db: { query: jest.fn(() => ({ withIndex })) } } as any;
+    const result = await getActiveChatAccessBlockingSuspension(ctx, "user_123");
+    expect(result?._id).toBe("s-abuse");
+    expect(withIndex).toHaveBeenCalledTimes(4);
+    expect(maxInFlight).toBe(3);
+  });
 });

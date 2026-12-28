@@ -78,6 +78,19 @@ const mockPruneModelMessages = jest.fn();
 const mockLoadHistory = jest.fn();
 const mockSaveHistory = jest.fn();
 const mockNotesUpdate = jest.fn();
+const actualModelHistory = jest.requireActual<
+  typeof import("@/lib/chat/model-history")
+>("@/lib/chat/model-history");
+const mockSourceMessageDigests = jest.fn(
+  actualModelHistory.sourceMessageDigests,
+);
+jest.mock("@/lib/chat/model-history", () => ({
+  ...jest.requireActual("@/lib/chat/model-history"),
+  sourceMessageDigests: (...args: unknown[]) =>
+    mockSourceMessageDigests(
+      ...(args as Parameters<typeof actualModelHistory.sourceMessageDigests>),
+    ),
+}));
 jest.mock("@/lib/db/model-history", () => ({
   ModelHistoryTimeoutError: jest.requireActual("@/lib/db/model-history")
     .ModelHistoryTimeoutError,
@@ -7025,6 +7038,149 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
+  it("defers sourceMessageDigests until onFinish and avoids duplicate per-step structuredClone calls", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    mockSaveHistory.mockClear();
+    mockSourceMessageDigests.mockClear();
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Audit endpoint")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    mockSourceMessageDigests.mockClear();
+    const cloneSpy = jest.spyOn(globalThis, "structuredClone");
+    try {
+      const step0Messages = [...stream.messages];
+      const prep0 = await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: step0Messages,
+      });
+      // Mutating the SDK-returned array after prepareStep must not corrupt replay state.
+      (prep0.messages as ModelMessage[])[0] = {
+        role: "user",
+        content: "mutated-by-sdk",
+      };
+      const step0Response: ModelMessage[] = [
+        { role: "assistant", content: "Step 0 tool call" },
+        { role: "user", content: "Step 0 result" },
+      ];
+      await stream.onStepFinish({
+        response: { modelId: "x-ai/grok-4.6", messages: step0Response },
+      });
+
+      const step1Messages = [...step0Messages, ...step0Response];
+      await stream.prepareStep({
+        stepNumber: 1,
+        steps: [{}],
+        messages: step1Messages,
+      });
+      const step1Response: ModelMessage[] = [
+        ...step0Response,
+        { role: "assistant", content: "Step 1 tool call" },
+        { role: "user", content: "Step 1 result" },
+      ];
+      await stream.onStepFinish({
+        response: { modelId: "x-ai/grok-4.6", messages: step1Response },
+      });
+
+      const step2Messages = [...step0Messages, ...step1Response];
+      const prep2 = await stream.prepareStep({
+        stepNumber: 2,
+        steps: [{}, {}],
+        messages: step2Messages,
+      });
+      const finalResponse: ModelMessage[] = [
+        ...step1Response,
+        { role: "assistant", content: "Final answer" },
+      ];
+      await stream.onStepFinish({
+        response: { modelId: "x-ai/grok-4.6", messages: finalResponse },
+      });
+
+      // No full-history digest hashing during intermediate steps.
+      expect(mockSourceMessageDigests).not.toHaveBeenCalled();
+      // One snapshot clone per prepareStep (3 total), not 3 per step (9 total).
+      expect(cloneSpy).toHaveBeenCalledTimes(3);
+
+      await stream.onFinish({
+        finishReason: "stop",
+        usage: {},
+        response: { modelId: "x-ai/grok-4.6", messages: finalResponse },
+      });
+
+      expect(mockSourceMessageDigests).toHaveBeenCalledTimes(1);
+      expect(mockSaveHistory).toHaveBeenCalledTimes(1);
+      const savedSnapshot = mockSaveHistory.mock.calls[0][4];
+      expect(savedSnapshot.source).toEqual(
+        actualModelHistory.sourceMessageDigests([
+          ...step0Messages,
+          ...finalResponse,
+        ]),
+      );
+      expect(savedSnapshot.messages).toEqual([
+        ...(prep2.messages as ModelMessage[]),
+        { role: "assistant", content: "Final answer" },
+      ]);
+    } finally {
+      cloneSpy.mockRestore();
+    }
+  });
+
+  it("skips sourceMessageDigests completely when a multi-step run does not finish with stop", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    mockSaveHistory.mockClear();
+    mockSourceMessageDigests.mockClear();
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Audit endpoint")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    mockSourceMessageDigests.mockClear();
+    await stream.prepareStep({
+      stepNumber: 0,
+      steps: [],
+      messages: stream.messages,
+    });
+    const response = {
+      modelId: "x-ai/grok-4.6",
+      messages: [{ role: "assistant", content: "Truncated" }],
+    };
+    await stream.onStepFinish({ response });
+    await stream.onFinish({ finishReason: "length", usage: {}, response });
+
+    expect(mockSourceMessageDigests).not.toHaveBeenCalled();
+    expect(mockSaveHistory).not.toHaveBeenCalled();
+  });
+
   it("repairs legacy oversized Inference batches in initial and later requests and records counts", async () => {
     const calls = Array.from({ length: 148 }, (_, i) => ({
       type: "tool-call" as const,
@@ -10176,6 +10332,153 @@ describe("createAgentStream repeated compaction", () => {
       expect.stringContaining("subagent_result_consumption_ack_failed"),
     );
     warn.mockRestore();
+  });
+
+  it("defers automatic finding checks during ordinary steps but forces wait_for_agents on wrap-up or budget finish steps", async () => {
+    const completionState = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    const onBlocked = jest.fn();
+    const usageTracker = {
+      setAuthoritativeModelCostForStep: jest.fn(),
+      computeCostDollars: jest.fn(() => 0),
+    };
+    const state = initAgentStreamState([uiMessage("initial", "Pentest")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { wait_for_agents: {}, get_terminal_files: {} },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+        },
+        usageTracker,
+        limitWrapUp: {
+          prepare: ({ completedSteps, maxSteps }: any) =>
+            completedSteps + 1 >= maxSteps
+              ? "Wrap up now and give your final answer."
+              : undefined,
+          recordExposure: jest.fn(),
+        },
+        subagentCompletionGate: {
+          getState: jest.fn(async () => completionState),
+          markInjected: jest.fn(async () => undefined),
+          markConsumed: jest.fn(async () => undefined),
+          onBlocked,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const ordinaryStep = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [
+        {
+          toolResults: [
+            { toolName: "create_vulnerability_report", output: {} },
+          ],
+        },
+      ],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(ordinaryStep.toolChoice).toBeUndefined();
+    expect(
+      ordinaryStep.messages.some(
+        (message: { content?: unknown }) =>
+          typeof message.content === "string" &&
+          message.content.includes("cannot finish this response"),
+      ),
+    ).toBe(false);
+    expect(onBlocked).not.toHaveBeenCalled();
+
+    const maxSteps = state.configuredMaxSteps;
+    const finalWrapUpStep = await stream.prepareStep({
+      stepNumber: maxSteps - 1,
+      steps: [],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(finalWrapUpStep.toolChoice).toEqual({
+      type: "tool",
+      toolName: "wait_for_agents",
+    });
+    expect(finalWrapUpStep.messages.at(-1)?.content).toContain(
+      "cannot finish this response",
+    );
+    expect(onBlocked).toHaveBeenCalledWith(completionState);
+  });
+
+  it("defers automatic checks on ordinary steps but cancels budget finish to wait when budget finish triggers", async () => {
+    const completionState = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    const onBlocked = jest.fn();
+    const state = initAgentStreamState([uiMessage("initial", "Pentest")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { wait_for_agents: {}, get_terminal_files: {} },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: jest.fn(() => 0),
+        },
+        limitWrapUp: {
+          prepare: () => undefined,
+          recordExposure: jest.fn(),
+        },
+        budgetFinish: {
+          onExposed: jest.fn(),
+        },
+        budgetMonitor: {
+          getStopHeadroom: () => ({
+            remainingPoints: 100,
+            nextStepCostPoints: 90,
+            recentStepCostPoints: 90,
+          }),
+          estimateModelRequestPoints: () => ({
+            inputPoints: 20,
+            outputPointsPerToken: 0.01,
+          }),
+        },
+        subagentCompletionGate: {
+          getState: jest.fn(async () => completionState),
+          markInjected: jest.fn(async () => undefined),
+          markConsumed: jest.fn(async () => undefined),
+          onBlocked,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const budgetStep = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(budgetStep.toolChoice).toEqual({
+      type: "tool",
+      toolName: "wait_for_agents",
+    });
+    expect(budgetStep.activeTools).toBeUndefined();
+    expect(budgetStep.messages.at(-1)?.content).toContain(
+      "cannot finish this response",
+    );
+    expect(onBlocked).toHaveBeenCalledWith(completionState);
   });
 
   it.each([
