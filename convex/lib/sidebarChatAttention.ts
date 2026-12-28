@@ -140,17 +140,68 @@ async function subagentBrowserNeedsInput(ctx: QueryCtx, chat: Doc<"chats">) {
   return waiting.includes(true);
 }
 
+const SIDEBAR_NEEDS_INPUT_GOAL_LIMIT = 100;
+
 /** Only public attention bits belong in a sidebar row. */
 export async function getSidebarChatAttention(
   ctx: QueryCtx,
   chats: Doc<"chats">[],
 ) {
+  if (chats.length === 0) return [];
+
+  const activeUserIds = Array.from(
+    new Set(
+      chats
+        .filter((chat) => !chat.deletion_started_at)
+        .map((chat) => chat.user_id),
+    ),
+  );
+  const needsInputChatIdsByUser = new Map<string, Set<string>>();
+  const overflowUsers = new Set<string>();
+
+  await Promise.all(
+    activeUserIds.map(async (userId) => {
+      const goals = await ctx.db
+        .query("agent_goals")
+        .withIndex("by_userId_and_state", (q) =>
+          q.eq("userId", userId).eq("state", "needs_input"),
+        )
+        .take(SIDEBAR_NEEDS_INPUT_GOAL_LIMIT + 1);
+      if (goals.length > SIDEBAR_NEEDS_INPUT_GOAL_LIMIT) {
+        overflowUsers.add(userId);
+      }
+      const chatIds = new Set<string>();
+      for (const goal of goals) {
+        if (!goal.deletedAt) {
+          chatIds.add(goal.chatId);
+        }
+      }
+      needsInputChatIdsByUser.set(userId, chatIds);
+    }),
+  );
+
   return Promise.all(
     chats.map(async (chat) => {
-      const goal = await ctx.db
-        .query("agent_goals")
-        .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
-        .unique();
+      if (chat.deletion_started_at) {
+        return {
+          goal_needs_input: false,
+          browser_needs_input: false,
+        };
+      }
+
+      let goalNeedsInput =
+        needsInputChatIdsByUser.get(chat.user_id)?.has(chat.id) ?? false;
+      if (!goalNeedsInput && overflowUsers.has(chat.user_id)) {
+        const goal = await ctx.db
+          .query("agent_goals")
+          .withIndex("by_chatId", (q) => q.eq("chatId", chat.id))
+          .unique();
+        goalNeedsInput =
+          goal?.userId === chat.user_id &&
+          !goal.deletedAt &&
+          goal.state === "needs_input";
+      }
+
       const browser = chat.active_trigger_run_id
         ? await ctx.db
             .query("browser_handoffs")
@@ -162,16 +213,11 @@ export async function getSidebarChatAttention(
         : null;
 
       return {
-        goal_needs_input:
-          !chat.deletion_started_at &&
-          goal?.userId === chat.user_id &&
-          !goal.deletedAt &&
-          goal.state === "needs_input",
+        goal_needs_input: goalNeedsInput,
         browser_needs_input:
-          !chat.deletion_started_at &&
-          (waitsForUser(chat, browser, chat.active_trigger_run_id) ||
-            (!!chat.active_trigger_run_id &&
-              (await subagentBrowserNeedsInput(ctx, chat)))),
+          waitsForUser(chat, browser, chat.active_trigger_run_id) ||
+          (!!chat.active_trigger_run_id &&
+            (await subagentBrowserNeedsInput(ctx, chat))),
       };
     }),
   );

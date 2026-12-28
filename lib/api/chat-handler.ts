@@ -134,7 +134,7 @@ import {
   assertFreeAgentGates,
   assertChatModeAccess,
   buildExtraUsageConfig,
-  estimatePreflightInputTokens,
+  estimatePreflightInputDetails,
   getContentFilterRetryModel,
   getRetryFallbackModel,
   isAutoModelSelectionForRetry,
@@ -434,15 +434,23 @@ export const createChatHandler = () => {
           coerceSelectedModel(rawSelectedModel ?? null),
           subscription,
         );
-      await assertUserCanMakeCostIncurringRequest(userId, {
-        retryNetworkFailure: true,
-        signal: req.signal,
-      });
-      await assertTermsAccepted({
-        userId,
-        accountCreatedAt,
-        signal: req.signal,
-      });
+      const [suspensionResult, termsResult] = await Promise.allSettled([
+        assertUserCanMakeCostIncurringRequest(userId, {
+          retryNetworkFailure: true,
+          signal: req.signal,
+        }),
+        assertTermsAccepted({
+          userId,
+          accountCreatedAt,
+          signal: req.signal,
+        }),
+      ]);
+      if (suspensionResult.status === "rejected") {
+        throw suspensionResult.reason;
+      }
+      if (termsResult.status === "rejected") {
+        throw termsResult.reason;
+      }
       await enforceRegionalSubscriptionFirst({
         userId,
         subscription,
@@ -592,15 +600,39 @@ export const createChatHandler = () => {
           subscription,
           selectedModelOverride,
         });
-      await handleInitialChatAndUserMessage({
-        chatId,
-        userId,
-        messages: stripLocalDesktopSourcePaths(truncatedMessages),
-        regenerate,
-        chat,
-        isHidden: isAutoContinue ? true : undefined,
-        projectId: projectContext.projectId,
-      });
+      const uploadBasePath = isAgentMode(mode)
+        ? getUploadBasePath(sandboxPreference)
+        : undefined;
+
+      // For paid chats, no free-tier pre-flight gates block processChatMessages,
+      // so start chat persistence now to overlap Convex I/O with message/file
+      // and moderation processing. Attach a no-op catch so an early rejection
+      // cannot trigger an unhandledRejection before we await it below.
+      const initialChatWritePromise =
+        subscription !== "free"
+          ? handleInitialChatAndUserMessage({
+              chatId,
+              userId,
+              messages: stripLocalDesktopSourcePaths(truncatedMessages),
+              regenerate,
+              chat,
+              isHidden: isAutoContinue ? true : undefined,
+              projectId: projectContext.projectId,
+            })
+          : null;
+      initialChatWritePromise?.catch(() => undefined);
+
+      if (subscription === "free") {
+        await handleInitialChatAndUserMessage({
+          chatId,
+          userId,
+          messages: stripLocalDesktopSourcePaths(truncatedMessages),
+          regenerate,
+          chat,
+          isHidden: isAutoContinue ? true : undefined,
+          projectId: projectContext.projectId,
+        });
+      }
 
       // The recurring weekly window or capped-refill stage is frozen for this
       // request's check and settlement.
@@ -645,10 +677,6 @@ export const createChatHandler = () => {
             )
           : null;
 
-      const uploadBasePath = isAgentMode(mode)
-        ? getUploadBasePath(sandboxPreference)
-        : undefined;
-
       let {
         processedMessages,
         selectedModel,
@@ -671,6 +699,10 @@ export const createChatHandler = () => {
         chatId,
         requestId,
       });
+
+      if (initialChatWritePromise) {
+        await initialChatWritePromise;
+      }
 
       // Empty after processing → providers reject the request before the route can stream.
       if (!processedMessages || processedMessages.length === 0) {
@@ -787,7 +819,13 @@ export const createChatHandler = () => {
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);
 
-      const estimatedInputTokens = await estimatePreflightInputTokens({
+      const cloudSandboxSelection = {
+        provider: "e2b",
+        reason: "e2b_only",
+      } as const;
+
+      const preflightModel = selectedModel;
+      const preflightEstimate = await estimatePreflightInputDetails({
         mode,
         subscription,
         userId,
@@ -795,14 +833,12 @@ export const createChatHandler = () => {
         selectedModelOverride,
         userCustomization,
         truncatedMessages,
+        cloudSandboxProvider: cloudSandboxSelection.provider,
       });
+      const estimatedInputTokens = preflightEstimate.estimatedInputTokens;
 
       // PostHog client for analytics.
       posthog ??= PostHogClient();
-      const cloudSandboxSelection = {
-        provider: "e2b",
-        reason: "e2b_only",
-      } as const;
 
       const fileCounts = countFileAttachments(truncatedMessages);
       const chatLogContext = {
@@ -1277,20 +1313,28 @@ export const createChatHandler = () => {
 
             const trackedProvider = createTrackedProvider();
 
-            let currentSystemPrompt = await systemPrompt(
-              userId,
-              mode,
-              subscription,
-              selectedModel,
-              userCustomization,
-              sandboxContext,
-              "full_access",
-              false,
-              cloudSandboxSelection.provider,
-              selectedModelOverride,
-            );
+            const canReusePreflightPrompt =
+              sandboxContext === null &&
+              selectedModel === preflightModel &&
+              preflightEstimate.systemPromptText !== null;
+            let currentSystemPrompt = canReusePreflightPrompt
+              ? preflightEstimate.systemPromptText!
+              : await systemPrompt(
+                  userId,
+                  mode,
+                  subscription,
+                  selectedModel,
+                  userCustomization,
+                  sandboxContext,
+                  "full_access",
+                  false,
+                  cloudSandboxSelection.provider,
+                  selectedModelOverride,
+                );
 
-            const systemPromptTokens = safeCountTokens(currentSystemPrompt);
+            const systemPromptTokens = canReusePreflightPrompt
+              ? preflightEstimate.systemPromptTokens
+              : safeCountTokens(currentSystemPrompt);
 
             const contextUsageOn = isContextUsageEnabled(subscription, mode);
             const ctxSystemTokens = contextUsageOn ? systemPromptTokens : 0;

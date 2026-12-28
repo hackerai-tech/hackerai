@@ -12,6 +12,7 @@ import {
   pickLocalFiles,
   pickLocalFolder,
   readLocalFile,
+  readLocalPreviewFile,
   saveBinaryFileToLocal,
   writeGeneratedTextAttachment,
 } from "../useTauri";
@@ -132,6 +133,65 @@ describe("pickLocalFolder", () => {
     mockDialogOpen.mockResolvedValue(null);
 
     await expect(pickLocalFolder()).resolves.toBeNull();
+  });
+});
+
+describe.each(["native", "fallback"])("readLocalPreviewFile (%s)", (mode) => {
+  const original = Object.getOwnPropertyDescriptor(Uint8Array, "fromBase64");
+  // Older test runtimes need a stand-in for the WebView decoder.
+  const decode = jest.fn(
+    Uint8Array.fromBase64 ??
+      ((input: string) => Uint8Array.from(atob(input), (c) => c.charCodeAt(0))),
+  );
+  const metadata = {
+    name: "preview.bin",
+    mediaType: "application/octet-stream",
+    lastModified: 1700000000123,
+  };
+
+  beforeEach(() => {
+    setTauriEnvironment();
+    mockInvoke.mockReset();
+    decode.mockClear();
+    Object.defineProperty(Uint8Array, "fromBase64", {
+      configurable: true,
+      value: mode === "native" ? decode : undefined,
+    });
+  });
+
+  afterEach(() => {
+    if (original) Object.defineProperty(Uint8Array, "fromBase64", original);
+    else Reflect.deleteProperty(Uint8Array, "fromBase64");
+    Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+  });
+
+  it("preserves every byte and the file metadata", async () => {
+    const expected = Array.from({ length: 256 }, (_, i) => i);
+    const base64 = btoa(String.fromCharCode(...expected));
+    mockInvoke.mockResolvedValue({ ...metadata, base64 });
+
+    const file = await readLocalPreviewFile("preview.bin");
+    expect(mockInvoke).toHaveBeenCalledWith("read_local_preview_file", {
+      path: "preview.bin",
+    });
+    if (mode === "native") expect(decode).toHaveBeenCalledWith(base64);
+    expect(file.name).toBe(metadata.name);
+    expect(file.type).toBe(metadata.mediaType);
+    expect(file.lastModified).toBe(metadata.lastModified);
+    const contents = await new Promise<ArrayBuffer>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(reader.result as ArrayBuffer);
+      reader.onerror = () => reject(reader.error);
+      reader.readAsArrayBuffer(file);
+    });
+    expect(Array.from(new Uint8Array(contents))).toEqual(expected);
+  });
+
+  it("rejects malformed Base64 instead of returning a partial file", async () => {
+    const base64 = "QUJD%";
+    mockInvoke.mockResolvedValue({ ...metadata, base64 });
+    await expect(readLocalPreviewFile("preview.bin")).rejects.toThrow();
+    if (mode === "native") expect(decode).toHaveBeenCalledWith(base64);
   });
 });
 

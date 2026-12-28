@@ -109,6 +109,13 @@ export const reserveSubagent = async (args: {
   dependencyIds?: string[];
   candidate?: SecurityValidationCandidate;
   candidateFingerprint: string;
+  /** Not optional for an older backend: it must refuse, never run a check
+   * without its record and cost limit. */
+  findingCheck?: {
+    findingId: string;
+    origin: "automatic" | "on_demand";
+    expectedUpdatedAt: number;
+  };
   contextRefs?: SubagentContextRef[];
   sandboxPreference?: string;
   sandboxIdentity?: string;
@@ -160,25 +167,6 @@ export const reserveSubagent = async (args: {
   }
 };
 
-export type SubagentAuthSnapshot = {
-  status: SubagentStatus;
-  parent_trigger_run_id: string;
-  trigger_run_id?: string;
-};
-
-const isMissingAuthSnapshotQueryError = (error: unknown): boolean => {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : "";
-  return (
-    message.includes("getAuthSnapshotForBackend") &&
-    /Could not find public function|not found/i.test(message)
-  );
-};
-
 export const getSubagent = async (
   subagentId: string,
 ): Promise<PersistedSubagent | null> =>
@@ -186,33 +174,6 @@ export const getSubagent = async (
     serviceKey,
     subagentId,
   })) as PersistedSubagent | null;
-
-export const getSubagentAuthSnapshot = async (
-  subagentId: string,
-): Promise<SubagentAuthSnapshot | null> => {
-  try {
-    return (await getConvexClient().query(
-      api.subagents.getAuthSnapshotForBackend,
-      {
-        serviceKey,
-        subagentId,
-      },
-    )) as SubagentAuthSnapshot | null;
-  } catch (error) {
-    if (!isMissingAuthSnapshotQueryError(error)) {
-      throw error;
-    }
-    const row = await getSubagent(subagentId);
-    if (!row) return null;
-    return {
-      status: row.status,
-      parent_trigger_run_id: row.parent_trigger_run_id,
-      ...(row.trigger_run_id !== undefined
-        ? { trigger_run_id: row.trigger_run_id }
-        : {}),
-    };
-  }
-};
 
 export const listActiveSubagentsForParent = async (
   parentTriggerRunId: string,

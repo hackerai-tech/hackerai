@@ -29,12 +29,16 @@ const CLOUD_ONLY = "Saved logins work in Cloud runs only";
 /** Composer control: the saved logins this chat's Agent runs start with. */
 export function SavedLoginPicker({ chatId }: { chatId: string }) {
   const enabled = useSavedLoginsEnabled();
-  const logins = useSavedLoginsList(enabled === true);
   const { sandboxPreference, activeProjectId } = useGlobalState();
   const chat = useQuery(
     api.chats.getChatByIdFromClient,
     enabled === true ? { id: chatId } : "skip",
   );
+  const existing = chat ?? null;
+  const projectId = existing ? existing.project_id : activeProjectId;
+  // Scoped to personal logins plus this project, so other projects' changes do
+  // not re-render the composer.
+  const logins = useSavedLoginsList(enabled === true, projectId ?? null);
   const pending = usePendingSavedLoginIds(chatId);
   const setForChat = useSetChatSavedLogins();
   const [optimistic, setOptimistic] = useState<{
@@ -46,7 +50,6 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
   const mutationQueueRef = useRef<Promise<void>>(Promise.resolve());
   const inFlightRef = useRef(0);
 
-  const existing = chat ?? null;
   // Once the chat exists its row holds the choice; drop the first-message copy.
   useEffect(() => {
     if (existing) setPendingSavedLoginIds(chatId, []);
@@ -60,7 +63,6 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
       setOptimistic(null);
     }
   }, [chatId, serverIdsKey]);
-  const projectId = existing ? existing.project_id : activeProjectId;
   const cloud = (existing?.sandbox_type ?? sandboxPreference) === "e2b";
   const inScope = (logins ?? []).filter(
     (login) => !login.project_id || login.project_id === projectId,

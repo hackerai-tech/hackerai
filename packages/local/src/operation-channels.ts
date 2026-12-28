@@ -5,6 +5,93 @@ import {
 } from "./centrifugo-transport";
 
 const TEXT_ENCODER = new TextEncoder();
+
+function snapshotJsonValue(
+  value: unknown,
+  seen?: Set<object>,
+  propertyKey = "",
+): unknown {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "bigint") {
+    throw new TypeError("Do not know how to serialize a BigInt");
+  }
+  if (typeof value !== "object") {
+    return undefined;
+  }
+  const maybeToJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof maybeToJson === "function") {
+    if (propertyKey === "") {
+      const serialized = JSON.stringify(value);
+      return serialized === undefined ? undefined : JSON.parse(serialized);
+    }
+    const wrapper: Record<string, unknown> = {};
+    Object.defineProperty(wrapper, propertyKey, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const parsed = JSON.parse(JSON.stringify(wrapper)) as Record<
+      string,
+      unknown
+    >;
+    return Object.prototype.hasOwnProperty.call(parsed, propertyKey)
+      ? parsed[propertyKey]
+      : undefined;
+  }
+  const activeSeen = seen ?? new Set<object>();
+  if (activeSeen.has(value)) {
+    throw new TypeError("Converting circular structure to JSON");
+  }
+  if (Array.isArray(value)) {
+    activeSeen.add(value);
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const cloned = snapshotJsonValue(value[i], activeSeen, String(i));
+      out[i] = cloned === undefined ? null : cloned;
+    }
+    activeSeen.delete(value);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? undefined : JSON.parse(serialized);
+  }
+  activeSeen.add(value);
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(value as Record<string, unknown>);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const cloned = snapshotJsonValue(
+      (value as Record<string, unknown>)[key],
+      activeSeen,
+      key,
+    );
+    if (cloned === undefined) continue;
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, {
+        value: cloned,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[key] = cloned;
+    }
+  }
+  activeSeen.delete(value);
+  return out;
+}
 // Step up slowly inside the 35s default file_stat/remove/list deadline (polls at
 // ~1s, 6s, 11s, 21s, 31s) before backing off to 20s and 30s for longer reads/writes.
 const FILE_RESPONSE_ABSENT_BACKOFF_MS = [
@@ -442,14 +529,15 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       // Freeze the first completed outcome. Publication failure must never turn
       // a successful filesystem mutation into a different file_error response.
       if (route.fileResponse) return;
-      const serialized = JSON.stringify(message);
+      const snapshot = snapshotJsonValue(message) as Message;
+      const serialized = JSON.stringify(snapshot);
       const bytes = TEXT_ENCODER.encode(serialized).byteLength;
       if (bytes + this.retainedFileBytes > 4 * 1024 * 1024) {
         this.failOutput(message, publishLegacy);
         throw new RelayOutputOverflowError();
       }
       route.fileResponse = {
-        message: JSON.parse(serialized),
+        message: snapshot,
         bytes,
         attempts: 0,
         absentPolls: 0,

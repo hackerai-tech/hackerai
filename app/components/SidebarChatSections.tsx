@@ -200,13 +200,21 @@ export function SidebarChatSections({
   const startNewChat = useStartNewChat();
   const pinChat = usePinChat();
   const unpinChat = useUnpinChat();
-  const pinnedChats = chats.filter((chat) => chat.pinned_at != null);
-  const taskChats = chats.filter((chat) => chat.pinned_at == null);
-  const pinnedProjects = projects?.filter(
-    (project) => project.pinned_at != null,
+  const pinnedChats = useMemo(
+    () => chats.filter((chat) => chat.pinned_at != null),
+    [chats],
   );
-  const unpinnedProjects = projects?.filter(
-    (project) => project.pinned_at == null,
+  const taskChats = useMemo(
+    () => chats.filter((chat) => chat.pinned_at == null),
+    [chats],
+  );
+  const pinnedProjects = useMemo(
+    () => projects?.filter((project) => project.pinned_at != null),
+    [projects],
+  );
+  const unpinnedProjects = useMemo(
+    () => projects?.filter((project) => project.pinned_at == null),
+    [projects],
   );
   const hasPinnedItems =
     pinnedChats.length > 0 || (pinnedProjects?.length ?? 0) > 0;

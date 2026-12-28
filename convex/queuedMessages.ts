@@ -34,24 +34,23 @@ export const list = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
-    // Check the sparse queue before reading the hot `chats` row so chat
-    // updates do not invalidate subscriptions when no messages are queued.
-    const rows = (await queuedMessagesForChat(ctx, args.chatId)).filter(
-      (row) => row.user_id === identity.subject,
-    );
-    if (rows.length === 0) return [];
+    // Before the chat: reading it re-runs this query on every chat write.
+    const rows = await queuedMessagesForChat(ctx, args.chatId);
+    if (!rows.length) return [];
     if (!(await getOwnedChat(ctx, args.chatId, identity.subject))) return [];
     const now = Date.now();
-    return rows.map((row) => ({
-      id: row.id,
-      text: row.text,
-      ...(row.files?.length ? { files: row.files } : {}),
-      sentAt: row.sent_at,
-      fromSteer: row.from_steer === true,
-      ...(isDispatchClaimed(row, now)
-        ? { dispatchClaimedAt: row.dispatch_claimed_at }
-        : {}),
-    }));
+    return rows
+      .filter((row) => row.user_id === identity.subject)
+      .map((row) => ({
+        id: row.id,
+        text: row.text,
+        ...(row.files?.length ? { files: row.files } : {}),
+        sentAt: row.sent_at,
+        fromSteer: row.from_steer === true,
+        ...(isDispatchClaimed(row, now)
+          ? { dispatchClaimedAt: row.dispatch_claimed_at }
+          : {}),
+      }));
   },
 });
 

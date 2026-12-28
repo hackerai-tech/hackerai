@@ -27,7 +27,7 @@ import {
   UploadedFileState,
 } from "@/types/file";
 import type { ChatMode } from "@/types/chat";
-import { useGlobalState } from "../contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "../contexts/sidebar-selectors";
 import { Id } from "@/convex/_generated/dataModel";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { useS3ActionDiagnostics } from "./useS3ActionDiagnostics";
@@ -221,7 +221,7 @@ export const useFileUpload = (mode: ChatMode = "ask") => {
     getTotalTokens,
     sandboxPreference,
     desktopEnvironmentId,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
   const { user, organizationId } = useAuth();
   const scopeUserId = user?.id ?? null;
   const scopeOrganizationId = organizationId || null;

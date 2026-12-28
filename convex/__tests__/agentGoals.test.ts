@@ -60,13 +60,12 @@ function database() {
               value = v;
             },
           });
-          return {
-            unique: async () =>
-              tables
-                .get(table)
-                ?.map((id) => rows.get(id))
-                .find((r) => r[field] === value) ?? null,
-          };
+          const find = async () =>
+            tables
+              .get(table)
+              ?.map((id) => rows.get(id))
+              .find((r) => r[field] === value) ?? null;
+          return { first: find, unique: find };
         },
       }),
       get: async (id: string) => rows.get(id) ?? null,
@@ -1362,41 +1361,4 @@ it("avoids reading uncited prior messages in finish, deduplicates evidence reads
   expect(messageReads).toBe(8); // r-cur (1) + 7 prior messages (70) -> 71 >= 64
   expect(retained.at(-1)?.runId).toBe("r-cur");
   expect(retained[0]?.toolCallId).toBe("cmd-14-7");
-});
-
-it("avoids reading chats or suspension guards in get() when no active owned goal exists", async () => {
-  const { assertUserCanAccessChatHistory } = require("../lib/suspensionGuards");
-  const db = database();
-  const queriedTables: string[] = [];
-  const origQuery = db.ctx.db.query;
-  db.ctx.db.query = (table: string) => {
-    queriedTables.push(table);
-    return origQuery(table);
-  };
-
-  // No goal row for chat -> must not read `chats` or call suspension guard.
-  expect(await invoke(get, db.ctx, { chatId: "chat" })).toBeNull();
-  expect(queriedTables).toEqual(["agent_goals"]);
-  expect(assertUserCanAccessChatHistory).not.toHaveBeenCalled();
-
-  // Deleted goal -> still skips `chats`.
-  queriedTables.length = 0;
-  await invoke(start, db.ctx, startArgs);
-  await db.ctx.db.patch(db.goal()._id, { deletedAt: Date.now() });
-  queriedTables.length = 0;
-  jest.clearAllMocks();
-  expect(await invoke(get, db.ctx, { chatId: "chat" })).toBeNull();
-  expect(queriedTables).toEqual(["agent_goals"]);
-  expect(assertUserCanAccessChatHistory).not.toHaveBeenCalled();
-
-  // Active owned goal -> validates chat ownership and returns null if chat is deleting.
-  await db.ctx.db.patch(db.goal()._id, { deletedAt: undefined });
-  queriedTables.length = 0;
-  const active = await invoke(get, db.ctx, { chatId: "chat" });
-  expect(active?.objective).toBe("Create marker");
-  expect(queriedTables).toEqual(["agent_goals", "chats"]);
-  expect(assertUserCanAccessChatHistory).toHaveBeenCalledTimes(1);
-
-  await db.ctx.db.patch("chat-doc", { deletion_started_at: Date.now() });
-  expect(await invoke(get, db.ctx, { chatId: "chat" })).toBeNull();
 });

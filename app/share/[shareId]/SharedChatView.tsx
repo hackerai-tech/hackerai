@@ -354,8 +354,9 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
 
               {/* Messages area - scrollable */}
               <div className="bg-background flex flex-col flex-1 relative min-h-0 overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-4">
-                  <div className="mx-auto w-full max-w-full sm:max-w-[768px] sm:min-w-[390px] flex flex-col space-y-4 pb-20">
+                <div className="flex-1 overflow-y-auto px-4 pb-4">
+                  {/* The top gap is in here so sticky code headers reach the edge. */}
+                  <div className="mx-auto w-full max-w-full sm:max-w-[768px] sm:min-w-[390px] flex flex-col space-y-4 pt-4 pb-20">
                     {messages === undefined ? (
                       <div className="flex justify-center py-8">
                         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />

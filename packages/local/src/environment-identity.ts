@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, writeFile, link, unlink } from "node:fs/promises";
+import { mkdir, readFile, open, link, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -22,8 +22,15 @@ export async function getEnvironmentId(
   }
   const id = randomUUID();
   const temporary = join(directory, `.environment-id-${id}`);
-  await writeFile(temporary, `${id}\n`, { flag: "wx", mode: 0o600 });
+  const file = await open(temporary, "wx", 0o600);
   try {
+    // A power loss after the link must not leave an empty, unusable ID.
+    try {
+      await file.writeFile(`${id}\n`);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
     try {
       await link(temporary, path);
     } catch (error) {

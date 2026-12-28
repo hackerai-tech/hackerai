@@ -47,18 +47,21 @@ export const get = query({
   handler: async (ctx, args) => {
     const user = await ctx.auth.getUserIdentity();
     if (!user) return null;
-    // Check the sparse goal table before reading the hot `chats` row so
-    // frequent chat patches do not invalidate subscriptions for chats without
-    // an active goal.
-    const goal = await byChat(ctx, args.chatId);
-    if (!goal || goal.deletedAt || goal.userId !== user.subject) return null;
+    // Before the chat: reading it re-runs this query on every chat write.
+    // `first`, since `unique` could throw before the owner check.
+    const anyGoal = await ctx.db
+      .query("agent_goals")
+      .withIndex("by_chatId", (q) => q.eq("chatId", args.chatId))
+      .first();
+    if (!anyGoal) return null;
     try {
       await owned(ctx, args.chatId, user.subject);
     } catch (error) {
       if (error instanceof ConvexError) return null;
       throw error;
     }
-    return goal;
+    const goal = await byChat(ctx, args.chatId);
+    return goal?.deletedAt ? null : goal;
   },
 });
 export const getForBackend = query({

@@ -61,32 +61,11 @@ export type AuthSessionPhase = "load_sdk" | "session" | "entitlements";
 type AuthKitSessionObserver = NonNullable<AuthkitOptions["onSessionPhase"]>;
 export type AuthKitSessionPhase = Parameters<AuthKitSessionObserver>[0];
 
-/**
- * Get the current user ID and pro status from the authenticated session
- * Throws ChatSDKError if user is not authenticated
- *
- * @param req - NextRequest object (server-side only)
- * @param onPhase - Optional finite progress observer.
- * @param onAuthKitSessionPhase - Optional AuthKit subphase observer.
- * @param options.sessionBinding - Also return the one-way binding of the
- *   validated WorkOS sign-in session (lib/auth/session-binding.ts). Only for
- *   server-side same-session checks; the raw session ID is never returned.
- * @returns Authenticated identity, subscription and quota metadata.
- * @throws ChatSDKError - When user is not authenticated
- */
-export const getUserIDAndPro = async (
-  req: NextRequest,
-  onPhase?: (phase: AuthSessionPhase) => void,
-  onAuthKitSessionPhase?: AuthKitSessionObserver,
-  options: { sessionBinding?: boolean } = {},
-): Promise<{
+type BaseUserSessionIdentity = {
   userId: string;
-  subscription: SubscriptionTier;
   emailVerified: boolean;
   analyticsAccountCohort?: AnalyticsAccountCohort;
   organizationId?: string;
-  freeQuotaSubject?: string;
-  freeUsageQuotaSubject?: string;
   /** Verified WorkOS account creation time from the sealed session. */
   accountCreatedAt?: string;
   /**
@@ -94,7 +73,49 @@ export const getUserIDAndPro = async (
    * session, one-way bound. Absent when the session has no ID.
    */
   authSessionBinding?: string;
-}> => {
+};
+
+type FullUserSessionIdentity = BaseUserSessionIdentity & {
+  subscription: SubscriptionTier;
+  freeQuotaSubject?: string;
+  freeUsageQuotaSubject?: string;
+};
+
+/**
+ * Get the current user ID and (unless `skipEntitlements: true`) subscription
+ * status from the authenticated session.
+ * Throws ChatSDKError if user is not authenticated.
+ *
+ * @param req - NextRequest object (server-side only)
+ * @param onPhase - Optional finite progress observer.
+ * @param onAuthKitSessionPhase - Optional AuthKit subphase observer.
+ * @param options.sessionBinding - Also return the one-way binding of the
+ *   validated WorkOS sign-in session (lib/auth/session-binding.ts). Only for
+ *   server-side same-session checks; the raw session ID is never returned.
+ * @param options.skipEntitlements - Skip subscription entitlement recovery
+ *   (Redis/WorkOS/Stripe) and free-quota HMAC derivation when the caller only
+ *   needs the authenticated user identity.
+ * @returns Authenticated identity (plus subscription/quota metadata unless skipped).
+ * @throws ChatSDKError - When user is not authenticated
+ */
+export async function getUserIDAndPro(
+  req: NextRequest,
+  onPhase: ((phase: AuthSessionPhase) => void) | undefined,
+  onAuthKitSessionPhase: AuthKitSessionObserver | undefined,
+  options: { sessionBinding?: boolean; skipEntitlements: true },
+): Promise<BaseUserSessionIdentity>;
+export async function getUserIDAndPro(
+  req: NextRequest,
+  onPhase?: (phase: AuthSessionPhase) => void,
+  onAuthKitSessionPhase?: AuthKitSessionObserver,
+  options?: { sessionBinding?: boolean; skipEntitlements?: false },
+): Promise<FullUserSessionIdentity>;
+export async function getUserIDAndPro(
+  req: NextRequest,
+  onPhase?: (phase: AuthSessionPhase) => void,
+  onAuthKitSessionPhase?: AuthKitSessionObserver,
+  options: { sessionBinding?: boolean; skipEntitlements?: boolean } = {},
+): Promise<BaseUserSessionIdentity | FullUserSessionIdentity> {
   /** Observe progress without allowing diagnostics to alter authentication. */
   const reportPhase = (phase: AuthSessionPhase) => {
     try {
@@ -115,11 +136,35 @@ export const getUserIDAndPro = async (
       throw new ChatSDKError("unauthorized:auth");
     }
 
+    const organizationId = (session as any).organizationId as
+      string | undefined;
+    // AuthKit's `sessionId` is the `sid` of the access token it validated.
+    const sessionBinding = options.sessionBinding
+      ? await authSessionBinding(session.sessionId)
+      : undefined;
+    const baseIdentity: BaseUserSessionIdentity = {
+      userId: session.user.id,
+      emailVerified: session.user.emailVerified === true,
+      analyticsAccountCohort: analyticsAccountCohort(
+        getSessionUserEmail(session),
+      ),
+      organizationId,
+      accountCreatedAt:
+        typeof session.user.createdAt === "string"
+          ? session.user.createdAt
+          : undefined,
+      ...(sessionBinding !== undefined && {
+        authSessionBinding: sessionBinding,
+      }),
+    };
+
+    if (options.skipEntitlements) {
+      return baseIdentity;
+    }
+
     reportPhase("entitlements");
     const entitlements = parseEntitlements(session.entitlements);
     const tokenSubscription = resolveSubscriptionTier(entitlements);
-    const organizationId = (session as any).organizationId as
-      string | undefined;
     // Match the tier /api/entitlements shows when the token's Stripe sync is
     // stale. Only Free organization members can reach the shared record.
     const subscription = await resolveAuthorizedSubscription({
@@ -127,19 +172,10 @@ export const getUserIDAndPro = async (
       organizationId,
       tokenSubscription,
     });
-    // AuthKit's `sessionId` is the `sid` of the access token it validated.
-    const sessionBinding = options.sessionBinding
-      ? await authSessionBinding(session.sessionId)
-      : undefined;
 
     return {
-      userId: session.user.id,
+      ...baseIdentity,
       subscription,
-      emailVerified: session.user.emailVerified === true,
-      analyticsAccountCohort: analyticsAccountCohort(
-        getSessionUserEmail(session),
-      ),
-      organizationId,
       freeQuotaSubject: createFreeQuotaSubject(getSessionUserEmail(session)),
       freeUsageQuotaSubject:
         subscription === "free"
@@ -148,13 +184,6 @@ export const getUserIDAndPro = async (
               session.user.createdAt,
             )
           : undefined,
-      accountCreatedAt:
-        typeof session.user.createdAt === "string"
-          ? session.user.createdAt
-          : undefined,
-      ...(sessionBinding !== undefined && {
-        authSessionBinding: sessionBinding,
-      }),
     };
   } catch (error) {
     if (error instanceof ChatSDKError) {
@@ -167,7 +196,7 @@ export const getUserIDAndPro = async (
     console.error("Failed to get user session:", error);
     throw new ChatSDKError("unauthorized:auth");
   }
-};
+}
 
 export const getUserIDWithFreshLoginContext = async (
   req: NextRequest,

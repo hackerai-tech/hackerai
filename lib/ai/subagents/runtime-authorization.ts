@@ -39,23 +39,7 @@ export async function assertSubagentRuntimeAuthorized(args: {
     parentTriggerRunId: string,
   ) => Promise<ParentRunAuthorizationSnapshot>;
 }): Promise<void> {
-  const childPromise = Promise.resolve().then(() =>
-    args.loadChild(args.subagentId),
-  );
-  // Start parent lookup concurrently and capture its settlement so a pending
-  // or rejected parent lookup neither delays a child denial nor triggers an
-  // unhandled rejection if child validation rejects first.
-  const parentOutcomePromise: Promise<
-    | { status: "fulfilled"; value: ParentRunAuthorizationSnapshot }
-    | { status: "rejected"; reason: unknown }
-  > = Promise.resolve()
-    .then(() => args.retrieveParent(args.parentTriggerRunId))
-    .then(
-      (value) => ({ status: "fulfilled" as const, value }),
-      (reason: unknown) => ({ status: "rejected" as const, reason }),
-    );
-
-  const child = await childPromise;
+  const child = await args.loadChild(args.subagentId);
   if (
     !child ||
     child.trigger_run_id !== args.childTriggerRunId ||
@@ -67,11 +51,7 @@ export async function assertSubagentRuntimeAuthorized(args: {
     );
   }
 
-  const parentResult = await parentOutcomePromise;
-  if (parentResult.status === "rejected") {
-    throw parentResult.reason;
-  }
-  const parent = parentResult.value;
+  const parent = await args.retrieveParent(args.parentTriggerRunId);
   if (
     typeof parent.status !== "string" ||
     !ACTIVE_PARENT_RUN_STATUSES.has(parent.status)

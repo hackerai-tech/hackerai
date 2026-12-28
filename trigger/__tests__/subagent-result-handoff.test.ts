@@ -128,7 +128,6 @@ jest.mock("@/lib/db/subagents", () => ({
   consumePendingSubagentMessages: async () => [],
   finishSubagent: (...args: unknown[]) => mockFinish(...args),
   getSubagent: async () => mockRow,
-  getSubagentAuthSnapshot: async () => mockRow,
   getSubagentMessages: async () => [],
   markSubagentFinalizing: (...args: unknown[]) => mockMarkFinalizing(...args),
   recordSubagentRecovery: async () => true,
