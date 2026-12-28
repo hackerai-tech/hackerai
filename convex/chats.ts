@@ -61,7 +61,9 @@ import {
 } from "./lib/sidebarChatAttention";
 import { deleteScopeBatch } from "./lib/legacyEngagementScope";
 
-const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 10;
+// Keep take(batch + 1) plus deletion reads under Convex's 16 MiB read limit
+// even when messages approach the 1 MiB document ceiling.
+const DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE = 7;
 const DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE = 25;
 const DELETE_ALL_CHATS_FINDING_BATCH_SIZE = 25;
 const DELETE_CHAT_SUBAGENT_BATCH_SIZE = 10;
@@ -292,17 +294,27 @@ async function deleteMessageForChatDeletion(
   message: Doc<"messages">,
 ) {
   // Copied messages reference the original task's files.
-  if (!message.source_message_id && message.file_ids?.length) {
-    for (const fileId of message.file_ids) {
-      const file = await ctx.db.get(fileId);
-      if (file) {
-        await scheduleFileDeletion(ctx, file, message.chat_id);
-        await fileCountAggregate.deleteIfExists(ctx, file);
-        await ctx.db.delete(file._id);
-      }
+  const fileIdsToDelete =
+    !message.source_message_id && message.file_ids?.length
+      ? [...new Set(message.file_ids)]
+      : [];
+  const [files, feedback] = await Promise.all([
+    fileIdsToDelete.length > 0
+      ? Promise.all(fileIdsToDelete.map((fileId) => ctx.db.get(fileId)))
+      : Promise.resolve([]),
+    message.feedback_id
+      ? ctx.db.get(message.feedback_id)
+      : Promise.resolve(null),
+  ]);
+
+  for (const file of files) {
+    if (file) {
+      await scheduleFileDeletion(ctx, file, message.chat_id);
+      await fileCountAggregate.deleteIfExists(ctx, file);
+      await ctx.db.delete(file._id);
     }
   }
-  if (message.feedback_id && (await ctx.db.get(message.feedback_id))) {
+  if (message.feedback_id && feedback) {
     await ctx.db.delete(message.feedback_id);
   }
 
