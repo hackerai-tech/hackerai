@@ -173,6 +173,26 @@ describe("CodeHighlight", () => {
     },
   );
 
+  it("keeps the code actions in view while a long block scrolls", () => {
+    mockInlineCode = false;
+    const { container } = render(
+      <CodeHighlight
+        className="language-ts"
+        node={{ type: "element", tagName: "code" } as any}
+      >
+        const answer = 42;
+      </CodeHighlight>,
+    );
+
+    const block = container.querySelector("[data-highlight-mode]")!;
+    expect(
+      screen.getByRole("button", { name: "Copy" }).closest(".sticky.top-0"),
+    ).toBe(block.firstElementChild);
+    // A hidden overflow would make the block itself the sticky header's scroller.
+    expect(block).toHaveClass("overflow-clip");
+    expect(block).not.toHaveClass("overflow-hidden");
+  });
+
   it("falls back to plain code for unmapped languages without invoking Shiki", () => {
     mockInlineCode = false;
     const code = "custom-dsl-token = 123";
