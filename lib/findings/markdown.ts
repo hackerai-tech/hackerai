@@ -33,14 +33,15 @@ export const codeBlock = (code: string, language = "") => {
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
-/** Escape fence markers and block openers so untrusted check text cannot hijack Markdown structure. */
-const escapeMarkdownLine = (text: string) =>
-  oneLine(text)
-    .replace(/([`~])/g, "\\$1")
-    .replace(/^(#{1,6}|>|-|\+|\*|\d+\.)(?=\s|$)/, "\\$1");
-
 const escapeMarkdownListItem = (text: string) =>
-  oneLine(text).replace(/([`~])/g, "\\$1");
+  oneLine(text).replace(/([\\`~])/g, "\\$1");
+
+/** Escape backslashes, fence markers, and block openers so untrusted check text cannot hijack Markdown structure. */
+const escapeMarkdownLine = (text: string) =>
+  escapeMarkdownListItem(text).replace(
+    /^(#{1,6}|>|-|\+|\*|\d+\.)(?=\s|$)/,
+    "\\$1",
+  );
 
 /** The result as Markdown, without a heading. Undefined without a result. */
 export function renderFindingCheckMarkdown(

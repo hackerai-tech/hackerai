@@ -1,14 +1,16 @@
 import "@testing-library/jest-dom";
 import userEvent from "@testing-library/user-event";
+const mockPush = jest.fn();
+const mockSetInput = jest.fn();
 jest.mock("next/navigation", () => ({
-  useRouter: () => ({ push: jest.fn() }),
+  useRouter: () => ({ push: mockPush }),
   usePathname: () => "/findings",
 }));
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({ closeSidebar: jest.fn(), setChatMode: jest.fn() }),
 }));
 jest.mock("@/app/contexts/ComposerState", () => ({
-  useComposerActions: () => ({ getInput: () => "", setInput: jest.fn() }),
+  useComposerActions: () => ({ getInput: () => "", setInput: mockSetInput }),
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
@@ -47,6 +49,7 @@ jest.mock("@/lib/utils/file-download", () => ({
 const { downloadFile } =
   require("@/lib/utils/file-download") as typeof import("@/lib/utils/file-download");
 import { renderFindingMarkdown } from "@/lib/findings/markdown";
+import { getDraftContentById } from "@/lib/utils/client-storage";
 
 Object.defineProperty(global, "ResizeObserver", {
   configurable: true,
@@ -1201,6 +1204,9 @@ describe("independent check", () => {
   };
 
   beforeEach(() => {
+    localStorage.clear();
+    mockPush.mockClear();
+    mockSetInput.mockClear();
     mockCapture.mockClear();
     jest.mocked(useAuth).mockReturnValue({ user: { id: "user-1" } } as never);
   });
@@ -1256,10 +1262,17 @@ describe("independent check", () => {
     await show(check);
     const region = await section();
     expect(within(region).getByText("Not checked")).toBeVisible();
-    expect(within(region).getByRole("button", { name: action })).toBeEnabled();
+    const button = within(region).getByRole("button", { name: action });
+    expect(button).toBeEnabled();
     if ("reason" in check) expect(region).toHaveTextContent(/spending limit/);
     // Reason codes are never shown as they are stored.
     expect(region).not.toHaveTextContent("spend_cap");
+    fireEvent.click(button);
+    expect(getDraftContentById("chat-1")).toContain(
+      'check_finding_independently with finding_id "finding-1"',
+    );
+    expect(mockPush).toHaveBeenCalledWith("/c/chat-1");
+    expect(mockSetInput).not.toHaveBeenCalled();
   });
 
   it("marks an old verdict Outdated instead of repeating it as current", async () => {
@@ -1351,6 +1364,18 @@ describe("independent check", () => {
     expect(
       within(region).getByText("Confirmed by independent check"),
     ).toBeVisible();
+  });
+
+  it("does not offer Check again on a closed finding with an outdated check", async () => {
+    await show(
+      { ...verdict, status: "confirmed", outdated: true },
+      { record: { ...finding, status: "closed" } },
+    );
+    const region = await section();
+    expect(within(region).getByText("Outdated")).toBeVisible();
+    expect(
+      within(region).queryByRole("button", { name: "Check again" }),
+    ).toBeNull();
   });
 
   it("does not describe a closed refuted finding as open", async () => {

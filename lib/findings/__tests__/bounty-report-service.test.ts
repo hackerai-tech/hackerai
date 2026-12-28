@@ -1352,20 +1352,68 @@ describe("the independent check in a bug bounty report", () => {
     const quotedBearer = "devkey_98765";
     const backtickKey = "tok_wrap_442211";
     const singleKey = "single_quote_key_99";
+    const quotedCookie = "cookie_quoted_98765";
+    const secondCookie = "cookie_second_44221";
+    const backtickCookie = "cookie_bt_778899";
     check = {
       status: "confirmed",
       outdated: false,
-      summary: `Sent Authorization: Bearer "${quotedBearer}". Echoed ${quotedBearer}.`,
+      summary: `Sent Authorization: Bearer "${quotedBearer}". Sent Cookie: sid="${quotedCookie}". Echoed ${quotedBearer} and ${quotedCookie}.`,
       steps: [
         `Sent X-Api-Key: \`${backtickKey}\` and echoed ${backtickKey}`,
         `Also used X-Api-Key: '${singleKey}' then saw ${singleKey}`,
+        `Replayed Cookie: theme=dark; auth='${secondCookie}'; bt=\`${backtickCookie}\`. Echoed ${secondCookie} and ${backtickCookie}.`,
       ],
     };
     const view: any = await getBountyReportView(on);
     const download: any = await renderBountyReportDownload(on);
     const serialized = JSON.stringify([view, download]);
     expect(download.markdown).toContain("Confirmed by independent check");
-    for (const secret of [quotedBearer, backtickKey, singleKey]) {
+    for (const secret of [
+      quotedBearer,
+      backtickKey,
+      singleKey,
+      quotedCookie,
+      secondCookie,
+      backtickCookie,
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("redacts inline Digest, Negotiate, and NTLM Authorization headers and their echoes", async () => {
+    const digestNonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+    const digestCnonce = "0a4f113b8899aabb";
+    const digestResponse = "6629fae49393a05397450978507c4ef1";
+    const bareNonce = "99887766554433221100aabbccddeeff";
+    const bareResponse = "11223344556677889900aabbccddeeff";
+    const negotiateTok = "YIIG_negotiate_secret_blob_99";
+    const ntlmTok = "TlRMTVNTUAADAAAAGAAYAHgAAAAYABgA";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Digest username="Mufasa", realm="test", nonce="${digestNonce}", uri="/dir/index.html", response="${digestResponse}", cnonce="${digestCnonce}". Echoed ${digestResponse}.`,
+      steps: [
+        `Replayed Proxy-Authorization: Digest nonce=${bareNonce}, response=${bareResponse}. Echoed ${bareResponse}.`,
+        `Sent Authorization: Negotiate ${negotiateTok} and Authorization: NTLM ${ntlmTok}`,
+      ],
+      limitations: [
+        `Observed ${digestNonce}, ${digestCnonce}, ${negotiateTok}, and ${ntlmTok}`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [
+      digestNonce,
+      digestCnonce,
+      digestResponse,
+      bareNonce,
+      bareResponse,
+      negotiateTok,
+      ntlmTok,
+    ]) {
       expect(serialized).not.toContain(secret);
     }
   });

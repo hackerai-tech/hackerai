@@ -127,6 +127,7 @@ export function FindingIndependentCheck({
   const reason = findingCheckReason(check);
   const canClose = state === "refuted" && onCloseAsFalsePositive !== undefined;
   const canCheck =
+    finding.status !== "closed" &&
     (state === "not_checked" || state === "outdated") &&
     isCheckableSeverity(finding.severity);
   return (
