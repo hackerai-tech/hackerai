@@ -281,4 +281,31 @@ describe("terminal record work before the run suspends", () => {
       expect(wait.afterMs).toBe(ms);
     },
   );
+
+  it.each([
+    ["before the run closes", 0],
+    ["while the run is closing", 1_000],
+  ])(
+    "does not hold the run open for a save to a computer that is gone %s",
+    async (_when, goneAfterMs) => {
+      const manager = new PtySessionManager();
+      const saved: string[] = [];
+      await finishCommand(manager, 60_000, saved);
+      await finishCommand(manager, 3_000, saved, "other");
+      if (goneAfterMs === 0) manager.stopWaitingForRecords("chat");
+      else setTimeout(() => manager.stopWaitingForRecords("chat"), goneAfterMs);
+
+      const closed: Record<string, number> = {};
+      const startedAt = Date.now();
+      for (const chat of ["chat", "other"])
+        void manager.closeAll(chat).then(() => {
+          closed[chat] = Date.now() - startedAt;
+        });
+      await jest.advanceTimersByTimeAsync(10_000);
+
+      // The other chat's computer is still there, so its record is kept.
+      expect(closed).toEqual({ chat: goneAfterMs, other: 3_000 });
+      expect(saved).toEqual(["other:completed"]);
+    },
+  );
 });

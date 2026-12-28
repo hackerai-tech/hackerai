@@ -3792,6 +3792,7 @@ export const agentLongTask = task({
             resumeE2BLeaseAfterWait = resumeE2BSandboxLeaseAfterWait;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(
               (error) => {
+                ptySessionManager.stopWaitingForRecords(chatId);
                 // A side-table lookup proves construction without invoking
                 // proxy traps, so an unknown argument cannot block the stop.
                 stopSignal.abort(

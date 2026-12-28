@@ -174,6 +174,13 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         result: { output: "", error },
       });
 
+      // A command can finish before its record is saved. Until then its output
+      // is read from memory; it has no process left to write to or to kill.
+      const justFinished =
+        sessionId && (action === "view" || action === "wait")
+          ? ptySessionManager.finishedWhileSaving(ptyScopeId, sessionId)
+          : undefined;
+
       const getSessionOrError = (
         actionName: string,
         sid: string | undefined,
@@ -183,7 +190,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             error: errorResult(`action=${actionName} requires \`session\`.`),
           };
         }
-        const found = ptySessionManager.get(ptyScopeId, sid);
+        const found = ptySessionManager.get(ptyScopeId, sid) ?? justFinished;
         if (!found) {
           return {
             error: errorResult(
@@ -744,10 +751,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         kill: handleKill,
       };
 
-      const handler = handlers[action];
+      // Nothing is left to wait for once the command has finished.
+      const handler = justFinished ? handleView : handlers[action];
       // Historical records are evidence only: never adopt their PIDs, replay
       // commands, or perform send/kill without a live handle.
-      if (!ptySessionManager.get(ptyScopeId, sessionId)) {
+      if (!ptySessionManager.get(ptyScopeId, sessionId) && !justFinished) {
         if (
           await ptySessionManager.waitForPendingRecord(ptyScopeId, sessionId)
         ) {
@@ -820,7 +828,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         }
       }
       if (handler) {
-        const session = ptySessionManager.get(ptyScopeId, sessionId);
+        const session =
+          ptySessionManager.get(ptyScopeId, sessionId) ?? justFinished;
         const result = await handler();
         if (session) {
           await ptySessionManager.checkpoint(session);

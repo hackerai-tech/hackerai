@@ -141,6 +141,10 @@ type RecordWork = {
   checkpoints: Set<Promise<void>>;
   checkpointWaiters: Set<() => void>;
   retention: Set<AbortController>;
+  /** Aborted once the computer is gone: these writes can only time out. */
+  computerGone: AbortController;
+  /** The removed command whose last save is still open, for a later read. */
+  finished?: PtySession;
 };
 
 interface InternalSession extends PtySession {
@@ -247,6 +251,34 @@ export class PtySessionManager {
       ),
       RECORD_CHECKPOINT_WAIT_MS,
     );
+  }
+
+  /**
+   * The user's computer is gone for the rest of this run, so an open record
+   * write ends only at its transport deadline, about a minute later. Let
+   * closeAll stop waiting for them. They are neither canceled nor sent again.
+   */
+  stopWaitingForRecords(chatId: string): void {
+    for (const work of [
+      ...(this.recordWork.get(chatId) ?? []),
+      ...[...(this.chats.get(chatId)?.values() ?? [])].map(
+        (session) => session.recordWork,
+      ),
+    ])
+      work.computerGone.abort();
+  }
+
+  /**
+   * A command that finished and was removed while its last save is still open.
+   * Its record cannot be read yet, but its output and exit are still here.
+   */
+  finishedWhileSaving(
+    chatId: string,
+    sessionId: string,
+  ): PtySession | undefined {
+    return [...(this.recordWork.get(chatId) ?? [])].find(
+      (work) => work.sessionId === sessionId && work.checkpoints.size > 0,
+    )?.finished;
   }
 
   /**
@@ -385,6 +417,7 @@ export class PtySessionManager {
           checkpoints: new Set(),
           checkpointWaiters: new Set(),
           retention: new Set(),
+          computerGone: new AbortController(),
         },
         recordQueue: Promise.resolve(),
         recordWriting: false,
@@ -619,8 +652,14 @@ export class PtySessionManager {
     // The short checkpoint wait bounds a tool call, not receiver lifetime.
     // Await actual transports, including coalesced final writes, under their
     // existing deadlines. Already dispatched native work is never replayed.
+    // Only a computer that is gone ends the wait early, even midway.
     for (const work of groups) {
-      while (work.pending.size) await Promise.allSettled([...work.pending]);
+      const { signal } = work.computerGone;
+      const gone = new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      while (work.pending.size && !signal.aborted)
+        await Promise.race([Promise.allSettled([...work.pending]), gone]);
     }
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
@@ -756,8 +795,8 @@ export class PtySessionManager {
    * run_terminal_cmd wait window.
    *
    * `waitForRecord: false` returns while the final save is still open. It stays
-   * owned here: closeAll, finishRecordsBeforeSuspend and a later read of this
-   * session wait for it.
+   * owned here: closeAll and finishRecordsBeforeSuspend wait for it, and until
+   * it lands finishedWhileSaving answers a later read of this session.
    */
   async forget(
     chatId: string,
@@ -773,6 +812,7 @@ export class PtySessionManager {
       await Promise.resolve();
       const saved = this.checkpoint(session);
       if (options?.waitForRecord !== false) await saved;
+      else session.recordWork.finished = session;
     }
     this.removeSession(session);
   }

@@ -2,6 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
 import type { PostHog } from "posthog-node";
+import { createCommandSessionHandle } from "@/lib/ai/tools/utils/command-session-handle";
+import { PtySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { createAgentRunReporting } from "@/lib/analytics/agent-run-reporting";
 import {
@@ -129,6 +131,7 @@ function startRun({
   const warn = jest.fn(() => {
     if (warnFault) throw new Error("log sink unavailable");
   });
+  const ptySessionManager = new PtySessionManager();
   const runReporting = createAgentRunReporting({
     posthog: { capture } as unknown as PostHog,
     runId: "run-test",
@@ -158,15 +161,30 @@ function startRun({
     "stopSignal",
     "getLocalStopDiagnostic",
     "LocalConnectionLostError",
+    "ptySessionManager",
+    "chatId",
     localStopCallbackBody,
-  )(setup.stopSignal, getLocalStopDiagnostic, LocalConnectionLostError);
+  )(
+    setup.stopSignal,
+    getLocalStopDiagnostic,
+    LocalConnectionLostError,
+    ptySessionManager,
+    "chat-test",
+  );
   const terminal = () => {
     runReporting.finalize({ canceled: triggerSignal.aborted });
     return capture.mock.calls
       .map(([event]) => event)
       .find((event) => event.event === "hackerai-agent_run")?.properties;
   };
-  return { ...setup, warn, runReporting, onLocalConnectionLost, terminal };
+  return {
+    ...setup,
+    warn,
+    runReporting,
+    onLocalConnectionLost,
+    ptySessionManager,
+    terminal,
+  };
 }
 
 describe("first local stop through the actual Trigger callback", () => {
@@ -212,6 +230,41 @@ describe("first local stop through the actual Trigger callback", () => {
       run.stopSignal.dispose();
     },
   );
+
+  it("ends the run without waiting for a save to the lost computer, unlike Stop", async () => {
+    const { ptySessionManager, stopSignal, onLocalConnectionLost } = startRun();
+    const handle = createCommandSessionHandle({ kill: async () => true });
+    const session = await ptySessionManager.create("chat-test", {
+      createHandle: async () => handle,
+      cols: 80,
+      rows: 24,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "synthetic command",
+      executionRecord: {
+        sandboxInstance: "fixture",
+        artifactPaths: [],
+        save: () => new Promise(() => {}),
+        prune: async () => {},
+      },
+    });
+    handle.resolveExit(0);
+    await ptySessionManager.forget("chat-test", session.sessionId, {
+      waitForRecord: false,
+    });
+    const closed = jest.fn();
+    const closing = ptySessionManager.closeAll("chat-test").then(closed);
+    const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+    stopSignal.abort("trigger_platform", new Error("Stop"));
+    await turn();
+    expect(closed).not.toHaveBeenCalled();
+    onLocalConnectionLost(new LocalConnectionLostError("selected_host_ended"));
+    await turn();
+    expect(closed).toHaveBeenCalledTimes(1);
+    await closing;
+    stopSignal.dispose();
+  });
 
   it("replaces a forged callback argument with a generic local stop", () => {
     const run = startRun();

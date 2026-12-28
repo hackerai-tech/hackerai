@@ -5198,9 +5198,9 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
   });
 
   test.each(["view", "wait"])(
-    "%s right after a Desktop result says the record is being saved, then returns it",
+    "%s right after a Desktop result shows the output before and after the record is saved",
     async (action) => {
-      const { files } = makeFiles(5_000);
+      const { records, files } = makeFiles(5_000);
       const { context, ptySessionManager, running } = start(
         makeDesktop(files, 3, "done\n"),
       );
@@ -5217,11 +5217,16 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
         return (await answer).result;
       };
 
-      expect(await interact()).toMatchObject({
+      const early = await interact();
+      expect(outcomes(records)).toEqual([]);
+      expect(early).toMatchObject({
         session,
-        recordPersistencePending: true,
+        exited: { exitCode: 3 },
+        output: "done\n",
       });
+      expect(early).not.toHaveProperty("error");
       await jest.advanceTimersByTimeAsync(3_000);
+      expect(outcomes(records)).toEqual([["failed", 3]]);
       expect(await interact()).toMatchObject({
         session,
         recovered: true,
@@ -5229,6 +5234,32 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
         exitCode: 3,
         output: "done\n",
       });
+      await ptySessionManager.closeAll(context.chatId);
+    },
+  );
+
+  test.each(["send", "kill"])(
+    "%s right after a Desktop result is refused, not tried on the finished command",
+    async (action) => {
+      const { files } = makeFiles(5_000);
+      const { context, ptySessionManager, running } = start(
+        makeDesktop(files, 0, "done\n"),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      const { session } = await running;
+      const answer = (
+        createInteractTerminalSession(context).execute as unknown as (
+          input: unknown,
+          options: unknown,
+        ) => Promise<{ result: Record<string, unknown> }>
+      )(
+        { action, session, input: "again\n" },
+        { toolCallId: "call-2", messages: [] },
+      );
+      await jest.advanceTimersByTimeAsync(2_000);
+
+      expect((await answer).result.error).toContain("was not performed");
+      await jest.advanceTimersByTimeAsync(3_000);
       await ptySessionManager.closeAll(context.chatId);
     },
   );
