@@ -8,7 +8,7 @@ import { api } from "@/convex/_generated/api";
 import { useGlobalState } from "../contexts/GlobalState";
 import { SAVED_CHAT_FILES_PAGE_SIZE } from "../hooks/useSavedChatFiles";
 import {
-  collectChatFiles,
+  hasChatFiles,
   type FileMessage,
 } from "@/lib/workspace-preview/chat-files";
 import { canBrowseSelectedLocalWorkspace } from "@/lib/sandbox/environment";
@@ -88,7 +88,7 @@ export function WorkspaceFilesShortcut({
     checkFree &&
     canBrowseSelectedLocalWorkspace(localConnections, sandboxPreference);
   const loadedFiles = useMemo(
-    () => checkFree && !localReadable && collectChatFiles(messages).length > 0,
+    () => checkFree && !localReadable && hasChatFiles(messages),
     [checkFree, localReadable, messages],
   );
   const checkOlderFiles =
