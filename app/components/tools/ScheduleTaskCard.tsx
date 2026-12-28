@@ -2,7 +2,6 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import Link from "next/link";
-import { CalendarClock } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import {
@@ -14,7 +13,7 @@ import {
   describeTiming,
   formatNextRun,
   nextScheduledTime,
-  type ScheduleTiming,
+  type ScheduleDefinition,
 } from "@/lib/schedules/recurrence";
 import {
   SCHEDULE_EVENT,
@@ -22,20 +21,9 @@ import {
 } from "@/lib/schedules/telemetry";
 
 /** The task as the Agent saved it, shown until its current state loads. */
-export type ScheduleTaskPreview = {
-  name: string;
-  prompt: string;
-  timing: ScheduleTiming;
-};
+export type ScheduleTaskPreview = ScheduleDefinition & { prompt: string };
 
 const BUTTON = "h-11 flex-1 sm:h-8 sm:flex-none";
-
-function describeWithZone(timing: ScheduleTiming) {
-  const cadence = describeTiming(timing);
-  return timing.type === "weekly"
-    ? `${cadence} (${timing.timezone.replaceAll("_", " ")})`
-    : cadence;
-}
 
 /**
  * An Agent task saved from this chat, with the user's own controls. The Agent
@@ -139,39 +127,37 @@ export function ScheduleTaskCard({
       aria-label={`Scheduled task: ${task.name}`}
       className="not-prose rounded-xl border border-border"
     >
-      <div className="flex items-start gap-3 px-4 pt-3">
-        <CalendarClock
-          aria-hidden="true"
-          className="mt-0.5 size-4 shrink-0 text-muted-foreground"
-        />
-        <div className="min-w-0 flex-1">
-          <p className="break-words text-sm font-medium text-foreground">
-            {task.name}
-          </p>
-          <p
-            role="status"
-            className="mt-0.5 text-xs leading-5 text-muted-foreground"
-          >
-            {saved && (
-              <span className="font-medium text-foreground">
-                {active ? "Active" : "Paused"} ·{" "}
-              </span>
-            )}
-            {describeWithZone(task.timing)}
-            {active && saved.nextAt !== null && (
-              <>
-                {" "}
-                · Next{" "}
-                {formatNextRun(saved.nextAt, {
-                  timeZone:
-                    saved.timing.type === "weekly"
-                      ? saved.timing.timezone
-                      : undefined,
-                })}
-              </>
-            )}
-          </p>
-        </div>
+      <div className="px-4 pt-3">
+        <p className="break-words text-sm font-medium text-foreground">
+          {task.name}
+        </p>
+        <p
+          role="status"
+          className="mt-0.5 text-xs leading-5 text-muted-foreground"
+        >
+          {saved && (
+            <span className="font-medium text-foreground">
+              {active ? "Active" : "Paused"} ·{" "}
+            </span>
+          )}
+          {describeTiming(task.timing)}
+          {/* The next run names its zone; until then the cadence does. */}
+          {!active &&
+            task.timing.type === "weekly" &&
+            ` (${task.timing.timezone.replaceAll("_", " ")})`}
+          {active && saved.nextAt !== null && (
+            <>
+              {" "}
+              · Next{" "}
+              {formatNextRun(saved.nextAt, {
+                timeZone:
+                  saved.timing.type === "weekly"
+                    ? saved.timing.timezone
+                    : undefined,
+              })}
+            </>
+          )}
+        </p>
       </div>
       {/* All of it: this is what the user is agreeing to run unattended. */}
       <div
