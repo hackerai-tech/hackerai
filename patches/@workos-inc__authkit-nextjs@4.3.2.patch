@@ -311,6 +311,19 @@ index 48babd8e1868c58577252b8a27660fcb73e7ef98..a509a45cca12657424e836e5f13c53ea
          return {
              accessToken: undefined,
              error: 'Failed to refresh access token',
+diff --git a/dist/esm/components/tokenStore.js b/dist/esm/components/tokenStore.js
+index 800f01238b46c4c6c461873a13b56269924cfbfc..9abef17a154990c5c9ef09d596450d1993f7b996 100644
+--- a/dist/esm/components/tokenStore.js
++++ b/dist/esm/components/tokenStore.js
+@@ -84,7 +84,7 @@ export class TokenStore {
+     }
+     getRefreshDelay(timeUntilExpiry) {
+         if (timeUntilExpiry <= TOKEN_EXPIRY_BUFFER_SECONDS) {
+-            return 0; // Immediate refresh
++            return MIN_REFRESH_DELAY_SECONDS * 1000; // HackerAI: 0 never stops on a fast clock.
+         }
+         const idealDelay = (timeUntilExpiry - TOKEN_EXPIRY_BUFFER_SECONDS) * 1000;
+         return Math.min(Math.max(idealDelay, MIN_REFRESH_DELAY_SECONDS * 1000), MAX_REFRESH_DELAY_SECONDS * 1000);
 diff --git a/dist/esm/session.js b/dist/esm/session.js
 index 33445c94c1cb3f8d1f510b0a6914b628e29fac40..fafd2826a1aa492ce4534426bf11acb9438397db 100644
 --- a/dist/esm/session.js
