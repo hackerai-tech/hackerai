@@ -1355,14 +1355,17 @@ describe("the independent check in a bug bounty report", () => {
     const quotedCookie = "cookie_quoted_98765";
     const secondCookie = "cookie_second_44221";
     const backtickCookie = "cookie_bt_778899";
+    const afterEmptyFirstCookie = "cookie_empty_778899";
+    const afterEmptyMiddleCookie = "cookie_mid_empty_8899";
     check = {
       status: "confirmed",
       outdated: false,
-      summary: `Sent Authorization: Bearer "${quotedBearer}". Sent Cookie: sid="${quotedCookie}". Echoed ${quotedBearer} and ${quotedCookie}.`,
+      summary: `Sent Authorization: Bearer "${quotedBearer}". Sent Cookie: sid="${quotedCookie}". Sent Cookie: theme=; sid="${afterEmptyFirstCookie}". Echoed ${quotedBearer}, ${quotedCookie}, and ${afterEmptyFirstCookie}.`,
       steps: [
         `Sent X-Api-Key: \`${backtickKey}\` and echoed ${backtickKey}`,
         `Also used X-Api-Key: '${singleKey}' then saw ${singleKey}`,
         `Replayed Cookie: theme=dark; auth='${secondCookie}'; bt=\`${backtickCookie}\`. Echoed ${secondCookie} and ${backtickCookie}.`,
+        `Replayed Cookie: a=1; empty=; sid="${afterEmptyMiddleCookie}". Echoed ${afterEmptyMiddleCookie}.`,
       ],
     };
     const view: any = await getBountyReportView(on);
@@ -1376,6 +1379,8 @@ describe("the independent check in a bug bounty report", () => {
       quotedCookie,
       secondCookie,
       backtickCookie,
+      afterEmptyFirstCookie,
+      afterEmptyMiddleCookie,
     ]) {
       expect(serialized).not.toContain(secret);
     }
@@ -1387,6 +1392,8 @@ describe("the independent check in a bug bounty report", () => {
     const digestResponse = "6629fae49393a05397450978507c4ef1";
     const bareNonce = "99887766554433221100aabbccddeeff";
     const bareResponse = "11223344556677889900aabbccddeeff";
+    const spacedSingleNonce = "nonce with spaces 778899";
+    const spacedSingleResponse = "abc def 445566";
     const negotiateTok = "YIIG_negotiate_secret_blob_99";
     const ntlmTok = "TlRMTVNTUAADAAAAGAAYAHgAAAAYABgA";
     check = {
@@ -1395,6 +1402,7 @@ describe("the independent check in a bug bounty report", () => {
       summary: `Sent Authorization: Digest username="Mufasa", realm="test", nonce="${digestNonce}", uri="/dir/index.html", response="${digestResponse}", cnonce="${digestCnonce}". Echoed ${digestResponse}.`,
       steps: [
         `Replayed Proxy-Authorization: Digest nonce=${bareNonce}, response=${bareResponse}. Echoed ${bareResponse}.`,
+        `Sent Authorization: Digest username='bob', nonce='${spacedSingleNonce}', response='${spacedSingleResponse}'. Echoed ${spacedSingleNonce} and ${spacedSingleResponse}.`,
         `Sent Authorization: Negotiate ${negotiateTok} and Authorization: NTLM ${ntlmTok}`,
       ],
       limitations: [
@@ -1411,6 +1419,8 @@ describe("the independent check in a bug bounty report", () => {
       digestResponse,
       bareNonce,
       bareResponse,
+      spacedSingleNonce,
+      spacedSingleResponse,
       negotiateTok,
       ntlmTok,
     ]) {

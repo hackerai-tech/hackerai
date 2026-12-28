@@ -543,12 +543,22 @@ const INLINE_AUTH_HEADER =
 const INLINE_DIGEST_HEADER =
   /\b((?:proxy-)?authorization)[ \t]*:[ \t]*["'`]?(digest)[ \t]+([A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*(?:"[^"\r\n]{0,1024}"|'[^'\r\n]{0,1024}'|`[^`\r\n]{0,1024}`|[^\s,;'"`)\]]{1,1024})(?:[ \t]*,[ \t]*[A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*(?:"[^"\r\n]{0,1024}"|'[^'\r\n]{0,1024}'|`[^`\r\n]{0,1024}`|[^\s,;'"`)\]]{1,1024})){0,32})/gi;
 const INLINE_COOKIE_HEADER =
-  /\b((?:set-)?cookie)[ \t]*:[ \t]*["'`]?([A-Za-z0-9_.-]{1,64}=(?:(?:"[^";\r\n]{1,1024}")|(?:'[^';\r\n]{1,1024}')|(?:`[^`;\r\n]{1,1024}`)|[^\s,;'"`)\]]{1,1024})(?:[ \t]*;[ \t]*[A-Za-z0-9_.-]{1,64}=(?:(?:"[^";\r\n]{1,1024}")|(?:'[^';\r\n]{1,1024}')|(?:`[^`;\r\n]{1,1024}`)|[^\s,;'"`)\]]{1,1024})){0,32})["'`]?/gi;
+  /\b((?:set-)?cookie)[ \t]*:[ \t]*["'`]?([A-Za-z0-9_.-]{1,64}=(?:(?:"[^";\r\n]{0,1024}")|(?:'[^';\r\n]{0,1024}')|(?:`[^`;\r\n]{0,1024}`)|[^\s,;'"`)\]]{0,1024})(?:[ \t]*;[ \t]*[A-Za-z0-9_.-]{1,64}=(?:(?:"[^";\r\n]{0,1024}")|(?:'[^';\r\n]{0,1024}')|(?:`[^`;\r\n]{0,1024}`)|[^\s,;'"`)\]]{0,1024})){0,32})["'`]?/gi;
 const INLINE_TOKEN_HEADER =
   /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 
 const stripTrailingPunctuation = (value: string) =>
   value.replace(/[.,;:!?]+$/, "");
+
+const normalizeInlineDigestParams = (raw: string): string =>
+  stripTrailingPunctuation(raw).replace(
+    /(\b[A-Za-z0-9_.-]{1,64}[ \t]*=[ \t]*)(?:"[^"\r\n]{0,1024}"|'([^'\r\n]{0,1024})'|`([^`\r\n]{0,1024})`)/g,
+    (full, prefix: string, singleVal?: string, backtickVal?: string) => {
+      const inner = singleVal ?? backtickVal;
+      if (inner === undefined || inner.includes('"')) return full;
+      return `${prefix}"${inner}"`;
+    },
+  );
 
 const normalizeInlineCookiePairs = (raw: string): string =>
   raw
@@ -567,7 +577,7 @@ const normalizeInlineCookiePairs = (raw: string): string =>
       )) {
         value = stripTrailingPunctuation(value);
       }
-      return value ? `${name}=${value}` : "";
+      return `${name}=${value}`;
     })
     .filter(Boolean)
     .join("; ");
@@ -585,10 +595,7 @@ const extractInlineCheckHeaderLines = (text: string): string[] => {
     if (token) lines.push(`${match[1]}: ${match[2]} ${token}`);
   }
   for (const match of text.matchAll(INLINE_DIGEST_HEADER)) {
-    const params = stripTrailingPunctuation(match[3]).replace(
-      /(=[ \t]*)`([^"`\r\n]{0,1024})`/g,
-      '$1"$2"',
-    );
+    const params = normalizeInlineDigestParams(match[3]);
     if (params) lines.push(`${match[1]}: ${match[2]} ${params}`);
   }
   for (const match of text.matchAll(INLINE_COOKIE_HEADER)) {

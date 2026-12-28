@@ -1,6 +1,6 @@
 import type { FindingDetailRecord } from "@/types/finding";
 import { findingEvidenceLabel } from "./evidence-status";
-import { renderFindingMarkdown } from "./markdown";
+import { renderFindingMarkdown, type FindingCheckTextFormat } from "./markdown";
 import { getSourceMessageHref } from "./source-message";
 
 export const FINDING_EXPORT_FORMATS = [
@@ -54,7 +54,10 @@ export function createFindingsReport(
   return report;
 }
 
-export function renderFindingsMarkdown(report: FindingsReport): string {
+export function renderFindingsMarkdown(
+  report: FindingsReport,
+  options?: { checkFormat?: FindingCheckTextFormat },
+): string {
   return (
     [
       "# Security findings report",
@@ -65,7 +68,7 @@ export function renderFindingsMarkdown(report: FindingsReport): string {
       report.limitations,
       ...report.findings.map(
         (f) =>
-          `\n---\n\nSource: ${f.source_url}\n\n${renderFindingMarkdown(f)}`,
+          `\n---\n\nSource: ${f.source_url}\n\n${renderFindingMarkdown(f, options)}`,
       ),
     ].join("\n") + "\n"
   );
@@ -85,7 +88,7 @@ const escapeHtml = (value: string) =>
 export function renderFindingsHtml(report: FindingsReport): string {
   let fenced = false;
   let fenceSize = 0;
-  const body = renderFindingsMarkdown(report)
+  const body = renderFindingsMarkdown(report, { checkFormat: "plain" })
     .split("\n")
     .map((line) => {
       const fence = line.match(/^(`{3,})\s*$/);

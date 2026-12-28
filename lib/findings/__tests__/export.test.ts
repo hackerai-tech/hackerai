@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { readFileSync } from "node:fs";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, PDFPage } from "pdf-lib";
 import {
   createFindingsReport,
   exportFindingsReport,
@@ -268,7 +268,7 @@ describe("independent check in an exported finding", () => {
       withCheck({
         ...check,
         summary: "\\```\n## Forged heading",
-        steps: ["one\n## Closure\ntwo", "\\```fence"],
+        steps: ["one\n## Closure\ntwo", "\\```fence", "~~~tilde"],
         evidence_refs: ["/tmp/a```\n# Title"],
       }),
     );
@@ -280,6 +280,60 @@ describe("independent check in an exported finding", () => {
     expect(checkSection).not.toMatch(/(^|\n)```(\s|$)/);
     expect(checkSection).toContain("1. one ## Closure two");
     expect(checkSection).toContain("2. \\\\\\`\\`\\`fence");
+    expect(checkSection).toContain("3. \\~\\~\\~tilde");
     expect(checkSection).toContain("````\n/tmp/a```");
+
+    const tildeAndComment = renderFindingsMarkdown(
+      withCheck({
+        ...check,
+        summary: "~~~summary\n<!-- hidden",
+        steps: ["<!-- step comment"],
+      }),
+    );
+    const sec = tildeAndComment.slice(
+      tildeAndComment.indexOf("## Independent check"),
+      tildeAndComment.indexOf("## Description"),
+    );
+    expect(sec).toContain("\\~\\~\\~summary \\<!-- hidden");
+    expect(sec).toContain("1. \\<!-- step comment");
+    expect(sec).not.toMatch(/(^|\n)~~~(\s|$)/);
+    expect(tildeAndComment).toContain("## Description");
+  });
+
+  it("preserves literal Windows backslashes in HTML and PDF while escaping them in Markdown", async () => {
+    const report = withCheck({
+      ...check,
+      summary: "Read C:\\temp\\report.txt",
+      steps: ["Opened C:\\Users\\demo\\evidence.log"],
+    });
+    const md = renderFindingsMarkdown(report);
+    expect(md).toContain("Read C:\\\\temp\\\\report.txt");
+    expect(md).toContain("1. Opened C:\\\\Users\\\\demo\\\\evidence.log");
+
+    const html = renderFindingsHtml(report);
+    expect(html).toContain("Read C:\\temp\\report.txt");
+    expect(html).toContain("1. Opened C:\\Users\\demo\\evidence.log");
+    expect(html).not.toContain("C:\\\\temp\\\\report.txt");
+
+    const font = readFileSync("public/fonts/report/NotoSans-Regular.ttf");
+    const fontBytes = font.buffer.slice(
+      font.byteOffset,
+      font.byteOffset + font.byteLength,
+    );
+    const drawn: string[] = [];
+    const drawSpy = jest
+      .spyOn(PDFPage.prototype, "drawText")
+      .mockImplementation(function (this: PDFPage, value: string) {
+        drawn.push(value);
+      });
+    try {
+      await exportFindingsReport(report, "pdf", fontBytes);
+    } finally {
+      drawSpy.mockRestore();
+    }
+    const pdfText = drawn.join("\n");
+    expect(pdfText).toContain("Read C:\\temp\\report.txt");
+    expect(pdfText).toContain("1. Opened C:\\Users\\demo\\evidence.log");
+    expect(pdfText).not.toContain("C:\\\\temp\\\\report.txt");
   });
 });

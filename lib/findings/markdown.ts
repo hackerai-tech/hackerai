@@ -31,17 +31,28 @@ export const codeBlock = (code: string, language = "") => {
   return `${marker}${language}\n${content}\n${marker}`;
 };
 
+export type FindingCheckTextFormat = "markdown" | "plain";
+
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
 const escapeMarkdownListItem = (text: string) =>
-  oneLine(text).replace(/([\\`~])/g, "\\$1");
+  oneLine(text)
+    .replace(/([\\`~])/g, "\\$1")
+    .replace(/<!--/g, "\\<!--")
+    .replace(/^</, "\\<");
 
-/** Escape backslashes, fence markers, and block openers so untrusted check text cannot hijack Markdown structure. */
+/** Escape backslashes, fence markers, HTML block openers, and block prefixes so untrusted check text cannot hijack Markdown structure. */
 const escapeMarkdownLine = (text: string) =>
   escapeMarkdownListItem(text).replace(
     /^(#{1,6}|>|-|\+|\*|\d+\.)(?=\s|$)/,
     "\\$1",
   );
+
+/** Preserve literal text (such as Windows backslashes) for plain-line HTML/PDF renderers without letting summary lines spoof fences, headings, or rules. */
+const formatPlainCheckLine = (text: string) => {
+  const line = oneLine(text);
+  return /^(?:`{3,}\s*$|#{1,3} |---$)/.test(line) ? `Summary: ${line}` : line;
+};
 
 /** The result as Markdown, without a heading. Undefined without a result. */
 export function renderFindingCheckMarkdown(
@@ -57,8 +68,12 @@ export function renderFindingCheckMarkdown(
     | "unverified_assumptions"
     | "finished_at"
   >,
+  options?: { format?: FindingCheckTextFormat },
 ): string | undefined {
   if (!hasFindingCheckResult(check)) return undefined;
+  const plain = options?.format === "plain";
+  const formatLine = plain ? formatPlainCheckLine : escapeMarkdownLine;
+  const formatItem = plain ? oneLine : escapeMarkdownListItem;
   const list = (title: string, items: string[] = [], numbered = false) =>
     items.length > 0
       ? [
@@ -66,7 +81,7 @@ export function renderFindingCheckMarkdown(
           items
             .map(
               (item, index) =>
-                `${numbered ? `${index + 1}.` : "-"} ${escapeMarkdownListItem(item)}`,
+                `${numbered ? `${index + 1}.` : "-"} ${formatItem(item)}`,
             )
             .join("\n"),
         ]
@@ -82,7 +97,7 @@ export function renderFindingCheckMarkdown(
       ? [`Checked: ${new Date(check.finished_at).toISOString()}`]
       : []),
     findingCheckReason(check),
-    check.summary && escapeMarkdownLine(check.summary),
+    check.summary && formatLine(check.summary),
     ...list("Steps performed", check.steps, true),
     ...(check.evidence_refs?.length
       ? ["### Verified evidence", codeBlock(check.evidence_refs.join("\n"))]
@@ -95,7 +110,10 @@ export function renderFindingCheckMarkdown(
 }
 
 /** Export the saved finding without another model call or sandbox execution. */
-export function renderFindingMarkdown(finding: FindingDetailRecord): string {
+export function renderFindingMarkdown(
+  finding: FindingDetailRecord,
+  options?: { checkFormat?: FindingCheckTextFormat },
+): string {
   // Derived from the record itself so every export of the same saved state agrees.
   const disposition = getFindingDisposition(finding);
   const sections: Array<[string, string | undefined]> = [
@@ -107,7 +125,9 @@ export function renderFindingMarkdown(finding: FindingDetailRecord): string {
     [
       "Independent check",
       finding.independent_check &&
-        renderFindingCheckMarkdown(finding.independent_check),
+        renderFindingCheckMarkdown(finding.independent_check, {
+          format: options?.checkFormat,
+        }),
     ],
     ["Description", finding.description],
     ["Impact", finding.impact],
