@@ -5,6 +5,7 @@ rollout evidence out of this public PR; link the owning Linear issue instead. --
 
 - **What changed:** User-visible result or engineering workflow improvement.
 - **Preview/demo:** Working link, tested commit/environment, and observed result.
+  Not checked yet: `BLOCKED: <what is missing>`, even if it will be checked soon.
   For docs/CI/tooling, link relevant verification or explain N/A.
 - **Recovery tested:** Failure, cancellation, retry, or reconnect case and observed
   result; or N/A with a reason.

@@ -3,6 +3,7 @@ jest.mock("../_generated/api", () => ({
     findingRetests: { deleteForFinding: "deleteFindingRetests" },
     findingAgentRetests: { deleteForFinding: "deleteFindingAgentRetests" },
     findingHunts: { deleteForFinding: "deleteFindingHunts" },
+    findingIndependentChecks: { deleteForFinding: "deleteFindingChecks" },
     findingBountyReports: { deleteForFinding: "deleteFindingBountyReports" },
     findings: {
       backfillFindingProjects: "backfillFindingProjects",
@@ -386,6 +387,11 @@ describe("findings Convex lifecycle", () => {
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
       0,
       "deleteFindingHunts",
+      { findingId: result.finding_id, userId: expect.any(String) },
+    );
+    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
+      0,
+      "deleteFindingChecks",
       { findingId: result.finding_id, userId: expect.any(String) },
     );
     expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
@@ -2894,6 +2900,85 @@ describe("finding totals, severity sort and rank backfill", () => {
       2,
     );
   });
+
+  it("reads chat titles from finding_sources in getFinding and getFindingSummaries without subscribing to chats", async () => {
+    const { getFinding, getFindingSummaries } = await import("../findings");
+    const tables = seedTables();
+    tables.findings = [
+      finding("f-1", { chat_id: "chat-1", created_at: 30, updated_at: 30 }),
+      finding("f-2", { chat_id: "chat-1", created_at: 20, updated_at: 20 }),
+      finding("f-legacy", {
+        chat_id: "chat-legacy",
+        created_at: 15,
+        updated_at: 15,
+      }),
+      finding("f-deleted", {
+        chat_id: "chat-deleted",
+        created_at: 10,
+        updated_at: 10,
+      }),
+    ];
+    tables.chats.push({
+      _id: "chat-doc-legacy",
+      id: "chat-legacy",
+      user_id: "user-1",
+      title: "Legacy Backfill Chat",
+      update_time: 1,
+    });
+    tables.finding_sources = [
+      {
+        _id: "source-1",
+        user_id: "user-1",
+        chat_id: "chat-1",
+        chat_title: "Synced Active Chat",
+        finding_count: 2,
+        latest_finding_at: 30,
+      },
+    ];
+    const { ctx } = createMockCtx(tables);
+    const queriedTables: string[] = [];
+    const originalQuery = ctx.db.query;
+    ctx.db.query = jest.fn((table: string) => {
+      queriedTables.push(table);
+      return originalQuery(table);
+    });
+
+    // getFinding with a finding_sources row must not touch chats at all.
+    const detail = await (getFinding as any).handler(ctx, { findingId: "f-1" });
+    expect(detail?.chat_title).toBe("Synced Active Chat");
+    expect(queriedTables).not.toContain("chats");
+    expect(queriedTables.filter((t) => t === "finding_sources")).toHaveLength(
+      1,
+    );
+
+    // getFindingSummaries deduplicates chat_id and reads finding_sources once for chat-1.
+    queriedTables.length = 0;
+    const syncedSummaries = await (getFindingSummaries as any).handler(ctx, {
+      findingIds: ["f-1", "f-2"],
+    });
+    expect(
+      syncedSummaries.map((row: any) => [row.finding_id, row.chat_title]),
+    ).toEqual([
+      ["f-1", "Synced Active Chat"],
+      ["f-2", "Synced Active Chat"],
+    ]);
+    expect(queriedTables).not.toContain("chats");
+    expect(queriedTables.filter((t) => t === "finding_sources")).toHaveLength(
+      1,
+    );
+
+    // Legacy row without finding_sources falls back to chats; deleted chat returns "Deleted chat".
+    queriedTables.length = 0;
+    const fallbackSummaries = await (getFindingSummaries as any).handler(ctx, {
+      findingIds: ["f-legacy", "f-deleted"],
+    });
+    expect(
+      fallbackSummaries.map((row: any) => [row.finding_id, row.chat_title]),
+    ).toEqual([
+      ["f-legacy", "Legacy Backfill Chat"],
+      ["f-deleted", "Deleted chat"],
+    ]);
+  });
 });
 
 describe("getEarlierChatMatchForBackend", () => {
@@ -3506,6 +3591,7 @@ describe("project finding occurrences", () => {
     tables.finding_bounty_reports = [];
     tables.finding_variant_hunts = [];
     tables.finding_agent_retest_runs = [];
+    tables.finding_independent_checks = [];
     const { ctx } = createMockCtx(tables);
 
     // Multi-occurrence finding in chat-1 and chat-2 (proj-1).
@@ -3764,6 +3850,7 @@ describe("project finding occurrences", () => {
     tables.finding_bounty_reports = rows("bounty");
     tables.finding_variant_hunts = rows("hunt");
     tables.finding_agent_retest_runs = rows("retest");
+    tables.finding_independent_checks = rows("check");
     const { ctx } = createMockCtx(tables);
     const pending: any[] = [
       {
@@ -3785,6 +3872,7 @@ describe("project finding occurrences", () => {
       "finding_bounty_reports",
       "finding_variant_hunts",
       "finding_agent_retest_runs",
+      "finding_independent_checks",
     ])
       expect(tables[table].filter((r) => r.chat_id !== "chat-2")).toEqual([]);
   });
@@ -4006,6 +4094,16 @@ describe("project finding occurrences", () => {
         status: "running",
       },
     ];
+    // A running check settles by itself, so moving it must not end it.
+    tables.finding_independent_checks = [
+      {
+        _id: "check-a",
+        finding_id: "finding-chain",
+        user_id: "user-1",
+        chat_id: "chat-1",
+        status: "checking",
+      },
+    ];
     const { ctx } = createMockCtx(tables);
     const pending: any[] = [
       {
@@ -4024,6 +4122,10 @@ describe("project finding occurrences", () => {
       await (reattachFindingChildChats as any).handler(ctx, pending.shift());
     }
     expect(tables.finding_bounty_reports[0].chat_id).toBe("chat-3");
+    expect(tables.finding_independent_checks[0]).toMatchObject({
+      chat_id: "chat-3",
+      status: "checking",
+    });
     expect(tables.finding_variant_hunts[0]).toMatchObject({
       chat_id: "chat-3",
       source_chat_id: "chat-1",

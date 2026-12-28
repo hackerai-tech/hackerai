@@ -37,6 +37,39 @@ export const AGENT_AUTO_REVIEW_DISPLAY_DELAY_MS = 450;
 
 export type AgentAutoReviewLifecycleDisplay = "reviewing" | "needs_approval";
 
+type CachedLifecycleIndex = {
+  length: number;
+  lastPart: unknown;
+  byToolCallId: Map<string, AgentAutoReviewLifecycle>;
+};
+
+const lifecycleIndexCache = new WeakMap<
+  readonly unknown[],
+  CachedLifecycleIndex
+>();
+
+const getLifecycleIndex = (
+  parts: readonly unknown[],
+): Map<string, AgentAutoReviewLifecycle> => {
+  const len = parts.length;
+  const lastPart = len > 0 ? parts[len - 1] : undefined;
+  const cached = lifecycleIndexCache.get(parts);
+  if (cached && cached.length === len && cached.lastPart === lastPart) {
+    return cached.byToolCallId;
+  }
+  const byToolCallId = new Map<string, AgentAutoReviewLifecycle>();
+  for (let index = len - 1; index >= 0; index -= 1) {
+    const part = parts[index] as AgentAutoReviewLifecycleDataPart;
+    if (part?.type !== "data-agent-auto-review-lifecycle") continue;
+    const lifecycle = parseAgentAutoReviewLifecycle(part.data);
+    if (lifecycle && !byToolCallId.has(lifecycle.toolCallId)) {
+      byToolCallId.set(lifecycle.toolCallId, lifecycle);
+    }
+  }
+  lifecycleIndexCache.set(parts, { length: len, lastPart, byToolCallId });
+  return byToolCallId;
+};
+
 export const getStreamedAgentAutoReviewLifecycle = ({
   parts,
   toolCallId,
@@ -44,23 +77,26 @@ export const getStreamedAgentAutoReviewLifecycle = ({
   parts: readonly unknown[];
   toolCallId: string;
 }): AgentAutoReviewLifecycle | undefined => {
-  for (let index = parts.length - 1; index >= 0; index -= 1) {
-    const part = parts[index] as AgentAutoReviewLifecycleDataPart;
-    if (part.type !== "data-agent-auto-review-lifecycle") continue;
-    const lifecycle = parseAgentAutoReviewLifecycle(part.data);
-    if (lifecycle?.toolCallId === toolCallId) return lifecycle;
-  }
-  return undefined;
+  if (parts.length === 0) return undefined;
+  return getLifecycleIndex(parts).get(toolCallId);
 };
 
 export const useAgentAutoReviewLifecycleDisplay = ({
   parts,
   toolCallId,
+  enabled = true,
+  lifecycle: providedLifecycle,
 }: {
   parts: readonly unknown[];
   toolCallId: string;
+  enabled?: boolean;
+  lifecycle?: AgentAutoReviewLifecycle | undefined;
 }): AgentAutoReviewLifecycleDisplay | undefined => {
-  const lifecycle = getStreamedAgentAutoReviewLifecycle({ parts, toolCallId });
+  const lifecycle = !enabled
+    ? undefined
+    : providedLifecycle !== undefined
+      ? providedLifecycle
+      : getStreamedAgentAutoReviewLifecycle({ parts, toolCallId });
   const lifecycleApprovalId = lifecycle?.approvalId;
   const lifecycleStartedAt = lifecycle?.startedAt;
   const lifecycleStatus = lifecycle?.status;
@@ -145,6 +181,42 @@ type AgentAutoReviewDataPart = {
   };
 };
 
+type CachedSummaryIndex = {
+  length: number;
+  lastPart: unknown;
+  byKey: Map<string, AgentAutoReviewSummary | undefined>;
+};
+
+const summaryIndexCache = new WeakMap<readonly unknown[], CachedSummaryIndex>();
+
+const getSummaryIndex = (
+  parts: readonly unknown[],
+): Map<string, AgentAutoReviewSummary | undefined> => {
+  const len = parts.length;
+  const lastPart = len > 0 ? parts[len - 1] : undefined;
+  const cached = summaryIndexCache.get(parts);
+  if (cached && cached.length === len && cached.lastPart === lastPart) {
+    return cached.byKey;
+  }
+  const byKey = new Map<string, AgentAutoReviewSummary | undefined>();
+  for (let index = len - 1; index >= 0; index -= 1) {
+    const part = parts[index] as AgentAutoReviewDataPart;
+    if (
+      part?.type !== "data-agent-auto-review" ||
+      typeof part.data?.approvalId !== "string" ||
+      typeof part.data?.toolCallId !== "string"
+    ) {
+      continue;
+    }
+    const key = `${part.data.approvalId}\0${part.data.toolCallId}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, parseAgentAutoReviewSummary(part.data.autoReview));
+    }
+  }
+  summaryIndexCache.set(parts, { length: len, lastPart, byKey });
+  return byKey;
+};
+
 export const getStreamedAgentAutoReviewSummary = ({
   parts,
   approvalId,
@@ -154,21 +226,8 @@ export const getStreamedAgentAutoReviewSummary = ({
   approvalId?: string;
   toolCallId: string;
 }): AgentAutoReviewSummary | undefined => {
-  if (!approvalId) return undefined;
-
-  for (let index = parts.length - 1; index >= 0; index -= 1) {
-    const part = parts[index] as AgentAutoReviewDataPart;
-    if (
-      part.type !== "data-agent-auto-review" ||
-      part.data?.approvalId !== approvalId ||
-      part.data?.toolCallId !== toolCallId
-    ) {
-      continue;
-    }
-    return parseAgentAutoReviewSummary(part.data.autoReview);
-  }
-
-  return undefined;
+  if (!approvalId || parts.length === 0) return undefined;
+  return getSummaryIndex(parts).get(`${approvalId}\0${toolCallId}`);
 };
 
 export function getToolApprovalDisplayState({

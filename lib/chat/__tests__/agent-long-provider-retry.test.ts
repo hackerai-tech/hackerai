@@ -1488,6 +1488,57 @@ describe("assistant content loop detection", () => {
 
     expect(detected).toBe(false);
   });
+
+  it("matches exact interrupted-loop semantics across boundary cases and avoids scanning phrases on healthy streams", () => {
+    // 1. Exact boundary: 6 copies of a 16-token phrase (96 repeated tokens, density >= 0.7)
+    const phrase16 = Array.from({ length: 16 }, (_, i) => `tok${i}`).join(" ");
+    const boundaryText = Array.from(
+      { length: 6 },
+      (_, i) => `step${i} ${phrase16}`,
+    ).join(" ");
+    expect(detectAssistantContentLoopFromText(boundaryText)).toEqual({
+      detected: true,
+      reason: "repeated_text",
+      repeatedText: phrase16,
+      repeatCount: 6,
+    });
+
+    // 2. Just below count threshold (5 copies = 80 repeated tokens) must not trigger
+    const belowCountText = Array.from(
+      { length: 5 },
+      (_, i) => `step${i} ${phrase16}`,
+    ).join(" ");
+    expect(detectAssistantContentLoopFromText(belowCountText).detected).toBe(
+      false,
+    );
+
+    // 3. Repeated 8-token phrase with >= 6 copies but < 96 repeated tokens must not trigger,
+    // while a longer 16-token phrase still triggers when >= 96 repeated tokens are present.
+    const short8 = Array.from({ length: 8 }, (_, i) => `s${i}`).join(" ");
+    const shortRepeated = Array.from(
+      { length: 6 },
+      (_, i) => `intro${i} alpha${i} beta${i} ${short8}`,
+    ).join(" ");
+    expect(detectAssistantContentLoopFromText(shortRepeated).detected).toBe(
+      false,
+    );
+
+    // 4. Healthy long stream: should not allocate thousands of joined phrase strings.
+    const healthy = Array.from(
+      { length: 300 },
+      (_, i) =>
+        `Observation ${i}: endpoint /api/v${i % 7}/item-${i} returned HTTP ${200 + (i % 5)} with header x-req-${i}.`,
+    ).join(" ");
+    const joinSpy = jest.spyOn(Array.prototype, "join");
+    try {
+      const result = detectAssistantContentLoopFromText(healthy);
+      expect(result.detected).toBe(false);
+      // Before optimization, detectInterruptedTextLoop calls Array.prototype.join 5,925 times.
+      expect(joinSpy.mock.calls.length).toBeLessThan(100);
+    } finally {
+      joinSpy.mockRestore();
+    }
+  });
 });
 
 describe("provider recovery decisions", () => {

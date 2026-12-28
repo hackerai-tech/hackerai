@@ -128,6 +128,7 @@ import {
   consumePendingSubagentMessages,
   finishSubagent,
   getSubagent,
+  getSubagentAuthSnapshot,
   getSubagentMessages,
   markSubagentFinalizing,
   recordSubagentRecovery,
@@ -782,7 +783,7 @@ export const subagentTask = task({
           subagentId: row.subagent_id,
           childTriggerRunId: ctx.run.id,
           parentTriggerRunId: row.parent_trigger_run_id,
-          loadChild: getSubagent,
+          loadChild: getSubagentAuthSnapshot,
           retrieveParent: async (parentTriggerRunId) =>
             await runs.retrieve(
               parentTriggerRunId,
@@ -1274,7 +1275,7 @@ export const subagentTask = task({
                 subagentId: row.subagent_id,
                 childTriggerRunId: ctx.run.id,
                 parentTriggerRunId: row.parent_trigger_run_id,
-                loadChild: getSubagent,
+                loadChild: getSubagentAuthSnapshot,
                 retrieveParent: async (parentTriggerRunId) =>
                   await runs.retrieve(
                     parentTriggerRunId,

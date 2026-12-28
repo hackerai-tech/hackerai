@@ -148,11 +148,11 @@ APP_URL=http://localhost:3000 corepack pnpm --dir packages/desktop run tauri bui
 ```
 
 The Desktop package also offers `build:dev`. Explicitly verify the resulting app
-loads the local frontend: the build script replaces `__APP_URL__` in index.html,
-and an already substituted file will not be rewritten to a new URL. The QA
-override's explicit window URL avoids relying on that placeholder. Preserve and
-restore any generated tracked-file changes after building. Launch the resulting
-debug bundle from `packages/desktop/src-tauri/target/debug/bundle/` without
+loads the local frontend. The build script copies the source frontend to the
+ignored `packages/desktop/dist/` directory and injects the validated `APP_URL`
+there, leaving `packages/desktop/src/` unchanged. The QA override's explicit
+window URL remains useful for development mode. Launch the resulting debug
+bundle from `packages/desktop/src-tauri/target/debug/bundle/` without
 replacing the installed app. Record its executable hash and app version. Never
 use `dev:prod`, `build:prod`, signing, updater promotion, or release commands for
 local acceptance.

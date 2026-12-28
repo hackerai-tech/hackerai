@@ -537,7 +537,7 @@ export const createLocalAutoContinuePost = ({
         req,
         undefined,
         undefined,
-        { sessionBinding: body.action === "return" },
+        { sessionBinding: body.action === "return", skipEntitlements: true },
       ));
     } catch (error) {
       if (error instanceof ChatSDKError)

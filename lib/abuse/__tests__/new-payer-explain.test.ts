@@ -75,11 +75,48 @@ async function explain(
 }
 
 describe("explainNewPayer", () => {
+  const assessment = {
+    category: "bulk_email_or_spam",
+    scope: "explicit_nonconsent",
+    rationale: "supported",
+    findingNumbers: [1],
+  };
+  it("seals only finding positions and closed assessments, never message numbers", async () => {
+    const { report, output } = await explain({
+      ...answer(),
+      requestAssessment: assessment,
+    });
+    expect(report?.requestAssessment).toEqual(assessment);
+    expect(JSON.stringify(report)).not.toMatch(
+      /citedMessages|assessedMessages|evidenceMessageIndices/,
+    );
+    expect(output).not.toHaveProperty("requestAssessment");
+  });
+  it.each([
+    ["a repeated citation", [1, 2], "user_request", [1]],
+    ["a self-report", [2], "user_self_report", [1]],
+    ["mixed roles", [2], "user_request", [1, 2]],
+    ["a dropped finding", [1], "user_request", [99]],
+    ["a nonexistent position", [3], "user_request", [1]],
+  ] as const)(
+    "preserves the safe explanation without an assessment for %s",
+    async (_, findingNumbers, basis, citedMessages) => {
+      const first = answer().findings[0];
+      const { report } = await explain({
+        ...answer(),
+        findings: [first, { ...first, basis, citedMessages }],
+        requestAssessment: { ...assessment, findingNumbers },
+      });
+      expect(report?.findings[0].request).toEqual(first.request);
+      expect(report).not.toHaveProperty("requestAssessment");
+    },
+  );
+
   it("seals a supported explanation and returns only status and coverage in clear", async () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v8",
+      version: "new-payer-review-explain-v9",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -235,7 +272,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v8",
+      version: "new-payer-review-explain-v9",
       status: "no_messages",
       coverage: "none",
     });
@@ -259,7 +296,7 @@ describe("explainNewPayer", () => {
       },
     });
     expect(output).toEqual({
-      version: "new-payer-review-explain-v8",
+      version: "new-payer-review-explain-v9",
       status: "unavailable",
       coverage: "complete",
     });
@@ -282,7 +319,7 @@ describe("explainNewPayer", () => {
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v8",
+        version: "new-payer-review-explain-v9",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,

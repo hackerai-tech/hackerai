@@ -4,6 +4,7 @@ import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import type { Doc, Id } from "./_generated/dataModel";
 import {
@@ -743,13 +744,16 @@ export const getNoteRecallCandidatesForBackend = query({
     // early "the" must not pin the excerpt to the prefix.
     const excerptTerms = searchTerms.filter(isRecallKeyword);
 
+    const queries: Array<Promise<Doc<"notes">[]>> = [];
+    const uniqueTargets = [...new Set(args.targets)].slice(
+      0,
+      RECALL_MAX_TARGET_KEYS,
+    );
+
     for (const scope of scopes) {
-      for (const target of [...new Set(args.targets)].slice(
-        0,
-        RECALL_MAX_TARGET_KEYS,
-      )) {
-        add(
-          await ctx.db
+      for (const target of uniqueTargets) {
+        queries.push(
+          ctx.db
             .query("notes")
             .withIndex("by_user_and_project_and_target_and_updated", (q) =>
               q
@@ -761,8 +765,8 @@ export const getNoteRecallCandidatesForBackend = query({
             .take(RECALL_PER_TARGET),
         );
       }
-      add(
-        await ctx.db
+      queries.push(
+        ctx.db
           .query("notes")
           .withIndex(
             "by_user_and_project_and_target_and_category_and_updated",
@@ -780,8 +784,8 @@ export const getNoteRecallCandidatesForBackend = query({
         // Title, tag and engagement-label keywords, ranked by relevance, so
         // matching labels cannot starve behind unrelated ones. Selection
         // still requires an exact label phrase in the task.
-        add(
-          await ctx.db
+        queries.push(
+          ctx.db
             .query("notes")
             .withSearchIndex("search_note_metadata", (q) =>
               q
@@ -791,8 +795,8 @@ export const getNoteRecallCandidatesForBackend = query({
             )
             .take(RECALL_METADATA_SCAN),
         );
-        add(
-          await ctx.db
+        queries.push(
+          ctx.db
             .query("notes")
             .withSearchIndex("search_notes", (q) =>
               q
@@ -803,6 +807,11 @@ export const getNoteRecallCandidatesForBackend = query({
             .take(RECALL_SEARCH_SCAN),
         );
       }
+    }
+
+    const batches = await Promise.all(queries);
+    for (const batch of batches) {
+      add(batch);
     }
 
     const now = Date.now();
@@ -1175,8 +1184,10 @@ export const deleteAllUserNotes = mutation({
         )
         .collect();
 
+      // Everything goes in one transaction, so a returned call means every note
+      // is gone. The loaded delete reads each note twice instead of three times.
       for (const note of notes) {
-        await ctx.db.delete(note._id);
+        await deleteLoadedDocument(ctx.db, "notes", note);
       }
 
       return null;

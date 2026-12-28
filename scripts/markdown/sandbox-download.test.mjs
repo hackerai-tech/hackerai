@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { after, before, test } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -43,7 +43,9 @@ before(async () => {
         name: "external-packages",
         setup(build) {
           build.onResolve({ filter: /^[^./]/ }, ({ path }) =>
-            path.startsWith("@/") ? undefined : { path, external: true },
+            isAbsolute(path) || path.startsWith("@/")
+              ? undefined
+              : { path, external: true },
           );
         },
       },
@@ -748,7 +750,8 @@ test("uses the complete prose block when Arabic follows a long English prefix", 
 });
 
 test("a disclosure after multiline inline code keeps its body collapsed while streaming and when complete", () => {
-  const prefix = "Look at `foo\nbar` <details><summary>More</summary> `baz`\n\n";
+  const prefix =
+    "Look at `foo\nbar` <details><summary>More</summary> `baz`\n\n";
   for (const isAnimating of [true, false]) {
     const html = renderAssistantMarkdown(
       prefix + (isAnimating ? "Hidden body" : "Hidden body</details>"),
@@ -763,7 +766,10 @@ test("a disclosure after multiline inline code keeps its body collapsed while st
       const body = [...document.querySelectorAll("p")].find(
         (p) => p.textContent === "Hidden body",
       );
-      assert.ok(body && details.contains(body) && !summary.contains(body), html);
+      assert.ok(
+        body && details.contains(body) && !summary.contains(body),
+        html,
+      );
       assert.equal(details.open, false);
       summary.click();
       assert.equal(details.open, true);

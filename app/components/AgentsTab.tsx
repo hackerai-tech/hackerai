@@ -3,6 +3,7 @@
 import { useId } from "react";
 import { CloudNetworkSettings } from "./CloudNetworkSettings";
 import { CloudWorkspaceSizeSetting } from "./CloudWorkspaceSizeSetting";
+import { FindingAutoCheckSetting } from "./FindingAutoCheckSetting";
 
 import {
   Select,
@@ -96,6 +97,8 @@ const AgentsTab = () => {
       {subscription !== "free" && <CloudWorkspaceSizeSetting />}
 
       {subscription !== "free" && <CloudNetworkSettings />}
+
+      {subscription !== "free" && <FindingAutoCheckSetting />}
 
       {/* Queue Messages - Only show for Pro/Ultra/Team users */}
       {subscription !== "free" && (

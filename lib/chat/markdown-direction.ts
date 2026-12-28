@@ -131,6 +131,9 @@ export function detectTextDirection(text: string): TextDirection | null {
   let word: string | undefined;
 
   try {
+    if (!RTL_LETTER.test(text)) {
+      return ANY_LETTER.test(text) ? "ltr" : null;
+    }
     for (const sentence of text.replace(SENTENCE_END, "\n").split("\n")) {
       let rtl = 0;
       let ltr = 0;
@@ -165,7 +168,8 @@ function proseText(block: HastNode): string {
     if (node.type === "text") {
       // A newline inside text is a Markdown soft wrap within one paragraph,
       // not a sentence break; block boundaries below add their own.
-      parts.push((node.value ?? "").replace(/\n/g, " "));
+      const value = node.value ?? "";
+      parts.push(value.includes("\n") ? value.replace(/\n/g, " ") : value);
       return;
     }
     if (node.type !== "element") return;

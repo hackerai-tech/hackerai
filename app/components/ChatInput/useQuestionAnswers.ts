@@ -1,6 +1,12 @@
 "use client";
 
-import { useCallback, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   formatUserInputAnswers,
   resolveUserInputAnswer,
@@ -34,10 +40,16 @@ export function useQuestionAnswers(
   onTypedAnswerReplaced?: (text: string) => void,
 ) {
   const [openedAt] = useState(Date.now);
+  const snapshotCacheRef = useRef<{
+    key: string | undefined;
+    saved: string | null;
+    submitted: string | null;
+    combined: string;
+  } | null>(null);
   const snapshot = useCallback(() => {
     if (!key) return null;
-    let saved = null;
-    let submitted = null;
+    let saved: string | null = null;
+    let submitted: string | null = null;
     try {
       saved = localStorage.getItem(key);
     } catch {
@@ -48,19 +60,33 @@ export function useQuestionAnswers(
     } catch {
       /* Session storage may be unavailable independently. */
     }
-    return JSON.stringify([
-      fallback.get(key) ?? saved,
-      fallback.get(`${key}:submitted`) ?? submitted,
-    ]);
+    const resolvedSaved = fallback.get(key) ?? saved;
+    const resolvedSubmitted = fallback.get(`${key}:submitted`) ?? submitted;
+    const cached = snapshotCacheRef.current;
+    if (
+      cached &&
+      cached.key === key &&
+      cached.saved === resolvedSaved &&
+      cached.submitted === resolvedSubmitted
+    ) {
+      return cached.combined;
+    }
+    const combined = JSON.stringify([resolvedSaved, resolvedSubmitted]);
+    snapshotCacheRef.current = {
+      key,
+      saved: resolvedSaved,
+      submitted: resolvedSubmitted,
+      combined,
+    };
+    return combined;
   }, [key]);
   const savedText = useSyncExternalStore(subscribe, snapshot, serverSnapshot);
-  const signature = JSON.stringify(questions);
+  const signature = useMemo(() => JSON.stringify(questions), [questions]);
   const draft = useMemo<Draft>(() => {
     const next: Draft = { index: 0, answers: Object.create(null) };
+    if (!key || !savedText) return next;
     try {
-      const [savedDraft, submittedDraft] = JSON.parse(
-        savedText ?? "[null,null]",
-      );
+      const [savedDraft, submittedDraft] = JSON.parse(savedText);
       const saved = JSON.parse(savedDraft ?? "null");
       if (
         saved?.signature !== signature ||
@@ -118,13 +144,21 @@ export function useQuestionAnswers(
       /* Corrupt storage must not prevent answering. */
     }
     return next;
-  }, [savedText, signature, questions, openedAt, claimed]);
+  }, [key, savedText, signature, questions, openedAt, claimed]);
   const locked = claimed && !!draft.submittedAnswers;
   const question = questions[draft.index];
   const answer =
     question && Object.hasOwn(draft.answers, question.id)
       ? draft.answers[question.id]
       : emptyAnswer;
+  const text = useMemo(
+    () => (key ? formatUserInputAnswers(questions, draft.answers) : null),
+    [key, questions, draft.answers],
+  );
+  const canAdvance = useMemo(
+    () => !!question && resolveUserInputAnswer(question, answer) !== null,
+    [question, answer],
+  );
   const save = (next: Draft) => {
     if (!key) return;
     const serialized = JSON.stringify({
@@ -160,8 +194,8 @@ export function useQuestionAnswers(
     index: draft.index,
     question,
     answer,
-    text: formatUserInputAnswers(questions, draft.answers),
-    canAdvance: !!question && resolveUserInputAnswer(question, answer) !== null,
+    text,
+    canAdvance,
     markSubmitted: () => {
       if (!key || claimed) return;
       // Keep each tab's attempted reply independently: another tab may race a

@@ -137,6 +137,11 @@ export const resultFromPersistedSubagent = (
     12,
     500,
   );
+  const unverifiedAssumptions = boundedStringArray(
+    result.unverified_assumptions,
+    8,
+    500,
+  );
   const candidate = {
     profile: "security_validation" as const,
     status: terminalStatus,
@@ -150,6 +155,9 @@ export const resultFromPersistedSubagent = (
       : {}),
     evidence_refs: boundedStringArray(result.evidence_refs, 8, 500),
     limitations: boundedStringArray(result.limitations, 8, 500),
+    ...(unverifiedAssumptions.length > 0
+      ? { unverified_assumptions: unverifiedAssumptions }
+      : {}),
     recommended_severity: recommendedSeverity.success
       ? recommendedSeverity.data
       : null,

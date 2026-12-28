@@ -4,6 +4,7 @@ import {
   Component,
   Fragment,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type CSSProperties,
@@ -247,6 +248,57 @@ const ensureLanguageLoaded = async (
   await loadPromise;
 };
 
+const HIGHLIGHT_CACHE_MAX_ENTRIES = 60;
+const HIGHLIGHT_CACHE_MAX_CHARS = 2_000_000;
+const highlightTokenCache = new Map<string, HighlightedCodeTokens>();
+let highlightTokenCacheChars = 0;
+
+const getHighlightCacheKey = (canonicalLang: string, code: string): string =>
+  `${canonicalLang}\0${code}`;
+
+export const getCachedHighlightedTokens = (
+  code: string,
+  language: string | undefined,
+): HighlightedCodeTokens | null => {
+  const canonicalLang = resolveShikiLanguage(language);
+  if (!canonicalLang || !code) return null;
+  const key = getHighlightCacheKey(canonicalLang, code);
+  const cached = highlightTokenCache.get(key);
+  if (!cached) return null;
+  // Promote entry to most-recently-used.
+  highlightTokenCache.delete(key);
+  highlightTokenCache.set(key, cached);
+  return cached;
+};
+
+const setCachedHighlightedTokens = (result: HighlightedCodeTokens): void => {
+  if (!result.code || result.code.length > HIGHLIGHT_CACHE_MAX_CHARS) return;
+  const key = getHighlightCacheKey(result.language, result.code);
+  const existing = highlightTokenCache.get(key);
+  if (existing) {
+    highlightTokenCacheChars -= existing.code.length;
+    highlightTokenCache.delete(key);
+  }
+  while (
+    highlightTokenCache.size >= HIGHLIGHT_CACHE_MAX_ENTRIES ||
+    (highlightTokenCache.size > 0 &&
+      highlightTokenCacheChars + result.code.length > HIGHLIGHT_CACHE_MAX_CHARS)
+  ) {
+    const oldestKey = highlightTokenCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = highlightTokenCache.get(oldestKey);
+    highlightTokenCache.delete(oldestKey);
+    if (oldest) highlightTokenCacheChars -= oldest.code.length;
+  }
+  highlightTokenCache.set(key, result);
+  highlightTokenCacheChars += result.code.length;
+};
+
+export const clearShikiHighlightCache = (): void => {
+  highlightTokenCache.clear();
+  highlightTokenCacheChars = 0;
+};
+
 /**
  * Lazily loads `shiki/core` + JS regex engine + Houston theme + the single
  * requested language grammar, returning themed tokens for XSS-safe React JSX.
@@ -254,9 +306,13 @@ const ensureLanguageLoaded = async (
 export const highlightCodeTokens = async (
   code: string,
   language: string | undefined,
+  options?: { cacheable?: boolean },
 ): Promise<HighlightedCodeTokens | null> => {
   const canonicalLang = resolveShikiLanguage(language);
   if (!canonicalLang) return null;
+
+  const cached = getCachedHighlightedTokens(code, canonicalLang);
+  if (cached) return cached;
 
   const highlighter = await getSharedHighlighter();
   await ensureLanguageLoaded(highlighter, canonicalLang);
@@ -266,13 +322,17 @@ export const highlightCodeTokens = async (
     theme: HOUSTON_THEME_NAME,
   });
 
-  return {
+  const highlighted: HighlightedCodeTokens = {
     code,
     language: canonicalLang,
     fg: result.fg,
     bg: result.bg,
     tokens: result.tokens,
   };
+  if (options?.cacheable !== false) {
+    setCachedHighlightedTokens(highlighted);
+  }
+  return highlighted;
 };
 
 const getTokenStyle = (token: ThemedToken): CSSProperties | undefined => {
@@ -315,6 +375,8 @@ export interface ShikiCodeHighlighterProps extends Omit<
   language?: string;
   children: string;
   delay?: number;
+  /** Skip LRU insertion for transient streaming prefixes. Defaults to true. */
+  cacheable?: boolean;
 }
 
 /**
@@ -326,12 +388,17 @@ export const ShikiCodeHighlighter = ({
   language,
   children: code,
   delay = 150,
+  cacheable = true,
   className,
   ...rest
 }: ShikiCodeHighlighterProps) => {
   const canonicalLang = resolveShikiLanguage(language);
+  const cachedExact =
+    canonicalLang && code
+      ? getCachedHighlightedTokens(code, canonicalLang)
+      : null;
   const [highlighted, setHighlighted] = useState<HighlightedCodeTokens | null>(
-    null,
+    () => cachedExact,
   );
   const requestIdRef = useRef(0);
   const throttleStateRef = useRef<{
@@ -349,10 +416,15 @@ export const ShikiCodeHighlighter = ({
       return;
     }
 
+    if (cachedExact) {
+      requestIdRef.current += 1;
+      return;
+    }
+
     const requestId = ++requestIdRef.current;
 
     const runHighlight = () => {
-      void highlightCodeTokens(code, canonicalLang)
+      void highlightCodeTokens(code, canonicalLang, { cacheable })
         .then((result) => {
           if (requestId === requestIdRef.current) {
             setHighlighted(result);
@@ -386,18 +458,39 @@ export const ShikiCodeHighlighter = ({
       clearTimeout(throttle.timerId);
       throttle.timerId = undefined;
     };
-  }, [code, canonicalLang, delay]);
+  }, [code, canonicalLang, delay, cacheable, cachedExact]);
 
+  const activeHighlighted = cachedExact ?? highlighted;
   const canShowHighlighted =
     Boolean(canonicalLang && code) &&
-    highlighted !== null &&
-    highlighted.language === canonicalLang &&
-    (highlighted.code === code || code.startsWith(highlighted.code));
+    activeHighlighted !== null &&
+    activeHighlighted.language === canonicalLang &&
+    (activeHighlighted.code === code ||
+      code.startsWith(activeHighlighted.code));
 
   const trailingPlainText =
-    canShowHighlighted && code.length > highlighted.code.length
-      ? code.slice(highlighted.code.length)
+    canShowHighlighted && code.length > activeHighlighted.code.length
+      ? code.slice(activeHighlighted.code.length)
       : "";
+
+  const renderedTokens = useMemo(
+    () =>
+      activeHighlighted
+        ? activeHighlighted.tokens.map((line, lineIndex) => (
+            <Fragment key={lineIndex}>
+              <span className="line">
+                {line.map((token, tokenIndex) => (
+                  <span key={tokenIndex} style={getTokenStyle(token)}>
+                    {token.content}
+                  </span>
+                ))}
+              </span>
+              {lineIndex < activeHighlighted.tokens.length - 1 ? "\n" : null}
+            </Fragment>
+          ))
+        : null,
+    [activeHighlighted],
+  );
 
   return (
     <div
@@ -410,7 +503,10 @@ export const ShikiCodeHighlighter = ({
         className="shiki houston"
         style={
           canShowHighlighted
-            ? { backgroundColor: highlighted.bg, color: highlighted.fg }
+            ? {
+                backgroundColor: activeHighlighted.bg,
+                color: activeHighlighted.fg,
+              }
             : undefined
         }
         tabIndex={0}
@@ -418,18 +514,7 @@ export const ShikiCodeHighlighter = ({
         <code>
           {canShowHighlighted ? (
             <>
-              {highlighted.tokens.map((line, lineIndex) => (
-                <Fragment key={lineIndex}>
-                  <span className="line">
-                    {line.map((token, tokenIndex) => (
-                      <span key={tokenIndex} style={getTokenStyle(token)}>
-                        {token.content}
-                      </span>
-                    ))}
-                  </span>
-                  {lineIndex < highlighted.tokens.length - 1 ? "\n" : null}
-                </Fragment>
-              ))}
+              {renderedTokens}
               {trailingPlainText}
             </>
           ) : (

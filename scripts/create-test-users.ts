@@ -265,7 +265,6 @@ async function createTestUsers() {
   console.log(chalk.bold.green("\n✨ Done!\n"));
 }
 
-// Parse command line arguments
 const args = process.argv.slice(2);
 const command = args[0] || "create";
 

@@ -1,5 +1,11 @@
 import { findingEvidenceLabel } from "./evidence-status";
 import { findingStatusLabel, getFindingDisposition } from "./disposition";
+import {
+  FINDING_CHECK_LABELS,
+  findingCheckReason,
+  hasFindingCheckResult,
+  type FindingCheckView,
+} from "./independent-check";
 import { FINDING_CLOSURE_REASON_LABELS } from "./lifecycle";
 import type { FindingDetailRecord } from "@/types/finding";
 
@@ -25,14 +31,100 @@ export const codeBlock = (code: string, language = "") => {
   return `${marker}${language}\n${content}\n${marker}`;
 };
 
+export type FindingCheckTextFormat = "markdown" | "plain";
+
+const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
+
+const escapeMarkdownListItem = (text: string) =>
+  oneLine(text).replace(/([\\`~[\]!<])/g, "\\$1");
+
+/** Escape backslashes, fence markers, HTML block openers, and block prefixes so untrusted check text cannot hijack Markdown structure. */
+const escapeMarkdownLine = (text: string) =>
+  escapeMarkdownListItem(text).replace(
+    /^(#{1,6}|>|-|\+|\*|\d+\.)(?=\s|$)/,
+    "\\$1",
+  );
+
+/** Preserve literal text (such as Windows backslashes) for plain-line HTML/PDF renderers without letting summary lines spoof fences, headings, or rules. */
+const formatPlainCheckLine = (text: string) => {
+  const line = oneLine(text);
+  return /^(?:`{3,}\s*$|#{1,3} |---$)/.test(line) ? `Summary: ${line}` : line;
+};
+
+/** The result as Markdown, without a heading. Undefined without a result. */
+export function renderFindingCheckMarkdown(
+  check: Pick<
+    FindingCheckView,
+    | "status"
+    | "outdated"
+    | "reason"
+    | "summary"
+    | "steps"
+    | "evidence_refs"
+    | "limitations"
+    | "unverified_assumptions"
+    | "finished_at"
+  >,
+  options?: { format?: FindingCheckTextFormat },
+): string | undefined {
+  if (!hasFindingCheckResult(check)) return undefined;
+  const plain = options?.format === "plain";
+  const formatLine = plain ? formatPlainCheckLine : escapeMarkdownLine;
+  const formatItem = plain ? oneLine : escapeMarkdownListItem;
+  const list = (title: string, items: string[] = [], numbered = false) =>
+    items.length > 0
+      ? [
+          `### ${title}`,
+          items
+            .map(
+              (item, index) =>
+                `${numbered ? `${index + 1}.` : "-"} ${formatItem(item)}`,
+            )
+            .join("\n"),
+        ]
+      : [];
+  return [
+    `Result: ${FINDING_CHECK_LABELS[check.status]}`,
+    ...(check.outdated
+      ? [
+          "Outdated: the finding was edited after this check started, so the result may no longer apply.",
+        ]
+      : []),
+    ...(check.finished_at
+      ? [`Checked: ${new Date(check.finished_at).toISOString()}`]
+      : []),
+    findingCheckReason(check),
+    check.summary && formatLine(check.summary),
+    ...list("Steps performed", check.steps, true),
+    ...(check.evidence_refs?.length
+      ? ["### Verified evidence", codeBlock(check.evidence_refs.join("\n"))]
+      : []),
+    ...list("Unverified assumptions", check.unverified_assumptions),
+    ...list("Limits", check.limitations),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 /** Export the saved finding without another model call or sandbox execution. */
-export function renderFindingMarkdown(finding: FindingDetailRecord): string {
+export function renderFindingMarkdown(
+  finding: FindingDetailRecord,
+  options?: { checkFormat?: FindingCheckTextFormat },
+): string {
   // Derived from the record itself so every export of the same saved state agrees.
   const disposition = getFindingDisposition(finding);
   const sections: Array<[string, string | undefined]> = [
     [
       "Evidence basis",
       `${findingEvidenceLabel(finding.evidence_status)}. Agent-reported assessment, not independent verification.\n\n${finding.evidence_status_reason ?? "The evidence basis was not recorded for this report; no runtime reproduction is inferred."}`,
+    ],
+    // Present only when the export asked for it and the check has a result.
+    [
+      "Independent check",
+      finding.independent_check &&
+        renderFindingCheckMarkdown(finding.independent_check, {
+          format: options?.checkFormat,
+        }),
     ],
     ["Description", finding.description],
     ["Impact", finding.impact],

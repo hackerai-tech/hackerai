@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { DropdownMenu } from "@/components/ui/dropdown-menu";
 import { ModeSelectorTrigger, ModeSelectorContent } from "./ModeSelectorMenu";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { AgentUpgradeDialog } from "./AgentUpgradeDialog";
 import { navigateToAuth, useTauri } from "@/app/hooks/useTauri";
@@ -25,7 +25,7 @@ export function ChatModeSelector({ className }: ChatModeSelectorProps) {
     setSandboxPreference,
     selectedModel,
     setSelectedModel,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
   const { user } = useAuth();
   const { isTauri } = useTauri();
   const [agentUpgradeDialogOpen, setAgentUpgradeDialogOpen] = useState(false);

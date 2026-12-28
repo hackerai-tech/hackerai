@@ -95,7 +95,9 @@ export const createAgentResumeGet =
     }, 10_000);
 
     try {
-      const authContext = await getUserIDAndPro(req);
+      const authContext = await getUserIDAndPro(req, undefined, undefined, {
+        skipEntitlements: true,
+      });
       userId = authContext.userId;
 
       stage = "validate_request";

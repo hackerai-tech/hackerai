@@ -75,6 +75,7 @@ export const FileContentViewer = ({
     file: File;
   } | null>(null);
   const downloadingRef = useRef(false);
+  const [isDownloading, setIsDownloading] = useState(false);
 
   const resolveFileUrl = useCallback(
     async (id: string): Promise<string | null> => {
@@ -289,24 +290,27 @@ export const FileContentViewer = ({
   const remoteFileId = localPath ? undefined : fileId;
 
   const handleDownload = useCallback(async () => {
-    if (!isTauriEnvironment()) {
-      if (savedBytes) {
-        startBlobDownload(savedBytes, fileName);
-      } else if (remoteFileId) {
-        const url = await resolveFileUrl(remoteFileId);
-        if (url) window.open(url, "_blank", "noopener,noreferrer");
-      }
+    if ((!savedBytes && !remoteFileId) || downloadingRef.current) return;
+    const isDesktop = isTauriEnvironment();
+    if (!isDesktop && savedBytes) {
+      startBlobDownload(savedBytes, fileName);
       return;
     }
-
-    // Desktop WebViews ignore anchor downloads; use the native save dialog.
-    if ((!savedBytes && !remoteFileId) || downloadingRef.current) return;
-    if ((savedBytes ?? file).size > DESKTOP_BINARY_SAVE_LIMIT) {
+    if (isDesktop && (savedBytes ?? file).size > DESKTOP_BINARY_SAVE_LIMIT) {
       toast.error(DESKTOP_SAVE_LIMIT_MESSAGE);
       return;
     }
     downloadingRef.current = true;
+    setIsDownloading(true);
     try {
+      if (!isDesktop) {
+        const url = await resolveFileUrl(remoteFileId!);
+        if (!url) throw new Error("Could not resolve file URL");
+        window.open(url, "_blank", "noopener,noreferrer");
+        return;
+      }
+
+      // Desktop WebViews ignore anchor downloads; use the native save dialog.
       await downloadFile({
         filename: fileName,
         content: async () => {
@@ -329,6 +333,7 @@ export const FileContentViewer = ({
       );
     } finally {
       downloadingRef.current = false;
+      setIsDownloading(false);
     }
   }, [savedBytes, file, remoteFileId, fileName, resolveFileUrl]);
 
@@ -350,6 +355,7 @@ export const FileContentViewer = ({
   if (!isOpen) return null;
 
   const canDownload = !!savedBytes || !!remoteFileId;
+  const DownloadIcon = isDownloading ? Loader2 : Download;
 
   return (
     <div
@@ -384,10 +390,12 @@ export const FileContentViewer = ({
                 type="button"
                 onClick={handleDownload}
                 aria-label="Download file"
-                className="flex size-8 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-accent"
+                aria-busy={isDownloading || undefined}
+                aria-disabled={isDownloading || undefined}
+                className="flex size-8 cursor-pointer items-center justify-center rounded-lg transition-colors hover:bg-accent aria-disabled:cursor-wait"
               >
-                <Download
-                  className="size-[18px] text-muted-foreground"
+                <DownloadIcon
+                  className={`size-[18px] text-muted-foreground ${isDownloading ? "animate-spin" : ""}`}
                   aria-hidden="true"
                 />
               </button>
@@ -422,9 +430,14 @@ export const FileContentViewer = ({
                 <button
                   type="button"
                   onClick={handleDownload}
-                  className="inline-flex items-center gap-2 rounded-full border border-border px-3 py-1.5 text-sm text-foreground transition-colors hover:bg-accent"
+                  aria-busy={isDownloading || undefined}
+                  aria-disabled={isDownloading || undefined}
+                  className="inline-flex items-center gap-2 rounded-full border border-border px-3 py-1.5 text-sm text-foreground transition-colors hover:bg-accent aria-disabled:cursor-wait"
                 >
-                  <Download className="size-4" aria-hidden="true" />
+                  <DownloadIcon
+                    className={`size-4 ${isDownloading ? "animate-spin" : ""}`}
+                    aria-hidden="true"
+                  />
                   Download
                 </button>
               )}
