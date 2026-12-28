@@ -64,7 +64,11 @@ export const WaitForUserToolHandler = memo(function WaitForUserToolHandler({
           <span className="block text-xs font-medium text-muted-foreground">
             Your reply
           </span>
-          <p dir="auto" className="mt-1 whitespace-pre-wrap break-words">
+          {/* plaintext: each line of the reply reads in its own direction. */}
+          <p
+            dir="auto"
+            className="mt-1 whitespace-pre-wrap break-words [unicode-bidi:plaintext]"
+          >
             {reply}
           </p>
         </div>
