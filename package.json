@@ -18,7 +18,7 @@
     "predev:trigger": "pnpm run check:local-dependencies",
     "dev:trigger": "node scripts/trigger-dev-branch.mjs",
     "predev:all": "pnpm run check:local-dependencies",
-    "dev:all": "concurrently \"next dev --turbopack\" \"pnpm exec convex dev\" \"pnpm dev:trigger\"",
+    "dev:all": "concurrently \"next dev --turbopack\" \"pnpm exec convex dev\" \"node scripts/trigger-dev-branch.mjs\"",
     "build": "node scripts/build.mjs && pnpm posthog:sourcemaps",
     "start": "next start",
     "posthog:sourcemaps": "node scripts/upload-posthog-sourcemaps.mjs",
