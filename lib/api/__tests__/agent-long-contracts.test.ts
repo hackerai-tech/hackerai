@@ -1617,8 +1617,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       sanitizerIdx,
     );
     const finalPipeIdx = taskSrc.indexOf(
-      // The end marker wraps everything else, so no chunk can follow it.
-      "agentUiStream.pipe(\n        withAgentStreamEnd(optimizeUiStreamForWire(uiStream)),\n      )",
+      "agentUiStream.pipe(optimizeUiStreamForWire(uiStream))",
       mergeIdx,
     );
 
