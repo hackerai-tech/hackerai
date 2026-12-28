@@ -240,12 +240,18 @@ const body = ts.transpileModule(
   ${declaration("runScopeUpdates")}
   ${declaration("runScopeUpdateSeq")}
   ${declaration("seenHandoffNoteIds")}
+  ${declaration("steerClaimIncomplete")}
   ${declaration("recordRunScopeUpdate")}
   ${declaration("recordBrowserHandoffNotes")}
   ${declaration("orderedUserFollowUps")}
   ${declaration("readBrowserHandoffNotes")}
   streamCtx.getBrowserHandoffNotes = readBrowserHandoffNotes;
-  streamCtx.steerInbox = createSteerInbox(recordRunScopeUpdate);
+  streamCtx.steerInbox = createSteerInbox(
+    recordRunScopeUpdate,
+    (incomplete) => {
+      steerClaimIncomplete = incomplete;
+    },
+  );
   ${declaration("delegationConfig")}
   const config = delegationConfig();
   const { checkCreatedFinding } = { ${namedProperty("checkCreatedFinding")} };
@@ -455,14 +461,17 @@ function startRun(
     createContinueAgentTool,
     createSteerInbox: (
       recordScope: (text: string, createdAt?: number) => void,
+      setIncomplete: (incomplete: boolean) => void,
     ) =>
       options?.claimSteers
         ? createAgentSteerInbox({
             claim: options.claimSteers,
+            onError: () => setIncomplete(true),
             onClaimed: (steers) => {
               for (const steer of steers)
                 recordScope(steer.text, steer.createdAt);
             },
+            onClaimSuccess: () => setIncomplete(false),
           })
         : undefined,
     createFollowUpTool: (
@@ -698,6 +707,48 @@ describe("the parent waits for its subagent", () => {
     expect(objective.indexOf(newerNote)).toBeGreaterThan(
       objective.indexOf(olderSteer),
     );
+  });
+
+  it("preserves a wait_for_user reply's submission order relative to a newer steer sent during revalidation", async () => {
+    const olderReply = "Test staging.example.test only.";
+    const newerSteer = "Do not touch staging.example.test; test prod.";
+    let claimCount = 0;
+    const run = startRun(
+      [recordFollowUp(olderReply, 1_000), createFinding],
+      undefined,
+      {
+        claimSteers: async () =>
+          ++claimCount === 1
+            ? [{ id: "steer-2", text: newerSteer, createdAt: 2_000 }]
+            : [],
+      },
+    );
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderReply)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerSteer)).toBeGreaterThan(
+      objective.indexOf(olderReply),
+    );
+  });
+
+  it("skips automatic checks after a failed steer claim until a later claim succeeds", async () => {
+    const recoveredSteer = "Do not touch /admin.";
+    let claimCount = 0;
+    const run = startRun([createFinding, createFinding], undefined, {
+      claimSteers: async () => {
+        claimCount++;
+        if (claimCount === 1) throw new Error("convex transient failure");
+        if (claimCount === 2)
+          return [{ id: "steer-rec", text: recoveredSteer, createdAt: 2_000 }];
+        return [];
+      },
+    });
+    await run.stream();
+    // First finding refused (scope_unavailable); second ran after recovery.
+    expect(mockReservedObjectives).toHaveLength(1);
+    expect(mockReservedObjectives[0]).toContain(recoveredSteer);
+    expect(forced(run)).toEqual([undefined, undefined, WAIT, undefined]);
   });
 
   it("never looks up subagents when a finding check refuses before reserving", async () => {
