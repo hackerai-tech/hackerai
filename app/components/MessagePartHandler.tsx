@@ -88,6 +88,8 @@ const AUTO_REVIEW_LIFECYCLE_PART_TYPES = new Set([
   "tool-run_terminal_cmd",
   "tool-interact_terminal_session",
   "tool-file",
+  "tool-file_edit",
+  "tool-file_write",
 ]);
 
 const subagentLifecycleSignature = (
