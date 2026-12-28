@@ -88,12 +88,13 @@ const CodeHighlightImpl = ({
   // code, dir also isolates the token so paths keep their leading slash.
   return !isInline ? (
     <div
-      className="shiki not-prose relative rounded-lg bg-card border border-border my-2 overflow-hidden"
+      className="shiki not-prose relative rounded-lg bg-card border border-border my-2 overflow-clip"
       data-highlight-mode={highlightMode}
       dir="ltr"
     >
-      {/* Menu bar */}
-      <div className="flex items-center justify-between px-4 py-2 bg-muted border-b border-border">
+      {/* Menu bar. It stays visible while a long block scrolls, which needs every
+          ancestor up to the chat scroller to clip rather than hide overflow. */}
+      <div className="sticky top-0 z-10 flex items-center justify-between px-4 py-2 bg-muted border-b border-border">
         {/* Left side - Language */}
         <div className="flex-1">
           {language && (
