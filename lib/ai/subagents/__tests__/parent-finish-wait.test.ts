@@ -248,6 +248,65 @@ describe("waitForPendingSubagentsOnFinish", () => {
     expect(midParts.some((part) => part.type === "tool-call")).toBe(false);
   });
 
+  it("releases a hanging shouldWait lookup promptly on abort and ignores a late rejection", async () => {
+    const controller = new AbortController();
+    let rejectLookup!: (error: Error) => void;
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const wrapped = waitForPendingSubagentsOnFinish(
+        makeModel([
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: finishUsage,
+          },
+        ]),
+        {
+          shouldWait: () =>
+            new Promise<boolean>((_resolve, reject) => {
+              rejectLookup = reject;
+              queueMicrotask(() => controller.abort());
+            }),
+        },
+      );
+
+      const parts = await collectStreamParts(wrapped, {
+        abortSignal: controller.signal,
+      });
+      expect(parts.some((part) => part.type === "tool-call")).toBe(false);
+      expect(parts.at(-1)).toMatchObject({
+        type: "finish",
+        finishReason: { unified: "stop", raw: "stop" },
+      });
+
+      rejectLookup(new Error("late convex error"));
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("removes its abort listener once shouldWait settles", async () => {
+    const controller = new AbortController();
+    const removeSpy = jest.spyOn(controller.signal, "removeEventListener");
+    const wrapped = waitForPendingSubagentsOnFinish(
+      makeModel([
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          usage: finishUsage,
+        },
+      ]),
+      { shouldWait: async () => false },
+    );
+
+    await collectStreamParts(wrapped, { abortSignal: controller.signal });
+    expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+  });
+
   it("executes the real wait_for_agents tool inside streamText and continues to the next step", async () => {
     let pending = true;
     const waitExecute = jest.fn(async () => {

@@ -1434,11 +1434,14 @@ export async function createAgentStream(
       };
     }
   };
-  const shouldWaitForDeferredSubagentsOnFinish = async (): Promise<boolean> => {
+  const shouldWaitForDeferredSubagentsOnFinish = async (
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
     const gate = ctx.subagentCompletionGate;
-    if (!gate || !stepHasDeferredSubagents) return false;
+    if (!gate || !stepHasDeferredSubagents || signal?.aborted) return false;
     try {
       const completionState = await gate.getState();
+      if (signal?.aborted) return false;
       const pending = requiresSubagentParentGate(
         completionState,
         stepInjectedClaims,
@@ -1449,6 +1452,7 @@ export async function createAgentStream(
       gate.onBlocked?.(completionState);
       return true;
     } catch {
+      if (signal?.aborted) return false;
       console.warn(
         JSON.stringify({
           timestamp: new Date().toISOString(),

@@ -10388,6 +10388,13 @@ describe("createAgentStream repeated compaction", () => {
       messages: [{ role: "user", content: "Pentest" }],
     });
     expect(ordinaryStep.toolChoice).toBeUndefined();
+    expect(
+      ordinaryStep.messages.some(
+        (message: { content?: unknown }) =>
+          typeof message.content === "string" &&
+          message.content.includes("cannot finish this response"),
+      ),
+    ).toBe(false);
     expect(onBlocked).not.toHaveBeenCalled();
 
     const maxSteps = state.configuredMaxSteps;
