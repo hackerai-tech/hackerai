@@ -413,7 +413,12 @@ export function useNextActions(options: Options): NextActionsController {
         if (
           response.status === 409 &&
           isRetryableNextActionsConflict(serverReason) &&
-          attempt < 3 &&
+          // An Agent chat closes at the end marker, seconds before its run may
+          // finish cleaning up and stop being active.
+          attempt <
+            (owner.mode === "agent" && serverReason === "source_active"
+              ? 5
+              : 3) &&
           !controller.signal.aborted
         ) {
           timer = setTimeout(() => void run(attempt + 1), 1_000);
