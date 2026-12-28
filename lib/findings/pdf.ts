@@ -67,7 +67,9 @@ export async function renderFindingsPdf(
         return `[U+${point.toString(16).toUpperCase().padStart(4, "0")}]`;
       })
       .join("");
-  const rawLines = renderFindingsMarkdown(report).split(/\r?\n/);
+  const rawLines = renderFindingsMarkdown(report, {
+    checkFormat: "plain",
+  }).split(/\r?\n/);
   const lines = rawLines.map(printable);
   doc.setTitle(report.title);
   doc.setAuthor("HackerAI");

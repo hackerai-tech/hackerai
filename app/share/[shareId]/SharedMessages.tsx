@@ -74,8 +74,8 @@ export function SharedMessages({ messages }: SharedMessagesProps) {
               className={`${
                 isUser
                   ? "w-full flex flex-col gap-1 items-end"
-                  : "w-full text-foreground"
-              } overflow-hidden`}
+                  : "flow-root w-full text-foreground"
+              } overflow-clip`}
             >
               {/* File/Image placeholders - rendered outside bubble */}
               {isUser && filePlaceholders.length > 0 && (
@@ -107,8 +107,8 @@ export function SharedMessages({ messages }: SharedMessagesProps) {
                   className={`${
                     isUser
                       ? "max-w-[80%] bg-secondary rounded-[18px] px-4 py-1.5 data-[multiline]:py-3 rounded-se-lg text-primary-foreground border border-border"
-                      : "w-full prose space-y-3 max-w-none dark:prose-invert min-w-0"
-                  } overflow-hidden`}
+                      : "flow-root w-full prose space-y-3 max-w-none dark:prose-invert min-w-0"
+                  } overflow-clip`}
                 >
                   {/* Message Parts */}
                   {isUser ? (

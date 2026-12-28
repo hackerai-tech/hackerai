@@ -119,6 +119,7 @@ interface ChatItemProps {
   title: string;
   projectId?: Id<"projects">;
   indentContent?: boolean;
+  isActive?: boolean;
   isBranched?: boolean;
   branchedFromTitle?: string;
   shareId?: string;
@@ -138,11 +139,256 @@ const CHAT_OPTION_DESTRUCTIVE_ITEM_CLASS =
 const CHAT_OPTIONS_SEPARATOR_CLASS = "mx-1 my-1 bg-border/80";
 const CHAT_OPTION_ICON_CLASS = "size-4 shrink-0 text-foreground/75";
 
-const ChatItem: React.FC<ChatItemProps> = ({
+interface ChatItemMenuItemsProps {
+  id: string;
+  projectId?: Id<"projects">;
+  isPinned: boolean;
+  desktopInteractions: boolean;
+  showMarkUnread: boolean;
+  showOpenInNewWindow: boolean;
+  movingProjectId: ReturnType<
+    typeof useMoveChatToProjectAction
+  >["movingDestination"];
+  closeMenus: () => void;
+  handleShare: (e: React.MouseEvent) => void;
+  handleCopyPrivateLink: () => Promise<void>;
+  handleRename: (e: React.MouseEvent) => void;
+  handleMarkUnread: () => void;
+  handlePin: (e: React.MouseEvent) => Promise<void>;
+  handleUnpin: (e: React.MouseEvent) => Promise<void>;
+  handleCreateProject: () => void;
+  handleProjectMove: (
+    nextProjectId: Id<"projects"> | null,
+    nextProjectName?: string,
+  ) => Promise<boolean>;
+  handleMoveToProject: (e: React.MouseEvent) => void;
+  handleDeleteClick: (e: React.MouseEvent) => void;
+}
+
+const ChatItemMenuItems: React.FC<ChatItemMenuItemsProps> = ({
+  id,
+  projectId,
+  isPinned,
+  desktopInteractions,
+  showMarkUnread,
+  showOpenInNewWindow,
+  movingProjectId,
+  closeMenus,
+  handleShare,
+  handleCopyPrivateLink,
+  handleRename,
+  handleMarkUnread,
+  handlePin,
+  handleUnpin,
+  handleCreateProject,
+  handleProjectMove,
+  handleMoveToProject,
+  handleDeleteClick,
+}) => {
+  const {
+    projects,
+    paginationStatus: projectPaginationStatus,
+    loadMoreProjects,
+  } = useSidebarProjectList();
+  const destinationProjects =
+    projects?.filter((project) => project._id !== projectId) ?? [];
+
+  return (
+    <>
+      <DropdownMenuItem
+        className={CHAT_OPTION_ITEM_CLASS}
+        onClick={handleShare}
+      >
+        <Share className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+        Share
+      </DropdownMenuItem>
+      {desktopInteractions ? (
+        <DropdownMenuItem
+          className={CHAT_OPTION_ITEM_CLASS}
+          onSelect={() => void handleCopyPrivateLink()}
+        >
+          <Link2 className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+          Copy private link
+        </DropdownMenuItem>
+      ) : null}
+      <DropdownMenuItem
+        className={CHAT_OPTION_ITEM_CLASS}
+        onClick={handleRename}
+      >
+        <Edit2 className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+        Rename
+      </DropdownMenuItem>
+      {showMarkUnread || showOpenInNewWindow ? (
+        <>
+          <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
+          {showMarkUnread ? (
+            <DropdownMenuItem
+              className={CHAT_OPTION_ITEM_CLASS}
+              onSelect={handleMarkUnread}
+            >
+              <CircleDot
+                className={CHAT_OPTION_ICON_CLASS}
+                aria-hidden="true"
+              />
+              Mark as unread
+            </DropdownMenuItem>
+          ) : null}
+          {showOpenInNewWindow ? (
+            <DropdownMenuItem
+              className={CHAT_OPTION_ITEM_CLASS}
+              onSelect={() => {
+                closeMenus();
+                void openTaskWindow(id);
+              }}
+            >
+              <AppWindow
+                className={CHAT_OPTION_ICON_CLASS}
+                aria-hidden="true"
+              />
+              Open in new window
+            </DropdownMenuItem>
+          ) : null}
+        </>
+      ) : null}
+      <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
+      {isPinned ? (
+        <DropdownMenuItem
+          className={CHAT_OPTION_ITEM_CLASS}
+          onClick={handleUnpin}
+        >
+          <PinOff className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+          Unpin
+        </DropdownMenuItem>
+      ) : (
+        <DropdownMenuItem
+          className={CHAT_OPTION_ITEM_CLASS}
+          onClick={handlePin}
+        >
+          <Pin className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+          Pin
+        </DropdownMenuItem>
+      )}
+      {projects && projects.length > 0 ? (
+        <DropdownMenuSub>
+          <DropdownMenuSubTrigger className={CHAT_OPTION_ITEM_CLASS}>
+            <FolderInput
+              className={CHAT_OPTION_ICON_CLASS}
+              aria-hidden="true"
+            />
+            Move to project
+          </DropdownMenuSubTrigger>
+          <DropdownMenuSubContent
+            className={CHAT_OPTIONS_CONTENT_CLASS}
+            onClick={(event) => event.stopPropagation()}
+          >
+            <DropdownMenuItem
+              className={CHAT_OPTION_ITEM_CLASS}
+              disabled={movingProjectId !== null}
+              onSelect={handleCreateProject}
+            >
+              <FolderPlus
+                className={CHAT_OPTION_ICON_CLASS}
+                aria-hidden="true"
+              />
+              New project
+            </DropdownMenuItem>
+            <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
+            {projectId ? (
+              <>
+                <DropdownMenuItem
+                  className={CHAT_OPTION_ITEM_CLASS}
+                  disabled={movingProjectId !== null}
+                  onSelect={() => void handleProjectMove(null)}
+                >
+                  <FolderMinus
+                    className={CHAT_OPTION_ICON_CLASS}
+                    aria-hidden="true"
+                  />
+                  Remove from project
+                </DropdownMenuItem>
+                {destinationProjects.length > 0 ? (
+                  <DropdownMenuSeparator
+                    className={CHAT_OPTIONS_SEPARATOR_CLASS}
+                  />
+                ) : null}
+              </>
+            ) : null}
+            {destinationProjects.map((project) => (
+              <DropdownMenuItem
+                key={project._id}
+                className={CHAT_OPTION_ITEM_CLASS}
+                disabled={movingProjectId !== null}
+                onSelect={() =>
+                  void handleProjectMove(project._id, project.name)
+                }
+              >
+                <Folder className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+                <span className="min-w-0 truncate" dir="auto">
+                  {project.name}
+                </span>
+              </DropdownMenuItem>
+            ))}
+            {projectPaginationStatus === "LoadingMore" ? (
+              <DropdownMenuItem className={CHAT_OPTION_ITEM_CLASS} disabled>
+                <LoaderCircle
+                  className={`${CHAT_OPTION_ICON_CLASS} animate-spin motion-reduce:animate-none`}
+                  aria-hidden="true"
+                />
+                Loading more projects…
+              </DropdownMenuItem>
+            ) : null}
+            {projectPaginationStatus === "CanLoadMore" && loadMoreProjects ? (
+              <DropdownMenuItem
+                className={CHAT_OPTION_ITEM_CLASS}
+                onSelect={(event) => {
+                  event.preventDefault();
+                  loadMoreProjects(10);
+                }}
+              >
+                <ListPlus
+                  className={CHAT_OPTION_ICON_CLASS}
+                  aria-hidden="true"
+                />
+                Show more projects
+              </DropdownMenuItem>
+            ) : null}
+          </DropdownMenuSubContent>
+        </DropdownMenuSub>
+      ) : (
+        <DropdownMenuItem
+          className={CHAT_OPTION_ITEM_CLASS}
+          onClick={handleMoveToProject}
+        >
+          <FolderInput className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
+          Move to project…
+        </DropdownMenuItem>
+      )}
+      <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
+      <DropdownMenuItem
+        variant="destructive"
+        onClick={handleDeleteClick}
+        className={CHAT_OPTION_DESTRUCTIVE_ITEM_CLASS}
+      >
+        <Trash2
+          className="size-4 shrink-0 text-destructive"
+          aria-hidden="true"
+        />
+        Delete
+      </DropdownMenuItem>
+    </>
+  );
+};
+
+interface ChatItemContentProps extends Omit<ChatItemProps, "isActive"> {
+  isCurrentlyActive: boolean;
+}
+
+const ChatItemContent: React.FC<ChatItemContentProps> = ({
   id,
   title,
   projectId,
   indentContent = false,
+  isCurrentlyActive,
   isBranched = false,
   branchedFromTitle,
   shareId,
@@ -154,7 +400,6 @@ const ChatItem: React.FC<ChatItemProps> = ({
 }) => {
   const taskTitle = formatTaskTitle(title);
   const router = useRouter();
-  const pathname = usePathname();
   const [isHovered, setIsHovered] = useState(false);
   const [isFocusedWithin, setIsFocusedWithin] = useState(false);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
@@ -184,7 +429,6 @@ const ChatItem: React.FC<ChatItemProps> = ({
     getChatNavigationRevision,
     setOptimisticChatId,
   } = useGlobalStateActions();
-  const optimisticChatId = useOptimisticChatId();
   const routePresentation = useOptionalChatRoutePresentation();
   const isMobile = useIsMobile();
   const { enabled: desktopEnabled, taskWindows } = useDesktopWorkflow();
@@ -197,21 +441,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
     movingDestination: movingProjectId,
     moveToProject: handleProjectMove,
   } = useMoveChatToProjectAction({ chatId: id, currentProjectId: projectId });
-  const {
-    projects,
-    paginationStatus: projectPaginationStatus,
-    loadMoreProjects,
-  } = useSidebarProjectList();
-  const destinationProjects =
-    projects?.filter((project) => project._id !== projectId) ?? [];
 
-  const routeChatId = getRouteChatIdFromPathname(pathname);
-  const selectedChatId = optimisticChatId ?? routeChatId;
-
-  // Check if this chat is currently active based on URL (usePathname so we re-render when route changes).
-  // During a route transition, prefer the clicked chat immediately so a busy
-  // streaming chat does not keep the old row highlighted until navigation commits.
-  const isCurrentlyActive = selectedChatId === id;
   const hasUnreadCompletion = useSidebarTaskUnreadCompletion({
     taskId: id,
     lastRunFinishedAt,
@@ -295,16 +525,6 @@ const ChatItem: React.FC<ChatItemProps> = ({
         onMouseDown: forwardRowDragEvent(dragListeners?.onMouseDown),
         onTouchStart: forwardRowDragEvent(dragListeners?.onTouchStart),
       };
-
-  useEffect(() => {
-    if (
-      optimisticChatId &&
-      (optimisticChatId === routeChatId ||
-        (optimisticChatId === NEW_CHAT_OPTIMISTIC_ID && routeChatId === null))
-    ) {
-      setOptimisticChatId(null);
-    }
-  }, [optimisticChatId, routeChatId, setOptimisticChatId]);
 
   useEffect(() => {
     return () => {
@@ -678,194 +898,31 @@ const ChatItem: React.FC<ChatItemProps> = ({
     }
   };
 
-  // The ellipsis and pointer menus render these same items, submenus and dialogs.
+  // The ellipsis and pointer menus render these same items, submenus and dialogs
+  // lazily so closed rows do not subscribe to SidebarProjectList updates.
   const showMarkUnread =
     desktopInteractions && !isCurrentlyActive && !hasUnreadCompletion;
   const showOpenInNewWindow = desktopInteractions && taskWindows;
-  const menuItems = (
-    <>
-      <DropdownMenuItem
-        className={CHAT_OPTION_ITEM_CLASS}
-        onClick={handleShare}
-      >
-        <Share className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-        Share
-      </DropdownMenuItem>
-      {desktopInteractions ? (
-        <DropdownMenuItem
-          className={CHAT_OPTION_ITEM_CLASS}
-          onSelect={() => void handleCopyPrivateLink()}
-        >
-          <Link2 className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-          Copy private link
-        </DropdownMenuItem>
-      ) : null}
-      <DropdownMenuItem
-        className={CHAT_OPTION_ITEM_CLASS}
-        onClick={handleRename}
-      >
-        <Edit2 className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-        Rename
-      </DropdownMenuItem>
-      {showMarkUnread || showOpenInNewWindow ? (
-        <>
-          <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
-          {showMarkUnread ? (
-            <DropdownMenuItem
-              className={CHAT_OPTION_ITEM_CLASS}
-              onSelect={handleMarkUnread}
-            >
-              <CircleDot
-                className={CHAT_OPTION_ICON_CLASS}
-                aria-hidden="true"
-              />
-              Mark as unread
-            </DropdownMenuItem>
-          ) : null}
-          {showOpenInNewWindow ? (
-            <DropdownMenuItem
-              className={CHAT_OPTION_ITEM_CLASS}
-              onSelect={() => {
-                closeMenus();
-                void openTaskWindow(id);
-              }}
-            >
-              <AppWindow
-                className={CHAT_OPTION_ICON_CLASS}
-                aria-hidden="true"
-              />
-              Open in new window
-            </DropdownMenuItem>
-          ) : null}
-        </>
-      ) : null}
-      <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
-      {isPinned ? (
-        <DropdownMenuItem
-          className={CHAT_OPTION_ITEM_CLASS}
-          onClick={handleUnpin}
-        >
-          <PinOff className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-          Unpin
-        </DropdownMenuItem>
-      ) : (
-        <DropdownMenuItem
-          className={CHAT_OPTION_ITEM_CLASS}
-          onClick={handlePin}
-        >
-          <Pin className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-          Pin
-        </DropdownMenuItem>
-      )}
-      {projects && projects.length > 0 ? (
-        <DropdownMenuSub>
-          <DropdownMenuSubTrigger className={CHAT_OPTION_ITEM_CLASS}>
-            <FolderInput
-              className={CHAT_OPTION_ICON_CLASS}
-              aria-hidden="true"
-            />
-            Move to project
-          </DropdownMenuSubTrigger>
-          <DropdownMenuSubContent
-            className={CHAT_OPTIONS_CONTENT_CLASS}
-            onClick={(event) => event.stopPropagation()}
-          >
-            <DropdownMenuItem
-              className={CHAT_OPTION_ITEM_CLASS}
-              disabled={movingProjectId !== null}
-              onSelect={handleCreateProject}
-            >
-              <FolderPlus
-                className={CHAT_OPTION_ICON_CLASS}
-                aria-hidden="true"
-              />
-              New project
-            </DropdownMenuItem>
-            <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
-            {projectId ? (
-              <>
-                <DropdownMenuItem
-                  className={CHAT_OPTION_ITEM_CLASS}
-                  disabled={movingProjectId !== null}
-                  onSelect={() => void handleProjectMove(null)}
-                >
-                  <FolderMinus
-                    className={CHAT_OPTION_ICON_CLASS}
-                    aria-hidden="true"
-                  />
-                  Remove from project
-                </DropdownMenuItem>
-                {destinationProjects.length > 0 ? (
-                  <DropdownMenuSeparator
-                    className={CHAT_OPTIONS_SEPARATOR_CLASS}
-                  />
-                ) : null}
-              </>
-            ) : null}
-            {destinationProjects.map((project) => (
-              <DropdownMenuItem
-                key={project._id}
-                className={CHAT_OPTION_ITEM_CLASS}
-                disabled={movingProjectId !== null}
-                onSelect={() =>
-                  void handleProjectMove(project._id, project.name)
-                }
-              >
-                <Folder className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-                <span className="min-w-0 truncate" dir="auto">
-                  {project.name}
-                </span>
-              </DropdownMenuItem>
-            ))}
-            {projectPaginationStatus === "LoadingMore" ? (
-              <DropdownMenuItem className={CHAT_OPTION_ITEM_CLASS} disabled>
-                <LoaderCircle
-                  className={`${CHAT_OPTION_ICON_CLASS} animate-spin motion-reduce:animate-none`}
-                  aria-hidden="true"
-                />
-                Loading more projects…
-              </DropdownMenuItem>
-            ) : null}
-            {projectPaginationStatus === "CanLoadMore" && loadMoreProjects ? (
-              <DropdownMenuItem
-                className={CHAT_OPTION_ITEM_CLASS}
-                onSelect={(event) => {
-                  event.preventDefault();
-                  loadMoreProjects(10);
-                }}
-              >
-                <ListPlus
-                  className={CHAT_OPTION_ICON_CLASS}
-                  aria-hidden="true"
-                />
-                Show more projects
-              </DropdownMenuItem>
-            ) : null}
-          </DropdownMenuSubContent>
-        </DropdownMenuSub>
-      ) : (
-        <DropdownMenuItem
-          className={CHAT_OPTION_ITEM_CLASS}
-          onClick={handleMoveToProject}
-        >
-          <FolderInput className={CHAT_OPTION_ICON_CLASS} aria-hidden="true" />
-          Move to project…
-        </DropdownMenuItem>
-      )}
-      <DropdownMenuSeparator className={CHAT_OPTIONS_SEPARATOR_CLASS} />
-      <DropdownMenuItem
-        variant="destructive"
-        onClick={handleDeleteClick}
-        className={CHAT_OPTION_DESTRUCTIVE_ITEM_CLASS}
-      >
-        <Trash2
-          className="size-4 shrink-0 text-destructive"
-          aria-hidden="true"
-        />
-        Delete
-      </DropdownMenuItem>
-    </>
-  );
+  const menuItemsProps: ChatItemMenuItemsProps = {
+    id,
+    projectId,
+    isPinned,
+    desktopInteractions,
+    showMarkUnread,
+    showOpenInNewWindow,
+    movingProjectId,
+    closeMenus,
+    handleShare,
+    handleCopyPrivateLink,
+    handleRename,
+    handleMarkUnread,
+    handlePin,
+    handleUnpin,
+    handleCreateProject,
+    handleProjectMove,
+    handleMoveToProject,
+    handleDeleteClick,
+  };
 
   return (
     <div
@@ -1043,7 +1100,9 @@ const ChatItem: React.FC<ChatItemProps> = ({
               className={CHAT_OPTIONS_CONTENT_CLASS}
               onClick={(e) => e.stopPropagation()}
             >
-              {menuItems}
+              {isDropdownOpen ? (
+                <ChatItemMenuItems {...menuItemsProps} />
+              ) : null}
             </DropdownMenuContent>
           </DropdownMenu>
         ) : null}
@@ -1056,7 +1115,7 @@ const ChatItem: React.FC<ChatItemProps> = ({
         className={CHAT_OPTIONS_CONTENT_CLASS}
         label={`Task options for ${taskTitle}`}
       >
-        {menuItems}
+        {isContextMenuOpen ? <ChatItemMenuItems {...menuItemsProps} /> : null}
       </PointMenu>
 
       {/* Rename Dialog */}
@@ -1191,6 +1250,42 @@ const ChatItem: React.FC<ChatItemProps> = ({
       ) : null}
     </div>
   );
+};
+
+const MemoChatItemContent = React.memo(ChatItemContent);
+
+const ChatItemWithRouteActive: React.FC<Omit<ChatItemProps, "isActive">> = (
+  props,
+) => {
+  const pathname = usePathname();
+  const optimisticChatId = useOptimisticChatId();
+  const { setOptimisticChatId } = useGlobalStateActions();
+  const routeChatId = getRouteChatIdFromPathname(pathname);
+  const selectedChatId = optimisticChatId ?? routeChatId;
+
+  useEffect(() => {
+    if (
+      optimisticChatId &&
+      (optimisticChatId === routeChatId ||
+        (optimisticChatId === NEW_CHAT_OPTIMISTIC_ID && routeChatId === null))
+    ) {
+      setOptimisticChatId(null);
+    }
+  }, [optimisticChatId, routeChatId, setOptimisticChatId]);
+
+  return (
+    <MemoChatItemContent
+      {...props}
+      isCurrentlyActive={selectedChatId === props.id}
+    />
+  );
+};
+
+const ChatItem: React.FC<ChatItemProps> = ({ isActive, ...props }) => {
+  if (isActive !== undefined) {
+    return <MemoChatItemContent {...props} isCurrentlyActive={isActive} />;
+  }
+  return <ChatItemWithRouteActive {...props} />;
 };
 
 export default React.memo(ChatItem);

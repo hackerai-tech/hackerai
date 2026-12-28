@@ -34,8 +34,10 @@ export const list = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return [];
-    if (!(await getOwnedChat(ctx, args.chatId, identity.subject))) return [];
+    // Before the chat: reading it re-runs this query on every chat write.
     const rows = await queuedMessagesForChat(ctx, args.chatId);
+    if (!rows.length) return [];
+    if (!(await getOwnedChat(ctx, args.chatId, identity.subject))) return [];
     const now = Date.now();
     return rows
       .filter((row) => row.user_id === identity.subject)

@@ -43,14 +43,14 @@ describe("paid daily free allowance", () => {
           if (costUsed >= costLimit) {
             return [0, "cost_limit_reached", requestsUsed, costUsed];
           }
-          if (requireExistingConsent === "1" && requestsUsed < 1) {
-            return [0, "consent_required", requestsUsed, costUsed];
-          }
           if (
             readRedisKey(reservationKey) != null ||
             (keys[3] && readRedisKey(keys[3]) != null)
           ) {
             return [0, "request_in_progress", requestsUsed, costUsed];
+          }
+          if (requireExistingConsent === "1" && requestsUsed < 1) {
+            return [0, "consent_required", requestsUsed, costUsed];
           }
           const nextRequests = requestsUsed + 1;
           redisStore.set(requestsKey, nextRequests);
@@ -861,5 +861,136 @@ describe("paid daily free allowance", () => {
       resetTimestamp: Date.parse("2026-06-13T00:00:00.000Z"),
     });
     expect(redisStore.get(june12Keys.requestsKey)).toBeUndefined();
+  });
+
+  it("batches status reads via mget when available and reserves in a single eval", async () => {
+    const mget = jest.fn(async (...keys: string[]) =>
+      keys.map((key) => readRedisKey(key) ?? null),
+    );
+    mockCreateRedisClient.mockReturnValue({
+      ...mockRedis,
+      mget,
+    });
+    const {
+      getPaidDailyFreeAllowanceStatus,
+      reservePaidDailyFreeAllowanceRequest,
+    } = getIsolatedModule();
+
+    const status = await getPaidDailyFreeAllowanceStatus(askContext);
+    expect(status.available).toBe(true);
+    expect(mget).toHaveBeenCalledTimes(1);
+    expect(mockRedis.get).not.toHaveBeenCalled();
+
+    mget.mockClear();
+    mockRedis.eval.mockClear();
+    const reservation = await reservePaidDailyFreeAllowanceRequest(askContext);
+    expect(reservation.allowed).toBe(true);
+    expect(mget).not.toHaveBeenCalled();
+    expect(mockRedis.get).not.toHaveBeenCalled();
+    expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+  });
+
+  it("executes the actual reservation Lua script and checks active leases before consent_required across UTC midnight", async () => {
+    const evalReserveLua = (
+      script: string,
+      keys: string[],
+      args: Array<number | string>,
+    ) => {
+      const redis = {
+        call: (cmd: string, ...cmdArgs: Array<string | number>) => {
+          const key = String(cmdArgs[0]);
+          if (cmd === "GET") {
+            const val = readRedisKey(key);
+            return val === undefined ? null : String(val);
+          }
+          if (cmd === "SET") {
+            const val = String(cmdArgs[1]);
+            const hasNx = cmdArgs.includes("NX");
+            if (hasNx && readRedisKey(key) !== undefined) return null;
+            redisStore.set(key, val);
+            const pxIdx = cmdArgs.indexOf("PX");
+            if (pxIdx !== -1) {
+              redisExpiry.set(key, Date.now() + Number(cmdArgs[pxIdx + 1]));
+            }
+            return "OK";
+          }
+          if (cmd === "INCRBY") {
+            const next = Number(readRedisKey(key) ?? 0) + Number(cmdArgs[1]);
+            redisStore.set(key, next);
+            return next;
+          }
+          if (cmd === "PEXPIRE") {
+            redisExpiry.set(key, Date.now() + Number(cmdArgs[1]));
+            return 1;
+          }
+          throw new Error(`Unsupported Redis command in Lua test: ${cmd}`);
+        },
+      };
+      // Translate the production Lua reservation script into executable JS so
+      // branch order and Redis key checks are verified against the real script.
+      const jsBody = script
+        .replace(/--[^\n]*/g, "")
+        .replace(/\bKEYS\[(\d+)\]/g, (_, i) => `KEYS[${Number(i) - 1}]`)
+        .replace(/\bARGV\[(\d+)\]/g, (_, i) => `ARGV[${Number(i) - 1}]`)
+        .replace(/\blocal\s+/g, "let ")
+        .replace(/\bif\s+(.+?)\s+then\b/g, "if ($1) {")
+        .replace(/\bend\b/g, "}")
+        .replace(/\band\b/g, "&&")
+        .replace(/\bor\b/g, "||")
+        .replace(/\bnot\s+/g, "!")
+        .replace(/return\s+\{([^}]+)\}/g, "return [$1];");
+      const fn = new Function(
+        "KEYS",
+        "ARGV",
+        "redis",
+        "tonumber",
+        "math",
+        jsBody,
+      );
+      return fn(keys, args.map(String), redis, (v: unknown) => Number(v), Math);
+    };
+
+    const luaRedis = {
+      get: mockRedis.get,
+      eval: jest.fn(
+        async (script: string, keys: string[], args: Array<number | string>) =>
+          evalReserveLua(script, keys, args),
+      ),
+    };
+    mockCreateRedisClient.mockReturnValue(luaRedis);
+
+    const {
+      getPaidDailyFreeAllowanceKeys,
+      reservePaidDailyFreeAllowanceRequest,
+    } = getIsolatedModule();
+
+    // Start an Agent run right before UTC midnight, leaving its lease active.
+    jest.setSystemTime(new Date("2026-06-11T23:59:30.000Z"));
+    const activeRun = await reservePaidDailyFreeAllowanceRequest(agentContext);
+    expect(activeRun.allowed).toBe(true);
+    expect(activeRun.redisReservation).toBeDefined();
+
+    // Cross UTC midnight: today's request counter is 0, while the Agent lease is still active.
+    jest.setSystemTime(new Date("2026-06-12T00:00:05.000Z"));
+    const blocked = await reservePaidDailyFreeAllowanceRequest(askContext, {
+      requireExistingConsent: true,
+    });
+    expect(blocked).toMatchObject({
+      allowed: false,
+      blockReason: "request_in_progress",
+      status: {
+        available: false,
+        unavailableReason: "request_in_progress",
+        requestsUsed: 0,
+      },
+    });
+    expect(blocked).not.toHaveProperty("redisReservation");
+
+    // Today's request counter remains untouched and the active lease is preserved.
+    const june12Keys = getPaidDailyFreeAllowanceKeys("user_123", "2026-06-12");
+    expect(redisStore.get(june12Keys.requestsKey)).toBeUndefined();
+    expect(redisStore.get(june12Keys.reservationKey)).toBe(
+      activeRun.redisReservation!.token,
+    );
   });
 });

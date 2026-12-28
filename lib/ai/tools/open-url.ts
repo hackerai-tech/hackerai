@@ -155,6 +155,7 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
         tokenCount: number;
         tokenBudget: number;
         possiblyBudgetTruncated: boolean;
+        prepared?: import("./utils/url-content").PreparedUrlContent;
         expiresAt: number;
       }
     | undefined;
@@ -221,6 +222,7 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
               snapshot.possiblyBudgetTruncated &&
               snapshot.tokenBudget < JINA_ESCALATED_TOKEN_BUDGET,
             verifiedEscalation: verifiedSnapshotEscalation,
+            prepared: snapshot.prepared,
           });
         }
         const shouldEscalateWithoutSnapshot = Boolean(
@@ -326,6 +328,7 @@ export const createOpenUrlTool = (context?: OpenUrlLogContext) => {
                   tokenCount: page.tokenCount,
                   tokenBudget,
                   possiblyBudgetTruncated,
+                  prepared: page.prepared,
                   expiresAt: Date.now() + 5 * 60_000,
                 }
               : undefined;

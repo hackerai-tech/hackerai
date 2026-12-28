@@ -511,6 +511,8 @@ describe("LocalSandboxClient cleanup", () => {
   // the TLS code in nested causes.
   it.each([
     ["SELF_SIGNED_CERT_IN_CHAIN", true],
+    // Node reports this one when a trusted intermediate's own issuer is missing.
+    ["UNABLE_TO_GET_ISSUER_CERT", true],
     ["UNABLE_TO_GET_ISSUER_CERT_LOCALLY", true],
     // An extra CA certificate cannot fix these.
     ["CERT_HAS_EXPIRED", false],

@@ -189,6 +189,7 @@ const recordSchema = z.object({
   artifactPaths: z.array(z.string().max(4096)).max(32),
 });
 export type TerminalExecutionRecord = z.infer<typeof recordSchema>;
+const RECORD_JSON_SCHEMA = z.toJSONSchema(recordSchema);
 
 export function terminalSandboxInstance(sandbox: AnySandbox): string {
   if (isCentrifugoSandbox(sandbox)) {
@@ -558,7 +559,7 @@ export function createTerminalRecordStore(
                   root,
                   directory,
                   sandboxInstance: terminalSandboxInstance(sandbox),
-                  schema: z.toJSONSchema(recordSchema),
+                  schema: RECORD_JSON_SCHEMA,
                   cutoff: Date.now() - TERMINAL_RECORD_RETENTION_MS,
                   maxRecords: MAX_RECORDS,
                 },

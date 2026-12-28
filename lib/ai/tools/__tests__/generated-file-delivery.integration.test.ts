@@ -273,6 +273,85 @@ describe("generated artifact delivery over HTTP", () => {
     );
   });
 
+  it.each(["cloud", "desktop"] as const)(
+    "separates upload command time from the other steps of a %s delivery",
+    async (type) => {
+      let now = 0;
+      const requests: string[] = [];
+      const step = (name: string, ms: number) => {
+        requests.push(name);
+        now += ms;
+      };
+      const sizeBytes = 700 * 1024;
+      const sandbox =
+        type === "cloud"
+          ? {
+              sandboxKind: "e2b",
+              commands: {
+                run: async (command: string) => {
+                  if (command.includes("curl")) step("upload", 1_800);
+                  else step("size", 1_200);
+                  return { stdout: `${sizeBytes}`, stderr: "", exitCode: 0 };
+                },
+              },
+            }
+          : {
+              sandboxKind: "centrifugo",
+              getConnectionInfo: () => ({ isDesktop: true }),
+              isWindows: () => false,
+              supportsNativeFileRelay: () => true,
+              files: {
+                stat: async (path: string) => {
+                  step("size", 1_200);
+                  return { kind: "file", path, sizeBytes };
+                },
+                uploadToUrl: async () => step("upload", 1_800),
+              },
+            };
+      const context = cloudContext("");
+      context.sandboxManager.getSandbox = async () => {
+        now += 5_000;
+        return { sandbox: sandbox as any };
+      };
+      context.sandboxManager.getSandboxInfo = () => ({ type });
+      jest.mocked(storage.getS3ObjectSizeBytes).mockImplementation(async () => {
+        step("registration", 250);
+        return sizeBytes;
+      });
+      jest.mocked(phLogger.event).mockClear();
+      const clock = jest
+        .spyOn(performance, "now")
+        .mockImplementation(() => now);
+      try {
+        const result = await (createGetTerminalFiles(context).execute as any)(
+          { files: ["/work/first-secret.txt", "/work/second-secret.txt"] },
+          { toolCallId: "timed-delivery" },
+        );
+        expect(result.failedFiles).toEqual([]);
+      } finally {
+        clock.mockRestore();
+      }
+
+      // Measuring sends nothing extra to the computer or to storage.
+      const perFile = ["size", "upload", "registration"];
+      expect(requests).toEqual([...perFile, ...perFile]);
+      expect(phLogger.event).toHaveBeenCalledTimes(1);
+      const [event, fields] = jest.mocked(phLogger.event).mock.calls[0];
+      expect(event).toBe("agent_file_delivery_completed");
+      expect(fields).toMatchObject({
+        observed_sandbox_types: [type],
+        duration_ms: 5_000 + 2 * (1_200 + 1_800 + 250),
+        upload_duration_ms: 2 * 1_800,
+        file_overhead_duration_ms: 2 * (1_200 + 250),
+        largest_delivered_size_group: "gt_100_kib_lte_1_mib",
+        total_delivered_size_group: "gt_1_mib_lte_10_mib",
+      });
+      expect(JSON.stringify(fields)).not.toMatch(
+        new RegExp(`secret|work|${sizeBytes}|${2 * sizeBytes}`),
+      );
+    },
+  );
+
   it("does not send a different same-named source after a real HTTP rejection", async () => {
     // The command adapter maps the conventional Cloud home into the isolated
     // fixture filesystem; both candidates exist with deliberately different bytes.

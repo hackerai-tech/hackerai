@@ -822,3 +822,50 @@ describe("steer parts in Agent work", () => {
     expect(JSON.stringify(items)).toContain("Use staging");
   });
 });
+
+describe("scheduled Agent tasks", () => {
+  const schedule = (
+    input: Record<string, unknown>,
+    output: Record<string, unknown>,
+  ) =>
+    part("tool-manage_schedules", {
+      toolCallId: "schedule-1",
+      state: "output-available",
+      input,
+      output,
+    });
+  const text = part("text", { text: "final answer" });
+
+  it.each([
+    [
+      "a created task",
+      { action: "create", prompt: "Check it" },
+      { success: true, schedule_id: "s1" },
+    ],
+    [
+      "a refused resume",
+      { action: "resume", schedule_id: "s1" },
+      { success: false, reason: "requires_user_confirmation" },
+    ],
+  ])("keeps %s visible outside the collapsed work", (_label, input, output) => {
+    const saved = schedule(input, output);
+    const result = splitWorkedForParts([saved, text]);
+    expect(result.savedResults).toEqual([{ part: saved, partIndex: 0 }]);
+    expect(result.workParts).toEqual([]);
+  });
+
+  it.each([
+    ["a report", { action: "create" }, { success: true, schedule_id: "s1" }],
+    ["a list", { action: "list" }, { success: true, schedules: [] }],
+    [
+      "a failed create",
+      { action: "create", prompt: "Check it" },
+      { success: false, reason: "agent_interval" },
+    ],
+  ])("leaves %s in the work", (_label, input, output) => {
+    const receipt = schedule(input, output);
+    const result = splitWorkedForParts([receipt, text]);
+    expect(result.savedResults).toEqual([]);
+    expect(result.workParts).toEqual([receipt]);
+  });
+});

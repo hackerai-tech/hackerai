@@ -136,4 +136,69 @@ describe("private artifact fallback", () => {
       await rm(base, { recursive: true });
     }
   });
+
+  it("hardens large scopes concurrently and skips chmod when already 0o700/0o600", async () => {
+    if (os.platform() === "win32" || typeof process.getuid !== "function") {
+      return;
+    }
+    const fsPromises = await import("node:fs/promises");
+    const base = await fsPromises.mkdtemp(
+      path.join(os.tmpdir(), "hackerai-artifact-noop-chmod-"),
+    );
+    const root = path.join(base, "terminal_full_output");
+    const scope = path.join(root, "scope-batch");
+    try {
+      await mkdir(scope, { recursive: true, mode: 0o700 });
+      await chmod(root, 0o700);
+      await chmod(scope, 0o700);
+
+      const files = Array.from({ length: 40 }, (_, i) =>
+        path.join(scope, `rec-${i}.json`),
+      );
+      await Promise.all(
+        files.map((file, i) =>
+          writeFile(file, `data-${i}`, { mode: i < 20 ? 0o600 : 0o644 }),
+        ),
+      );
+      await Promise.all(
+        files.map((file, i) => chmod(file, i < 20 ? 0o600 : 0o644)),
+      );
+
+      // First run tightens the 20 loose files and preserves the 20 already-0600 files.
+      await expect(hardenExistingTerminalArtifacts([root])).resolves.toBe(true);
+      for (const file of files) {
+        expect(await mode(file)).toBe(0o600);
+      }
+
+      // Second run on an already-hardened tree should not invoke handle.chmod at all.
+      const chmodCalls: number[] = [];
+      const realFsPromises =
+        jest.requireActual<typeof import("node:fs/promises")>(
+          "node:fs/promises",
+        );
+      const originalOpen = realFsPromises.open;
+      const openSpy = jest
+        .spyOn(realFsPromises, "open")
+        .mockImplementation(async (...args) => {
+          const handle = await originalOpen(...args);
+          const origChmod = handle.chmod.bind(handle);
+          handle.chmod = (async (m: number) => {
+            chmodCalls.push(m);
+            return origChmod(m);
+          }) as typeof handle.chmod;
+          return handle;
+        });
+      try {
+        await expect(hardenExistingTerminalArtifacts([root])).resolves.toBe(
+          true,
+        );
+        expect(openSpy).toHaveBeenCalled();
+        expect(chmodCalls).toHaveLength(0);
+      } finally {
+        openSpy.mockRestore();
+      }
+    } finally {
+      await rm(base, { recursive: true });
+    }
+  });
 });

@@ -153,6 +153,14 @@ const renderMessageItem = ({
   );
 
 describe("MessageItem WorkedFor rendering", () => {
+  it("lets sticky code headers in an answer reach the chat scroller", () => {
+    renderMessageItem({ mode: "ask" });
+    // A hidden overflow on any wrapper would become the header's scroller.
+    expect(
+      screen.getByText("final answer").closest(".overflow-hidden"),
+    ).toBeNull();
+  });
+
   it("does not call an invisible step marker visible Agent progress", () => {
     const { unmount } = renderMessageItem({
       mode: "agent",

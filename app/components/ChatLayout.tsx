@@ -13,7 +13,10 @@ import { usePathname } from "next/navigation";
 import Loading from "@/components/ui/loading";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useCompactTaskSidebar } from "@/hooks/use-workspace-layout";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarVisibilityCompat,
+} from "../contexts/sidebar-selectors";
 import { DesktopHistory } from "./DesktopHistory";
 import {
   DesktopWorkflowProvider,
@@ -101,7 +104,8 @@ function ChatLayoutContent({
   const isMobile = useIsMobile();
   const pathname = usePathname();
   const compactTaskSidebar = useCompactTaskSidebar();
-  const { chatSidebarOpen, setChatSidebarOpen, sidebarOpen } = useGlobalState();
+  const { chatSidebarOpen, setChatSidebarOpen } = useGlobalStateCoreCompat();
+  const { sidebarOpen } = useSidebarVisibilityCompat();
   const panelRef = useRef<HTMLDivElement>(null);
   const [compactSidebarOverlayOpen, setCompactSidebarOverlayOpen] =
     useState(false);

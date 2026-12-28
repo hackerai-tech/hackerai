@@ -1015,9 +1015,12 @@ function buildResponseHeaders(
 
 export const config = {
   matcher: [
+    // Both entries skip only /api/desktop/authorized-operation (in any letter case
+    // on Vercel), so nothing added to this proxy covers it: that route must do all
+    // of its own request checks.
     // Skip Next.js internals and all static files, unless found in search params
-    "/((?!_next|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|avif|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
+    "/((?!_next|api/desktop/authorized-operation$|[^?]*\\.(?:html?|css|js(?!on)|jpe?g|webp|avif|png|gif|svg|ttf|woff2?|ico|csv|docx?|xlsx?|zip|webmanifest)).*)",
     // Always run for API routes
-    "/(api|trpc)(.*)",
+    "/(api(?!/desktop/authorized-operation$)|trpc)(.*)",
   ],
 };

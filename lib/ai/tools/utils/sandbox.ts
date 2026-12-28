@@ -521,20 +521,27 @@ export const ensureSandboxConnection = async (
     options.reportStage?.("create");
     const resolveBuild =
       options.resolveTemplateBuild ?? resolveE2BTemplateBuild;
-    const { template: createTemplate, version: createVersion } =
-      await resolveBuild(createCluster.template, {
+    const [
+      { template: createTemplate, version: createVersion },
+      networkSettings,
+      reservation,
+    ] = await Promise.all([
+      resolveBuild(createCluster.template, {
         ...createCluster.connectionOptions,
         ...requestOptions,
-      });
+      }),
+      readNetworkSettings(userID),
+      options.reservation !== undefined
+        ? Promise.resolve(options.reservation)
+        : readCloudWorkspaceState(userID),
+    ]);
     signal?.throwIfAborted();
     // Shares the reconciliation builder, with the proxy of the cluster that
     // will host the workspace. Managed egress was validated before routing.
     const network = desiredE2BNetwork(
-      (await readNetworkSettings(userID))?.policy ?? DEFAULT_NETWORK_POLICY,
+      networkSettings?.policy ?? DEFAULT_NETWORK_POLICY,
       managedEgressForCluster(managedEgress, createCluster.cluster),
     );
-    const reservation =
-      options.reservation ?? (await readCloudWorkspaceState(userID));
     if (
       !reservation ||
       reservation.phase !== "provisioning" ||

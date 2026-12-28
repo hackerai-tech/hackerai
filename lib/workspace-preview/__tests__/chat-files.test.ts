@@ -1,4 +1,8 @@
-import { collectChatFiles, mergeSavedFileMessages } from "../chat-files";
+import {
+  collectChatFiles,
+  hasChatFiles,
+  mergeSavedFileMessages,
+} from "../chat-files";
 
 const result = (
   id: string,
@@ -245,4 +249,163 @@ it("does not mistake literal truncation markers in fully written source for an e
     partial: false,
     text: "const items = [...[1, 2]]; // [truncated]",
   });
+});
+
+it("caches settled historical messages across streaming updates while reflecting live trailing mutations", () => {
+  const settledMessages = Array.from({ length: 10 }, (_, i) => ({
+    id: `settled-${i}`,
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-file",
+        state: "output-available",
+        toolCallId: `call-read-${i}`,
+        input: { action: "read", path: `/reports/f-${i}.txt` },
+        output: {
+          content:
+            "Text file: /reports/f.txt\nLatest content with line numbers:\n" +
+            Array.from(
+              { length: 20 },
+              (_, line) => `${line + 1}|line-${line}`,
+            ).join("\n"),
+        },
+      },
+    ],
+  }));
+  const livePart: Record<string, unknown> = {
+    type: "tool-file",
+    state: "input-available",
+    toolCallId: "call-live",
+    input: { action: "write", path: "/reports/live.txt", text: "draft" },
+  };
+  const liveMessage = {
+    id: "live-msg",
+    role: "assistant",
+    parts: [livePart],
+  };
+
+  const first = collectChatFiles([...settledMessages, liveMessage]);
+  expect(first).toHaveLength(10);
+
+  const splitSpy = jest.spyOn(String.prototype, "split");
+  try {
+    // Mutate trailing message in place (mirroring @ai-sdk/react streaming updates).
+    livePart.state = "output-available";
+    livePart.output = {};
+    const second = collectChatFiles([...settledMessages, liveMessage]);
+
+    expect(second).toHaveLength(11);
+    expect(second[0]).toBe(first[0]);
+    expect(second[10]).toMatchObject({
+      path: "/reports/live.txt",
+      text: "draft",
+    });
+    // None of the 10 settled read outputs should be re-parsed with line splitting.
+    expect(splitSpy.mock.calls.filter(([sep]) => sep === "\n")).toHaveLength(0);
+  } finally {
+    splitSpy.mockRestore();
+  }
+});
+
+it("hasChatFiles matches collectChatFiles(messages).length > 0 and short-circuits on the first match", () => {
+  const emptyCases = [
+    [],
+    [{ id: "u1", role: "user", parts: [{ type: "text", text: "hi" }] }],
+    [
+      {
+        id: "a1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-file",
+            state: "input-available",
+            toolCallId: "pending",
+            input: { action: "read", path: "/a.txt" },
+          },
+          {
+            type: "tool-file",
+            state: "output-available",
+            toolCallId: "failed",
+            input: { action: "read", path: "/b.txt" },
+            output: { error: "ENOENT" },
+          },
+          {
+            type: "tool-file",
+            state: "output-available",
+            toolCallId: "no-content",
+            input: { action: "read", path: "/c.txt" },
+            output: { content: "too large" },
+          },
+        ],
+      },
+    ],
+  ];
+  for (const msgs of emptyCases) {
+    expect(hasChatFiles(msgs)).toBe(false);
+    expect(collectChatFiles(msgs)).toHaveLength(0);
+  }
+
+  const positiveCases = [
+    [result("r1", "cloud", "body")],
+    [
+      {
+        id: "w1",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-file",
+            state: "output-available",
+            toolCallId: "t1",
+            input: { action: "write", path: "/a.txt", text: "ok" },
+            output: {},
+          },
+        ],
+      },
+    ],
+    [
+      {
+        id: "s1",
+        role: "assistant",
+        fileDetails: [{ fileId: "f1", name: "report.pdf" }],
+      },
+    ],
+  ];
+  for (const msgs of positiveCases) {
+    expect(hasChatFiles(msgs)).toBe(true);
+    expect(collectChatFiles(msgs).length).toBeGreaterThan(0);
+  }
+
+  // First message has a saved file; 20 trailing numbered-read messages must not be parsed.
+  const trailingReads = Array.from({ length: 20 }, (_, i) => ({
+    id: `later-${i}`,
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-file",
+        state: "output-available",
+        toolCallId: `later-read-${i}`,
+        input: { action: "read", path: `/later-${i}.txt` },
+        output: {
+          content:
+            "Text file: /later.txt\nLatest content with line numbers:\n1|a\n2|b",
+        },
+      },
+    ],
+  }));
+  const splitSpy = jest.spyOn(String.prototype, "split");
+  try {
+    expect(
+      hasChatFiles([
+        {
+          id: "first-saved",
+          role: "assistant",
+          fileDetails: [{ fileId: "saved-1", name: "out.txt" }],
+        },
+        ...trailingReads,
+      ]),
+    ).toBe(true);
+    expect(splitSpy.mock.calls.filter(([sep]) => sep === "\n")).toHaveLength(0);
+  } finally {
+    splitSpy.mockRestore();
+  }
 });
