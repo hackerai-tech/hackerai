@@ -1,5 +1,5 @@
 import type { ReactNode } from "react";
-import { memo, useState, useMemo } from "react";
+import { memo, useCallback, useState, useMemo } from "react";
 import { useIsCodeFenceIncomplete } from "streamdown";
 import { CodeActionButtons } from "@/components/ui/code-action-buttons";
 import {
@@ -79,9 +79,9 @@ const CodeHighlightImpl = ({
         : "plain-unsupported"
     : "highlighted";
 
-  const handleToggleWrap = () => {
-    setIsWrapped(!isWrapped);
-  };
+  const handleToggleWrap = useCallback(() => {
+    setIsWrapped((prev) => !prev);
+  }, []);
 
   // Code is always LTR, including inside right-to-left Markdown blocks.
   // Streamdown's own code block sets this; this override must too. On inline
@@ -143,6 +143,7 @@ const CodeHighlightImpl = ({
             <ShikiCodeHighlighter
               language={language}
               delay={150}
+              cacheable={!isIncomplete}
               className={`shiki not-prose relative bg-card text-sm font-[450] text-card-foreground [&_pre]:!bg-transparent [&_pre]:px-[1em] [&_pre]:py-[1em] [&_pre]:rounded-none [&_pre]:m-0 ${
                 isWrapped
                   ? "[&_pre]:whitespace-pre-wrap [&_pre]:break-words [&_pre]:overflow-visible"
@@ -167,8 +168,40 @@ const CodeHighlightImpl = ({
   );
 };
 
+const areCodeHighlightPropsEqual = (
+  prev: CodeHighlightProps & Record<string, unknown>,
+  next: CodeHighlightProps & Record<string, unknown>,
+): boolean => {
+  if (prev.className !== next.className || prev.children !== next.children) {
+    return false;
+  }
+  const prevInline = prev.node
+    ? isInlineCode(prev.node as HastElementLike)
+    : undefined;
+  const nextInline = next.node
+    ? isInlineCode(next.node as HastElementLike)
+    : undefined;
+  if (prevInline !== nextInline) return false;
+
+  const prevKeys = Object.keys(prev);
+  const nextKeys = Object.keys(next);
+  if (prevKeys.length !== nextKeys.length) return false;
+  for (let index = 0; index < prevKeys.length; index++) {
+    const key = prevKeys[index];
+    if (key === "node" || key === "className" || key === "children") continue;
+    if (!Object.hasOwn(next, key) || !Object.is(prev[key], next[key])) {
+      return false;
+    }
+  }
+  return true;
+};
+
 // Memoize so finished code blocks don't re-highlight when sibling markdown
-// re-renders during streaming. Streaming code blocks still update because
-// `children` (the text) changes each token; Shiki's `delay={150}` throttles
-// the actual tokenization on top of that.
-export const CodeHighlight = memo(CodeHighlightImpl);
+// re-renders during streaming (including when Streamdown passes fresh HAST
+// `node` references for unchanged blocks). Streaming code blocks still update
+// because `children` (the text) changes each token; Shiki's `delay={150}`
+// throttles the actual tokenization on top of that.
+export const CodeHighlight = memo(
+  CodeHighlightImpl,
+  areCodeHighlightPropsEqual,
+);

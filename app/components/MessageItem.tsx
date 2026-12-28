@@ -68,6 +68,8 @@ const getUserMessagePreview = (text: string) => {
     .trimEnd();
 };
 
+const EMPTY_TERMINAL_OUTPUT_MAP = new Map<string, string>();
+
 interface MessageItemProps {
   message: ChatMessage;
   index: number;
@@ -340,6 +342,9 @@ export const MessageItem = memo(function MessageItem({
     workParts.length > 0 &&
     trailingTextParts.length > 0;
   const terminalOutputByToolCallId = useMemo(() => {
+    if (workProjection.terminalChunksByToolCallId.size === 0) {
+      return EMPTY_TERMINAL_OUTPUT_MAP;
+    }
     const outputByToolCallId = new Map<string, string>();
     for (const [
       toolCallId,
