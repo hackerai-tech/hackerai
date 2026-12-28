@@ -130,9 +130,19 @@ describe("AccountTab", () => {
       renewalIntervalCount: 1,
     } as never);
 
+    const expectedAmount = new Intl.NumberFormat(undefined, {
+      style: "currency",
+      currency: "USD",
+      maximumFractionDigits: 0,
+    })
+      .format(29)
+      .replace(/\s+/g, " ");
+
     render(<AccountTab />);
 
-    expect(await screen.findByText("Renews at $29 every month")).toBeVisible();
+    expect(
+      await screen.findByText(`Renews at ${expectedAmount} every month`),
+    ).toBeVisible();
   });
 
   it("shows scheduled cancellation state instead of the cancel action", async () => {

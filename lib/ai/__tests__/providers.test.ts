@@ -699,6 +699,32 @@ describe("OpenRouter request normalization", () => {
     expect(unrouted).toEqual({ zdr: true });
   });
 
+  it("counts multibyte request bodies without copying them into a byte array", async () => {
+    const body = "é".repeat(OPENROUTER_REQUEST_MAX_BYTES / 2);
+    const fetchMock = jest.fn().mockResolvedValue(new Response("ok"));
+    const patchedFetch = createOpenRouterPatchFetch(fetchMock);
+    const encode = jest.spyOn(TextEncoder.prototype, "encode");
+    const warn = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+    try {
+      const request = (value: string) =>
+        patchedFetch("https://openrouter.test/chat", {
+          method: "POST",
+          body: value,
+        });
+      expect((await request(body)).status).toBe(200);
+      expect((await request(body + "x")).status).toBe(413);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(encode.mock.calls.some(([value]) => value?.startsWith("é"))).toBe(
+        false,
+      );
+    } finally {
+      encode.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
   it("allows a request exactly at the complete serialized byte limit", async () => {
     const fetchMock = jest
       .fn()

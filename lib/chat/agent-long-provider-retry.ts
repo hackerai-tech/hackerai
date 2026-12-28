@@ -1043,8 +1043,8 @@ const normalizeAssistantLoopText = (text: string): string =>
     .replace(/\s+/g, " ")
     .trim();
 
-const tokenizeAssistantLoopText = (text: string): string[] =>
-  normalizeAssistantLoopText(text).match(/[a-z0-9_./:-]+/g) ?? [];
+const tokenizeNormalizedAssistantLoopText = (normalized: string): string[] =>
+  normalized.match(/[a-z0-9_./:-]+/g) ?? [];
 
 const tokenSliceEquals = (
   tokens: string[],
@@ -1060,6 +1060,11 @@ const tokenSliceEquals = (
   return true;
 };
 
+const INTERRUPTED_LOOP_MIN_LENGTH = 8;
+const INTERRUPTED_LOOP_MAX_LENGTH = 32;
+const INTERRUPTED_LOOP_MIN_COUNT = 6;
+const INTERRUPTED_LOOP_MIN_REPEATED_TOKENS = 96;
+
 // A model can repeat a longer block with a short, changing transition between
 // copies. Require sustained, dense repetition so ordinary recurring labels or
 // references do not trigger recovery. Bound work independently of answer size.
@@ -1067,25 +1072,61 @@ const detectInterruptedTextLoop = (
   tokens: string[],
 ): AssistantContentLoopDetection => {
   const tail = tokens.slice(-256);
-  for (let length = 8; length <= 32; length++) {
+  if (tail.length < INTERRUPTED_LOOP_MIN_REPEATED_TOKENS) {
+    return NO_ASSISTANT_CONTENT_LOOP;
+  }
+
+  // Exact frequency pre-filter: any matching phrase of length L >= 8 with
+  // count >= 6 non-overlapping copies and count * L >= 96 consists exclusively
+  // of tokens appearing >= 6 times in `tail`, occupying at least 96 indices.
+  const tokenFreq = new Map<string, number>();
+  for (let i = 0; i < tail.length; i++) {
+    const token = tail[i];
+    tokenFreq.set(token, (tokenFreq.get(token) ?? 0) + 1);
+  }
+  const eligibleRun = new Uint16Array(tail.length);
+  let eligibleCount = 0;
+  let run = 0;
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if ((tokenFreq.get(tail[i]) ?? 0) >= INTERRUPTED_LOOP_MIN_COUNT) {
+      run += 1;
+      eligibleCount += 1;
+    } else {
+      run = 0;
+    }
+    eligibleRun[i] = run;
+  }
+  if (eligibleCount < INTERRUPTED_LOOP_MIN_REPEATED_TOKENS) {
+    return NO_ASSISTANT_CONTENT_LOOP;
+  }
+
+  for (
+    let length = INTERRUPTED_LOOP_MIN_LENGTH;
+    length <= INTERRUPTED_LOOP_MAX_LENGTH;
+    length++
+  ) {
     const phrases = new Map<
       string,
       { start: number; end: number; count: number }
     >();
+    let maxCount = 0;
     for (let start = 0; start + length <= tail.length; start++) {
+      if (eligibleRun[start] < length) continue;
       const phrase = tail.slice(start, start + length).join(" ");
       const previous = phrases.get(phrase);
       if (!previous) {
         phrases.set(phrase, { start, end: start + length, count: 1 });
+        if (maxCount < 1) maxCount = 1;
         continue;
       }
       if (start < previous.end) continue;
       previous.end = start + length;
       previous.count++;
+      if (previous.count > maxCount) maxCount = previous.count;
       const repeatedTokens = previous.count * length;
       if (
-        previous.count >= 6 &&
-        repeatedTokens >= 96 &&
+        previous.count >= INTERRUPTED_LOOP_MIN_COUNT &&
+        repeatedTokens >= INTERRUPTED_LOOP_MIN_REPEATED_TOKENS &&
         repeatedTokens / (previous.end - previous.start) >= 0.7
       ) {
         return {
@@ -1095,6 +1136,15 @@ const detectInterruptedTextLoop = (
           repeatCount: previous.count,
         };
       }
+    }
+    // Every k >= 6 disjoint copies of a length-L (L >= 8) phrase induce at
+    // least k >= 6 disjoint copies of its 8-token prefix, which greedy
+    // left-to-right selection is guaranteed to achieve at length === 8.
+    if (
+      length === INTERRUPTED_LOOP_MIN_LENGTH &&
+      maxCount < INTERRUPTED_LOOP_MIN_COUNT
+    ) {
+      return NO_ASSISTANT_CONTENT_LOOP;
     }
   }
   return NO_ASSISTANT_CONTENT_LOOP;
@@ -1108,7 +1158,7 @@ export const detectAssistantContentLoopFromText = (
     return NO_ASSISTANT_CONTENT_LOOP;
   }
 
-  const tokens = tokenizeAssistantLoopText(normalized);
+  const tokens = tokenizeNormalizedAssistantLoopText(normalized);
   if (tokens.length < MIN_ASSISTANT_LOOP_TOKENS) {
     return NO_ASSISTANT_CONTENT_LOOP;
   }

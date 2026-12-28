@@ -234,47 +234,76 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     invoice &&
     (renewalPaymentRequired || invoice.status === "paid") &&
     isCurrentAutomaticRenewal(currentSubscription, invoice, stripeCustomerId);
-  let renewalPaymentFailure: SubscriptionCancellationStatus["renewalPaymentFailure"];
-  if (renewalPaymentRequired && typeof invoice === "object" && invoice) {
-    const paymentIntentId = invoicePaymentIntentId(invoice);
-    if (paymentIntentId) {
-      try {
-        const paymentIntent =
-          await stripe.paymentIntents.retrieve(paymentIntentId);
-        const paymentError = paymentIntent.last_payment_error;
-        // An attempt awaiting bank verification may have no recorded error.
-        if (paymentIntent.status === "requires_action") {
-          renewalPaymentFailure = "authentication_required";
-        } else if (paymentError) {
-          const group = paymentFailureGroup({
-            failureCode: paymentError.code,
-            declineCode: paymentError.decline_code,
-          });
-          if (group === "insufficient_funds") {
-            renewalPaymentFailure = "insufficient_funds";
-          } else if (group === "authentication_failed") {
-            renewalPaymentFailure = "authentication_required";
-          } else if (
-            paymentError.decline_code ||
-            group === "card_declined" ||
-            group === "generic_decline" ||
-            group === "do_not_honor" ||
-            group === "transaction_not_allowed" ||
-            paymentError.code === "payment_method_provider_decline"
-          ) {
-            // A processing error alone does not establish a decline.
-            renewalPaymentFailure = "declined";
-          }
-        }
-      } catch (error) {
-        // The open invoice remains authoritative if Stripe cannot provide the
-        // attempt detail. Do not turn a status check into a billing outage.
-        phLogger.error("billing_renewal_attempt_lookup_failed", {
-          event: "billing_renewal_attempt_lookup_failed",
+  const item = currentSubscription.items?.data[0];
+  const price = item?.price;
+  const renewalAmountDollars =
+    price?.unit_amount == null
+      ? undefined
+      : (price.unit_amount * (item.quantity ?? 1)) / 100;
+  const cancelAtPeriodEnd = currentSubscription.cancel_at_period_end === true;
+  const currentPeriodEnd = subscriptionCurrentPeriodEndMs(currentSubscription);
+  const pause = cancelAtPeriodEnd
+    ? subscriptionPauseFromMetadata(currentSubscription.metadata)
+    : null;
+
+  const paymentIntentId =
+    renewalPaymentRequired && typeof invoice === "object" && invoice
+      ? invoicePaymentIntentId(invoice)
+      : undefined;
+
+  const [paymentIntentResult, pendingChange, canSwitchToAnnual, renewalSwitch] =
+    await Promise.all([
+      paymentIntentId
+        ? stripe.paymentIntents.retrieve(paymentIntentId).catch((error) => {
+            // The open invoice remains authoritative if Stripe cannot provide
+            // the attempt detail. Do not turn a status check into a billing outage.
+            phLogger.error("billing_renewal_attempt_lookup_failed", {
+              event: "billing_renewal_attempt_lookup_failed",
+              ...billingFields,
+              stripe_invoice_id: latestInvoiceId,
+              error,
+            });
+            return undefined;
+          })
+        : Promise.resolve(undefined),
+      resolvePendingPlanChange(currentSubscription.schedule, price?.id),
+      annualSwitchTier(stripe, currentSubscription).catch((error) => {
+        phLogger.error("billing_subscription_status_action_failed", {
+          event: "billing_subscription_status_action_failed",
           ...billingFields,
-          stripe_invoice_id: latestInvoiceId,
+          stage: "annual_switch_eligibility",
           error,
         });
+        return null;
+      }),
+      renewalSwitchLookup ?? Promise.resolve(undefined),
+    ]);
+
+  let renewalPaymentFailure: SubscriptionCancellationStatus["renewalPaymentFailure"];
+  if (paymentIntentResult) {
+    const paymentError = paymentIntentResult.last_payment_error;
+    // An attempt awaiting bank verification may have no recorded error.
+    if (paymentIntentResult.status === "requires_action") {
+      renewalPaymentFailure = "authentication_required";
+    } else if (paymentError) {
+      const group = paymentFailureGroup({
+        failureCode: paymentError.code,
+        declineCode: paymentError.decline_code,
+      });
+      if (group === "insufficient_funds") {
+        renewalPaymentFailure = "insufficient_funds";
+      } else if (group === "authentication_failed") {
+        renewalPaymentFailure = "authentication_required";
+      } else if (
+        paymentError.decline_code ||
+        group === "card_declined" ||
+        group === "generic_decline" ||
+        group === "do_not_honor" ||
+        group === "transaction_not_allowed" ||
+        paymentError.code === "payment_method_provider_decline"
+      ) {
+        // A processing error alone does not establish a decline.
+        renewalPaymentFailure = "declined";
       }
     }
   }
@@ -288,35 +317,7 @@ export default async function getSubscriptionCancellationStatusAction(): Promise
     invoice.next_payment_attempt * 1000 > Date.now()
       ? invoice.next_payment_attempt * 1000
       : undefined;
-  const item = currentSubscription.items?.data[0];
-  const price = item?.price;
-  const renewalAmountDollars =
-    price?.unit_amount == null
-      ? undefined
-      : (price.unit_amount * (item.quantity ?? 1)) / 100;
-  const cancelAtPeriodEnd = currentSubscription.cancel_at_period_end === true;
-  const currentPeriodEnd = subscriptionCurrentPeriodEndMs(currentSubscription);
-  const pause = cancelAtPeriodEnd
-    ? subscriptionPauseFromMetadata(currentSubscription.metadata)
-    : null;
-  const pendingChange = await resolvePendingPlanChange(
-    currentSubscription.schedule,
-    price?.id,
-  );
   const pendingPrice = pendingChange?.price;
-  const canSwitchToAnnual = await annualSwitchTier(
-    stripe,
-    currentSubscription,
-  ).catch((error) => {
-    phLogger.error("billing_subscription_status_action_failed", {
-      event: "billing_subscription_status_action_failed",
-      ...billingFields,
-      stage: "annual_switch_eligibility",
-      error,
-    });
-    return null;
-  });
-  const renewalSwitch = await renewalSwitchLookup;
   return {
     billingAccountAvailable: true,
     ...(pendingUltraUpgrade && { pendingUltraUpgrade }),

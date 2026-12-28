@@ -178,6 +178,72 @@ describe("subagent contracts", () => {
     ).toThrow(/requires at least one reproduction step/i);
   });
 
+  const rejected = {
+    verdict: "rejected",
+    confidence: "high",
+    summary: "The other account's order is not returned.",
+    reproduction_steps: [
+      "Requested an order as its owner (200), then as another account (404).",
+    ],
+    evidence_refs: ["/tmp/check/other-account.http"],
+    limitations: [],
+    recommended_severity: "info",
+  };
+
+  it("accepts a rejected verdict backed by a performed check and counterevidence", () => {
+    expect(securityValidationResultSchema.safeParse(rejected).success).toBe(
+      true,
+    );
+  });
+
+  it.each([
+    ["counterevidence", { evidence_refs: [] }],
+    ["a performed check", { reproduction_steps: [] }],
+    ["both", { evidence_refs: [], reproduction_steps: [] }],
+  ])("refuses a rejected verdict without %s", (_missing, override) => {
+    const result = securityValidationResultSchema.safeParse({
+      ...rejected,
+      ...override,
+    });
+    expect(result.error?.issues[0]?.message).toMatch(
+      /rejected validation requires at least one performed control/i,
+    );
+    expect(
+      securityValidationResultSchema.safeParse({
+        ...rejected,
+        ...override,
+        verdict: "inconclusive",
+      }).success,
+    ).toBe(true);
+  });
+
+  it.each(["confirmed", "rejected"])(
+    "refuses a %s verdict that depends on an unverified assumption",
+    (verdict) => {
+      const result = { ...rejected, verdict };
+      const unverified_assumptions = ["The second account is a normal user."];
+      expect(
+        securityValidationResultSchema.safeParse({
+          ...result,
+          unverified_assumptions,
+        }).error?.issues[0]?.message,
+      ).toMatch(/must be inconclusive/i);
+      expect(
+        securityValidationResultSchema.safeParse({
+          ...result,
+          unverified_assumptions: [],
+        }).success,
+      ).toBe(true);
+      expect(
+        securityValidationResultSchema.parse({
+          ...result,
+          verdict: "inconclusive",
+          unverified_assumptions,
+        }),
+      ).toMatchObject({ unverified_assumptions });
+    },
+  );
+
   it("keeps Trigger and failure internals out of the parent validation result", () => {
     const result = agentValidationResultSchema.parse({
       profile: "security_validation",

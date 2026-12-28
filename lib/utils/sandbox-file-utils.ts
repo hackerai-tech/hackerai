@@ -256,10 +256,13 @@ const ACQUISITION_ERROR_NAMES = new Set([
 
 const logLocalAttachmentDebug = (
   event: string,
-  data: Record<string, unknown>,
+  data: Record<string, unknown> | (() => Record<string, unknown>),
 ) => {
   if (process.env.NODE_ENV !== "development") return;
-  console.info(`[local-attachments] ${event}`, data);
+  console.info(
+    `[local-attachments] ${event}`,
+    typeof data === "function" ? data() : data,
+  );
 };
 
 const readReportedCommandExitCode = (error: unknown): number | null => {
@@ -1020,65 +1023,82 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
   /** The tag text appended to each user message, for a compact transfer. */
   attachmentTags: LocalDesktopAttachmentTag[];
 } => {
-  const clonedMessages =
-    typeof structuredClone === "function"
-      ? structuredClone(messages)
-      : JSON.parse(JSON.stringify(messages));
-  const preparedMessages = stripLocalDesktopSourcePaths(
-    clonedMessages,
-  ) as UIMessage[];
   const sandboxFiles: SandboxFile[] = [];
   const attachmentTags: LocalDesktopAttachmentTag[] = [];
   const lastUserIdx = getLastUserMessageIndex(messages);
   const queuedPaths = new Set<string>();
 
-  messages.forEach((message, messageIndex) => {
-    if (message.role !== "user" || !message.parts) return;
+  const preparedMessages = messages.map((message, messageIndex) => {
+    const parts = message.parts as any[] | undefined;
+    if (!parts || parts.length === 0) return message;
+
+    let hasLocalDesktopPart = false;
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part?.type === "file" && part.storage === "local-desktop") {
+        hasLocalDesktopPart = true;
+        break;
+      }
+    }
+    if (!hasLocalDesktopPart) return message;
 
     const tags: string[] = [];
     const fileIndexes: number[] = [];
     let desktopFileIndex = 0;
-    (message.parts as any[]).forEach((part) => {
-      if (part?.type !== "file" || part.storage !== "local-desktop") return;
-      const fileIndex = desktopFileIndex++;
-      if (!part.localPath) return;
-      fileIndexes.push(fileIndex);
-      const sanitizedName = sanitizeFilenameForTerminal(
-        part.name || part.filename || "file",
-      );
-      const localPath = getSandboxAttachmentLocalPath(
-        uploadBasePath,
-        sanitizedName,
-        part,
-      );
-      if (messageIndex === lastUserIdx && !queuedPaths.has(localPath)) {
-        queuedPaths.add(localPath);
-        sandboxFiles.push({
-          kind: "localPath",
-          path: part.localPath,
-          localPath,
-        });
+    const nextParts: any[] = new Array(parts.length);
+
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i];
+      if (part?.type !== "file" || part.storage !== "local-desktop") {
+        nextParts[i] = part;
+        continue;
       }
-      tags.push(
-        formatSandboxAttachmentTag(
-          sanitizedName,
-          localPath,
-          messageIndex === lastUserIdx
-            ? "requested_this_run"
-            : "not_requested_this_run",
-          messageIndex === lastUserIdx
-            ? undefined
-            : getLegacySandboxAttachmentLocalPath(
-                uploadBasePath,
-                sanitizedName,
-              ),
-        ),
-      );
-    });
+
+      if (message.role === "user") {
+        const fileIndex = desktopFileIndex++;
+        if (part.localPath) {
+          fileIndexes.push(fileIndex);
+          const sanitizedName = sanitizeFilenameForTerminal(
+            part.name || part.filename || "file",
+          );
+          const localPath = getSandboxAttachmentLocalPath(
+            uploadBasePath,
+            sanitizedName,
+            part,
+          );
+          if (messageIndex === lastUserIdx && !queuedPaths.has(localPath)) {
+            queuedPaths.add(localPath);
+            sandboxFiles.push({
+              kind: "localPath",
+              path: part.localPath,
+              localPath,
+            });
+          }
+          tags.push(
+            formatSandboxAttachmentTag(
+              sanitizedName,
+              localPath,
+              messageIndex === lastUserIdx
+                ? "requested_this_run"
+                : "not_requested_this_run",
+              messageIndex === lastUserIdx
+                ? undefined
+                : getLegacySandboxAttachmentLocalPath(
+                    uploadBasePath,
+                    sanitizedName,
+                  ),
+            ),
+          );
+        }
+      }
+
+      const { localPath: _localPath, ...safePart } = part;
+      nextParts[i] = safePart;
+    }
 
     if (tags.length > 0) {
       const text = tags.join("\n");
-      (preparedMessages[messageIndex].parts as any[]).push({
+      nextParts.push({
         type: "text",
         text,
       });
@@ -1089,13 +1109,18 @@ export const prepareLocalDesktopAttachmentsForTrigger = (
         requestedThisRun: messageIndex === lastUserIdx,
       });
     }
+
+    return {
+      ...message,
+      parts: nextParts,
+    } as UIMessage;
   });
 
-  logLocalAttachmentDebug("prepared-trigger-local-files", {
+  logLocalAttachmentDebug("prepared-trigger-local-files", () => ({
     fileCount: sandboxFiles.length,
     scrubbedHasLocalPath:
       JSON.stringify(preparedMessages).includes("localPath"),
-  });
+  }));
 
   return { messages: preparedMessages, sandboxFiles, attachmentTags };
 };

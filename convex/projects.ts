@@ -102,18 +102,20 @@ const detachNextProjectTasksBatch = async (
     )
     .take(PROJECT_TASK_DETACH_BATCH_SIZE + 1);
 
-  for (const task of tasks.slice(0, PROJECT_TASK_DETACH_BATCH_SIZE)) {
-    await ctx.scheduler.runAfter(0, internal.findings.syncChatFindingProject, {
-      chatId: task.id,
-      userId,
-      cursor: null,
-    });
-    await ctx.db.patch(task._id, {
-      project_id: undefined,
-      agent_approval_grants: undefined,
-      saved_login_ids: undefined,
-    });
-  }
+  await Promise.all(
+    tasks.slice(0, PROJECT_TASK_DETACH_BATCH_SIZE).flatMap((task) => [
+      ctx.scheduler.runAfter(0, internal.findings.syncChatFindingProject, {
+        chatId: task.id,
+        userId,
+        cursor: null,
+      }),
+      ctx.db.patch(task._id, {
+        project_id: undefined,
+        agent_approval_grants: undefined,
+        saved_login_ids: undefined,
+      }),
+    ]),
+  );
 
   if (
     tasks.length > PROJECT_TASK_DETACH_BATCH_SIZE ||
@@ -180,8 +182,8 @@ export const listProjects = query({
 
     const isFirstPage =
       args.paginationOpts.cursor == null || args.paginationOpts.cursor === "";
-    const pinnedProjects = isFirstPage
-      ? await ctx.db
+    const pinnedProjectsPromise = isFirstPage
+      ? ctx.db
           .query("projects")
           .withIndex("by_user_and_pinned", (q) =>
             q.eq("user_id", identity.subject).gt("pinned_at", 0),
@@ -189,21 +191,24 @@ export const listProjects = query({
           .filter((q) => q.eq(q.field("deletion_started_at"), undefined))
           .order("desc")
           .take(MAX_PROJECTS_PER_USER)
-      : [];
+      : Promise.resolve([]);
 
-    const result = await ctx.db
-      .query("projects")
-      .withIndex("by_user_and_created", (q) =>
-        q.eq("user_id", identity.subject),
-      )
-      .filter((q) =>
-        q.and(
-          q.eq(q.field("pinned_at"), undefined),
-          q.eq(q.field("deletion_started_at"), undefined),
-        ),
-      )
-      .order("desc")
-      .paginate(args.paginationOpts);
+    const [pinnedProjects, result] = await Promise.all([
+      pinnedProjectsPromise,
+      ctx.db
+        .query("projects")
+        .withIndex("by_user_and_created", (q) =>
+          q.eq("user_id", identity.subject),
+        )
+        .filter((q) =>
+          q.and(
+            q.eq(q.field("pinned_at"), undefined),
+            q.eq(q.field("deletion_started_at"), undefined),
+          ),
+        )
+        .order("desc")
+        .paginate(args.paginationOpts),
+    ]);
 
     return {
       ...result,
@@ -365,21 +370,23 @@ export const getProjectThreads = query({
           .filter((id): id is string => id !== undefined),
       ),
     ];
-    const branchedChats = await Promise.all(
-      branchedIds.map((id) =>
-        ctx.db
-          .query("chats")
-          .withIndex("by_chat_id", (q) => q.eq("id", id))
-          .first(),
+    const [branchedChats, attention] = await Promise.all([
+      Promise.all(
+        branchedIds.map((id) =>
+          ctx.db
+            .query("chats")
+            .withIndex("by_chat_id", (q) => q.eq("id", id))
+            .first(),
+        ),
       ),
-    );
+      getSidebarChatAttention(ctx, result.page),
+    ]);
     const branchedChatMap = new Map(
       branchedChats
         .filter((chat): chat is NonNullable<typeof chat> => chat !== null)
         .map((chat) => [chat.id, chat]),
     );
 
-    const attention = await getSidebarChatAttention(ctx, result.page);
     return {
       ...result,
       page: result.page.map((chat, index) => {

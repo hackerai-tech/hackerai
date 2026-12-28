@@ -8,6 +8,10 @@ import {
 import { type ComponentProps, useState } from "react";
 import { ComputerWorkspace } from "../ComputerWorkspace";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
+import {
+  extractAllSidebarContent,
+  extractSidebarContentFromMessage,
+} from "@/lib/utils/sidebar-utils";
 import type { SidebarContent } from "@/types/chat";
 
 jest.mock("@/lib/workspace-preview/chat-files", () => {
@@ -17,6 +21,18 @@ jest.mock("@/lib/workspace-preview/chat-files", () => {
   return {
     ...actual,
     collectChatFiles: jest.fn(actual.collectChatFiles),
+  };
+});
+jest.mock("@/lib/utils/sidebar-utils", () => {
+  const actual = jest.requireActual<typeof import("@/lib/utils/sidebar-utils")>(
+    "@/lib/utils/sidebar-utils",
+  );
+  return {
+    ...actual,
+    extractAllSidebarContent: jest.fn(actual.extractAllSidebarContent),
+    extractSidebarContentFromMessage: jest.fn(
+      actual.extractSidebarContentFromMessage,
+    ),
   };
 });
 import { downloadFile } from "@/lib/utils/file-download";
@@ -1422,4 +1438,56 @@ it("does not re-emit workspace persistence on streaming chunks for the same acti
   }
 
   expect(onWorkspaceStateChange).toHaveBeenCalledTimes(1);
+});
+
+it("reuses extracted activityExecutions for default latest activity without re-scanning messages", () => {
+  jest.mocked(extractAllSidebarContent).mockClear();
+  jest.mocked(extractSidebarContentFromMessage).mockClear();
+  const messages: ChatMessage[] = [
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-run_terminal_cmd",
+          toolCallId: "tc-first",
+          state: "output-available",
+          input: { command: "echo first-cmd" },
+          output: { stdout: "first-cmd\n" },
+        } as any,
+      ],
+    } as ChatMessage,
+    {
+      id: "assistant-2",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-run_terminal_cmd",
+          toolCallId: "tc-second",
+          state: "output-available",
+          input: { command: "echo latest-cmd" },
+          output: { stdout: "latest-cmd\n" },
+        } as any,
+      ],
+    } as ChatMessage,
+    {
+      id: "assistant-3",
+      role: "assistant",
+      parts: [{ type: "text", text: "Done." } as any],
+    } as ChatMessage,
+  ];
+
+  render(
+    <ComputerWorkspace
+      {...props}
+      messages={messages}
+      selection={null}
+      renderActivity={(content) => (
+        <p data-testid="active-tool">{content?.toolCallId ?? "none"}</p>
+      )}
+    />,
+  );
+  expect(screen.getByTestId("active-tool")).toHaveTextContent("tc-second");
+  expect(extractAllSidebarContent).toHaveBeenCalledTimes(1);
+  expect(extractSidebarContentFromMessage).not.toHaveBeenCalled();
 });
