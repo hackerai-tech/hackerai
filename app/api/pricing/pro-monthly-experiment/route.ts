@@ -9,7 +9,9 @@ export const dynamic = "force-dynamic";
 
 // Keep the established pricing endpoint for the existing UI callers.
 export async function GET(req: NextRequest) {
-  await getUserIDAndPro(req);
+  await getUserIDAndPro(req, undefined, undefined, {
+    skipEntitlements: true,
+  });
 
   try {
     const presentation = await getCachedProMonthlyPrice();

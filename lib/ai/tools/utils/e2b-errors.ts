@@ -2,6 +2,7 @@ import {
   SandboxError,
   TimeoutError,
   NotFoundError,
+  FileNotFoundError,
   AuthenticationError,
   NotEnoughSpaceError,
   RateLimitError,
@@ -38,6 +39,14 @@ function isSdkError(error: unknown, type: unknown): error is Error {
 /** Runtime-only variant so structurally-equal SDK classes do not narrow `Error` to `never`. */
 function isSdkErrorInstance(error: unknown, type: unknown): boolean {
   return typeof type === "function" && error instanceof type;
+}
+
+/**
+ * True only for a path the sandbox itself reported missing. Errors for a
+ * stopped or deleted sandbox also say "not found", so never match on text.
+ */
+export function isE2BFileNotFoundError(error: unknown): boolean {
+  return isSdkErrorInstance(error, FileNotFoundError);
 }
 
 /**

@@ -95,7 +95,6 @@ export class ConvexErrorBoundary extends Component<Props, State> {
   componentDidCatch(error: Error, errorInfo: React.ErrorInfo) {
     // First and non-throwing, so a failing console or toast cannot skip it.
     this.captureFailureContext(error);
-    // Handle ConvexError with toast
     if (error instanceof ConvexError) {
       const errorData = error.data as { code?: string; message?: string };
       if (!isExpectedConvexErrorCode(errorData?.code)) {

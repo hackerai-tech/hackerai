@@ -696,7 +696,7 @@ describe("generateTitleFromUserMessage", () => {
 });
 
 describe("generateTitleFromUserMessageWithWriter with the installed AI SDK", () => {
-  // Only model I/O is controlled; generateText, retries and abort are real.
+  // Control model I/O and the deadline. The installed SDK handles retries and abort.
   const loadWithInstalledSdk = () => {
     // The stubbed "ai" module is cached; reset so the factory below applies.
     jest.resetModules();
@@ -712,16 +712,17 @@ describe("generateTitleFromUserMessageWithWriter with the installed AI SDK", () 
 
   it("aborts a stalled title request and delivers the fallback without inventing cost", async () => {
     const generateWithWriter = loadWithInstalledSdk();
+    const deadline = new AbortController();
+    const timeout = jest
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(deadline.signal);
     let providerCalls = 0;
     let providerAborted = false;
-    let releaseProvider = () => {};
     useTitleModel(
       new MockLanguageModelV3({
         doGenerate: ({ abortSignal }) =>
           new Promise((_resolve, reject) => {
             providerCalls++;
-            releaseProvider = () =>
-              reject(new Error("stalled provider released by the test"));
             abortSignal?.addEventListener(
               "abort",
               () => {
@@ -730,6 +731,11 @@ describe("generateTitleFromUserMessageWithWriter with the installed AI SDK", () 
               },
               { once: true },
             );
+            // Expire only after the provider has subscribed. Fail promptly if
+            // the SDK no longer forwards the deadline to the request.
+            deadline.abort(new DOMException("Timeout", "TimeoutError"));
+            if (!abortSignal?.aborted)
+              reject(new Error("Deadline not forwarded"));
           }),
       }),
     );
@@ -737,21 +743,15 @@ describe("generateTitleFromUserMessageWithWriter with the installed AI SDK", () 
     const persist = jest.fn(async () => undefined);
     const onCost = jest.fn();
     const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
-    const generation = generateWithWriter(
-      makeMessage("Check a bounded synthetic title request"),
-      writer,
-      persist,
-      onCost,
-    );
-    let observationTimer: ReturnType<typeof setTimeout> | undefined;
-    const stillPending = new Promise<"still pending">((resolve) => {
-      observationTimer = setTimeout(() => resolve("still pending"), 9_000);
-    });
-
     try {
-      await expect(Promise.race([generation, stillPending])).resolves.toBe(
-        "Check a bounded synthetic title",
+      const title = await generateWithWriter(
+        makeMessage("Check a bounded synthetic title request"),
+        writer,
+        persist,
+        onCost,
       );
+      expect(timeout).toHaveBeenNthCalledWith(1, 8_000);
+      expect(title).toBe("Check a bounded synthetic title");
       expect(providerAborted).toBe(true);
       expect(providerCalls).toBe(1);
       expect(writer.write).toHaveBeenCalledTimes(1);
@@ -764,12 +764,10 @@ describe("generateTitleFromUserMessageWithWriter with the installed AI SDK", () 
       expect(persist).toHaveBeenCalledWith("Check a bounded synthetic title");
       expect(onCost).not.toHaveBeenCalled();
     } finally {
-      clearTimeout(observationTimer);
-      releaseProvider();
-      await generation;
+      timeout.mockRestore();
       warn.mockRestore();
     }
-  }, 15_000);
+  });
 
   it("reports provider usage cost once for a successful title", async () => {
     const generateWithWriter = loadWithInstalledSdk();

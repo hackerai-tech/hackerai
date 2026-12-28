@@ -13,7 +13,7 @@ import {
   SubmitStopButton,
   type SubmitStopButtonProps,
 } from "./SubmitStopButton";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { FreeAskComputerActivation } from "./FreeAskComputerActivation";
@@ -60,7 +60,7 @@ export function ChatInputToolbar({
     subscription,
     freeAgentActivationStatus,
     freeAgentGateActive = false,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
   const { user } = useAuth();
   const showContextMeter = Boolean(
     contextMeter &&

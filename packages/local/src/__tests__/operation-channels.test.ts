@@ -994,4 +994,96 @@ describe("operation channels", () => {
     expect(client.removeSubscription).toHaveBeenCalledWith(sub);
     expect(jest.getTimerCount()).toBe(0);
   });
+
+  it("snapshots retained plain file responses without a redundant JSON.parse", async () => {
+    await router.dispatch(
+      { ...request("snap", "file_read"), fileResponseAck: true },
+      jest.fn(),
+    );
+    subs[0].presence.mockResolvedValue({
+      clients: { receiver: { user: "user-1" } },
+    });
+
+    const parseSpy = jest.spyOn(JSON, "parse");
+    try {
+      const nestedMeta = { entries: ["a", undefined, Number.NaN] };
+      const reply: Record<string, unknown> = {
+        type: "file_read_result",
+        requestId: "snap",
+        content: "hello café 😀",
+        omitted: undefined,
+        meta: nestedMeta,
+      };
+      await router.publish(reply);
+
+      // OperationChannelRouter.publish avoids its own JSON.parse pass
+      // (CentrifugoPublishQueue performs its own framing call downstream).
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      // Mutating caller objects after publish must not affect retained replay payload.
+      reply.content = "mutated";
+      nestedMeta.entries[0] = "changed";
+
+      const initialPublishes = subs[0].publish.mock.calls.length;
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(subs[0].publish.mock.calls.length).toBeGreaterThan(
+        initialPublishes,
+      );
+      expect(subs[0].publish).toHaveBeenLastCalledWith({
+        type: "file_read_result",
+        requestId: "snap",
+        content: "hello café 😀",
+        meta: { entries: ["a", null, null] },
+      });
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  it("preserves nested toJSON(key) semantics including undefined omissions in retained snapshots", async () => {
+    await router.dispatch(
+      { ...request("snap-tojson", "file_read"), fileResponseAck: true },
+      jest.fn(),
+    );
+    subs[0].presence.mockResolvedValue({
+      clients: { receiver: { user: "user-1" } },
+    });
+
+    await router.publish({
+      type: "file_read_result",
+      requestId: "snap-tojson",
+      meta: {
+        toJSON(key: string) {
+          return key;
+        },
+      },
+      dropped: {
+        toJSON() {
+          return undefined;
+        },
+      },
+      items: [
+        {
+          toJSON(key: string) {
+            return `idx-${key}`;
+          },
+        },
+        {
+          toJSON() {
+            return undefined;
+          },
+        },
+      ],
+    });
+
+    const initialPublishes = subs[0].publish.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(subs[0].publish.mock.calls.length).toBeGreaterThan(initialPublishes);
+    expect(subs[0].publish).toHaveBeenLastCalledWith({
+      type: "file_read_result",
+      requestId: "snap-tojson",
+      meta: "meta",
+      items: ["idx-0", null],
+    });
+  });
 });

@@ -346,6 +346,7 @@ export interface SidebarWebSearch {
   query: string;
   results: WebSearchResult[];
   isSearching: boolean;
+  failure?: "failed" | "stopped";
   toolCallId: string;
 }
 

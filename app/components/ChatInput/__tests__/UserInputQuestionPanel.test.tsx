@@ -178,6 +178,7 @@ it("makes an overflowing question readable without changing the selected answer"
     fireEvent.click(screen.getByRole("button", { name: "Read full question" }));
     const dialog = screen.getByRole("dialog", { name: "Scope" });
     expect(within(dialog).getByText("Choose a scope")).toBeVisible();
+    expect(within(dialog).getByText("Scope")).toHaveAttribute("dir", "auto");
     fireEvent.keyDown(within(dialog).getByRole("button", { name: "Close" }), {
       key: "2",
     });
@@ -192,6 +193,41 @@ it("makes an overflowing question readable without changing the selected answer"
     scrollHeight.mockRestore();
     clientHeight.mockRestore();
   }
+});
+
+it("gives each piece of agent text its own reading direction", () => {
+  render(
+    <UserInputQuestionPanel
+      {...props}
+      question={{
+        ...question,
+        header: "היקף הבדיקה",
+        question: "איזה יעד לבדוק?",
+        options: [
+          {
+            label: "רק example.com",
+            value: "a",
+            description: "ללא תתי דומיינים",
+          },
+          { label: "All subdomains", value: "b" },
+        ],
+      }}
+    />,
+  );
+  for (const text of [
+    "היקף הבדיקה",
+    "רק example.com",
+    "ללא תתי דומיינים",
+    "All subdomains",
+  ]) {
+    expect(screen.getByText(text)).toHaveAttribute("dir", "auto");
+  }
+  // Labels align to their own start edge instead of always to the left.
+  expect(screen.getByRole("button", { name: /example\.com/ })).toHaveClass(
+    "text-start",
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Collapse question" }));
+  expect(screen.getByText("איזה יעד לבדוק?")).toHaveAttribute("dir", "auto");
 });
 
 it("does not add a full-question action when the question fits", () => {

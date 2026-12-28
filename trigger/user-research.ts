@@ -415,7 +415,7 @@ export const pmUserResearch = schemaTask({
       );
       // A stored profile is analyzed even if its task later failed or was
       // retried, so each user is either analyzed or excluded, never both.
-      // A missing batch entry is a failed profile, never a silent omission.
+      // A completed task can lose its profile before this read during account deletion.
       const profiles = await client.query(api.userResearch.listProfiles, {
         serviceKey,
         analysisId,
@@ -426,14 +426,13 @@ export const pmUserResearch = schemaTask({
       const excludedMembers = members.flatMap((member, index) => {
         if (availablePseudonyms.has(member.pseudonym)) return [];
         const run = batchResult.runs[index];
-        const reason: ResearchExclusionReason | undefined = !run?.ok
-          ? "profile_failed"
-          : run.output.status !== "skipped"
-            ? undefined
-            : run.output.reason === "model_content_filter"
+        const reason: ResearchExclusionReason =
+          run?.ok && run.output.status === "skipped"
+            ? run.output.reason === "model_content_filter"
               ? "model_content_filter"
-              : "no_eligible_evidence";
-        return reason ? [{ ...member, reason }] : [];
+              : "no_eligible_evidence"
+            : "profile_failed";
+        return [{ ...member, reason }];
       });
       const countExcluded = (reason: ResearchExclusionReason) =>
         excludedMembers.filter((member) => member.reason === reason).length;

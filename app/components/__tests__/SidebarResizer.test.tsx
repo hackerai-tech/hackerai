@@ -11,6 +11,7 @@ jest.mock("@/app/contexts/DesktopWorkflow", () => ({
 }));
 jest.mock("@/components/ui/sidebar", () => ({
   SIDEBAR_DEFAULT_WIDTH_PX: 300,
+  useSidebarWidth: () => 300,
   useSidebar: () => ({
     isMobile: false,
     state: "expanded",

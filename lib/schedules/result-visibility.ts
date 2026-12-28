@@ -6,11 +6,44 @@ import {
 import { SCHEDULE_EVENT, scheduleEventProperties } from "./telemetry";
 
 /**
- * A mounted timeline row may just be virtual-list overscan. Count an exposure
- * only when the result is on screen in a visible tab. The dispatcher and
- * terminal Agent events establish origin and success in the readout.
+ * The dispatcher and terminal Agent events establish origin and success in the
+ * readout.
  */
-export function observeScheduledResult(element: HTMLElement, runId: string) {
+export const observeScheduledResult = (element: HTMLElement, runId: string) =>
+  observeExposure(
+    element,
+    scheduleEventProperties({
+      operation: "open_agent_result",
+      kind: "agent",
+      outcome: "success",
+      trigger_run_id: runId,
+    }),
+    // Stable UUID across remounts, tabs and reloads for this user and run.
+    `open_agent_result:${runId}`,
+  );
+
+/** How many people see an Activate button, to compare with how many use it. */
+export const observeTaskCard = (element: HTMLElement, scheduleId: string) =>
+  observeExposure(
+    element,
+    scheduleEventProperties({
+      operation: "view_task_card",
+      kind: "agent",
+      outcome: "success",
+      surface: "chat",
+    }),
+    `view_task_card:${scheduleId}`,
+  );
+
+/**
+ * A mounted timeline row may just be virtual-list overscan. Count an exposure
+ * only when the element is on screen in a visible tab.
+ */
+function observeExposure(
+  element: HTMLElement,
+  properties: ReturnType<typeof scheduleEventProperties>,
+  dedupeKey: string,
+) {
   if (typeof IntersectionObserver === "undefined") return;
   let visible = false;
   let disposed = false;
@@ -22,14 +55,8 @@ export function observeScheduledResult(element: HTMLElement, runId: string) {
     if (!scope || (initialScope && initialScope !== scope)) return;
     const captured = captureQueuedAuthenticatedEvent({
       event: SCHEDULE_EVENT,
-      properties: scheduleEventProperties({
-        operation: "open_agent_result",
-        kind: "agent",
-        outcome: "success",
-        trigger_run_id: runId,
-      }),
-      // Stable UUID across remounts, tabs and reloads for this user and run.
-      dedupeKey: `open_agent_result:${runId}`,
+      properties,
+      dedupeKey,
     });
     if (captured) dispose();
   };

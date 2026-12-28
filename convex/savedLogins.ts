@@ -171,20 +171,53 @@ async function usableInChat(
 }
 
 export const list = query({
-  args: {},
+  args: {
+    // The picker passes `?project=` from the page URL, so accept any text. A
+    // validator error here would crash the chat page.
+    projectId: v.optional(v.union(v.string(), v.null())),
+  },
   returns: v.array(savedLoginSummary),
-  handler: async (ctx) => {
+  handler: async (ctx, args) => {
     const userId = await requireUser(ctx);
+
+    // Scoped chat picker path: query only personal rows (and optionally one
+    // project's rows) via the existing `by_user_and_project` index so other
+    // projects' `updated_at` writes never invalidate this subscription.
+    if (args.projectId !== undefined) {
+      const project =
+        args.projectId === null
+          ? null
+          : await ownedProject(ctx, userId, args.projectId);
+      const [personalRows, projectRows] = await Promise.all([
+        ctx.db
+          .query("saved_logins")
+          .withIndex("by_user_and_project", (q) =>
+            q.eq("user_id", userId).eq("project_id", undefined),
+          )
+          .take(MAX_PERSONAL_SAVED_LOGINS),
+        project
+          ? ctx.db
+              .query("saved_logins")
+              .withIndex("by_user_and_project", (q) =>
+                q.eq("user_id", userId).eq("project_id", project._id),
+              )
+              .take(MAX_PROJECT_SAVED_LOGINS)
+          : [],
+      ]);
+      return [...personalRows, ...projectRows].map(summarize);
+    }
+
     const rows = await ctx.db
       .query("saved_logins")
       .withIndex("by_user_and_project", (q) => q.eq("user_id", userId))
       .take(MAX_LISTED_SAVED_LOGINS);
+    const projectIds = [...new Set(rows.flatMap((r) => r.project_id ?? []))];
+    const ownedResults = await Promise.all(
+      projectIds.map((projectId) => ownedProject(ctx, userId, projectId)),
+    );
     const liveProjects = new Map<Id<"projects">, boolean>();
-    for (const projectId of new Set(rows.flatMap((r) => r.project_id ?? []))) {
-      liveProjects.set(
-        projectId,
-        !!(await ownedProject(ctx, userId, projectId)),
-      );
+    for (let i = 0; i < projectIds.length; i++) {
+      liveProjects.set(projectIds[i], !!ownedResults[i]);
     }
     return rows
       .filter((row) => !row.project_id || liveProjects.get(row.project_id))

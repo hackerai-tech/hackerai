@@ -94,6 +94,19 @@ const isUsefulTailPart = (part: UIMessage["parts"][number]): boolean => {
   return true;
 };
 
+const isKnownZeroTokenPart = (
+  part: UIMessage["parts"][number],
+  fileTokens: FileTokens,
+): boolean => {
+  if (part.type === "text" && "text" in part) {
+    return ((part as { text?: string }).text ?? "") === "";
+  }
+  if (part.type === "file") {
+    return fileTokenCount(part, fileTokens) === 0;
+  }
+  return false;
+};
+
 const estimatePartTokens = (
   part: UIMessage["parts"][number],
   fileTokens: FileTokens,
@@ -114,37 +127,23 @@ const estimatePartTokens = (
   return safeCountTokens(stringifyForTokens(part));
 };
 
-const estimatePartsTokens = (
-  parts: UIMessage["parts"],
-  fileTokens: FileTokens,
-): number =>
-  parts.reduce((sum, part) => sum + estimatePartTokens(part, fileTokens), 0);
-
-const projectPartToBudget = (
+const projectOverflowPartToBudget = (
   part: UIMessage["parts"][number],
   maxTokens: number,
   fileTokens: FileTokens,
 ): ProjectedPart | null => {
-  if (maxTokens <= 0 || !isUsefulTailPart(part)) return null;
-
-  const currentTokens = estimatePartTokens(part, fileTokens);
-  if (currentTokens <= maxTokens) {
-    return { part, tokens: currentTokens, projected: false };
-  }
-
-  let projected: UIMessage["parts"][number];
-  if (part.type === "text" && "text" in part) {
-    projected = {
-      ...part,
-      text: truncateContent(
-        (part as { text?: string }).text ?? "",
-        "\n[Earlier text shortened]\n",
-        maxTokens,
-      ),
-    } as UIMessage["parts"][number];
-  } else {
+  if (maxTokens <= 0 || part.type !== "text" || !("text" in part)) {
     return null;
   }
+
+  let projected: UIMessage["parts"][number] = {
+    ...part,
+    text: truncateContent(
+      (part as { text?: string }).text ?? "",
+      "\n[Earlier text shortened]\n",
+      maxTokens,
+    ),
+  } as UIMessage["parts"][number];
 
   let projectedTokens = estimatePartTokens(projected, fileTokens);
   if (projectedTokens > maxTokens) {
@@ -188,62 +187,109 @@ const projectNewestTail = (
     if (remaining <= 0) break;
 
     const message = messages[messageIndex];
-    const usefulParts = message.parts.filter(
-      (part) =>
-        isUsefulTailPart(part) ||
-        (preserveStepStarts && part?.type === "step-start"),
-    );
-    if (usefulParts.length === 0) continue;
+    const parts = message.parts;
+    if (parts.length === 0) continue;
 
-    const wholeTokens = estimatePartsTokens(usefulParts, fileTokens);
-    if (wholeTokens <= remaining) {
-      reversedTail.push({ ...message, parts: usefulParts });
-      retainedTokens += wholeTokens;
-      retainedPartCount += usefulParts.length;
-      remaining -= wholeTokens;
-      startMessageIndex = messageIndex;
-      startPartIndex = 0;
-      continue;
-    }
-
-    const retainedParts: UIMessage["parts"] = [];
+    // Single backward pass: avoids Pass-1 JSON.stringify + BPE tokenization
+    // of older dropped parts and avoids re-tokenizing kept tail parts.
+    const reversedKept: UIMessage["parts"] = [];
+    const trailingStepStarts: UIMessage["parts"] = [];
+    const zeroRemainingStepStarts: UIMessage["parts"] = [];
+    let keptUsefulCount = 0;
+    let keptTokens = 0;
     let partialStartPartIndex: number | null = null;
+    let isPartial = false;
 
-    for (
-      let partIndex = message.parts.length - 1;
-      partIndex >= 0;
-      partIndex--
-    ) {
-      if (remaining <= 0) break;
-
-      const part = message.parts[partIndex];
+    for (let partIndex = parts.length - 1; partIndex >= 0; partIndex--) {
+      const part = parts[partIndex];
       // Startup projection must not combine sequential tool steps into a
       // single parallel batch. A leading boundary is optional to the SDK,
       // but internal boundaries between retained parts must survive.
       if (preserveStepStarts && part?.type === "step-start") {
-        if (retainedParts.length > 0) {
-          retainedParts.unshift(part);
+        if (reversedKept.length === 0) {
+          trailingStepStarts.push(part);
+        } else if (remaining <= 0) {
+          zeroRemainingStepStarts.push(part);
+        } else {
+          reversedKept.push(part);
           partialStartPartIndex = partIndex;
         }
         continue;
       }
       if (!isUsefulTailPart(part)) continue;
 
-      const projected = projectPartToBudget(part, remaining, fileTokens);
-      if (!projected) break;
+      if (remaining <= 0) {
+        if (isKnownZeroTokenPart(part, fileTokens)) {
+          if (zeroRemainingStepStarts.length > 0) {
+            reversedKept.push(...zeroRemainingStepStarts);
+            zeroRemainingStepStarts.length = 0;
+          }
+          reversedKept.push(part);
+          keptUsefulCount++;
+          partialStartPartIndex = partIndex;
+          continue;
+        }
+        isPartial = true;
+        break;
+      }
 
-      retainedParts.unshift(projected.part);
-      retainedTokens += projected.tokens;
-      retainedPartCount++;
-      if (projected.projected) projectedPartCount++;
-      remaining -= projected.tokens;
-      partialStartPartIndex = partIndex;
+      const partTokens = estimatePartTokens(part, fileTokens);
+      if (partTokens <= remaining) {
+        reversedKept.push(part);
+        keptUsefulCount++;
+        keptTokens += partTokens;
+        remaining -= partTokens;
+        partialStartPartIndex = partIndex;
+        continue;
+      }
+
+      isPartial = true;
+      const projected = projectOverflowPartToBudget(
+        part,
+        remaining,
+        fileTokens,
+      );
+      if (projected) {
+        reversedKept.push(projected.part);
+        keptUsefulCount++;
+        keptTokens += projected.tokens;
+        projectedPartCount++;
+        remaining -= projected.tokens;
+        partialStartPartIndex = partIndex;
+        continue;
+      }
+      break;
     }
 
-    if (retainedParts.length > 0 && partialStartPartIndex !== null) {
+    if (!isPartial) {
+      if (reversedKept.length === 0 && trailingStepStarts.length === 0) {
+        continue;
+      }
+      const wholeParts =
+        trailingStepStarts.length === 0 && zeroRemainingStepStarts.length === 0
+          ? reversedKept.reverse()
+          : [
+              ...trailingStepStarts,
+              ...reversedKept,
+              ...zeroRemainingStepStarts,
+            ].reverse();
+      reversedTail.push({ ...message, parts: wholeParts });
+      retainedTokens += keptTokens;
+      retainedPartCount += wholeParts.length;
+      startMessageIndex = messageIndex;
+      startPartIndex = 0;
+      continue;
+    }
+
+    if (reversedKept.length > 0 && partialStartPartIndex !== null) {
       reversedTail.push(
-        markRetainedTailProjection({ ...message, parts: retainedParts }),
+        markRetainedTailProjection({
+          ...message,
+          parts: reversedKept.reverse(),
+        }),
       );
+      retainedTokens += keptTokens;
+      retainedPartCount += keptUsefulCount;
       startMessageIndex = messageIndex;
       startPartIndex = partialStartPartIndex;
     }

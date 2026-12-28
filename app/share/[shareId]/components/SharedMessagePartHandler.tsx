@@ -51,6 +51,7 @@ import {
   createToolInputErrorContent,
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
+import { getWebToolFailure } from "@/lib/chat/web-tool-failure";
 import { formatSubagentCountSummary } from "@/lib/ai/subagents/status-summary";
 
 interface MessagePart {
@@ -75,6 +76,12 @@ interface SharedMessagePartHandlerProps {
 
 const isStoppedToolPart = (part: MessagePart) =>
   isUserStoppedToolError(part.errorText);
+
+const isFailedWebPart = (part: MessagePart) =>
+  part.state === "output-error" || !!getWebToolFailure(part.output);
+
+const isStoppedWebPart = (part: MessagePart) =>
+  isStoppedToolPart(part) || getWebToolFailure(part.output) === "stopped";
 
 export const SharedMessagePartHandler = ({
   part,
@@ -712,13 +719,13 @@ function renderWebSearchTool(part: MessagePart, idx: number) {
 
   const brief = webInput?.brief?.trim() || "";
 
-  if (part.state === "output-error") {
+  if (isFailedWebPart(part)) {
     return (
       <ToolBlock
         key={idx}
         icon={<Search aria-hidden="true" />}
         action={
-          isStoppedToolPart(part) ? "Stopped searching web" : "Search failed"
+          isStoppedWebPart(part) ? "Stopped searching web" : "Search failed"
         }
         target={target}
       />
@@ -743,13 +750,13 @@ function renderOpenUrlTool(part: MessagePart, idx: number) {
   const urlInput = part.input as { url?: string; brief?: string };
   const brief = urlInput?.brief?.trim() || "";
 
-  if (part.state === "output-error") {
+  if (isFailedWebPart(part)) {
     return (
       <ToolBlock
         key={idx}
         icon={<ExternalLink aria-hidden="true" />}
         action={
-          isStoppedToolPart(part) ? "Stopped opening URL" : "Failed to open URL"
+          isStoppedWebPart(part) ? "Stopped opening URL" : "Failed to open URL"
         }
         target={urlInput?.url}
       />

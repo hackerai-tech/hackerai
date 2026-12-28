@@ -3,7 +3,7 @@
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { useCallback, useSyncExternalStore } from "react";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { isTauriEnvironment } from "./useTauri";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { useInitialConnectionPending } from "./useInitialConnectionPending";
@@ -23,7 +23,7 @@ export function useSelectedComputerConnection() {
     desktopBridgeStatus,
     desktopEnvironmentId,
     localConnections,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
   const isNative = useSyncExternalStore(
     subscribeToEnvironment,
     isTauriEnvironment,

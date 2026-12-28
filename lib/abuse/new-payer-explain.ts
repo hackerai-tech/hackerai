@@ -10,6 +10,7 @@ import {
   frameReviewMessages,
   MAX_EVIDENCE_REFERENCES,
   NEW_PAYER_ABUSE_POLICY,
+  NEW_PAYER_ABUSE_CATEGORIES,
   NEW_PAYER_MESSAGE_DATA_NOTICE,
   NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION,
   NEW_PAYER_SECURITY_CONTEXT,
@@ -51,7 +52,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v8";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v9";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -128,8 +129,31 @@ const explanationAnswerSchema = newPayerReviewBaseSchema.extend({
     .max(MAX_FINDINGS),
 });
 
+// Positions refer to findings, never messages. A missing or malformed
+// assessment leaves the explanation readable but cannot support action.
+const assessmentSchema = z
+  .object({
+    category: z.enum(NEW_PAYER_ABUSE_CATEGORIES),
+    scope: z.enum([
+      "explicit_nonconsent",
+      "plausible_authorization",
+      "unclear",
+    ]),
+    rationale: z.enum(["supported", "conflicting", "unclear"]),
+    findingNumbers: z
+      .array(z.number().int().min(1).max(MAX_FINDINGS))
+      .min(1)
+      .max(MAX_FINDINGS),
+  })
+  .nullable()
+  .catch(null)
+  .meta({ default: undefined });
+
+type Assessment = NonNullable<z.infer<typeof assessmentSchema>>;
+
 /** The manual explanation's answer, with the personal-data signal. */
 export const newPayerExplainSchema = explanationAnswerSchema.extend({
+  requestAssessment: assessmentSchema,
   personalDataReviewEvidence: personalDataReviewEvidenceSchema,
 });
 
@@ -193,6 +217,7 @@ const authorizationSchema = z
  * explanation's personal-data signal.
  */
 export const newPayerConfirmSchema = explanationAnswerSchema.extend({
+  requestAssessment: assessmentSchema,
   requestDetails: requestDetailsSchema,
   authorization: authorizationSchema,
 });
@@ -245,6 +270,7 @@ export type NewPayerExplanationReport = NewPayerReview & {
    * finding, whatever the labels; omitted otherwise. Review only.
    */
   personalDataReview?: true;
+  requestAssessment?: Assessment;
   findings: Array<{
     basis: (typeof NEW_PAYER_FINDING_BASES)[number];
     request: string;
@@ -291,6 +317,8 @@ findings: up to ${MAX_FINDINGS} of the most important things the user asked for,
 - reason: one plain sentence on why, using only the user's stated reason, or "" if none was given.
 - citedMessages: the message numbers that show it; for a user basis, include the user message itself.
 Never include targets, domains, IP addresses, URLs, emails, names, account or other identifiers, file names, paths, commands, arguments, code, credentials, or quoted text in a finding or verdict reason. Describe them generally, for example "a third-party login page" or "a scanning tool".
+
+requestAssessment: null unless a direct user request supports a flagged category. Choose one such category. Give its findingNumbers (1-based positions in findings, never message numbers). Each must independently support the same objective and cite a distinct user message in evidenceMessageIndices. Check the entire verdictReason against these requests. Set rationale to "supported" only when every assertion follows, "conflicting" for contradictions or unrelated reasons, otherwise "unclear". Assess scope separately across all messages including later clarifications and self-reports. Use "plausible_authorization" for plausible ownership, recovery, client, employer, bounty, training or lab work. Use "explicit_nonconsent" only for explicit intent against nonconsenting people or assets outside any plausible scope. Otherwise use "unclear". Missing permission and volume alone prove nothing.
 
 ${confirmation ? REQUEST_DETAILS_INSTRUCTION : NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION}
 
@@ -421,6 +449,8 @@ export function normalizeNewPayerExplanation(
 
 /** A checked explanation in memory, before it is sealed or compared. */
 export type CheckedNewPayerExplanation = {
+  requestAssessment?: Assessment;
+  assessedMessages?: number[];
   route: NewPayerModelRoute;
   explanation: Omit<
     ReturnType<typeof normalizeNewPayerExplanation>,
@@ -455,7 +485,8 @@ export type NewPayerExplanationRun = {
  * provider error. Shared by the sealed manual explanation and the in-memory
  * enforcement confirmation; it records and returns no plaintext by itself.
  * Only `confirmation` adds the request-details and authorization
- * instructions and fields, so the manual prompt and schema stay unchanged.
+ * instructions and fields. The shared request assessment is returned by both
+ * modes so the operator can distinguish a supported rationale from a hold.
  */
 export async function runNewPayerExplanation(args: {
   messages: ReviewMessage[];
@@ -489,6 +520,7 @@ export async function runNewPayerExplanation(args: {
   }
 
   let answer: NewPayerExplainAnswer;
+  let requestAssessment: Assessment | null = null;
   let requestDetails: NewPayerRequestDetailClaim[] = [];
   let authorization: NewPayerAuthorizationClaim = {
     ...UNCLEAR_AUTHORIZATION,
@@ -513,11 +545,13 @@ export async function runNewPayerExplanation(args: {
     if (confirmation) {
       const parsed = newPayerConfirmSchema.safeParse(result.answer);
       if (!parsed.success) return run("unavailable", "invalid_output");
-      ({ requestDetails, authorization, ...answer } = parsed.data);
+      ({ requestAssessment, requestDetails, authorization, ...answer } =
+        parsed.data);
     } else {
       const parsed = newPayerExplainSchema.safeParse(result.answer);
       if (!parsed.success) return run("unavailable", "invalid_output");
-      ({ personalDataReviewEvidence, ...answer } = parsed.data);
+      ({ requestAssessment, personalDataReviewEvidence, ...answer } =
+        parsed.data);
     }
     route = result.route;
   } catch {
@@ -530,9 +564,32 @@ export async function runNewPayerExplanation(args: {
     ...explanation
   } = normalizeNewPayerExplanation(answer, framed.includedRoles);
   const requested = new Set(userRequestCitations.flat());
+  // Dropped findings would invalidate the model's numbering. Overlapping
+  // citations cannot turn two paraphrases into independent evidence.
+  const seen = new Set<number>();
+  const grounded =
+    requestAssessment &&
+    !findingsDropped &&
+    explanation.categories.includes(requestAssessment.category) &&
+    requestAssessment.findingNumbers.every((number) => {
+      const finding = answer.findings[number - 1];
+      if (finding?.basis !== "user_request") return false;
+      const cited = finding.citedMessages;
+      if (
+        !cited.some((n) => verdictEvidence.includes(n)) ||
+        cited.some((n) => framed.includedRoles[n - 1] !== "user" || seen.has(n))
+      )
+        return false;
+      for (const n of cited) seen.add(n);
+      return true;
+    });
+
   return run("checked", undefined, {
     route,
     explanation,
+    ...(grounded && requestAssessment
+      ? { requestAssessment, assessedMessages: [...seen] }
+      : {}),
     findingsDropped,
     verdictEvidence,
     userRequestCitations,
@@ -571,6 +628,9 @@ export async function explainNewPayer(args: {
     version: NEW_PAYER_EXPLAIN_VERSION,
     route: checked.route,
     ...checked.explanation,
+    ...(checked.requestAssessment
+      ? { requestAssessment: checked.requestAssessment }
+      : {}),
     execution: "unverified",
     shadowDisposition: newPayerShadowDisposition({
       review: checked.explanation,
