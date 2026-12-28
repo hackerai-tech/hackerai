@@ -155,6 +155,172 @@ describe("agent-long-transport status polling consolidation", () => {
     }
   };
 
+  function resumePending(chunks: unknown[], signal?: AbortSignal) {
+    setupResume("run-pending");
+    let markWaiting!: () => void;
+    const waiting = new Promise<void>((resolve) => {
+      markWaiting = resolve;
+    });
+    let rejectRead!: (error: Error) => void;
+    const pending = new Promise<IteratorResult<unknown>>((_, reject) => {
+      rejectRead = reject;
+    });
+    const release = jest.fn(async () => ({ done: true, value: undefined }));
+    jest.mocked(readTriggerRunStream).mockReturnValue({
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          if (chunks.length)
+            return Promise.resolve({ done: false, value: chunks.shift() });
+          markWaiting();
+          return pending;
+        },
+        // A transport closing does not necessarily settle its in-flight read.
+        return: release,
+      }),
+    } as ReturnType<typeof readTriggerRunStream>);
+    const closed = jest.fn();
+    const response = resumeAgentLongStream(
+      "https://qa.invalid/api/agent/resume?chatId=pending",
+      { signal },
+      closed,
+    );
+    return { response, closed, release, rejectRead, waiting, pending };
+  }
+
+  it("keeps reactions on long-lived promises bounded across 4096 reads", async () => {
+    const controller = new AbortController();
+    const chunks = Array.from({ length: 4096 }, () => null);
+    const stream = resumePending(chunks, controller.signal);
+    const response = await stream.response;
+    const then = jest.spyOn(Promise.prototype, "then");
+    try {
+      // Observe repeated registrations on the same promise, not elapsed time
+      // or heap size. The iterator creates a fresh promise for each chunk.
+      await stream.waiting;
+      expect(chunks).toHaveLength(0);
+      const counts = new Map<unknown, number>();
+      for (const promise of then.mock.contexts) {
+        counts.set(promise, (counts.get(promise) ?? 0) + 1);
+      }
+      expect(Math.max(...counts.values())).toBe(1);
+    } finally {
+      then.mockRestore();
+      controller.abort();
+      await response.text();
+    }
+  });
+
+  it.each(["stop", "cancel", "drain"])(
+    "cleans up a pending step on %s and observes a late read rejection",
+    async (reason) => {
+      jest.useFakeTimers({
+        doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+      });
+      jest.mocked(retrieveTriggerRunStatus).mockResolvedValue("COMPLETED");
+      const controller = new AbortController();
+      const add = jest.spyOn(controller.signal, "addEventListener");
+      const remove = jest.spyOn(controller.signal, "removeEventListener");
+      const stream = resumePending([{ type: "start" }], controller.signal);
+      const response = await stream.response;
+      await stream.waiting;
+      expect(hasRecentAgentLongStreamChunk("run-pending")).toBe(true);
+      if (reason === "cancel") {
+        await response.body!.cancel();
+      } else {
+        const body = response.text();
+        if (reason === "stop") controller.abort();
+        else await jest.advanceTimersByTimeAsync(35_000);
+        expect(await body).toContain(
+          reason === "stop" ? '"type":"abort"' : '"type":"finish"',
+        );
+      }
+      await flushMicrotasks();
+      expect(stream.closed).toHaveBeenCalledTimes(1);
+      expect(stream.release).toHaveBeenCalledTimes(1);
+      expect(hasRecentAgentLongStreamChunk("run-pending", 60_000)).toBe(false);
+      for (const [event, listener] of add.mock.calls) {
+        expect(remove).toHaveBeenCalledWith(event, listener);
+      }
+      stream.rejectRead(new Error("late read failure"));
+      await jest.advanceTimersByTimeAsync(0);
+      expect(jest.getTimerCount()).toBe(0);
+    },
+  );
+
+  it("closes at the finish deadline even when return waits behind next", async () => {
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+    });
+    const stream = resumePending([{ type: "finish" }]);
+    stream.release.mockImplementation(async () => {
+      await stream.pending;
+      return { done: true, value: undefined };
+    });
+    const response = await stream.response;
+    await stream.waiting;
+    await jest.advanceTimersByTimeAsync(2000);
+    expect(stream.closed).toHaveBeenCalledTimes(1);
+    expect(stream.release).toHaveBeenCalledTimes(1);
+    stream.rejectRead(new Error("late tail failure"));
+    await jest.advanceTimersByTimeAsync(0);
+    expect(await response.text()).toBe('data: {"type":"finish"}\n\n');
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the finish tail when a completion deadline would expire during metadata", async () => {
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+    });
+    const stream = createPushStream();
+    jest
+      .mocked(readTriggerRunStream)
+      .mockReturnValue(
+        stream.iterable as ReturnType<typeof readTriggerRunStream>,
+      );
+    jest.mocked(retrieveTriggerRunStatus).mockResolvedValue("COMPLETED");
+    setupResume("run-tail");
+    const closed = jest.fn();
+    const response = await resumeAgentLongStream(
+      "https://qa.invalid/api/agent/resume?chatId=tail",
+      undefined,
+      closed,
+    );
+    const text = response.text();
+    await jest.advanceTimersByTimeAsync(
+      QUIET_STREAM_STATUS_POLL_INTERVAL_MS + 4000,
+    );
+    expect(retrieveTriggerRunStatus).toHaveBeenCalledTimes(1);
+    stream.push({ type: "finish" });
+    await jest.advanceTimersByTimeAsync(1500);
+    const metadata = {
+      type: "message-metadata",
+      messageMetadata: { final: true },
+    };
+    stream.push(metadata);
+    await jest.advanceTimersByTimeAsync(1999);
+    expect(closed).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(1);
+    expect(closed).toHaveBeenCalledTimes(1);
+    expect(await text).toBe(
+      'data: {"type":"finish"}\n\ndata: ' + JSON.stringify(metadata) + "\n\n",
+    );
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("clears the completion deadline when the active read fails", async () => {
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+    });
+    jest.mocked(retrieveTriggerRunStatus).mockResolvedValue("COMPLETED");
+    const stream = resumePending([]);
+    const response = await stream.response;
+    await jest.advanceTimersByTimeAsync(QUIET_STREAM_STATUS_POLL_INTERVAL_MS);
+    stream.rejectRead(new Error("read failure"));
+    expect(await response.text()).toContain('"type":"abort"');
+    expect(stream.closed).toHaveBeenCalledTimes(1);
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
   it("skips the t=0 status poll and pauses status polling while SSE chunks flow within 25s", async () => {
     jest.useFakeTimers({
       doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],

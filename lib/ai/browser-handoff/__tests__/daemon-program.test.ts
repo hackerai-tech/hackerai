@@ -153,7 +153,7 @@ function daemon(
     replacementWrapperStat?: string;
   } = {},
 ) {
-  const socketPath = path.join(
+  const socketPath = path.posix.join(
     options.directory ?? directory,
     "sockets",
     `${options.name ?? "default"}.sock`,
@@ -497,7 +497,7 @@ function daemon(
   });
   runInNewContext(BROWSER_DAEMON_PROGRAM, {
     require: (name: string) => {
-      if (name === "node:path") return path;
+      if (name === "node:path") return path.posix;
       if (name === "node:crypto") return { createHash };
       if (name === "node:net") return { createConnection: connect };
       if (name === "node:fs")
@@ -7107,7 +7107,7 @@ function closedDaemon(
   const output = jest.fn();
   runInNewContext(BROWSER_DAEMON_PROGRAM, {
     require: (specifier: string) => {
-      if (specifier === "node:path") return path;
+      if (specifier === "node:path") return path.posix;
       if (specifier === "node:crypto") return { createHash };
       if (specifier === "node:net") return { createConnection: connect };
       if (specifier === "node:fs")

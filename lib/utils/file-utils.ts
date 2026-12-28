@@ -276,8 +276,13 @@ export function isTextViewableFile(file: File | LocalDesktopFile): boolean {
   if (TEXT_VIEWABLE_EXTENSIONS.has(extension)) return true;
 
   const basename = file.name.split(/[\\/]/).pop()?.toLowerCase() ?? "";
-  // Linux can identify the Go module manifest as music or an object file.
-  if (mediaType === "audio/x-mod" || mediaType === "application/x-object") {
+  // Linux can identify the Go module manifest as music or an object file, and
+  // Windows as MPEG video.
+  if (
+    mediaType === "audio/x-mod" ||
+    mediaType === "application/x-object" ||
+    mediaType === "video/mpeg"
+  ) {
     return basename === "go.mod";
   }
   if (mediaType && mediaType !== "application/octet-stream") return false;
