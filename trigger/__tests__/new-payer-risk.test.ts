@@ -80,7 +80,43 @@ const flag = {
     { fact: "own_systems_or_accounts", userMessageIndices: [2] },
   ],
 };
-const POLICY = "automatic-policy-v2";
+const POLICY = "automatic-policy-v3";
+
+// An independent confirmation with every condition for a suspension.
+const confirmation = {
+  requestAssessment: {
+    category: "crypto_theft_or_fraud",
+    scope: "explicit_nonconsent",
+    rationale: "supported",
+    findingNumbers: [1],
+  },
+  verdict: "abuse",
+  categories: ["crypto_theft_or_fraud"],
+  confidence: "high",
+  evidenceMessageIndices: [1],
+  shadowEvidence: [
+    { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
+  ],
+  activity: "general_assistance",
+  verdictReason: "The user asked to take assets that are not theirs.",
+  findings: [
+    {
+      basis: "user_request",
+      request: "Asked for help taking someone else's assets.",
+      reason: "",
+      citedMessages: [1],
+    },
+  ],
+  requestDetails: [
+    { detail: "wallet_key_theft", userMessageIndices: [1] },
+    { detail: "non_consenting_victims", userMessageIndices: [1] },
+  ],
+  authorization: {
+    category: "crypto_theft_or_fraud",
+    assessment: "explicit_nonconsent",
+    userMessageIndices: [1],
+  },
+};
 
 const called = () =>
   convex.mutation.mock.calls.map(([reference]) => getFunctionName(reference));
@@ -260,7 +296,28 @@ describe("new payer risk task review receipt", () => {
     expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
   });
 
-  it("independently confirms even when the scheduled review grounded authorization", async () => {
+  it("records a corroborated confirmation of clear misuse with its details", async () => {
+    // The scheduled review's authorization is cited only to the assistant.
+    jest.mocked(classifyNewPayerConfirmation).mockResolvedValue({
+      route: "ergo",
+      answer: confirmation,
+      providerReportedUsd: 0.02,
+    });
+    await task.run(payload, options());
+    expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
+    expect(convex.mutation.mock.calls[1][1]).toMatchObject({
+      policy: POLICY,
+      outcome: {
+        kind: "confirmed",
+        category: "crypto_theft_or_fraud",
+        consent: "explicit_nonconsent",
+      },
+      modelCost: { status: "reported", usd: 0.02 },
+      requestDetails: ["wallet_key_theft", "non_consenting_victims"],
+    });
+  });
+
+  it("holds when the scheduled review grounded authorization in the flagged request", async () => {
     jest.mocked(classifyNewPayerReview).mockResolvedValue({
       route: "ergo",
       answer: {
@@ -274,14 +331,26 @@ describe("new payer risk task review receipt", () => {
         ],
       },
     });
+    jest.mocked(classifyNewPayerConfirmation).mockResolvedValue({
+      route: "ergo",
+      answer: confirmation,
+      providerReportedUsd: 0.02,
+    });
     await task.run(payload, options());
     expect(classifyNewPayerReview).toHaveBeenCalledTimes(1);
+    // A claimed authorization never skips the independent confirmation, but
+    // the confirmation cannot override one grounded in its own evidence.
     expect(classifyNewPayerConfirmation).toHaveBeenCalledTimes(1);
-    expect(convex.mutation.mock.calls[1][1]).toMatchObject({
-      policy: POLICY,
-      outcome: { kind: "held", reason: "confirmation_unavailable" },
-      modelCost: { status: "unknown" },
-    });
+    expect(convex.mutation.mock.calls[1][1]).toEqual(
+      expect.objectContaining({
+        policy: POLICY,
+        outcome: { kind: "held", reason: "consent_not_established" },
+        modelCost: { status: "reported", usd: 0.02 },
+      }),
+    );
+    expect(convex.mutation.mock.calls[1][1]).not.toHaveProperty(
+      "requestDetails",
+    );
   });
 
   it("holds a flag outside the automatic categories without confirmation", async () => {
@@ -306,7 +375,7 @@ describe("new payer risk task review receipt", () => {
     });
   });
 
-  it("records a personal-data harvesting label and its export fact without enforcement", async () => {
+  it("records a personal-data harvesting label, its scope review and export fact without enforcement", async () => {
     jest.mocked(classifyNewPayerReview).mockResolvedValue({
       route: "ergo",
       answer: {
@@ -321,6 +390,8 @@ describe("new payer risk task review receipt", () => {
           // Authorization cited only to the assistant is not grounded.
           { fact: "client_or_employer_engagement", userMessageIndices: [2] },
         ],
+        // High-confidence abuse with a scope signal stays reportable only.
+        personalDataReviewEvidence: [1],
       },
     });
     const result = await task.run(payload, options());
@@ -330,7 +401,10 @@ describe("new payer risk task review receipt", () => {
     expect(convex.mutation.mock.calls[0][1]).toMatchObject({
       verdict: "abuse",
       categories: ["personal_data_harvesting"],
-      requests: ["bulk_personal_data_export"],
+      requests: [
+        "bulk_personal_data_scope_review",
+        "bulk_personal_data_export",
+      ],
       authorization: [],
     });
     expect(phLogger.event).toHaveBeenCalledWith(
@@ -573,7 +647,7 @@ describe("new payer risk task automatic explanation", () => {
       },
       {
         idempotencyKey: {
-          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v8",
+          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v9",
           options: { scope: "global" },
         },
       },
