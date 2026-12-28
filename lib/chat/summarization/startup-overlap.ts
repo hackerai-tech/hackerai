@@ -5,9 +5,7 @@ import {
 } from "./startup-compaction";
 
 /** The first attempt is recorded as timed out here, and the next model starts. */
-// TEST ONLY, reverted before merge: 3 seconds on Preview.
-export const STARTUP_PRIMARY_LIMIT_MS =
-  process.env.NODE_ENV === "production" ? 3_000 : 60_000;
+export const STARTUP_PRIMARY_LIMIT_MS = 60_000;
 /**
  * One more minute: a typical second attempt (median 49 s) has answered by then,
  * and if first attempts keep finishing at the rate measured just before the

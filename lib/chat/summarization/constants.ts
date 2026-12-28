@@ -25,9 +25,6 @@ const getDevSummarizationThresholdTokens = (
 };
 
 export const getSummarizationThresholdTokens = (maxTokens: number): number => {
-  // TEST ONLY, reverted before merge.
-  if (process.env.NODE_ENV === "production" && !process.env.JEST_WORKER_ID)
-    return Math.min(maxTokens, 45_000);
   const usableMaxTokens = Math.max(0, maxTokens);
   const devThresholdTokens =
     getDevSummarizationThresholdTokens(usableMaxTokens);
