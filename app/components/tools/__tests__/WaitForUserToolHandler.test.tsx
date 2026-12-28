@@ -26,6 +26,11 @@ describe("wait_for_user tool row", () => {
     expect(screen.getByTestId("wait-for-user-tool-1")).toHaveTextContent(
       "Option A Then B",
     );
+    const reply = screen.getByText(/Option A/);
+    expect(reply.textContent).toBe("Option A\nThen B");
+    expect(reply).toHaveAttribute("dir", "auto");
+    // One direction for the whole reply would misplace a mixed-language line.
+    expect(reply).toHaveClass("[unicode-bidi:plaintext]");
   });
 
   it("does not show a stale waiting label after cancellation", () => {

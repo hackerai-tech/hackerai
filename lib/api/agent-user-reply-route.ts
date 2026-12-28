@@ -97,22 +97,34 @@ export const createAgentUserReplyPost =
           status: 403,
         });
       }
+
+      let chat: Awaited<ReturnType<typeof getChatStatusForBackend>>;
       if (auth.organizationId) {
-        const memberships =
-          await workos.userManagement.listOrganizationMemberships({
+        const [membershipsResult, chatResult] = await Promise.allSettled([
+          workos.userManagement.listOrganizationMemberships({
             userId,
             organizationId: auth.organizationId,
             statuses: ["active"],
-          });
-        if (memberships.data.length === 0) {
+          }),
+          getChatStatusForBackend({ id: chatId }),
+        ]);
+        if (membershipsResult.status === "rejected") {
+          throw membershipsResult.reason;
+        }
+        if (membershipsResult.value.data.length === 0) {
           return new NextResponse("Active organization membership required", {
             status: 403,
           });
         }
+        stage = "authorize_wait";
+        if (chatResult.status === "rejected") {
+          throw chatResult.reason;
+        }
+        chat = chatResult.value;
+      } else {
+        stage = "authorize_wait";
+        chat = await getChatStatusForBackend({ id: chatId });
       }
-
-      stage = "authorize_wait";
-      const chat = await getChatStatusForBackend({ id: chatId });
       const pending = chat?.active_agent_user_wait;
       if (
         chat?.user_id === userId &&

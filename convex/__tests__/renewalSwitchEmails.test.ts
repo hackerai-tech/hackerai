@@ -18,12 +18,14 @@ const retrieveCustomer = jest.fn();
 const retrieveSubscription = jest.fn();
 const listInvoicePayments = jest.fn();
 const listPrices = jest.fn();
+const listCharges = jest.fn();
 jest.mock("stripe", () =>
   jest.fn().mockImplementation(() => ({
     customers: { retrieve: retrieveCustomer },
     subscriptions: { retrieve: retrieveSubscription },
     invoicePayments: { list: listInvoicePayments },
     prices: { list: listPrices },
+    charges: { list: listCharges },
   })),
 );
 
@@ -97,6 +99,9 @@ beforeEach(() => {
   listPrices
     .mockReset()
     .mockResolvedValue({ data: [{ unit_amount: 6000, currency: "usd" }] });
+  listCharges.mockReset().mockResolvedValue({
+    data: [{ outcome: { type: "issuer_declined", reason: "generic_decline" } }],
+  });
   fetchMock = jest
     .spyOn(globalThis, "fetch")
     .mockImplementation(async () =>
@@ -224,6 +229,13 @@ test.each([
   [
     "payment_processing",
     () => listInvoicePayments.mockResolvedValue(payment("processing")),
+  ],
+  [
+    "payment_blocked",
+    () =>
+      listCharges.mockResolvedValue({
+        data: [{ outcome: { type: "blocked", reason: "highest_risk_level" } }],
+      }),
   ],
   [
     "customer_blocked",

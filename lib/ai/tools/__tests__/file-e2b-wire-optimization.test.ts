@@ -23,6 +23,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   truncateSync,
   writeFileSync,
@@ -928,6 +929,45 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     expect(wire.fileWriteCalls).toHaveLength(0);
     const oldWireBytes = Buffer.byteLength(original, "utf8") * 2;
     expect(1 - wire.totalBytes() / oldWireBytes).toBeGreaterThan(0.9);
+  });
+
+  test("keeps the original file when the edited one does not fit, and shortens it on a later edit", async () => {
+    // Emoji and CRLF: a text round trip through the preview could alter these.
+    const original = "value = 'old' 😀\r\n".repeat(20_000);
+    const targetPath = join(workDir, "full-disk-edit.py");
+    writeFileSync(targetPath, original, "utf8");
+    chmodSync(targetPath, 0o600);
+    // Writing a new file and renaming it would change the file's identity.
+    const identity = () => {
+      const { ino, uid, mode } = statSync(targetPath);
+      return { ino, uid, mode };
+    };
+    const before = identity();
+
+    const { sandbox, run } = makeRealBashE2BSandbox(workDir);
+    const realRun = run.getMockImplementation()!;
+    // A file size limit fails the write partway through, as a full disk does.
+    run.mockImplementation((command, opts) =>
+      realRun(`ulimit -f 512; ${command}`, opts),
+    );
+    const tool = createFile(makeContext(sandbox));
+    const edit = async (replace: string) =>
+      (await runFileTool(tool, {
+        action: "edit",
+        path: targetPath,
+        brief: "Rename every value",
+        edits: [{ find: "'old'", replace, all: true }],
+      })) as { error?: string };
+
+    expect((await edit("'a much longer value'")).error).toBeTruthy();
+    expect(readFileSync(targetPath, "utf8")).toBe(original);
+    expect(identity()).toEqual(before);
+
+    expect((await edit("1")).error).toBeUndefined();
+    expect(readFileSync(targetPath, "utf8")).toBe(
+      original.replaceAll("'old'", "1"),
+    );
+    expect(identity()).toEqual(before);
   });
 
   test("encodes unpaired UTF-16 surrogates safely before opening target file for write (never truncating file)", async () => {

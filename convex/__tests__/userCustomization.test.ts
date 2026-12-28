@@ -89,6 +89,19 @@ describe("user customization without traits", () => {
       updated_at: expect.any(Number),
     });
   });
+
+  it("removes a saved detail that is sent empty", async () => {
+    const ctx = context();
+    await invoke(saveUserCustomization, ctx, { nickname: "" });
+
+    const [, patch] = ctx.db.patch.mock.calls[0] as unknown as [
+      string,
+      Record<string, unknown>,
+    ];
+    // Convex removes a field that is patched with undefined.
+    expect(patch).toHaveProperty("nickname", undefined);
+    expect(patch).not.toHaveProperty("occupation");
+  });
 });
 
 describe("cloud workspace size", () => {

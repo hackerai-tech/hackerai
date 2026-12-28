@@ -921,9 +921,25 @@ else:
                 payload["originalDiffContext"] = sep.join(orig_parts) + omission_note
                 payload["modifiedDiffContext"] = sep.join(mod_parts) + omission_note
 
+def overwrite(fd, data):
+    os.lseek(fd, 0, os.SEEK_SET)
+    remaining = memoryview(data)
+    while remaining:
+        remaining = remaining[os.write(fd, remaining):]
+    os.ftruncate(fd, len(data))
+
+# Emptying the file first would lose it when the disk is full. Write over the
+# old bytes and shorten the file last, so a failed write can put them back.
 encoded_content = encode_js_utf8(content_u16)
-with open(target_path, "wb") as f:
-    f.write(encoded_content)
+target_fd = os.open(target_path, os.O_WRONLY | os.O_CREAT, 0o666)
+try:
+    try:
+        overwrite(target_fd, encoded_content)
+    except OSError:
+        overwrite(target_fd, raw_bytes)
+        raise
+finally:
+    os.close(target_fd)
 
 emit(payload)
 `;
