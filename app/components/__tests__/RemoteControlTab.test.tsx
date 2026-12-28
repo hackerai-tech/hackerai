@@ -203,6 +203,28 @@ describe("RemoteControlTab", () => {
     expect(screen.queryByText("Quick Start")).not.toBeInTheDocument();
   });
 
+  it("does not report missing connections before the list has loaded", () => {
+    mockConnections = undefined;
+    const { rerender } = render(<RemoteControlTab />);
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Checking connections...",
+    );
+    expect(screen.queryByText("No active connections")).not.toBeInTheDocument();
+    // Connecting a computer does not have to wait for the list.
+    expect(
+      screen.getByRole("button", { name: "Copy connect command" }),
+    ).toBeEnabled();
+
+    mockConnections = [];
+    rerender(<RemoteControlTab />);
+
+    expect(screen.getByText("No active connections")).toBeInTheDocument();
+    expect(
+      screen.queryByText("Checking connections..."),
+    ).not.toBeInTheDocument();
+  });
+
   it("shows a desktop bridge as an active connection", () => {
     mockConnections = [desktopConnection];
 
