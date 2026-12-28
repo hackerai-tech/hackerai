@@ -130,6 +130,11 @@ describe("renderAnsiToHtml", () => {
 
   it.each([
     [
+      "its BEL terminator",
+      `start${ESC}]0;title\x07next`,
+      '<span class="line">startnext</span>',
+    ],
+    [
       "a line break",
       `start${ESC}]8;;https://example.com\nnext line\nlast line`,
       [
