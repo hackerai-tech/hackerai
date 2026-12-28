@@ -6,7 +6,8 @@ export type AgentApprovalSessionWaitResult<T> =
  * Trigger's maxDuration counts compute rather than suspended time, so this
  * deadline, not maxDuration, is what ends an abandoned approval wait.
  */
-export const AGENT_APPROVAL_WAIT_TIMEOUT_MS = 3 * 60 * 60 * 1000;
+// TEST BUILD ONLY, never merge: 4 minutes instead of 3 hours.
+export const AGENT_APPROVAL_WAIT_TIMEOUT_MS = 4 * 60 * 1000;
 
 // Wakes this task's own pending wait after Stop or task cleanup. It carries no
 // approval identity or authorization, so it can never satisfy an approval.
