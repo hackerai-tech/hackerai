@@ -24,12 +24,12 @@ export function useFindingChecksEnabled(): boolean {
   const { user } = useAuth();
   const { subscription } = useGlobalState();
   const isFree = subscription === "free";
-  const { data } = useSWR(
+  const { data, error } = useSWR(
     user && !isFree ? [ROUTE, user.id, subscription ?? ""] : null,
     fetchFindingChecksEnabled,
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
-  return !isFree && data === true;
+  return !isFree && data === true && !error;
 }
 
 /**

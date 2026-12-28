@@ -267,11 +267,19 @@ describe("independent check in an exported finding", () => {
     const text = renderFindingsMarkdown(
       withCheck({
         ...check,
-        steps: ["one\n## Closure\ntwo"],
+        summary: "```\n## Forged heading",
+        steps: ["one\n## Closure\ntwo", "```fence"],
         evidence_refs: ["/tmp/a```\n# Title"],
       }),
     );
-    expect(text).toContain("1. one ## Closure two");
-    expect(text).toContain("````\n/tmp/a```");
+    const checkSection = text.slice(
+      text.indexOf("## Independent check"),
+      text.indexOf("## Description"),
+    );
+    expect(checkSection).toContain("\\`\\`\\` ## Forged heading");
+    expect(checkSection).not.toMatch(/(^|\n)```(\s|$)/);
+    expect(checkSection).toContain("1. one ## Closure two");
+    expect(checkSection).toContain("2. \\`\\`\\`fence");
+    expect(checkSection).toContain("````\n/tmp/a```");
   });
 });

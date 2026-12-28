@@ -226,7 +226,13 @@ export const claimForBackend = mutation({
     chatId: v.string(),
     runId: v.string(),
   },
-  returns: v.array(v.object({ id: v.string(), text: v.string() })),
+  returns: v.array(
+    v.object({
+      id: v.string(),
+      text: v.string(),
+      createdAt: v.optional(v.number()),
+    }),
+  ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const chat = await getOwnedChat(ctx, args.chatId, args.userId);
@@ -247,6 +253,10 @@ export const claimForBackend = mutation({
         await ctx.db.patch(row._id, { claimed_at: now });
     return rows
       .sort((a, b) => a.created_at - b.created_at)
-      .map((row) => ({ id: row.id, text: row.text }));
+      .map((row) => ({
+        id: row.id,
+        text: row.text,
+        createdAt: row.created_at,
+      }));
   },
 });

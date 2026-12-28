@@ -72,6 +72,7 @@ jest.mock("@trigger.dev/sdk", () => ({
 
 // The persisted rows, with the transitions Convex makes on them.
 const mockRows: PersistedSubagent[] = [];
+const mockReservedObjectives: string[] = [];
 /** How many waits each child answers with progress before it finishes. */
 let mockProgressBeforeFinish = 0;
 let mockProgressLeft = 0;
@@ -84,8 +85,10 @@ jest.mock("@/lib/db/subagents", () => ({
     subagentId: string;
     name: string;
     profile?: string;
+    objective?: string;
   }) => {
     mockProgressLeft = mockProgressBeforeFinish;
+    if (args.objective) mockReservedObjectives.push(args.objective);
     mockRows.push({
       subagent_id: args.subagentId,
       name: args.name,
@@ -130,6 +133,14 @@ jest.mock("@/lib/db/subagents", () => ({
           createdAt: 1,
         },
       ];
+    if (row.status === "queued" && !row.trigger_run_id) {
+      Object.assign(row, {
+        status: "failed",
+        failure_code: "queue_timeout",
+        summary: "Subagent could not start within the queue limit.",
+      });
+      return [];
+    }
     Object.assign(row, { status: "completed", summary: "CHILD RESULT" });
     return [];
   },
@@ -174,6 +185,7 @@ import {
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
 import { findingFollowupPrompt } from "@/lib/findings/followup";
+import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
 import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
 import { UsageTracker } from "@/lib/usage-tracker";
 
@@ -228,6 +240,15 @@ const body = ts.transpileModule(
   `let activeModelName, terminalRequestedModelSlug;
   ${declaration("settleSubagentsForParentRun")}
   ${declaration("subagentMayExist")}
+  ${declaration("runScopeUpdates")}
+  ${declaration("runScopeUpdateSeq")}
+  ${declaration("seenHandoffNoteIds")}
+  ${declaration("recordRunScopeUpdate")}
+  ${declaration("recordBrowserHandoffNotes")}
+  ${declaration("orderedUserFollowUps")}
+  ${declaration("readBrowserHandoffNotes")}
+  streamCtx.getBrowserHandoffNotes = readBrowserHandoffNotes;
+  streamCtx.steerInbox = createSteerInbox(recordRunScopeUpdate);
   ${declaration("delegationConfig")}
   ${declaration("startCheck")}
   const config = delegationConfig();
@@ -237,6 +258,7 @@ const body = ts.transpileModule(
   };
   const tools = {
     ...otherTools,
+    record_follow_up: createFollowUpTool(recordRunScopeUpdate),
     create_vulnerability_report: createFindingTool(checkCreatedFinding),
     check_finding_independently: createCheckFindingIndependently(
       toolContext,
@@ -282,6 +304,10 @@ const onDemandPrompt = findingFollowupPrompt(
   { finding_id: "finding-1", updated_at: 100 },
   "check",
 );
+const recordFollowUp = (text: string, createdAt?: number): Call => ({
+  tool: "record_follow_up",
+  input: { text, ...(createdAt !== undefined ? { createdAt } : {}) },
+});
 
 /**
  * One Agent run. The model makes the scripted calls, then answers, but always
@@ -290,9 +316,22 @@ const onDemandPrompt = findingFollowupPrompt(
 function startRun(
   script: Call[],
   failRequest?: number,
-  options?: { historyTruncated?: boolean; userText?: string },
+  options?: {
+    historyTruncated?: boolean;
+    userText?: string;
+    isAutoContinue?: boolean;
+    isAutomaticContinuation?: boolean;
+    getBrowserHandoffNotes?: () => Promise<
+      Array<{ id: string; text: string; createdAt?: number }>
+    >;
+    claimSteers?: () => Promise<AgentSteer[]>;
+  },
 ) {
-  const requests: Array<{ forced?: string; sawResult: boolean }> = [];
+  const requests: Array<{
+    forced?: string;
+    sawResult: boolean;
+    sawFailedStart: boolean;
+  }> = [];
   const models: string[] = [];
   const pending = [...script];
   const model = (modelId: string) =>
@@ -302,9 +341,13 @@ function startRun(
         const forced =
           toolChoice?.type === "tool" ? toolChoice.toolName : undefined;
         models.push(modelId);
+        const serializedPrompt = JSON.stringify(prompt);
         requests.push({
           forced,
-          sawResult: JSON.stringify(prompt).includes("CHILD RESULT"),
+          sawResult: serializedPrompt.includes("CHILD RESULT"),
+          sawFailedStart: serializedPrompt.includes(
+            "Subagent could not start within the queue limit.",
+          ),
         });
         const failed = requests.length === failRequest;
         const next = forced ? { tool: forced, input: {} } : pending.shift();
@@ -436,6 +479,33 @@ function startRun(
     },
     createDelegateTaskTool,
     createContinueAgentTool,
+    createSteerInbox: (
+      recordScope: (text: string, createdAt?: number) => void,
+    ) =>
+      options?.claimSteers
+        ? createAgentSteerInbox({
+            claim: options.claimSteers,
+            onClaimed: (steers) => {
+              for (const steer of steers)
+                recordScope(steer.text, steer.createdAt);
+            },
+          })
+        : undefined,
+    createFollowUpTool: (
+      recordScope: (text: string, createdAt?: number) => void,
+    ) => ({
+      inputSchema: jsonSchema({
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          createdAt: { type: "number" },
+        },
+      }),
+      execute: async (input: { text: string; createdAt?: number }) => {
+        recordScope(input.text, input.createdAt);
+        return "recorded";
+      },
+    }),
     createFindingTool: (
       checkCreatedFinding: (
         ctx: never,
@@ -455,8 +525,9 @@ function startRun(
     startFindingCheck,
     findingCheckUserScope,
     currentUserRequest,
-    getBrowserHandoffNotes: async () => [],
-    userFollowUps: [],
+    isAutoContinue: options?.isAutoContinue ?? false,
+    isAutomaticContinuation: options?.isAutomaticContinuation ?? false,
+    getBrowserHandoffNotes: options?.getBrowserHandoffNotes ?? (async () => []),
     fetched: { historyTruncated: options?.historyTruncated ?? false },
     activeAbliteratedExperiment: undefined,
     paidDailyFreeAllowanceReservation: undefined,
@@ -530,6 +601,7 @@ const forced = (run: ReturnType<typeof startRun>) =>
 
 beforeEach(() => {
   mockRows.length = 0;
+  mockReservedObjectives.length = 0;
   mockLookups.mockClear();
   mockMaxSteps = 500;
   mockProgressBeforeFinish = 0;
@@ -558,7 +630,12 @@ describe("the parent waits for its subagent", () => {
     const run = startRun([delegate]);
     await run.stream();
     expect(forced(run)).toEqual([undefined, WAIT, undefined]);
-    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
   });
 
   it("when the child is still running at the step limit", async () => {
@@ -603,7 +680,54 @@ describe("the parent waits for its subagent", () => {
     const run = startRun([createFinding]);
     await run.stream();
     expect(forced(run)).toEqual([undefined, WAIT, undefined]);
-    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
+  });
+
+  it("preserves chronological order between browser handoff notes and later user follow-ups", async () => {
+    const olderNote = "Test staging.example.test only.";
+    const newerRestriction = "Do not touch staging.example.test; test prod.";
+    const run = startRun(
+      [recordFollowUp(newerRestriction, 2_000), createFinding],
+      undefined,
+      {
+        getBrowserHandoffNotes: async () => [
+          { id: "note-1", text: olderNote, createdAt: 1_000 },
+        ],
+      },
+    );
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderNote)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerRestriction)).toBeGreaterThan(
+      objective.indexOf(olderNote),
+    );
+    expect(objective.split(olderNote)).toHaveLength(2);
+  });
+
+  it("preserves chronological order when an older steer is claimed after a newer handoff note is read", async () => {
+    const olderSteer = "Test staging.example.test only.";
+    const newerNote = "Do not touch staging.example.test; test prod.";
+    const run = startRun([createFinding], undefined, {
+      getBrowserHandoffNotes: async () => [
+        { id: "note-2", text: newerNote, createdAt: 2_000 },
+      ],
+      claimSteers: async () => [
+        { id: "steer-1", text: olderSteer, createdAt: 1_000 },
+      ],
+    });
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderSteer)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerNote)).toBeGreaterThan(
+      objective.indexOf(olderSteer),
+    );
   });
 
   it("never looks up subagents when a finding check refuses before reserving", async () => {
@@ -631,7 +755,12 @@ describe("the parent waits for its subagent", () => {
     });
     await run.stream();
     expect(forced(run)).toEqual([undefined, WAIT, undefined]);
-    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
   });
 
   it("never looks up subagents when an on-demand finding check was not requested", async () => {
@@ -639,6 +768,27 @@ describe("the parent waits for its subagent", () => {
     await run.stream();
     expect(forced(run)).toEqual([undefined, undefined]);
     expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("excludes an earlier turn's on-demand request on an automatic continuation unless asked again in-run", async () => {
+    const resumed = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+      isAutomaticContinuation: true,
+    });
+    await resumed.stream();
+    expect(forced(resumed)).toEqual([undefined, undefined]);
+    expect(mockLookups).not.toHaveBeenCalled();
+
+    const reasked = startRun([checkFindingOnDemand], undefined, {
+      userText: "Test app.example.test",
+      isAutomaticContinuation: true,
+      claimSteers: async () => [
+        { id: "steer-req", text: onDemandPrompt, createdAt: 1_000 },
+      ],
+    });
+    await reasked.stream();
+    expect(forced(reasked)).toEqual([undefined, WAIT, undefined]);
+    expect(reasked.requests.at(-1)?.sawResult).toBe(true);
   });
 });
 

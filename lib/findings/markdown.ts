@@ -33,6 +33,15 @@ export const codeBlock = (code: string, language = "") => {
 
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
+/** Escape fence markers and block openers so untrusted check text cannot hijack Markdown structure. */
+const escapeMarkdownLine = (text: string) =>
+  oneLine(text)
+    .replace(/([`~])/g, "\\$1")
+    .replace(/^(#{1,6}|>|-|\+|\*|\d+\.)(?=\s|$)/, "\\$1");
+
+const escapeMarkdownListItem = (text: string) =>
+  oneLine(text).replace(/([`~])/g, "\\$1");
+
 /** The result as Markdown, without a heading. Undefined without a result. */
 export function renderFindingCheckMarkdown(
   check: Pick<
@@ -56,7 +65,7 @@ export function renderFindingCheckMarkdown(
           items
             .map(
               (item, index) =>
-                `${numbered ? `${index + 1}.` : "-"} ${oneLine(item)}`,
+                `${numbered ? `${index + 1}.` : "-"} ${escapeMarkdownListItem(item)}`,
             )
             .join("\n"),
         ]
@@ -72,7 +81,7 @@ export function renderFindingCheckMarkdown(
       ? [`Checked: ${new Date(check.finished_at).toISOString()}`]
       : []),
     findingCheckReason(check),
-    check.summary && oneLine(check.summary),
+    check.summary && escapeMarkdownLine(check.summary),
     ...list("Steps performed", check.steps, true),
     ...(check.evidence_refs?.length
       ? ["### Verified evidence", codeBlock(check.evidence_refs.join("\n"))]

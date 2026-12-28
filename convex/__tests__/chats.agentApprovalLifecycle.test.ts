@@ -528,6 +528,18 @@ describe("Agent approval lifecycle guards", () => {
           chat_id: "chat-1",
           finding_id: "finding-1",
         },
+        {
+          _id: "check-other-chat",
+          user_id: "user-1",
+          chat_id: "chat-2",
+          finding_id: "finding-2",
+        },
+        {
+          _id: "check-other-user",
+          user_id: "user-2",
+          chat_id: "chat-other",
+          finding_id: "finding-other",
+        },
       ],
     };
     const deletedIds: string[] = [];
@@ -592,7 +604,10 @@ describe("Agent approval lifecycle guards", () => {
     expect(tables.subagent_work_items).toHaveLength(0);
     expect(tables.subagent_runs).toHaveLength(0);
     expect(tables.chats).toHaveLength(0);
-    expect(tables.finding_independent_checks).toHaveLength(0);
+    expect(tables.finding_independent_checks.map((row) => row._id)).toEqual([
+      "check-other-chat",
+      "check-other-user",
+    ]);
     expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
       "bounty-report-other-chat",
     ]);
@@ -650,6 +665,12 @@ describe("Agent approval lifecycle guards", () => {
             user_id: "user-1",
             chat_id: "chat-1",
             finding_id: "finding-1",
+          },
+          {
+            _id: "check-other-user",
+            user_id: "user-2",
+            chat_id: "chat-other",
+            finding_id: "finding-other",
           },
         ],
       };
@@ -726,9 +747,11 @@ describe("Agent approval lifecycle guards", () => {
         "agent_goals",
         "agent_steers",
         "finding_bounty_reports",
-        "finding_independent_checks",
       ])
         expect(tables[table]).toEqual([]);
+      expect(tables.finding_independent_checks.map((row) => row._id)).toEqual([
+        "check-other-user",
+      ]);
     },
   );
 

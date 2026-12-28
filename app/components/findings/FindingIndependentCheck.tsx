@@ -43,8 +43,16 @@ const OUTDATED_RESULTS: Record<string, string> = {
   inconclusive: "had been inconclusive",
 };
 
-const explain = (check: FindingCheckView) => {
+const explain = (
+  check: FindingCheckView,
+  status: FindingDetailRecord["status"],
+) => {
   const state = findingCheckState(check);
+  if (state === "refuted") {
+    return status === "active"
+      ? EXPLANATIONS.refuted
+      : "A separate Agent tested this finding and found evidence against it.";
+  }
   if (state !== "outdated") return EXPLANATIONS[state];
   const found = OUTDATED_RESULTS[check.status];
   return found
@@ -142,7 +150,7 @@ export function FindingIndependentCheck({
           ) : null}
         </div>
         <p className="text-sm leading-6 text-muted-foreground">
-          {explain(check)}
+          {explain(check, finding.status)}
         </p>
         {reason ? (
           <p className="text-sm leading-6 text-foreground">{reason}</p>

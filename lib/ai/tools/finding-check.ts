@@ -109,8 +109,11 @@ export const findingCheckUserScope = (
 export const currentUserRequest = (
   messages: UIMessage[],
   followUps: readonly string[],
+  options?: { isAutomaticContinuation?: boolean },
 ): string => {
-  const latest = messages.findLast((message) => message.role === "user");
+  const latest = options?.isAutomaticContinuation
+    ? undefined
+    : messages.findLast((message) => message.role === "user");
   const written =
     latest && !isServerGeneratedContinuation(latest) ? latest : undefined;
   return [

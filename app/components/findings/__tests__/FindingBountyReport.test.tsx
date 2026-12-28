@@ -965,4 +965,54 @@ describe("a report whose finding was checked independently", () => {
     expect(requests.at(-1)!.url).toContain("confirmRefuted=1");
     expect(toast.error).not.toHaveBeenCalled();
   });
+
+  it("clears a pending export confirmation when navigating to another version", async () => {
+    server.version = (v) => reply(200, exportable(v));
+    const tree = (version?: number) => (
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <FindingBountyReport findingId="finding-1" version={version} />
+      </SWRConfig>
+    );
+    const { rerender } = render(tree(2));
+    expect(await screen.findByText(independentCheck.markdown)).toBeVisible();
+    await userEvent.click(copyButton());
+    expect(await screen.findByRole("alertdialog")).toBeVisible();
+
+    rerender(tree(1));
+    expect(
+      await screen.findByText("# IDOR on invoices, version 1"),
+    ).toBeVisible();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(requests.some(({ url }) => url.includes("confirmRefuted=1"))).toBe(
+      false,
+    );
+  });
+
+  it("ignores a stale refuted response from an older version after switching versions", async () => {
+    let rejectOld!: (value: Reply) => void;
+    server.latest = () => reply(200, exportable(2));
+    server.version = (v) => reply(200, exportable(v));
+    server.markdown = () =>
+      new Promise((resolve) => {
+        rejectOld = resolve;
+      });
+    const tree = (version?: number) => (
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <FindingBountyReport findingId="finding-1" version={version} />
+      </SWRConfig>
+    );
+    const { rerender } = render(tree(2));
+    await waitFor(() => expect(copyButton()).toBeEnabled());
+    await userEvent.click(copyButton());
+
+    rerender(tree(1));
+    expect(
+      await screen.findByText("# IDOR on invoices, version 1"),
+    ).toBeVisible();
+
+    await act(async () => {
+      rejectOld(reply(409, { error: "refuted", message: "Confirm first." }));
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
 });

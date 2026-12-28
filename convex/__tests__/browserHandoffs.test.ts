@@ -534,7 +534,13 @@ it("saves exit context once, exposes it to the owning runner, and retains it aft
   expect(rows.messages).toHaveLength(1);
   expect(
     await browser.getExitNotesForBackend.handler(ctx as never, scope),
-  ).toEqual([{ id: saved.id, text: rows.messages[0].content }]);
+  ).toEqual([
+    {
+      id: saved.id,
+      text: rows.messages[0].content,
+      createdAt: rows.messages[0].update_time,
+    },
+  ]);
   await browser.closeForBackend.handler(ctx as never, {
     serviceKey: "key",
     sessionId: scope.sessionId,
@@ -611,7 +617,13 @@ it.each(["parent", "child"])(
     expect(await browser.getForBackend.handler(ctx as never, scope)).toBeNull();
     expect(
       await browser.getExitNotesForBackend.handler(ctx as never, scope),
-    ).toEqual([{ id: saved.id, text: rows.messages[0].content }]);
+    ).toEqual([
+      {
+        id: saved.id,
+        text: rows.messages[0].content,
+        createdAt: rows.messages[0].update_time,
+      },
+    ]);
     expect(
       await browser.getExitNotesForBackend.handler(ctx as never, {
         ...scope,

@@ -1374,4 +1374,82 @@ describe("the independent check in a bug bounty report", () => {
       });
     },
   );
+
+  it("fails closed when the check query returns null", async () => {
+    const query = mockClient.query;
+    mockClient.query = async (ref: any, args: any) => {
+      if (
+        getFunctionName(ref) ===
+        "findingIndependentChecks:getLatestCheckForBackend"
+      )
+        return null;
+      return query(ref, args);
+    };
+    try {
+      await expect(getBountyReportView(on)).rejects.toThrow(/unavailable/);
+      await expect(renderBountyReportDownload(on)).rejects.toThrow(
+        /unavailable/,
+      );
+    } finally {
+      mockClient.query = query;
+    }
+  });
+
+  it("withholds outdated check prose so removed finding credentials cannot leak while keeping refuted confirmation", async () => {
+    // Password was removed from the finding after the check ran; report was
+    // composed against the edited finding while the check remained outdated.
+    finding.poc_description = "Password removed.";
+    finding.updated_at = 200;
+    await compose();
+    await setBountySecretDecision({
+      ...read,
+      version: 2,
+      secretId: "high_entropy-1",
+      decision: "redact",
+    });
+    check = {
+      status: "refuted",
+      outdated: true,
+      summary: `Old check echoed ${FINDING_PASSWORD} verbatim.`,
+      steps: [`Reused ${FINDING_PASSWORD}`],
+      limitations: [`Observed ${FINDING_PASSWORD}`],
+    };
+
+    const view: any = await getBountyReportView(on);
+    expect(view.independentCheck.refuted).toBe(true);
+    expect(view.independentCheck.markdown).toContain("withheld");
+    expect(JSON.stringify(view)).not.toContain(FINDING_PASSWORD);
+
+    await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
+      success: false,
+      error: "refuted",
+    });
+    const download: any = await renderBountyReportDownload({
+      ...on,
+      confirmRefuted: true,
+    });
+    expect(download.success).toBe(true);
+    expect(download.markdown).toContain("Refuted by independent check");
+    expect(download.markdown).toContain("withheld");
+    expect(download.markdown).not.toContain(FINDING_PASSWORD);
+  });
+
+  it("omits the check when the report was composed for an older finding revision", async () => {
+    // Version 1 was composed at finding.updated_at = 100; the finding later changed.
+    finding.updated_at = 200;
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: "Confirmed the newer claim B.",
+    };
+    const view = await getBountyReportView({ ...on, version: 1 });
+    expect(view).not.toHaveProperty("independentCheck");
+    const download: any = await renderBountyReportDownload({
+      ...on,
+      version: 1,
+    });
+    expect(download.success).toBe(true);
+    expect(download.markdown).not.toContain("Independent check");
+    expect(download.markdown).not.toContain("claim B");
+  });
 });

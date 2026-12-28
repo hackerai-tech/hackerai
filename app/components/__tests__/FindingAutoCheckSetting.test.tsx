@@ -39,7 +39,7 @@ it.each([undefined, null])(
 it("explains the cost and what stays available, then saves the choice", async () => {
   let finish!: () => void;
   save.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)));
-  render(<FindingAutoCheckSetting />);
+  const { rerender } = render(<FindingAutoCheckSetting />);
   const toggle = screen.getByRole("switch", {
     name: "Check new High and Critical findings automatically",
   });
@@ -53,8 +53,11 @@ it("explains the cost and what stays available, then saves the choice", async ()
   // The choice shows at once and is locked while it saves.
   expect(toggle).not.toBeChecked();
   expect(toggle).toBeDisabled();
+  useQuery.mockReturnValue({ enabled: false });
+  rerender(<FindingAutoCheckSetting />);
   finish();
   await waitFor(() => expect(toggle).toBeEnabled());
+  expect(toggle).not.toBeChecked();
 });
 
 it("returns to the saved choice when saving fails", async () => {

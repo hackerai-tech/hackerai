@@ -1349,6 +1349,18 @@ describe("independent check", () => {
     ).toBeVisible();
   });
 
+  it("does not describe a closed refuted finding as open", async () => {
+    await show(
+      { ...verdict, status: "refuted" },
+      { record: { ...finding, status: "closed" } },
+    );
+    const closedRefuted = await section();
+    expect(
+      within(closedRefuted).getByText("Refuted by independent check"),
+    ).toBeVisible();
+    expect(closedRefuted).not.toHaveTextContent(/stays open/i);
+  });
+
   it("keeps the finding readable when the check cannot be loaded", async () => {
     await show(new Error("backend is older"));
     expect(screen.getByText(finding.impact)).toBeVisible();

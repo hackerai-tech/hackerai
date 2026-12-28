@@ -638,17 +638,42 @@ const loadIndependentCheck = async (
   userId: string,
   chatId: string,
   findingId: string,
+  reportFindingUpdatedAt: number,
 ): Promise<BountyReportCheck | undefined> => {
   const check = await getConvexClient().query(
     api.findingIndependentChecks.getLatestCheckForBackend,
     { serviceKey: serviceKey(), userId, findingId },
   );
-  if (!check || !hasFindingCheckResult(check)) return undefined;
+  // An owned finding without a check returns status: "not_checked". Null means
+  // the finding is missing or inaccessible, so fail closed instead of silently
+  // omitting the check and refutation gate.
+  if (!check) {
+    throw new Error("Independent check is unavailable.");
+  }
+  if (!hasFindingCheckResult(check)) return undefined;
   const finding = await readFinding(userId, chatId, findingId);
-  const markdown = redactCheckForBounty(
-    check,
-    finding ? BOUNTY_RESTORE_FIELDS.map((field) => finding[field] ?? "") : [],
-  );
+  if (!finding) {
+    throw new Error("Independent check is unavailable.");
+  }
+  // Attach a check only when this report version matches the finding revision
+  // currently on record, so a verdict for claim B never attaches to report A.
+  if (reportFindingUpdatedAt !== finding.updated_at) return undefined;
+  // An outdated check evaluated an earlier revision whose removed credentials
+  // are no longer in the current finding; withhold its prose rather than
+  // risking disclosure, while preserving status and refutation confirmation.
+  const markdown = check.outdated
+    ? renderFindingCheckMarkdown({
+        status: check.status,
+        outdated: true,
+        finished_at: check.finished_at,
+        reason: check.reason,
+        summary:
+          "Check details withheld: this check evaluated an earlier revision of the finding and cannot be rescanned against that revision's credentials.",
+      })
+    : redactCheckForBounty(
+        check,
+        BOUNTY_RESTORE_FIELDS.map((field) => finding[field] ?? ""),
+      );
   if (!markdown) return undefined;
   return {
     refuted: check.status === "refuted",
@@ -693,7 +718,12 @@ export async function getBountyReportView({
   if (!loaded) return failure("not_found", "The report is not available.");
   const { row, keptValues, checks, canExport } = loaded;
   const check = independentCheck
-    ? await loadIndependentCheck(userId, row.chat_id, findingId)
+    ? await loadIndependentCheck(
+        userId,
+        row.chat_id,
+        findingId,
+        row.finding_updated_at,
+      )
     : undefined;
   return {
     success: true as const,
@@ -770,7 +800,12 @@ export async function renderBountyReportDownload({
       checks,
     );
   const check = independentCheck
-    ? await loadIndependentCheck(userId, row.chat_id, findingId)
+    ? await loadIndependentCheck(
+        userId,
+        row.chat_id,
+        findingId,
+        row.finding_updated_at,
+      )
     : undefined;
   if (check?.refuted && !confirmRefuted)
     return failure(

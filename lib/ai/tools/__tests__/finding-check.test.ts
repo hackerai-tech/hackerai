@@ -436,6 +436,21 @@ it("does not read a goal's automatic continuation as a new request", () => {
   expect(currentUserRequest([continuation], [])).toBe("");
   expect(currentUserRequest([autoContinue], [])).toBe("");
   expect(currentUserRequest([continuation], ["Check it"])).toBe("Check it");
+  // On a local automatic continuation, the hidden continuation message is
+  // omitted from backend history, leaving the previous user turn last.
+  const previousTurn = {
+    id: "user-prev",
+    role: "user",
+    parts: [{ type: "text", text: "Check finding-1" }],
+  } as UIMessage;
+  expect(
+    currentUserRequest([previousTurn], [], { isAutomaticContinuation: true }),
+  ).toBe("");
+  expect(
+    currentUserRequest([previousTurn], ["Check it now"], {
+      isAutomaticContinuation: true,
+    }),
+  ).toBe("Check it now");
 });
 
 describe("check_finding_independently", () => {
