@@ -168,6 +168,12 @@ export const reserveSubagent = async (args: {
   }
 };
 
+export type SubagentAuthSnapshot = {
+  status: SubagentStatus;
+  parent_trigger_run_id: string;
+  trigger_run_id?: string;
+};
+
 export const getSubagent = async (
   subagentId: string,
 ): Promise<PersistedSubagent | null> =>
@@ -175,6 +181,14 @@ export const getSubagent = async (
     serviceKey,
     subagentId,
   })) as PersistedSubagent | null;
+
+export const getSubagentAuthSnapshot = async (
+  subagentId: string,
+): Promise<SubagentAuthSnapshot | null> =>
+  (await getConvexClient().query(api.subagents.getAuthSnapshotForBackend, {
+    serviceKey,
+    subagentId,
+  })) as SubagentAuthSnapshot | null;
 
 export const listActiveSubagentsForParent = async (
   parentTriggerRunId: string,
