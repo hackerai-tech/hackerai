@@ -9,6 +9,10 @@ export type SubagentDeliveryClaim = {
 export type SubagentParentCompletionState = {
   activeCount: number;
   unconsumedSubagentIds: string[];
+  /** Active background children (e.g. automatic finding checks) that wait until finish. */
+  deferredActiveCount?: number;
+  /** Unconsumed terminal background children deferred until finish. */
+  deferredUnconsumedSubagentIds?: string[];
 };
 
 export type SubagentParentCompletionGate = {
@@ -52,12 +56,28 @@ export const extractSubagentDeliveryClaims = (
 export const requiresSubagentParentGate = (
   state: SubagentParentCompletionState,
   claimsBeingInjected: readonly SubagentDeliveryClaim[] = [],
+  options?: { includeDeferred?: boolean },
 ): boolean => {
   const injectingIds = new Set(
     claimsBeingInjected.map((claim) => claim.subagent_id),
   );
+  if (options?.includeDeferred) {
+    return (
+      state.activeCount > 0 ||
+      state.unconsumedSubagentIds.some((id) => !injectingIds.has(id))
+    );
+  }
+  const deferredActive =
+    typeof state.deferredActiveCount === "number" &&
+    Number.isFinite(state.deferredActiveCount)
+      ? Math.max(0, state.deferredActiveCount)
+      : 0;
+  const blockingActive = Math.max(0, state.activeCount - deferredActive);
+  const deferredUnconsumed = new Set(state.deferredUnconsumedSubagentIds ?? []);
   return (
-    state.activeCount > 0 ||
-    state.unconsumedSubagentIds.some((id) => !injectingIds.has(id))
+    blockingActive > 0 ||
+    state.unconsumedSubagentIds.some(
+      (id) => !injectingIds.has(id) && !deferredUnconsumed.has(id),
+    )
   );
 };

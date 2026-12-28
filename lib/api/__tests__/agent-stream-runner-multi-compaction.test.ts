@@ -10334,6 +10334,153 @@ describe("createAgentStream repeated compaction", () => {
     warn.mockRestore();
   });
 
+  it("defers automatic finding checks during ordinary steps but forces wait_for_agents on wrap-up or budget finish steps", async () => {
+    const completionState = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    const onBlocked = jest.fn();
+    const usageTracker = {
+      setAuthoritativeModelCostForStep: jest.fn(),
+      computeCostDollars: jest.fn(() => 0),
+    };
+    const state = initAgentStreamState([uiMessage("initial", "Pentest")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { wait_for_agents: {}, get_terminal_files: {} },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+        },
+        usageTracker,
+        limitWrapUp: {
+          prepare: ({ completedSteps, maxSteps }: any) =>
+            completedSteps + 1 >= maxSteps
+              ? "Wrap up now and give your final answer."
+              : undefined,
+          recordExposure: jest.fn(),
+        },
+        subagentCompletionGate: {
+          getState: jest.fn(async () => completionState),
+          markInjected: jest.fn(async () => undefined),
+          markConsumed: jest.fn(async () => undefined),
+          onBlocked,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const ordinaryStep = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [
+        {
+          toolResults: [
+            { toolName: "create_vulnerability_report", output: {} },
+          ],
+        },
+      ],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(ordinaryStep.toolChoice).toBeUndefined();
+    expect(
+      ordinaryStep.messages.some(
+        (message: { content?: unknown }) =>
+          typeof message.content === "string" &&
+          message.content.includes("cannot finish this response"),
+      ),
+    ).toBe(false);
+    expect(onBlocked).not.toHaveBeenCalled();
+
+    const maxSteps = state.configuredMaxSteps;
+    const finalWrapUpStep = await stream.prepareStep({
+      stepNumber: maxSteps - 1,
+      steps: [],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(finalWrapUpStep.toolChoice).toEqual({
+      type: "tool",
+      toolName: "wait_for_agents",
+    });
+    expect(finalWrapUpStep.messages.at(-1)?.content).toContain(
+      "cannot finish this response",
+    );
+    expect(onBlocked).toHaveBeenCalledWith(completionState);
+  });
+
+  it("defers automatic checks on ordinary steps but cancels budget finish to wait when budget finish triggers", async () => {
+    const completionState = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    const onBlocked = jest.fn();
+    const state = initAgentStreamState([uiMessage("initial", "Pentest")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { wait_for_agents: {}, get_terminal_files: {} },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: jest.fn(() => 0),
+        },
+        limitWrapUp: {
+          prepare: () => undefined,
+          recordExposure: jest.fn(),
+        },
+        budgetFinish: {
+          onExposed: jest.fn(),
+        },
+        budgetMonitor: {
+          getStopHeadroom: () => ({
+            remainingPoints: 100,
+            nextStepCostPoints: 90,
+            recentStepCostPoints: 90,
+          }),
+          estimateModelRequestPoints: () => ({
+            inputPoints: 20,
+            outputPointsPerToken: 0.01,
+          }),
+        },
+        subagentCompletionGate: {
+          getState: jest.fn(async () => completionState),
+          markInjected: jest.fn(async () => undefined),
+          markConsumed: jest.fn(async () => undefined),
+          onBlocked,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const budgetStep = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(budgetStep.toolChoice).toEqual({
+      type: "tool",
+      toolName: "wait_for_agents",
+    });
+    expect(budgetStep.activeTools).toBeUndefined();
+    expect(budgetStep.messages.at(-1)?.content).toContain(
+      "cannot finish this response",
+    );
+    expect(onBlocked).toHaveBeenCalledWith(completionState);
+  });
+
   it.each([
     [
       "model-deepseek-v4.1-flash-1214-pro",

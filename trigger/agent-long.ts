@@ -4518,23 +4518,39 @@ export const agentLongTask = task({
                 ? {
                     getState: async () => {
                       if (!subagentMayExist)
-                        return { activeCount: 0, unconsumedSubagentIds: [] };
+                        return {
+                          activeCount: 0,
+                          unconsumedSubagentIds: [],
+                          deferredActiveCount: 0,
+                          deferredUnconsumedSubagentIds: [],
+                        };
                       const rows = await listSubagentsForParent({
                         userId,
                         chatId,
                         parentTriggerRunId: ctx.run.id,
                       });
+                      const isAutomaticFindingCheck = (
+                        row: (typeof rows)[number],
+                      ) => Boolean(row.finding_check?.key);
+                      const activeRows = rows.filter((row) =>
+                        SUBAGENT_ACTIVE_STATUSES.has(row.status),
+                      );
+                      const unconsumedRows = rows.filter(
+                        (row) =>
+                          !SUBAGENT_ACTIVE_STATUSES.has(row.status) &&
+                          !row.parent_result_consumed_at &&
+                          !row.parent_notified_at,
+                      );
                       return {
-                        activeCount: rows.filter((row) =>
-                          SUBAGENT_ACTIVE_STATUSES.has(row.status),
+                        activeCount: activeRows.length,
+                        unconsumedSubagentIds: unconsumedRows.map(
+                          (row) => row.subagent_id,
+                        ),
+                        deferredActiveCount: activeRows.filter(
+                          isAutomaticFindingCheck,
                         ).length,
-                        unconsumedSubagentIds: rows
-                          .filter(
-                            (row) =>
-                              !SUBAGENT_ACTIVE_STATUSES.has(row.status) &&
-                              !row.parent_result_consumed_at &&
-                              !row.parent_notified_at,
-                          )
+                        deferredUnconsumedSubagentIds: unconsumedRows
+                          .filter(isAutomaticFindingCheck)
                           .map((row) => row.subagent_id),
                       };
                     },
