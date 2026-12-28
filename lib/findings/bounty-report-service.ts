@@ -714,114 +714,131 @@ const scanHeaderValue = (
  * `incomplete: true` when parsing cannot finish safely so the caller withholds
  * the prose instead of returning a partially scanned result.
  */
+const preHeaderWrapperQuote = (text: string, index: number): string => {
+  if (index <= 0) return "";
+  const prev = text[index - 1];
+  return prev === '"' || prev === "'" || prev === "`" ? prev : "";
+};
+
 const extractInlineCheckCredentials = (
   text: string,
 ): { headerLines: string[]; values: string[]; incomplete: boolean } => {
-  if (!text.includes(":")) {
+  const hasColon = text.includes(":");
+  const hasEquals = text.includes("=");
+  if (!hasColon && !hasEquals) {
     return { headerLines: [], values: [], incomplete: false };
   }
   const headerLines: string[] = [];
   const values: string[] = [];
-  for (const match of text.matchAll(INLINE_AUTH_HEADER)) {
-    const token = stripTrailingPunctuation(match[3]);
-    if (token) headerLines.push(`${match[1]}: ${match[2]} ${token}`);
-  }
-  for (const match of text.matchAll(INLINE_AUTH_START)) {
-    const pos = (match.index ?? 0) + match[0].length;
-    if (pos >= text.length) continue;
-    const ch = text[pos];
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const scanned = scanQuotedHeaderValue(text, pos, ch);
-      if (!scanned.closed) {
-        return { headerLines, values, incomplete: true };
-      }
-      const trimmed = scanned.raw.trim();
-      const firstWord = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
-      // Skip scheme-prefixed quoted headers (handled by scheme/Digest scanners).
-      if (KNOWN_AUTH_SCHEMES.has(firstWord)) continue;
-      addDecodedVariant(values, scanned.raw);
-      if (scanned.unescaped !== scanned.raw) {
-        addDecodedVariant(values, scanned.unescaped);
-      }
-      continue;
+  if (hasColon) {
+    for (const match of text.matchAll(INLINE_AUTH_HEADER)) {
+      const token = stripTrailingPunctuation(match[3]);
+      if (token) headerLines.push(`${match[1]}: ${match[2]} ${token}`);
     }
-    HEADER_BARE_VALUE_STICKY.lastIndex = pos;
-    const bare = HEADER_BARE_VALUE_STICKY.exec(text);
-    const raw = bare ? stripTrailingPunctuation(bare[1]) : "";
-    if (!raw) continue;
-    const lower = raw.toLowerCase();
-    if (KNOWN_AUTH_SCHEMES.has(lower) || PROSE_AUTH_VALUES.has(lower)) continue;
-    headerLines.push(`${match[1]}: ${raw}`);
-  }
-  for (const match of text.matchAll(INLINE_DIGEST_START)) {
-    let pos = (match.index ?? 0) + match[0].length;
-    while (pos < text.length) {
-      HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
-      const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);
-      if (!nameMatch) break;
-      pos = HEADER_TOKEN_NAME_STICKY.lastIndex;
-      while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
-        pos++;
-      }
-      const val = scanHeaderValue(text, pos, HEADER_BARE_VALUE_STICKY);
-      if (!val.ok) {
-        return { headerLines, values, incomplete: true };
-      }
-      pos = val.next;
-      if (DIGEST_SENSITIVE_PARAM.test(nameMatch[1])) {
-        const raw = val.quoted ? val.raw : stripTrailingPunctuation(val.raw);
-        addDecodedVariant(values, raw);
-        if (val.unescaped !== val.raw) {
-          addDecodedVariant(values, val.unescaped);
+    for (const match of text.matchAll(INLINE_AUTH_START)) {
+      const pos = (match.index ?? 0) + match[0].length;
+      if (pos >= text.length) continue;
+      const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
+      const ch = text[pos];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const scanned = scanQuotedHeaderValue(text, pos, ch);
+        if (!scanned.closed) {
+          return { headerLines, values, incomplete: true };
         }
-      }
-      DIGEST_SEP_STICKY.lastIndex = pos;
-      const sep = DIGEST_SEP_STICKY.exec(text);
-      if (!sep) break;
-      pos = DIGEST_SEP_STICKY.lastIndex;
-    }
-  }
-  for (const match of text.matchAll(INLINE_COOKIE_START)) {
-    let pos = (match.index ?? 0) + match[0].length;
-    const outerQuote = match[2];
-    const isSetCookie = match[1].toLowerCase() === "set-cookie";
-    let pairIndex = 0;
-    while (pos < text.length) {
-      COOKIE_NAME_STICKY.lastIndex = pos;
-      const nameMatch = COOKIE_NAME_STICKY.exec(text);
-      if (!nameMatch) break;
-      pos = COOKIE_NAME_STICKY.lastIndex;
-      const val = scanHeaderValue(text, pos, COOKIE_BARE_VALUE_STICKY);
-      if (!val.ok) {
-        return { headerLines, values, incomplete: true };
-      }
-      pos = val.next;
-      if (!isSetCookie || pairIndex === 0) {
-        const raw = val.quoted
-          ? val.raw
-          : stripOuterWrapperQuote(val.raw, outerQuote);
-        addDecodedVariant(values, raw);
-        if (val.unescaped !== val.raw) {
-          addDecodedVariant(values, val.unescaped);
+        const trimmed = scanned.raw.trim();
+        const firstWord = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
+        // Skip scheme-prefixed quoted headers (handled by scheme/Digest scanners).
+        if (KNOWN_AUTH_SCHEMES.has(firstWord)) continue;
+        addDecodedVariant(values, scanned.raw);
+        if (scanned.unescaped !== scanned.raw) {
+          addDecodedVariant(values, scanned.unescaped);
         }
+        continue;
       }
-      pairIndex++;
-      if (isSetCookie) break;
-      COOKIE_SEP_STICKY.lastIndex = pos;
-      const sep = COOKIE_SEP_STICKY.exec(text);
-      if (!sep) break;
-      pos = COOKIE_SEP_STICKY.lastIndex;
+      HEADER_BARE_VALUE_STICKY.lastIndex = pos;
+      const bare = HEADER_BARE_VALUE_STICKY.exec(text);
+      const raw = bare ? stripOuterWrapperQuote(bare[1], wrapper) : "";
+      if (!raw) continue;
+      const lower = raw.toLowerCase();
+      if (KNOWN_AUTH_SCHEMES.has(lower) || PROSE_AUTH_VALUES.has(lower))
+        continue;
+      headerLines.push(`${match[1]}: ${raw}`);
+    }
+    for (const match of text.matchAll(INLINE_DIGEST_START)) {
+      let pos = (match.index ?? 0) + match[0].length;
+      const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
+      while (pos < text.length) {
+        HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
+        const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);
+        if (!nameMatch) break;
+        pos = HEADER_TOKEN_NAME_STICKY.lastIndex;
+        while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+          pos++;
+        }
+        const val = scanHeaderValue(text, pos, HEADER_BARE_VALUE_STICKY);
+        if (!val.ok) {
+          return { headerLines, values, incomplete: true };
+        }
+        pos = val.next;
+        if (DIGEST_SENSITIVE_PARAM.test(nameMatch[1])) {
+          const raw = val.quoted
+            ? val.raw
+            : stripOuterWrapperQuote(val.raw, wrapper);
+          addDecodedVariant(values, raw);
+          if (val.unescaped !== val.raw) {
+            addDecodedVariant(values, val.unescaped);
+          }
+        }
+        DIGEST_SEP_STICKY.lastIndex = pos;
+        const sep = DIGEST_SEP_STICKY.exec(text);
+        if (!sep) break;
+        pos = DIGEST_SEP_STICKY.lastIndex;
+      }
+    }
+    for (const match of text.matchAll(INLINE_COOKIE_START)) {
+      let pos = (match.index ?? 0) + match[0].length;
+      const wrapper = match[2] || preHeaderWrapperQuote(text, match.index ?? 0);
+      const isSetCookie = match[1].toLowerCase() === "set-cookie";
+      let pairIndex = 0;
+      while (pos < text.length) {
+        COOKIE_NAME_STICKY.lastIndex = pos;
+        const nameMatch = COOKIE_NAME_STICKY.exec(text);
+        if (!nameMatch) break;
+        pos = COOKIE_NAME_STICKY.lastIndex;
+        const val = scanHeaderValue(text, pos, COOKIE_BARE_VALUE_STICKY);
+        if (!val.ok) {
+          return { headerLines, values, incomplete: true };
+        }
+        pos = val.next;
+        if (!isSetCookie || pairIndex === 0) {
+          const raw = val.quoted
+            ? val.raw
+            : stripOuterWrapperQuote(val.raw, wrapper);
+          addDecodedVariant(values, raw);
+          if (val.unescaped !== val.raw) {
+            addDecodedVariant(values, val.unescaped);
+          }
+        }
+        pairIndex++;
+        if (isSetCookie) break;
+        COOKIE_SEP_STICKY.lastIndex = pos;
+        const sep = COOKIE_SEP_STICKY.exec(text);
+        if (!sep) break;
+        pos = COOKIE_SEP_STICKY.lastIndex;
+      }
+    }
+    for (const match of text.matchAll(INLINE_TOKEN_HEADER)) {
+      const token = stripTrailingPunctuation(match[2]);
+      if (token) headerLines.push(`${match[1]}: ${token}`);
     }
   }
-  for (const match of text.matchAll(INLINE_TOKEN_HEADER)) {
-    const token = stripTrailingPunctuation(match[2]);
-    if (token) headerLines.push(`${match[1]}: ${token}`);
-  }
-  for (const match of text.matchAll(INLINE_SIGNATURE_OR_CRED_PARAM)) {
-    const raw = match[2];
-    const stripped = stripTrailingPunctuation(raw);
-    if (stripped && stripped !== raw) {
-      addDecodedVariant(values, stripped);
+  if (hasEquals) {
+    for (const match of text.matchAll(INLINE_SIGNATURE_OR_CRED_PARAM)) {
+      const raw = match[2];
+      const stripped = stripTrailingPunctuation(raw);
+      if (stripped && stripped !== raw) {
+        addDecodedVariant(values, stripped);
+      }
     }
   }
   return { headerLines, values, incomplete: false };

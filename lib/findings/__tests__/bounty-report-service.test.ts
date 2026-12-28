@@ -1500,6 +1500,10 @@ describe("the independent check in a bug bounty report", () => {
 
   it("handles quoted escaped scheme-less Authorization, bare apostrophe cookies, FORM_FIELD trailing punctuation, and preserves explanatory Authorization prose", async () => {
     const quotedSchemelessRaw = 'scheme_less \\"tok\\" 9988';
+    const quotedSchemelessEscapedMd = quotedSchemelessRaw.replaceAll(
+      "\\",
+      "\\\\",
+    );
     const quotedSchemelessUnescaped = 'scheme_less "tok" 9988';
     const apostropheCookieTail = "cookie_tail_apostrophe_7788";
     const apostropheCookieVal = "ab'cd_secret_998877";
@@ -1520,10 +1524,39 @@ describe("the independent check in a bug bounty report", () => {
       expect(output).toContain("Authorization: required for this endpoint.");
       for (const secret of [
         quotedSchemelessRaw,
+        quotedSchemelessEscapedMd,
         quotedSchemelessUnescaped,
         apostropheCookieTail,
         apostropheCookieVal,
         awsSig,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("redacts backtick-wrapped inline headers and colon-free punctuated credential assignments", async () => {
+    const wrappedCookie = "cookie_wrap_778899";
+    const wrappedDigestNonce = "nonce_wrap_556677";
+    const wrappedAuth = "auth_wrap_334455";
+    const colonFreeSig = "deadbeef99aabbcc";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent \`Cookie: sid=${wrappedCookie}\`. Echoed ${wrappedCookie}. Sent Signature=${colonFreeSig}, Echoed ${colonFreeSig}.`,
+      steps: [
+        `Sent \`Authorization: Digest nonce=${wrappedDigestNonce}\`. Echoed ${wrappedDigestNonce}.`,
+        `Sent \`Authorization: ${wrappedAuth}\`. Echoed ${wrappedAuth}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      for (const secret of [
+        wrappedCookie,
+        wrappedDigestNonce,
+        wrappedAuth,
+        colonFreeSig,
       ]) {
         expect(output).not.toContain(secret);
       }
