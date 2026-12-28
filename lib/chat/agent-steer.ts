@@ -12,7 +12,7 @@ export const AGENT_STEER_PART_TYPE = "data-agent-steer";
 export const AGENT_STEER_MAX_TEXT_LENGTH = 20_000;
 export const AGENT_STEER_MAX_PENDING = 10;
 
-export type AgentSteer = { id: string; text: string };
+export type AgentSteer = { id: string; text: string; createdAt?: number };
 
 export type AgentSteerPart = {
   type: typeof AGENT_STEER_PART_TYPE;
@@ -145,11 +145,14 @@ export function createAgentSteerInbox({
   claim,
   onError,
   onClaimed,
+  onClaimSuccess,
 }: {
   claim: () => Promise<AgentSteer[]>;
   onError?: (error: unknown) => void;
   /** Steers newly handed to the Agent, for analytics. */
   onClaimed?: (steers: AgentSteer[]) => void;
+  /** Runs after every successful claim, including when no new steers were pending. */
+  onClaimSuccess?: () => void;
 }): AgentSteerInbox {
   const delivered: AgentSteer[] = [];
   return {
@@ -165,6 +168,11 @@ export function createAgentSteerInbox({
           } catch {
             // Reporting must not affect the model step.
           }
+        }
+        try {
+          onClaimSuccess?.();
+        } catch {
+          // Reporting must not affect the model step.
         }
         return claimed;
       } catch (error) {

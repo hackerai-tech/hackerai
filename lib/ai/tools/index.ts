@@ -40,6 +40,7 @@ import {
   createListReports,
   createGetReport,
   createUpdateVulnerabilityReport,
+  type CheckCreatedFinding,
 } from "./findings";
 import {
   createCompleteFindingRetest,
@@ -143,6 +144,9 @@ export type CreateToolsRuntimePolicy = {
   /** finding_project_occurrences_v1 decision for this run. Off keeps finding
    * comparison and report access inside the current chat. */
   projectFindingsEnabled?: boolean;
+  /** Durable Agent runs with finding_independent_check_v1 on: starts an
+   * independent check of a finding this run just created. */
+  checkCreatedFinding?: CheckCreatedFinding;
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
@@ -547,6 +551,7 @@ export const createTools = (
       create_vulnerability_report: createCreateVulnerabilityReport(
         context,
         () => sandbox,
+        runtimePolicy.checkCreatedFinding,
       ),
       list_reports: createListReports(context),
       get_report: createGetReport(context),

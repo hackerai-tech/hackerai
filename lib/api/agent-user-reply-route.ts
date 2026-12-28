@@ -36,11 +36,12 @@ type DeliveredReply = {
   toolCallId: string;
   replyId: string;
   text: string;
+  submittedAt?: number;
 };
 
 const matchesDeliveredReply = (
   output: unknown,
-  identity: Omit<DeliveredReply, "text">,
+  identity: Omit<DeliveredReply, "text" | "submittedAt">,
 ): boolean => {
   if (!output || typeof output !== "object") return false;
   const result = output as Record<string, unknown>;
@@ -206,6 +207,7 @@ export const createAgentUserReplyPost =
       await wait.completeToken(pending.tokenId, {
         ...identity,
         text,
+        submittedAt: Date.now(),
       } satisfies DeliveredReply);
       return NextResponse.json({ accepted: true, runId });
     } catch (error) {

@@ -154,7 +154,11 @@ describe("agent steers", () => {
   it("returns a claimed steer again so a lost response cannot lose it", async () => {
     const { create, claim, rows } = fixture();
     expect(await create("a", "  check the login form first  ")).toBe("pending");
-    const steer = { id: "a", text: "check the login form first" };
+    const steer = {
+      id: "a",
+      text: "check the login form first",
+      createdAt: expect.any(Number),
+    };
     expect(await claim()).toEqual([steer]);
     expect(await claim()).toEqual([steer]);
     expect(rows.agent_steers).toHaveLength(1);
@@ -349,7 +353,9 @@ describe("agent steers", () => {
     expect(
       await steers.listPending.handler(ctx as never, { chatId: "chat" }),
     ).toEqual([expect.objectContaining({ id: "open" })]);
-    expect(await claim()).toEqual([{ id: "open", text: "use staging" }]);
+    expect(await claim()).toEqual([
+      { id: "open", text: "use staging", createdAt: expect.any(Number) },
+    ]);
     for (let index = 1; index < 10; index++) await create(`more-${index}`);
     await expect(create("overflow")).rejects.toThrow(
       "Wait for the Agent to read your earlier messages.",
