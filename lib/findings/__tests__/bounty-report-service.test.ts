@@ -1576,16 +1576,24 @@ describe("the independent check in a bug bounty report", () => {
     }
   });
 
-  it("redacts JSON Authorization headers and cookies containing internal brackets", async () => {
+  it("redacts JSON Authorization headers, quoted JSON Cookie headers, Unicode escapes, and balanced bracket wrappers", async () => {
     const jsonBearerRaw = 'json_devkey\\"part_98765';
     const jsonBearerUnescaped = 'json_devkey"part_98765';
+    const jsonCookieVal = "marmalade_json_cookie";
+    const balancedCookieVal = "marma(lade)";
+    const innerQuotedAuthVal = "marmalade_inner_auth";
+    const unicodeEscapedAuth = "marma\\u006cade_u";
+    const unicodeDecodedAuth = "marmalade_u";
     const parenTail = "marmalade_paren_99";
     const bracketTail = "marmalade_bracket_88";
     check = {
       status: "confirmed",
       outdated: false,
-      summary: `Sent {"Authorization":"Bearer ${jsonBearerRaw}"}. Echoed ${jsonBearerUnescaped}.`,
+      summary: `Sent {"Authorization":"Bearer ${jsonBearerRaw}"}. Echoed ${jsonBearerUnescaped}. Sent {"Cookie":"sid=${jsonCookieVal}"}. Echoed ${jsonCookieVal}.`,
       steps: [
+        `Sent (Cookie: sid=${balancedCookieVal}). Echoed ${balancedCookieVal}.`,
+        `Sent {"Authorization":"Bearer \\"${innerQuotedAuthVal}\\""}. Echoed ${innerQuotedAuthVal}.`,
+        `Sent {"Authorization":"Bearer ${unicodeEscapedAuth}"}. Echoed ${unicodeDecodedAuth}.`,
         `Sent Cookie: a=x)y; sid="${parenTail}". Echoed ${parenTail}.`,
         `Sent Cookie: a=x]y; sid="${bracketTail}". Echoed ${bracketTail}.`,
       ],
@@ -1599,6 +1607,10 @@ describe("the independent check in a bug bounty report", () => {
         jsonBearerRaw,
         jsonBearerRaw.replaceAll("\\", "\\\\"),
         jsonBearerUnescaped,
+        jsonCookieVal,
+        balancedCookieVal,
+        innerQuotedAuthVal,
+        unicodeDecodedAuth,
         parenTail,
         bracketTail,
       ]) {

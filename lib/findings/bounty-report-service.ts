@@ -596,7 +596,7 @@ const INLINE_AUTH_HEADER =
 const INLINE_AUTH_START = /\b((?:proxy-)?authorization)["'`]?[ \t]*:[ \t]*/gi;
 const INLINE_DIGEST_START =
   /\b(?:proxy-)?authorization["'`]?[ \t]*:[ \t]*["'`]?digest[ \t]+/gi;
-const INLINE_COOKIE_START = /\b((?:set-)?cookie)["'`]?[ \t]*:[ \t]*(["'`]?)/gi;
+const INLINE_COOKIE_START = /\b((?:set-)?cookie)["'`]?[ \t]*:[ \t]*/gi;
 const INLINE_TOKEN_HEADER =
   /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 const INLINE_SIGNATURE_OR_CRED_PARAM =
@@ -617,11 +617,25 @@ const WITHHELD_CHECK_RESULT =
 const stripTrailingPunctuation = (value: string) =>
   value.replace(/[.,;:!?]+$/, "");
 
+const hasSurplusClosingBracket = (
+  value: string,
+  open: string,
+  close: string,
+) => {
+  if (!value.endsWith(close)) return false;
+  let balance = 0;
+  for (const ch of value) {
+    if (ch === open) balance++;
+    else if (ch === close) balance--;
+  }
+  return balance < 0;
+};
+
 const stripOuterWrapperQuote = (value: string, outerQuote: string) => {
   let stripped = stripTrailingPunctuation(value);
   while (
-    (stripped.endsWith(")") && !stripped.includes("(")) ||
-    (stripped.endsWith("]") && !stripped.includes("["))
+    hasSurplusClosingBracket(stripped, "(", ")") ||
+    hasSurplusClosingBracket(stripped, "[", "]")
   ) {
     stripped = stripTrailingPunctuation(stripped.slice(0, -1));
   }
@@ -634,6 +648,75 @@ const stripOuterWrapperQuote = (value: string, outerQuote: string) => {
     }
   }
   return stripped;
+};
+
+const decodeJsonStringBody = (raw: string): string | undefined => {
+  if (!raw.includes("\\")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(`"${raw}"`);
+    return typeof parsed === "string" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const collectTailCredential = (
+  tail: string,
+  wrapper: string,
+  values: string[],
+): boolean => {
+  const trimmed = tail.trim();
+  if (!trimmed) return true;
+  const val = scanHeaderValue(trimmed, 0, HEADER_BARE_VALUE_STICKY);
+  if (!val.ok) return false;
+  if (val.quoted) {
+    addDecodedVariant(values, val.raw);
+    if (val.unescaped !== val.raw) {
+      addDecodedVariant(values, val.unescaped);
+    }
+  } else {
+    const stripped = stripOuterWrapperQuote(val.raw, wrapper);
+    if (stripped) addDecodedVariant(values, stripped);
+  }
+  return true;
+};
+
+const scanCookiePairs = (
+  text: string,
+  startPos: number,
+  wrapper: string,
+  isSetCookie: boolean,
+  values: string[],
+): boolean => {
+  let pos = startPos;
+  let pairIndex = 0;
+  while (pos < text.length) {
+    COOKIE_NAME_STICKY.lastIndex = pos;
+    const nameMatch = COOKIE_NAME_STICKY.exec(text);
+    if (!nameMatch) break;
+    pos = COOKIE_NAME_STICKY.lastIndex;
+    const val = scanHeaderValue(text, pos, COOKIE_BARE_VALUE_STICKY);
+    if (!val.ok) return false;
+    pos = val.next;
+    if (!isSetCookie || pairIndex === 0) {
+      const raw = val.quoted
+        ? val.raw
+        : stripOuterWrapperQuote(val.raw, wrapper);
+      addDecodedVariant(values, raw);
+      if (val.unescaped !== val.raw) {
+        addDecodedVariant(values, val.unescaped);
+      }
+      const jsonDecoded = decodeJsonStringBody(val.raw);
+      if (jsonDecoded !== undefined) addDecodedVariant(values, jsonDecoded);
+    }
+    pairIndex++;
+    if (isSetCookie) break;
+    COOKIE_SEP_STICKY.lastIndex = pos;
+    const sep = COOKIE_SEP_STICKY.exec(text);
+    if (!sep) break;
+    pos = COOKIE_SEP_STICKY.lastIndex;
+  }
+  return true;
 };
 
 const addDecodedVariant = (values: string[], raw: string) => {
@@ -791,35 +874,30 @@ const extractInlineCheckCredentials = (
         if (!scanned.closed) {
           return { headerLines, values, incomplete: true };
         }
-        const trimmedRaw = scanned.raw.trim();
-        const schemeMatch = trimmedRaw.match(/^([A-Za-z]+)[ \t]+(.+)$/);
-        const scheme = schemeMatch?.[1]?.toLowerCase() ?? "";
-        if (schemeMatch && KNOWN_AUTH_SCHEMES.has(scheme)) {
-          if (scheme === "digest") {
-            const unescapedTail = scanned.unescaped
-              .trim()
-              .replace(/^digest[ \t]+/i, "");
-            if (
-              !scanDigestParams(unescapedTail, 0, "", values) ||
-              !scanDigestParams(schemeMatch[2], 0, "", values)
-            ) {
+        const jsonDecoded = decodeJsonStringBody(scanned.raw);
+        const candidates = [
+          scanned.raw.trim(),
+          scanned.unescaped.trim(),
+          ...(jsonDecoded !== undefined ? [jsonDecoded.trim()] : []),
+        ];
+        const firstMatch = candidates[0].match(/^([A-Za-z]+)[ \t]+(.+)$/);
+        const scheme = firstMatch?.[1]?.toLowerCase() ?? "";
+        if (firstMatch && KNOWN_AUTH_SCHEMES.has(scheme)) {
+          for (const candidate of new Set(candidates)) {
+            const tail = candidate.replace(/^[A-Za-z]+[ \t]+/, "");
+            if (scheme === "digest") {
+              if (!scanDigestParams(tail, 0, "", values)) {
+                return { headerLines, values, incomplete: true };
+              }
+            } else if (!collectTailCredential(tail, "", values)) {
               return { headerLines, values, incomplete: true };
-            }
-          } else {
-            addDecodedVariant(values, schemeMatch[2]);
-            const unescapedTail = scanned.unescaped
-              .trim()
-              .replace(/^[A-Za-z]+[ \t]+/, "");
-            if (unescapedTail !== schemeMatch[2]) {
-              addDecodedVariant(values, unescapedTail);
             }
           }
           continue;
         }
-        if (KNOWN_AUTH_SCHEMES.has(trimmedRaw.toLowerCase())) continue;
-        addDecodedVariant(values, scanned.raw);
-        if (scanned.unescaped !== scanned.raw) {
-          addDecodedVariant(values, scanned.unescaped);
+        if (KNOWN_AUTH_SCHEMES.has(candidates[0].toLowerCase())) continue;
+        for (const candidate of new Set(candidates)) {
+          addDecodedVariant(values, candidate);
         }
         continue;
       }
@@ -866,35 +944,31 @@ const extractInlineCheckCredentials = (
       }
     }
     for (const match of text.matchAll(INLINE_COOKIE_START)) {
-      let pos = (match.index ?? 0) + match[0].length;
-      const wrapper = match[2] || preHeaderWrapperQuote(text, match.index ?? 0);
+      const pos = (match.index ?? 0) + match[0].length;
+      if (pos >= text.length) continue;
       const isSetCookie = match[1].toLowerCase() === "set-cookie";
-      let pairIndex = 0;
-      while (pos < text.length) {
-        COOKIE_NAME_STICKY.lastIndex = pos;
-        const nameMatch = COOKIE_NAME_STICKY.exec(text);
-        if (!nameMatch) break;
-        pos = COOKIE_NAME_STICKY.lastIndex;
-        const val = scanHeaderValue(text, pos, COOKIE_BARE_VALUE_STICKY);
-        if (!val.ok) {
+      const ch = text[pos];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const scanned = scanQuotedHeaderValue(text, pos, ch);
+        if (!scanned.closed) {
           return { headerLines, values, incomplete: true };
         }
-        pos = val.next;
-        if (!isSetCookie || pairIndex === 0) {
-          const raw = val.quoted
-            ? val.raw
-            : stripOuterWrapperQuote(val.raw, wrapper);
-          addDecodedVariant(values, raw);
-          if (val.unescaped !== val.raw) {
-            addDecodedVariant(values, val.unescaped);
+        const jsonDecoded = decodeJsonStringBody(scanned.raw);
+        const bodies = new Set([
+          scanned.raw,
+          scanned.unescaped,
+          ...(jsonDecoded !== undefined ? [jsonDecoded] : []),
+        ]);
+        for (const body of bodies) {
+          if (!scanCookiePairs(body, 0, "", isSetCookie, values)) {
+            return { headerLines, values, incomplete: true };
           }
         }
-        pairIndex++;
-        if (isSetCookie) break;
-        COOKIE_SEP_STICKY.lastIndex = pos;
-        const sep = COOKIE_SEP_STICKY.exec(text);
-        if (!sep) break;
-        pos = COOKIE_SEP_STICKY.lastIndex;
+        continue;
+      }
+      const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
+      if (!scanCookiePairs(text, pos, wrapper, isSetCookie, values)) {
+        return { headerLines, values, incomplete: true };
       }
     }
     for (const match of text.matchAll(INLINE_TOKEN_HEADER)) {
