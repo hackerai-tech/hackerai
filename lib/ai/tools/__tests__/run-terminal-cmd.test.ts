@@ -78,6 +78,7 @@ import { MAX_COMMAND_EXECUTION_TIME } from "../utils/sandbox-command-options";
 import { createGetTerminalFiles } from "../get-terminal-files";
 import { uploadSandboxFileToConvex } from "../utils/sandbox-file-uploader";
 import { createInteractTerminalSession } from "../interact-terminal-session";
+import { buildPlaceholderFromParts } from "@/lib/chat/compaction/storage-compaction";
 import { spawn } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -4779,6 +4780,7 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
   /** File writes that take `saveMs`, as they do over a user's connection. */
   const makeFiles = (saveMs: number, fails = false) => {
     const records: SavedRecord[] = [];
+    const saved = new Map<string, string>();
     return {
       records,
       files: {
@@ -4786,10 +4788,12 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
           await new Promise((resolve) => setTimeout(resolve, saveMs));
           if (!path.includes("terminal_execution_records")) return;
           if (fails) throw new Error("synthetic write failure");
+          saved.set(path, data);
           records.push(JSON.parse(data));
         }),
-        read: jest.fn(async () => {
-          throw new Error("missing");
+        read: jest.fn(async (path: string) => {
+          if (!saved.has(path)) throw new Error("missing");
+          return saved.get(path)!;
         }),
         list: jest.fn(async () => []),
         remove: jest.fn(),
@@ -4802,6 +4806,7 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     files: unknown,
     exitCode: number | null,
     output: string,
+    runMs = 0,
   ) => ({
     sandboxKind: "centrifugo" as const,
     isWindows: () => false,
@@ -4815,6 +4820,8 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
             const finish = (code: number) =>
               resolve({ stdout: "", stderr: "", exitCode: code });
             opts?.onStdout?.(output);
+            if (exitCode !== null && runMs)
+              return void setTimeout(() => finish(exitCode), runMs);
             if (exitCode !== null) return finish(exitCode);
             opts?.onCancelReady?.(async () => {
               finish(130);
@@ -4824,6 +4831,39 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
       ),
     },
   });
+
+  /** A Remote Control host: the store writes through three shell commands. */
+  const makeRemoteControl = (
+    files: ReturnType<typeof makeFiles>["files"],
+    exitCode: number,
+    output: string,
+    runMs = 0,
+  ) => {
+    const desktop = makeDesktop(files, exitCode, output, runMs);
+    const runCommand = desktop.commands.run;
+    let body = "";
+    return {
+      ...desktop,
+      supportsNativeFileRelay: () => false,
+      supportsCommandStdin: () => true,
+      getConnectionInfo: () => ({ connectionId: "test-connection" }),
+      commands: {
+        run: jest.fn(
+          async (
+            command: string,
+            opts?: RunOptions & { displayName?: string; stdin?: Buffer },
+          ) => {
+            if (opts?.displayName !== "") return runCommand(command, opts);
+            if (opts.stdin) body = opts.stdin.toString();
+            // The commit makes the record visible; time the whole save there.
+            if (command.includes("mv -f"))
+              await files.write("terminal_execution_records", body);
+            return { stdout: "", stderr: "", exitCode: 0 };
+          },
+        ),
+      },
+    };
+  };
 
   const makeCloud = (files: unknown, exitCode: number, output: string) => ({
     ...makeFakeE2BSandbox(),
@@ -4852,26 +4892,29 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     },
   });
 
-  /** Resolves with the result, the time it took, and a drain of late saves. */
-  const run = async (sandbox: unknown, stopAfterMs?: number) => {
+  const start = (sandbox: unknown, stopAfterMs?: number, timeout = 60) => {
     const { context, ptySessionManager } = makeContext({ sandbox });
     const stop = new AbortController();
     if (stopAfterMs !== undefined) setTimeout(() => stop.abort(), stopAfterMs);
-    const startedAt = Date.now();
-    let elapsedMs = -1;
     const running = runTool(
       createRunTerminalCmd(context),
       {
         command: "scan target",
         is_background: false,
         interactive: false,
-        timeout: 60,
+        timeout,
       },
       stop.signal,
-    ).then((output) => {
-      elapsedMs = Date.now() - startedAt;
-      return (output as { result: Record<string, unknown> }).result;
-    });
+    ).then((output) => (output as { result: Record<string, unknown> }).result);
+    return { context, ptySessionManager, running };
+  };
+
+  /** Resolves with the result, the time it took, and a drain of late saves. */
+  const run = async (...args: Parameters<typeof start>) => {
+    const startedAt = Date.now();
+    let elapsedMs = -1;
+    const { context, ptySessionManager, running } = start(...args);
+    void running.then(() => (elapsedMs = Date.now() - startedAt));
     await jest.advanceTimersByTimeAsync(20_000);
     const result = await running;
     const drained = ptySessionManager.closeAll(context.chatId);
@@ -4879,6 +4922,14 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     await drained;
     return { result, elapsedMs };
   };
+
+  const RECORD_FIELDS = [
+    "recordPath",
+    "recordPersistenceStatus",
+    "recordPersistenceFailed",
+  ];
+  const recordFields = (result: Record<string, unknown>) =>
+    RECORD_FIELDS.filter((field) => field in result);
 
   const outcomes = (records: SavedRecord[]) =>
     records.map(({ status, exitCode }) => [status, exitCode]);
@@ -4889,18 +4940,75 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     jest.useRealTimers();
   });
 
-  test.each([
-    ["Desktop", 0, "completed", makeDesktop],
-    ["Desktop", 3, "failed", makeDesktop],
-    ["Cloud", 0, "completed", makeCloud],
-    ["Cloud", 3, "failed", makeCloud],
-  ] as const)(
-    "a quick %s command that exits %d saves its real outcome once and waits only for that save",
-    async (_host, exitCode, status, makeSandbox) => {
-      const { records, files } = makeFiles(800);
+  const LOCAL_HOSTS = [
+    ["Desktop", makeDesktop],
+    ["Remote Control", makeRemoteControl],
+  ] as const;
+
+  test.each(
+    LOCAL_HOSTS.flatMap(([host, makeSandbox]) =>
+      [0, 3].flatMap((exitCode) =>
+        [800, 5_000].map(
+          (saveMs) => [host, exitCode, saveMs, makeSandbox] as const,
+        ),
+      ),
+    ),
+  )(
+    "a quick %s command that exits %d returns before its %d ms save, which still keeps the real outcome",
+    async (_host, exitCode, saveMs, makeSandbox) => {
+      const { records, files } = makeFiles(saveMs);
 
       const { result, elapsedMs } = await run(
         makeSandbox(files, exitCode, "done\n"),
+      );
+
+      const status = exitCode === 0 ? "completed" : "failed";
+      expect(elapsedMs).toBe(0);
+      expect(result).toMatchObject({
+        status,
+        exitCode,
+        output: "done\n",
+        session: expect.stringMatching(/^[a-f0-9]{8}$/),
+      });
+      expect(recordFields(result)).toEqual([]);
+      expect(outcomes(records)).toEqual([[status, exitCode]]);
+    },
+  );
+
+  // The first save starts 3 s into the command: 800 ms lands before the exit,
+  // 5,000 ms is still open at the exit.
+  test.each(
+    LOCAL_HOSTS.flatMap(([host, makeSandbox]) =>
+      [800, 5_000].map((saveMs) => [host, saveMs, makeSandbox] as const),
+    ),
+  )(
+    "a long %s command never ends as running, or shows the path of its %d ms running record",
+    async (_host, saveMs, makeSandbox) => {
+      const { records, files } = makeFiles(saveMs);
+
+      const { result, elapsedMs } = await run(
+        makeSandbox(files, 3, "done\n", 6_000),
+      );
+
+      expect(elapsedMs).toBe(6_000);
+      expect(recordFields(result)).toEqual([]);
+      expect(outcomes(records)).toEqual([
+        ["running", null],
+        ["failed", 3],
+      ]);
+    },
+  );
+
+  test.each([
+    [0, "completed"],
+    [3, "failed"],
+  ] as const)(
+    "a quick Cloud command that exits %d still waits for its save",
+    async (exitCode, status) => {
+      const { records, files } = makeFiles(800);
+
+      const { result, elapsedMs } = await run(
+        makeCloud(files, exitCode, "done\n"),
       );
 
       expect(outcomes(records)).toEqual([[status, exitCode]]);
@@ -4914,27 +5022,78 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     },
   );
 
-  test("truncated output keeps the exit in both records and adds the saved path to the last one", async () => {
+  // Record, output file, record with the path: one after the other.
+  test.each([
+    [800, 2_400, "saved"],
+    [5_000, 9_000, "pending"],
+  ])(
+    "truncated output on Desktop still waits for its %d ms saves and names the saved file",
+    async (saveMs, expectedMs, recordPersistenceStatus) => {
+      const { records, files } = makeFiles(saveMs);
+
+      const { result, elapsedMs } = await run(
+        makeDesktop(files, 0, "scan line\n".repeat(30_000)),
+      );
+
+      expect(elapsedMs).toBe(expectedMs);
+      expect(result).toMatchObject({
+        recordPersistenceStatus,
+        recordPath: expect.stringContaining(`${result.session}.json`),
+        outputPath: expect.any(String),
+      });
+      expect(outcomes(records)).toEqual([
+        ["completed", 0],
+        ["completed", 0],
+      ]);
+      expect(records.at(-1)!.artifactPaths).toContain(result.outputPath);
+    },
+  );
+
+  test("a runner error on Desktop is not an exit and still waits for its save", async () => {
     const { records, files } = makeFiles(800);
 
-    const { result } = await run(
-      makeDesktop(files, 0, "scan line\n".repeat(30_000)),
+    const { result, elapsedMs } = await run(makeDesktop(files, -1, ""));
+
+    expect(elapsedMs).toBe(800);
+    expect(result).toMatchObject({
+      status: "failed",
+      recordPersistenceStatus: "saved",
+    });
+    expect(outcomes(records)).toEqual([["failed", -1]]);
+  });
+
+  test("a Desktop command that outlives its wait still waits for its running record", async () => {
+    const { files } = makeFiles(1_500);
+
+    const { result, elapsedMs } = await run(
+      makeDesktop(files, 0, "partial\n", 15_000),
+      undefined,
+      3.5,
     );
 
-    expect(outcomes(records)).toEqual([
-      ["completed", 0],
-      ["completed", 0],
-    ]);
-    expect(result.outputPath).toEqual(expect.any(String));
-    expect(records.at(-1)!.artifactPaths).toContain(result.outputPath);
+    // The save starts 3 s into the command, before the 3.5 s limit.
+    expect(elapsedMs).toBe(4_500);
+    expect(result).toMatchObject({
+      status: "running",
+      waitExpired: true,
+      recordPersistenceStatus: "saved",
+      recordPath: expect.stringContaining(`${result.session}.json`),
+    });
   });
 
   test("a stopped command ends with a stopped record that keeps its exit code", async () => {
     const { records, files } = makeFiles(800);
 
-    const { result } = await run(makeDesktop(files, null, "partial\n"), 1_000);
+    const { result, elapsedMs } = await run(
+      makeDesktop(files, null, "partial\n"),
+      1_000,
+    );
 
-    expect(result).toMatchObject({ exitCode: 130 });
+    expect(elapsedMs).toBe(2_600);
+    expect(result).toMatchObject({
+      exitCode: 130,
+      recordPersistenceStatus: "saved",
+    });
     expect(records.map(({ status }) => status)).not.toContain("running");
     expect(records.at(-1)).toMatchObject({
       status: "stopped",
@@ -4943,10 +5102,63 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     });
   });
 
-  test("a save slower than both waits still returns pending after 4 s and lands with the real exit", async () => {
+  test("a Desktop command that Stop could not end still waits for its record", async () => {
+    const { records, files } = makeFiles(800);
+    const sandbox = makeDesktop(files, null, "partial\n");
+    sandbox.commands.run.mockImplementation((_command, opts) => {
+      opts?.onCancelReady?.(async () => false);
+      return new Promise(() => {});
+    });
+
+    const { running } = start(sandbox, 1_000);
+    await jest.advanceTimersByTimeAsync(2_600);
+    const result = await Promise.race([running, "no result yet"]);
+
+    expect(result).toMatchObject({
+      exitCode: null,
+      recordPersistenceStatus: "saved",
+      recordPath: expect.stringContaining(".json"),
+    });
+    expect(records[1]).toMatchObject({
+      status: "unknown",
+      exitReason: "termination_unconfirmed",
+    });
+  });
+
+  test("an interactive session still waits for its record", async () => {
+    const { files } = makeFiles(800);
+    const handle = makeFakeHandle();
+    mockCreateE2BPtyHandle.mockResolvedValue(handle);
+    const { context, ptySessionManager } = makeContext({
+      sandbox: makeCloud(files, 0, ""),
+    });
+    const running = runTool(createRunTerminalCmd(context), {
+      command: "sh",
+      is_background: false,
+      interactive: true,
+      timeout: 5,
+    });
+    setTimeout(() => {
+      handle.emit(new TextEncoder().encode("ready\n"));
+      handle.resolveExit(0);
+    }, 100);
+    await jest.advanceTimersByTimeAsync(20_000);
+
+    expect(await running).toMatchObject({
+      result: {
+        recordPersistenceStatus: "saved",
+        recordPath: expect.stringContaining(".json"),
+      },
+    });
+    const drained = ptySessionManager.closeAll(context.chatId);
+    await jest.advanceTimersByTimeAsync(20_000);
+    await drained;
+  });
+
+  test("a Cloud save slower than both waits still returns pending after 4 s and lands with the real exit", async () => {
     const { records, files } = makeFiles(5_000);
 
-    const { result, elapsedMs } = await run(makeDesktop(files, 3, "done\n"));
+    const { result, elapsedMs } = await run(makeCloud(files, 3, "done\n"));
 
     expect(elapsedMs).toBe(4_000);
     expect(result).toMatchObject({
@@ -4957,15 +5169,102 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
     expect(outcomes(records)).toEqual([["failed", 3]]);
   });
 
-  test("a failed save is still reported to the agent as failed", async () => {
+  test("a failed save on Desktop is logged, not told to the agent", async () => {
     const { files } = makeFiles(800, true);
 
     const { result } = await run(makeDesktop(files, 0, "done\n"));
+
+    expect(result.status).toBe("completed");
+    expect(recordFields(result)).toEqual([]);
+    expect(phLogger.info).toHaveBeenCalledWith(
+      "terminal_record_checkpoint_unconfirmed",
+      expect.objectContaining({
+        reason: "save_unacknowledged",
+        terminal_session_id: result.session,
+      }),
+    );
+  });
+
+  test("a failed save is still reported to the agent as failed when it was waited for", async () => {
+    const { files } = makeFiles(800, true);
+
+    const { result } = await run(makeCloud(files, 0, "done\n"));
 
     expect(result).toMatchObject({
       status: "completed",
       recordPersistenceStatus: "failed",
       recordPersistenceFailed: true,
     });
+  });
+
+  test.each(["view", "wait"])(
+    "%s right after a Desktop result says the record is being saved, then returns it",
+    async (action) => {
+      const { files } = makeFiles(5_000);
+      const { context, ptySessionManager, running } = start(
+        makeDesktop(files, 3, "done\n"),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      const { session } = await running;
+      const interact = async () => {
+        const answer = (
+          createInteractTerminalSession(context).execute as unknown as (
+            input: unknown,
+            options: unknown,
+          ) => Promise<{ result: Record<string, unknown> }>
+        )({ action, session }, { toolCallId: "call-2", messages: [] });
+        await jest.advanceTimersByTimeAsync(2_000);
+        return (await answer).result;
+      };
+
+      expect(await interact()).toMatchObject({
+        session,
+        recordPersistencePending: true,
+      });
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(await interact()).toMatchObject({
+        session,
+        recovered: true,
+        status: "failed",
+        exitCode: 3,
+        output: "done\n",
+      });
+      await ptySessionManager.closeAll(context.chatId);
+    },
+  );
+
+  test("the end of the run waits for a save that is still open", async () => {
+    const { records, files } = makeFiles(5_000);
+    const { context, ptySessionManager, running } = start(
+      makeDesktop(files, 0, "done\n"),
+    );
+    await jest.advanceTimersByTimeAsync(0);
+    await running;
+
+    let closed = false;
+    const closing = ptySessionManager
+      .closeAll(context.chatId)
+      .then(() => (closed = true));
+    await jest.advanceTimersByTimeAsync(4_999);
+    expect(closed).toBe(false);
+    await jest.advanceTimersByTimeAsync(1);
+    await closing;
+    expect(outcomes(records)).toEqual([["completed", 0]]);
+  });
+
+  test("compacted history keeps the session and says nothing about the record", async () => {
+    const { files } = makeFiles(5_000);
+
+    const { result } = await run(makeDesktop(files, 0, "done\n"));
+
+    expect(
+      buildPlaceholderFromParts(
+        "run_terminal_cmd",
+        { command: "scan target" },
+        { result },
+      ),
+    ).toBe(
+      `[Terminal: ran 'scan target', exit code 0; session ${result.session}; status completed]`,
+    );
   });
 });

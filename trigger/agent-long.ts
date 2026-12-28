@@ -3476,6 +3476,16 @@ export const agentLongTask = task({
             let approvalSandboxManager: SandboxManager | undefined;
             let suspendE2BLeaseForWait: (() => Promise<void>) | undefined;
             let resumeE2BLeaseAfterWait: (() => void) | undefined;
+            /** Runs before every wait that can suspend this run. */
+            const prepareForSuspension = async () => {
+              await Promise.allSettled([
+                suspendE2BLeaseForWait?.(),
+                ptySessionManager.finishRecordsBeforeSuspend(
+                  chatId,
+                  userStopSignal.signal,
+                ),
+              ]);
+            };
             const resolveApprovalSandboxIdentity = async () => {
               if (!approvalSandboxManager) {
                 throw new Error("Sandbox manager is unavailable for approval");
@@ -3514,9 +3524,7 @@ export const agentLongTask = task({
                       await releaseFreeRunLockOnce();
                     }
                   : undefined,
-              onWaitSuspend: async () => {
-                await suspendE2BLeaseForWait?.();
-              },
+              onWaitSuspend: prepareForSuspension,
               onWaitResume: () => {
                 resumeE2BLeaseAfterWait?.();
               },
@@ -3805,9 +3813,7 @@ export const agentLongTask = task({
                       subscription === "free"
                         ? releaseFreeRunLockOnce
                         : undefined,
-                    onWaitSuspend: async () => {
-                      await suspendE2BLeaseForWait?.();
-                    },
+                    onWaitSuspend: prepareForSuspension,
                     onWaitResume: () => {
                       resumeE2BLeaseAfterWait?.();
                     },
