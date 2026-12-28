@@ -7,8 +7,11 @@ import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
-function workflow(name) {
-  return readFileSync(resolve(root, `.github/workflows/${name}.yml`), "utf8");
+function workflow(name, read = readFileSync) {
+  return read(
+    resolve(root, `.github/workflows/${name}.yml`),
+    "utf8",
+  ).replaceAll("\r\n", "\n");
 }
 
 function triggers(source) {
@@ -16,6 +19,19 @@ function triggers(source) {
   assert.ok(match, "workflow must declare triggers");
   return match[1];
 }
+
+test("LF and CRLF preserve trigger boundaries and reject missing declarations", () => {
+  for (const eol of ["\n", "\r\n"]) {
+    const source = workflow("fixture", () =>
+      ["on:", "  repository_dispatch:", "jobs:", "  build:", ""].join(eol),
+    );
+    assert.equal(triggers(source), "  repository_dispatch:\n");
+    const invalid = workflow("fixture", () =>
+      ["jobs:", "  repository_dispatch:", ""].join(eol),
+    );
+    assert.throws(() => triggers(invalid), /workflow must declare triggers/);
+  }
+});
 
 test("Desktop release and signing workflows cannot run branch-selected code", () => {
   const promotion = workflow("desktop-promote");
