@@ -54,7 +54,11 @@ import { useUnreadSteerRequeue } from "@/app/hooks/useUnreadSteerRequeue";
 import { useChatHandlers } from "../hooks/useChatHandlers";
 import type { ActiveAgentUserWait } from "@/lib/chat/agent-user-wait";
 import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarActionsCompat,
+  useSidebarVisibilityCompat,
+} from "../contexts/sidebar-selectors";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
 import { isFreeAgentActivationRequiredMetadata } from "@/lib/activation/free-agent-activation";
 import {
@@ -751,12 +755,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const {
     chatMode,
     setChatMode,
-    sidebarOpen,
-    sidebarExplicitCloseCount,
-    sidebarContent,
-    openSidebar,
-    restoreSidebar,
-    closeSidebar,
     chatSidebarOpen,
     initializeChat,
     setTodos,
@@ -787,7 +785,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     freeAskAwaitsAdmission,
     refreshFreeAgentActivation,
     agentSteeringEnabled,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { sidebarOpen, sidebarExplicitCloseCount, isGoalSidebar } =
+    useSidebarVisibilityCompat();
+  const { openSidebar, restoreSidebar, closeSidebar } =
+    useSidebarActionsCompat();
   // Stream callbacks outlive renders; read the experiment state when they fire.
   const freeAgentActivationRef = useCommittedRef({
     status: freeAgentActivationStatus,
@@ -955,15 +957,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   // Record content while open: closing clears it, and the lazy sidebar may not
   // have mounted the editor when the focus trap first runs.
   useEffect(() => {
-    if (
-      computerSidebarOverlay &&
-      sidebarOpen &&
-      sidebarContent &&
-      "kind" in sidebarContent &&
-      sidebarContent.kind === "goal"
-    )
+    if (computerSidebarOverlay && sidebarOpen && isGoalSidebar)
       computerDialogShowedGoalRef.current = true;
-  }, [computerSidebarOverlay, sidebarContent, sidebarOpen]);
+  }, [computerSidebarOverlay, isGoalSidebar, sidebarOpen]);
 
   // Simple logic: use route chatId if provided, otherwise generate new one
   const [chatId, setChatId] = useState<string>(() => {
@@ -4321,9 +4317,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             }
             aria-label={
               computerSidebarOverlay && sidebarOpen
-                ? sidebarContent &&
-                  "kind" in sidebarContent &&
-                  sidebarContent.kind === "goal"
+                ? isGoalSidebar
                   ? "Edit goal"
                   : "HackerAI’s Computer"
                 : undefined

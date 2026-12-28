@@ -245,7 +245,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     try {
       const result = await convex.query(api.messages.searchMessages, {
         searchQuery: trimmedDebouncedQuery,
-        paginationOpts: { numItems: 10, cursor: continueCursor },
+        paginationOpts: { numItems: 50, cursor: continueCursor },
       });
       if (searchGenerationRef.current !== generation) return;
 
