@@ -186,7 +186,7 @@ describe("CodeHighlight", () => {
 
     const block = container.querySelector("[data-highlight-mode]")!;
     expect(
-      screen.getByRole("button", { name: "Copy" }).closest(".sticky"),
+      screen.getByRole("button", { name: "Copy" }).closest(".sticky.top-0"),
     ).toBe(block.firstElementChild);
     // A hidden overflow would make the block itself the sticky header's scroller.
     expect(block).toHaveClass("overflow-clip");
