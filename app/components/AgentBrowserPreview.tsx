@@ -7,6 +7,7 @@ import {
   X,
 } from "lucide-react";
 import {
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -142,26 +143,7 @@ async function withBrowserDeadline<T>(
   }
 }
 
-/**
- * Displays a session's live browser and handoff controls, keeping preview
- * retries bounded and input gated by verified image freshness and control.
- */
-export function AgentBrowserPreview({
-  chatId,
-  agentId,
-  liveSelection,
-  browserRequested = false,
-  browserRequestSource,
-  browserRequestIntent,
-  browserRequestPhase,
-  takeoverRequest,
-  onTakeoverRequestConsumed,
-  runActive = false,
-  onJumpToLive,
-  onContinue,
-  onVisibilityChange,
-  onReturnToChat,
-}: {
+type AgentBrowserPreviewProps = {
   chatId: string;
   agentId: string;
   liveSelection: boolean;
@@ -179,10 +161,35 @@ export function AgentBrowserPreview({
   runActive?: boolean;
   onJumpToLive?: () => void;
   onContinue?: (message: { id: string; text: string }) => Promise<void>;
-}) {
-  const session = useQuery(api.browserHandoffs.getForUser, { chatId, agentId });
+};
+
+type AgentBrowserPreviewInnerProps = AgentBrowserPreviewProps & {
+  session: ReturnType<typeof useQuery<typeof api.browserHandoffs.getForUser>>;
+};
+
+/**
+ * Displays a session's live browser and handoff controls, keeping preview
+ * retries bounded and input gated by verified image freshness and control.
+ */
+function AgentBrowserPreviewInner({
+  chatId,
+  agentId,
+  liveSelection,
+  browserRequested = false,
+  browserRequestSource,
+  browserRequestIntent,
+  browserRequestPhase,
+  takeoverRequest,
+  onTakeoverRequestConsumed,
+  runActive = false,
+  onJumpToLive,
+  onContinue,
+  onVisibilityChange,
+  onReturnToChat,
+  session,
+}: AgentBrowserPreviewInnerProps) {
   const [frame, setFrame] = useState<BrowserFrame | null>(null);
-  const [frameSeenAt, setFrameSeenAt] = useState(0);
+  const [frameStaleState, setFrameStaleState] = useState(false);
   const lastObservedFrame = useRef<BrowserFrame | null>(null);
   const displayedFrameRef = useRef<BrowserFrame | null>(null);
   const lastFreshFrameAt = useRef(0);
@@ -240,8 +247,7 @@ export function AgentBrowserPreview({
       frameEpoch.current++;
       lastFreshFrameAt.current = Date.now();
       setFrame(next);
-      setFrameSeenAt(lastFreshFrameAt.current);
-      setNow(lastFreshFrameAt.current);
+      setFrameStaleState(false);
       setPreviewState("ready");
     },
     [],
@@ -256,10 +262,10 @@ export function AgentBrowserPreview({
   const [refreshDeferred, setRefreshDeferred] = useState<
     "wait" | "open" | null
   >(null);
-  const previewHealthRef = useRef({ previewState, frameSeenAt });
+  const previewHealthRef = useRef({ previewState });
   useLayoutEffect(() => {
-    previewHealthRef.current = { previewState, frameSeenAt };
-  }, [previewState, frameSeenAt]);
+    previewHealthRef.current = { previewState };
+  }, [previewState]);
   const [fullScreen, setFullScreen] = useState(false);
   const inputRef = useRef<HTMLDivElement>(null);
   const keyboardRef = useRef<HTMLTextAreaElement>(null);
@@ -454,7 +460,7 @@ export function AgentBrowserPreview({
   useEffect(() => {
     setFullScreen(false);
     setFrame(null);
-    setFrameSeenAt(0);
+    setFrameStaleState(false);
     lastObservedFrame.current = null;
     displayedFrameRef.current = null;
     lastFreshFrameAt.current = 0;
@@ -695,8 +701,7 @@ export function AgentBrowserPreview({
               };
               const nowAt = Date.now();
               lastFreshFrameAt.current = nowAt;
-              setFrameSeenAt(nowAt);
-              setNow(nowAt);
+              setFrameStaleState(false);
               setPreviewState("ready");
             } else if (responseEtag) {
               lastObservedCacheRef.current = {
@@ -868,10 +873,15 @@ export function AgentBrowserPreview({
       const wokeAt = Date.now();
       setNow(wokeAt);
       const health = previewHealthRef.current;
+      const lastSeenAt = lastFreshFrameAt.current;
+      if (lastSeenAt > 0 && wokeAt - lastSeenAt > FRAME_STALE_MS) {
+        setFrameStaleState(true);
+      }
       if (
         wokeAt - resumedFromHiddenAtRef.current < 50 ||
         (health.previewState === "ready" &&
-          wokeAt - health.frameSeenAt <= FRAME_STALE_MS) ||
+          lastSeenAt > 0 &&
+          wokeAt - lastSeenAt <= FRAME_STALE_MS) ||
         wokeAt - lastRestartAt < 250
       )
         return;
@@ -933,8 +943,7 @@ export function AgentBrowserPreview({
   const sessionGrantExpiresAt = session?.grantExpiresAt;
   const sessionUpdatedAt = session?.updatedAt;
 
-  // Schedule a single one-shot wake at the earliest relevant expiry or stale
-  // deadline instead of polling Date.now() every second unconditionally.
+  // Schedule one-shot wakes for session expiry deadlines independent of frame churn.
   useEffect(() => {
     if (!visuallyActive || !hasSession) return;
 
@@ -949,10 +958,6 @@ export function AgentBrowserPreview({
 
     if (sessionState === "resuming" && typeof sessionUpdatedAt === "number") {
       candidates.push(sessionUpdatedAt + 30_000);
-    }
-
-    if (hasFrame && previewState === "ready" && frameSeenAt > 0) {
-      candidates.push(frameSeenAt + FRAME_STALE_MS + 1);
     }
 
     const deadlines = candidates
@@ -990,11 +995,49 @@ export function AgentBrowserPreview({
     sessionState,
     sessionGrantExpiresAt,
     sessionUpdatedAt,
-    hasFrame,
-    previewState,
-    frameSeenAt,
     now,
   ]);
+
+  // Self-rearming frame staleness timer: incoming video frames advance
+  // lastFreshFrameAt without tearing down and recreating setTimeout per frame.
+  useEffect(() => {
+    if (
+      !visuallyActive ||
+      !hasSession ||
+      !hasFrame ||
+      previewState !== "ready" ||
+      frameStaleState
+    ) {
+      return;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleStaleCheck = () => {
+      const seenAt = lastFreshFrameAt.current;
+      if (seenAt <= 0) return;
+      const remaining = seenAt + FRAME_STALE_MS + 1 - Date.now();
+      if (remaining <= 0) {
+        setFrameStaleState(true);
+        return;
+      }
+      timer = setTimeout(() => {
+        const currentSeenAt = lastFreshFrameAt.current;
+        if (currentSeenAt <= 0) return;
+        const nextRemaining = currentSeenAt + FRAME_STALE_MS + 1 - Date.now();
+        if (nextRemaining <= 0) {
+          setFrameStaleState(true);
+        } else {
+          scheduleStaleCheck();
+        }
+      }, remaining);
+    };
+
+    scheduleStaleCheck();
+
+    return () => {
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [visuallyActive, hasSession, hasFrame, previewState, frameStaleState]);
 
   useEffect(() => {
     if (!endpoint || !grant || !activeSessionId) return;
@@ -1123,7 +1166,7 @@ export function AgentBrowserPreview({
     !session ||
     !frame ||
     previewState !== "ready" ||
-    now - frameSeenAt > FRAME_STALE_MS;
+    frameStaleState;
   const human = !!grant && !!session;
   // Tool history does not change this live, owner-scoped browser session.
   const canTake =
@@ -2199,7 +2242,7 @@ export function AgentBrowserPreview({
               lastFreshFrameAt.current = 0;
               lastObservedCacheRef.current = { frameHash: null, etag: null };
               lastFreshCacheRef.current = { frameHash: null, etag: null };
-              setFrameSeenAt(0);
+              setFrameStaleState(false);
               setPreviewState("loading");
               setRelayReconnect((value) => value + 1);
             }}
@@ -2414,4 +2457,41 @@ export function AgentBrowserPreview({
       </Dialog>
     </>
   );
+}
+
+function areAgentBrowserPreviewPropsEqual(
+  prev: AgentBrowserPreviewInnerProps,
+  next: AgentBrowserPreviewInnerProps,
+): boolean {
+  return (
+    prev.session === next.session &&
+    prev.chatId === next.chatId &&
+    prev.agentId === next.agentId &&
+    prev.liveSelection === next.liveSelection &&
+    prev.browserRequested === next.browserRequested &&
+    prev.browserRequestSource === next.browserRequestSource &&
+    prev.browserRequestIntent === next.browserRequestIntent &&
+    prev.browserRequestPhase === next.browserRequestPhase &&
+    prev.takeoverRequest?.requestId === next.takeoverRequest?.requestId &&
+    prev.takeoverRequest?.sessionId === next.takeoverRequest?.sessionId &&
+    prev.onTakeoverRequestConsumed === next.onTakeoverRequestConsumed &&
+    prev.runActive === next.runActive &&
+    prev.onJumpToLive === next.onJumpToLive &&
+    prev.onContinue === next.onContinue &&
+    prev.onVisibilityChange === next.onVisibilityChange &&
+    prev.onReturnToChat === next.onReturnToChat
+  );
+}
+
+const MemoizedAgentBrowserPreview = memo(
+  AgentBrowserPreviewInner,
+  areAgentBrowserPreviewPropsEqual,
+);
+
+export function AgentBrowserPreview(props: AgentBrowserPreviewProps) {
+  const session = useQuery(api.browserHandoffs.getForUser, {
+    chatId: props.chatId,
+    agentId: props.agentId,
+  });
+  return <MemoizedAgentBrowserPreview {...props} session={session} />;
 }

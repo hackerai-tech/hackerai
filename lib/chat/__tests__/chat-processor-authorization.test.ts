@@ -262,4 +262,35 @@ describe("processChatMessages UI-only parts", () => {
     // The approval reviewer reads these.
     expect(JSON.stringify(messages)).toBe(source);
   });
+
+  it("defers moderation until after empty-message cleanup so retained turns stay in the moderation window", async () => {
+    process.env.OPENAI_API_KEY = "test-key";
+    mockModerationsCreate.mockResolvedValue({
+      results: [
+        {
+          categories: { illicit: true },
+          category_scores: { illicit: 0.25 },
+        },
+      ],
+    });
+
+    const result = await processChatMessages({
+      messages: [
+        { ...makeMessage("Long security assessment context"), id: "u1" },
+        { ...makeMessage(""), id: "u2" },
+        { ...makeMessage("   "), id: "u3" },
+        { ...makeMessage("yes"), id: "u4" },
+      ],
+      mode: "agent",
+      userId: "user-1",
+      subscription: "pro",
+    });
+
+    expect(mockModerationsCreate).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(mockModerationsCreate.mock.calls[0][0])).toContain(
+      "Long security assessment context",
+    );
+    expect(result.moderationChecked).toBe(true);
+    expect(result.platformAuthorized).toBe(true);
+  });
 });

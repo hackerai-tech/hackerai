@@ -60,13 +60,12 @@ function database() {
               value = v;
             },
           });
-          return {
-            unique: async () =>
-              tables
-                .get(table)
-                ?.map((id) => rows.get(id))
-                .find((r) => r[field] === value) ?? null,
-          };
+          const find = async () =>
+            tables
+              .get(table)
+              ?.map((id) => rows.get(id))
+              .find((r) => r[field] === value) ?? null;
+          return { first: find, unique: find };
         },
       }),
       get: async (id: string) => rows.get(id) ?? null,

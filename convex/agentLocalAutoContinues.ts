@@ -959,15 +959,13 @@ export const getForChat = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return null;
-    // Probe the small chat-scoped continuation index before reading the full
-    // chats document so Ask, Cloud E2B, and uninterrupted chats do not add
-    // chats(args.chatId) to this query's reactive invalidation set.
-    const latestRow = await ctx.db
+    // Before the chat: reading it re-runs this query on every chat write. Any
+    // row, however old: a running continuation can outlive its recent stop.
+    const anyStop = await ctx.db
       .query("agent_local_auto_continues")
       .withIndex("by_chat_and_stopped_at", (q) => q.eq("chat_id", args.chatId))
-      .order("desc")
       .first();
-    if (!latestRow) return null;
+    if (!anyStop) return null;
     const chat = await getOwnedChat(ctx, args.chatId, identity.subject);
     if (!chat) return null;
     // A continuation the user cancelled while it started is shown too: if
@@ -982,8 +980,6 @@ export const getForChat = query({
           ? { continuedRunId: active.continued_run_id }
           : {}),
       };
-    const now = Date.now();
-    if (latestRow.stopped_at < now - RECENT_STOP_MS) return null;
     // Waiting and starting stops are this sign-in session's own: another
     // session's stop can never continue here, so it neither shows nor hides
     // this session's stop.
@@ -991,6 +987,7 @@ export const getForChat = query({
     // Any recent row, not only the newest: a late stop report for the chat
     // can land while a continuation starts. A claim is made within its stop's
     // age limit, so a start still in its lease belongs to a recent stop.
+    const now = Date.now();
     const rows = await recentRowsForChat(ctx, args.chatId, now);
     const starting = rows.find(
       (row) =>

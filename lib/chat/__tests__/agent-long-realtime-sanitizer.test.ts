@@ -8,10 +8,60 @@ const getBytes = (value: unknown) =>
   new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
 describe("sanitizeAgentLongRealtimeChunk", () => {
-  it("keeps small chunks by reference", () => {
-    const chunk = { type: "text-delta", id: "t1", delta: "hello" };
+  it.each([
+    { type: "text-delta", delta: "hello" },
+    { type: "reasoning-delta", delta: "hello" },
+    { type: "tool-input-delta", inputTextDelta: "hello" },
+    { type: "data-terminal", data: { terminal: "hello" } },
+  ])("measures a small $type once and keeps its identity", (fields) => {
+    let serializations = 0;
+    const chunk = {
+      ...fields,
+      id: "t1",
+      metadata: {
+        toJSON() {
+          serializations++;
+          return "metadata";
+        },
+      },
+    };
+    const result = sanitizeAgentLongRealtimeChunk(chunk);
+    expect(serializations).toBe(1);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toBe(chunk);
+  });
 
-    expect(sanitizeAgentLongRealtimeChunk(chunk)).toEqual([chunk]);
+  it("splits only beyond the serialized UTF-8 limit", () => {
+    const chunk = { type: "text-delta", id: "t1", delta: "é\n" };
+    chunk.delta += "x".repeat(
+      AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES - getBytes(chunk),
+    );
+    expect(sanitizeAgentLongRealtimeChunk(chunk)[0]).toBe(chunk);
+    const oversized = { ...chunk, delta: chunk.delta + "x" };
+    const parts = sanitizeAgentLongRealtimeChunk(oversized);
+    expect(parts.length).toBeGreaterThan(1);
+    expect(parts.map((part) => part.delta).join("")).toBe(oversized.delta);
+    for (const part of parts) {
+      expect(getBytes(part)).toBeLessThanOrEqual(
+        AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES,
+      );
+    }
+  });
+
+  it("falls back to compaction instead of dropping an oversized chunk with an empty delta", () => {
+    const oversizedEmpty = {
+      type: "text-delta",
+      id: "t1",
+      delta: "",
+      metadata: "x".repeat(AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES + 1_024),
+    };
+    const result = sanitizeAgentLongRealtimeChunk(oversizedEmpty);
+    expect(result.length).toBeGreaterThan(0);
+    for (const part of result) {
+      expect(getBytes(part)).toBeLessThanOrEqual(
+        AGENT_LONG_REALTIME_SAFE_CHUNK_BYTES,
+      );
+    }
   });
 
   it("compacts oversized tool-input-error chunks", () => {

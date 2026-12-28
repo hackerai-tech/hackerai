@@ -421,27 +421,20 @@ const deductAdditionalUsagePoints = async ({
     };
   };
 
-  const available = extraUsageConfig?.chargeAllUsage
-    ? 0
-    : Math.max(
-        0,
-        (await monthly.limiter.limit(monthly.key, { rate: 0 })).remaining,
-      );
-  const fromBucket = Math.min(normalizedAdditionalCost, available);
   let includedDeducted = 0;
   let includedUsageDebit: IncludedUsageDebit | undefined;
 
-  if (fromBucket > 0) {
+  if (!extraUsageConfig?.chargeAllUsage && normalizedAdditionalCost > 0) {
+    // PAID_BUCKET_LIMIT_SCRIPT with allowPartial=true atomically consumes up to
+    // the remaining balance (0 when exhausted) in a single Redis round-trip.
     const bucketResult = await monthly.limiter.limit(monthly.key, {
-      rate: fromBucket,
+      rate: normalizedAdditionalCost,
       allowPartial: true,
     });
-    // A concurrent request may have spent part of the peeked balance. Consume
-    // what remains atomically before charging the uncovered cost to Extra Usage.
     includedUsageDebit = bucketResult.includedUsageDebit;
     includedDeducted =
       bucketResult.deducted ??
-      (bucketResult.success !== false ? fromBucket : 0);
+      (bucketResult.success !== false ? normalizedAdditionalCost : 0);
   }
 
   const fromExtraUsage = normalizedAdditionalCost - includedDeducted;
@@ -698,23 +691,6 @@ const getStoredCycleAllocation = async (
   );
   return stored === null ? null : Math.min(tierMax, stored);
 };
-
-const ENFORCE_CYCLE_ALLOCATION_SCRIPT = `
-local key = KEYS[1]
-local tokens = tonumber(redis.call("HGET", key, "tokens"))
-local allocation = tonumber(redis.call("HGET", key, "cycleAllocation"))
-
-if not tokens or not allocation then
-  return {-1, -1, 0}
-end
-
-local remaining = math.max(0, math.min(tokens, allocation))
-if remaining < tokens then
-  redis.call("HSET", key, "tokens", remaining)
-end
-
-return {remaining, allocation, tokens - remaining}
-`;
 
 const CAP_CYCLE_ALLOCATION_SCRIPT = `
 local key = KEYS[1]
@@ -999,26 +975,6 @@ recordPaidTransition()
 return "applied"
 `;
 
-const enforceStoredCycleAllocation = async (
-  redis: RedisClient,
-  monthlyKey: string,
-  tierMax: number,
-): Promise<{ allocation: number; remaining: number } | null> => {
-  const [remaining, allocation] = await redis.eval<
-    [],
-    [number, number, number]
-  >(ENFORCE_CYCLE_ALLOCATION_SCRIPT, [monthlyKey], []);
-  const normalizedAllocation = finiteNonNegativePoints(allocation);
-  const normalizedRemaining = finiteNonNegativePoints(remaining);
-  if (normalizedAllocation === null || normalizedRemaining === null)
-    return null;
-  const cappedAllocation = Math.min(tierMax, normalizedAllocation);
-  return {
-    allocation: cappedAllocation,
-    remaining: Math.min(cappedAllocation, normalizedRemaining),
-  };
-};
-
 export const getCycleExpireSeconds = (
   periodEndSeconds?: number,
   nowSeconds: number = Math.floor(Date.now() / 1000),
@@ -1277,26 +1233,33 @@ export const checkTokenBucketLimit = async (
       await applyTeamSeatDebt(userId, organizationId!);
     }
 
-    // Step 1: Check limit WITHOUT deducting (rate: 0 peeks at current state)
-    let monthlyCheck = await monthly.limiter.limit(monthly.key, { rate: 0 });
+    // Step 1: Attempt direct atomic debit in one Redis Lua round-trip.
+    // PAID_BUCKET_LIMIT_SCRIPT clamps cycleAllocation/tokens up to maxMonthlyLimit,
+    // rejects without deducting when debit > tokens, and returns the effective limit.
+    // Models excluded from the plan allowance (chargeAllUsage) peek with rate: 0.
+    const monthlyCheck = await monthly.limiter.limit(monthly.key, {
+      rate: extraUsageConfig?.chargeAllUsage ? 0 : estimatedCost,
+    });
 
-    // Price-specific and prorated cycles store their authoritative allowance.
-    const monthlyStorageKey = getMonthlyBucketKey(userId, subscription);
-    const enforcedCycleAllocation = await enforceStoredCycleAllocation(
-      redis,
-      monthlyStorageKey,
-      maxMonthlyLimit,
-    );
-    if (enforcedCycleAllocation) {
-      effectiveMonthlyLimit = enforcedCycleAllocation.allocation;
-      monthlyCheck = {
-        ...monthlyCheck,
-        remaining: enforcedCycleAllocation.remaining,
-      };
+    if (
+      typeof monthlyCheck.limit === "number" &&
+      Number.isFinite(monthlyCheck.limit) &&
+      monthlyCheck.limit >= 0
+    ) {
+      effectiveMonthlyLimit = Math.min(maxMonthlyLimit, monthlyCheck.limit);
     }
 
-    // Step 2: Check if we have enough capacity, or if we need extra usage.
-    // Models excluded from the plan allowance charge the full request to Extra Usage.
+    // Happy path (and zero-cost capacity checks): single Redis round-trip.
+    if (
+      monthlyCheck.success &&
+      (!extraUsageConfig?.chargeAllUsage || estimatedCost === 0)
+    ) {
+      return buildResult(monthlyCheck, estimatedCost);
+    }
+
+    // Step 2: Insufficient plan capacity (or chargeAllUsage): try Extra Usage.
+    // Because PAID_BUCKET_LIMIT_SCRIPT does not deduct on a rejected attempt,
+    // monthlyCheck.remaining holds the exact unspent balance.
     const shortfall = extraUsageConfig?.chargeAllUsage
       ? estimatedCost
       : Math.max(0, estimatedCost - monthlyCheck.remaining);
@@ -1467,16 +1430,8 @@ export const checkTokenBucketLimit = async (
       throw monthlyLimitError(monthlyCheck.reset);
     }
 
-    // Step 3: Have capacity, deduct from monthly bucket
-    const monthlyResult = await monthly.limiter.limit(monthly.key, {
-      rate: estimatedCost,
-    });
-
-    if (!monthlyResult.success) {
-      throw monthlyLimitError(monthlyResult.reset);
-    }
-
-    return buildResult(monthlyResult, estimatedCost);
+    // Direct debit was rejected without an extra-usage shortfall.
+    throw monthlyLimitError(monthlyCheck.reset);
   } catch (error) {
     if (error instanceof ChatSDKError) {
       if (admissionOperationId) {

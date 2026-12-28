@@ -14,6 +14,7 @@ import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
 import { deleteFindingAgentRetestsForChatBatch } from "./findingAgentRetests";
 import { deleteFindingHuntsForChatBatch } from "./findingHunts";
+import { deleteFindingChecksForChatBatch } from "./findingIndependentChecks";
 import { deleteFindingBountyReportsForChatBatch } from "./findingBountyReports";
 import { deleteFindingOccurrencesForChatBatch } from "./findings";
 import { query, mutation, internalMutation } from "./lib/serviceFunctions";
@@ -477,6 +478,7 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     )) ||
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    (await deleteFindingChecksForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
@@ -573,6 +575,7 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     )) ||
     (await deleteFindingHuntsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingAgentRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
+    (await deleteFindingChecksForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
@@ -585,39 +588,29 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
   const messages = await ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chat.id))
-    .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
+    .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE);
 
   if (messages.length > 0) {
-    for (const message of messages.slice(
-      0,
-      DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
-    )) {
+    for (const message of messages) {
       await deleteMessageForChatDeletion(ctx, message);
     }
 
-    if (messages.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
-      await scheduleDeleteAllChatsBatch(ctx, userId);
-      return true;
-    }
+    await scheduleDeleteAllChatsBatch(ctx, userId);
+    return true;
   }
 
   const summaries = await ctx.db
     .query("chat_summaries")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chat.id))
-    .take(DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE + 1);
+    .take(DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE);
 
   if (summaries.length > 0) {
-    for (const summary of summaries.slice(
-      0,
-      DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE,
-    )) {
+    for (const summary of summaries) {
       await ctx.db.delete(summary._id);
     }
 
-    if (summaries.length > DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE) {
-      await scheduleDeleteAllChatsBatch(ctx, userId);
-      return true;
-    }
+    await scheduleDeleteAllChatsBatch(ctx, userId);
+    return true;
   }
 
   if (await deleteSubagentDataForChat(ctx, chat.id)) {
