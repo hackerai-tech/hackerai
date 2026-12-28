@@ -1610,10 +1610,7 @@ export const getMessagesByChatId = query({
           generation_started_at: message.generation_started_at,
           goal: message.goal,
           generation_time_ms: message.generation_time_ms,
-          ...(message.user_stopped === true &&
-          (message.role !== "assistant" || !message.finish_reason)
-            ? { user_stopped: true }
-            : {}),
+          ...(endedByUserStop(message) ? { user_stopped: true } : {}),
           fileDetails,
         });
       }
@@ -2253,6 +2250,15 @@ export const getLastAssistantMessage = query({
   },
 });
 
+/** A saved finish reason means the reply ended on its own, not by this Stop. */
+const endedByUserStop = (message: {
+  role: string;
+  finish_reason?: string;
+  user_stopped?: boolean;
+}): boolean =>
+  message.user_stopped === true &&
+  (message.role !== "assistant" || !message.finish_reason);
+
 const isBackendVisibleMessage = (message: {
   is_hidden?: boolean;
   is_browser_handoff?: boolean;
@@ -2655,6 +2661,7 @@ export const getMessagesPageForBackend = query({
           v.literal("system"),
         ),
         parts: v.array(v.any()),
+        user_stopped: v.optional(v.boolean()),
       }),
     ),
     abliterationHistory: v.array(
@@ -2749,6 +2756,7 @@ export const getMessagesPageForBackend = query({
           message.role,
           stripUnownedFileParts(message.parts, ownedFileIds),
         ),
+        ...(endedByUserStop(message) ? { user_stopped: true } : {}),
       })),
       abliterationHistory: allVisiblePage
         .filter((message) => message.role === "assistant")

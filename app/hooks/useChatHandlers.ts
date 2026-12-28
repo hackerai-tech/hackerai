@@ -240,6 +240,7 @@ const AUTH_LOADING_MESSAGE =
 
 /** Server bound for `deferredRegenerateAssistantIds` (exact chain IDs). */
 const MAX_DEFERRED_REGENERATE_ASSISTANT_IDS = 256;
+const STOP_SAVE_WAIT_MS = 5_000;
 
 /**
  * Editing a free Ask message that the activation gate may refuse would rewrite
@@ -318,6 +319,23 @@ export const useChatHandlers = ({
   const releaseExplicitSend = () => {
     hasManuallyStoppedRef.current = false;
     onExplicitSendRef.current?.();
+  };
+  const stopInProgressRef = useRef<Promise<unknown> | undefined>(undefined);
+  /**
+   * The composer unlocks before a Stop is saved. A message that overtakes it
+   * would reach the model with the stopped request still looking unanswered.
+   * Bounded, because a Stop keeps retrying while the connection is down.
+   */
+  const waitForStopInProgress = async () => {
+    if (!stopInProgressRef.current) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      stopInProgressRef.current,
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, STOP_SAVE_WAIT_MS);
+      }),
+    ]);
+    clearTimeout(timer);
   };
   const agentComputerSendDisabledReasonRef = useCommittedRef(
     agentComputerSendDisabledReason,
@@ -1306,6 +1324,16 @@ export const useChatHandlers = ({
 
     setIsAutoResuming(false);
 
+    if (!pendingUserWait && stopInProgressRef.current) {
+      // Before the release below, so the queue cannot send first.
+      await waitForStopInProgress();
+      if (
+        currentChatIdRef.current !== chatId ||
+        stopGenerationRef.current !== stopGeneration
+      )
+        return false;
+    }
+
     // A failed wait reply must not restart work held by an earlier Stop.
     if (!pendingUserWait) releaseExplicitSend();
     resetAutoContinueCount?.();
@@ -1806,10 +1834,12 @@ export const useChatHandlers = ({
     );
   };
 
-  const handleStop = async (options?: {
+  type StopOptions = {
     requireSavedResponse?: boolean;
     expectedTriggerRunId?: string;
-  }) => {
+  };
+
+  const stopCurrentTurn = async (options?: StopOptions) => {
     if (options?.expectedTriggerRunId) {
       const beforeStart = stopGenerationRef.current;
       const pendingStart = getPendingAgentLongRunStart(chatId);
@@ -1932,6 +1962,18 @@ export const useChatHandlers = ({
         (stopGenerationRef.current === stoppedGeneration &&
           currentChatIdRef.current === chatId))
     );
+  };
+
+  const handleStop = (options?: StopOptions): Promise<boolean> => {
+    const stopping = stopCurrentTurn(options);
+    const settled = stopping
+      .catch(() => undefined)
+      .finally(() => {
+        if (stopInProgressRef.current === settled)
+          stopInProgressRef.current = undefined;
+      });
+    stopInProgressRef.current = settled;
+    return stopping;
   };
 
   // Response replacement is an explicit deletion, so reconcile immediately
@@ -2790,6 +2832,7 @@ export const useChatHandlers = ({
       if (!message.deliveryStatus && hasActiveRunToReplace()) {
         if (!(await stopActiveRunForSteer("send_now"))) return;
       }
+      await waitForStopInProgress();
 
       if (
         sendDisabledReasonRef.current ||

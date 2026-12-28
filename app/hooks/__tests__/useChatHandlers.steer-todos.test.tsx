@@ -816,10 +816,12 @@ describe("useChatHandlers steer todo handoff", () => {
       mode,
       runId,
       currentMessages = messages,
+      status = "streaming",
     }: {
       mode: "ask" | "agent";
       runId?: string;
       currentMessages?: ChatMessage[];
+      status?: "streaming" | "ready";
     }) => {
       mockChatMode = mode;
       return renderHook(() =>
@@ -831,7 +833,7 @@ describe("useChatHandlers steer todo handoff", () => {
           regenerate: jest.fn(),
           setMessages: mockSetMessages,
           isExistingChat: true,
-          status: "streaming",
+          status,
           isSendingNowRef: { current: false },
           hasManuallyStoppedRef: { current: false },
           activeTriggerRunRef: { current: runId },
@@ -883,6 +885,54 @@ describe("useChatHandlers steer todo handoff", () => {
         { ...messages[1], metadata: { userStopped: true } },
       ]);
     });
+
+    it.each([
+      {
+        label: "a new message",
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSubmit({ preventDefault: jest.fn() } as any),
+      },
+      {
+        label: "Send now",
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSendNow("queued-1"),
+      },
+    ])(
+      "holds $label until the Stop before it is saved, or for five seconds",
+      async ({ send }) => {
+        mockInput = "Do something else";
+        for (const saved of [true, false]) {
+          jest.useFakeTimers();
+          try {
+            mockSendMessage.mockClear();
+            let finishMark!: (marked: boolean) => void;
+            mockMarkUserStopped.mockImplementationOnce(
+              () => new Promise((resolve) => (finishMark = resolve)),
+            );
+            const result = renderStop({
+              mode: "agent",
+              runId: "run-1",
+              status: "ready",
+            });
+            await act(async () => {
+              void result.current.handleStop();
+              void send(result.current);
+              await jest.advanceTimersByTimeAsync(4_900);
+            });
+            expect(finishMark).toBeDefined();
+            expect(mockSendMessage).not.toHaveBeenCalled();
+
+            await act(async () => {
+              if (saved) finishMark(true);
+              await jest.advanceTimersByTimeAsync(saved ? 0 : 200);
+            });
+            expect(mockSendMessage).toHaveBeenCalledTimes(1);
+          } finally {
+            jest.useRealTimers();
+          }
+        }
+      },
+    );
 
     it("anchors a Stop before any reply to the user's request", async () => {
       mockCancelStream.mockResolvedValueOnce(true);
