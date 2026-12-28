@@ -64,6 +64,7 @@ import {
   deriveChatTimelineRows,
   findMessageTimelineAnchorIndex,
   getChatTimelineRowType,
+  getMessageTimelineRowId,
   stabilizeChatTimelineRows,
   type ChatTimelineRow,
   type StableChatTimelineRowsState,
@@ -1041,6 +1042,17 @@ export const Messages = memo(function Messages({
     ],
   );
 
+  // An unsent edit or feedback note lives in its row. Keep that row mounted, or
+  // scrolling it out of view would discard what was typed.
+  const alwaysRender = useMemo(
+    () => ({
+      keys: [editingMessageId, feedbackInputMessageId].flatMap((messageId) =>
+        messageId ? [getMessageTimelineRowId(messageId)] : [],
+      ),
+    }),
+    [editingMessageId, feedbackInputMessageId],
+  );
+
   const timelineHeader =
     paginationStatus === "LoadingMore" ? (
       <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
@@ -1159,6 +1171,7 @@ export const Messages = memo(function Messages({
           renderItem={renderTimelineRow}
           estimatedItemSize={48}
           recycleItems={false}
+          alwaysRender={alwaysRender}
           initialScrollAtEnd
           anchoredEndSpace={anchoredEndSpace}
           contentInsetEndAdjustment={contentInsetEndAdjustment}

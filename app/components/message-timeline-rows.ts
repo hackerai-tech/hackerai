@@ -106,6 +106,10 @@ export type DeriveChatTimelineRowsOptions = {
 
 const EMPTY_MESSAGE_IDS: ReadonlySet<string> = new Set();
 
+/** The timeline row that holds a message's text, edit form and feedback form. */
+export const getMessageTimelineRowId = (messageId: string): string =>
+  `message:${messageId}`;
+
 const REDACTED_REASONING_PATTERN = /^(\[REDACTED\])+$/;
 
 const SUBAGENT_PART_TYPES = new Set([
@@ -719,7 +723,7 @@ export function deriveChatTimelineRows({
     if (!isAgentAssistant) {
       rows.push({
         kind: "message",
-        id: `message:${message.id}`,
+        id: getMessageTimelineRowId(message.id),
         message,
         messageIndex,
         workPresentation: "inline",
@@ -790,7 +794,7 @@ export function deriveChatTimelineRows({
       if (omitCard) continue;
       rows.push({
         kind: "message",
-        id: `message:${message.id}`,
+        id: getMessageTimelineRowId(message.id),
         message: cardMessage,
         ...(scheduledResultRunId && { scheduledResultRunId }),
         messageIndex,
@@ -882,7 +886,7 @@ export function deriveChatTimelineRows({
     if (omitCard) continue;
     rows.push({
       kind: "message",
-      id: `message:${message.id}`,
+      id: getMessageTimelineRowId(message.id),
       message: cardMessage,
       ...(scheduledResultRunId && { scheduledResultRunId }),
       messageIndex,

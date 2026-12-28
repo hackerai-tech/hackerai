@@ -62,6 +62,7 @@ export const LegendList = forwardRef(function MockLegendList<
     extraData,
     renderItem,
     keyExtractor,
+    alwaysRender,
     ListHeaderComponent,
     ListFooterComponent,
     contentInsetEndAdjustment,
@@ -79,6 +80,7 @@ export const LegendList = forwardRef(function MockLegendList<
       index: number;
     }) => ReactNode;
     keyExtractor?: (item: Item, index: number) => string;
+    alwaysRender?: { keys?: string[] };
     ListHeaderComponent?: OptionalComponent;
     ListFooterComponent?: OptionalComponent;
     contentInsetEndAdjustment?: number;
@@ -92,7 +94,7 @@ export const LegendList = forwardRef(function MockLegendList<
   }>,
 ) {
   const scrollElementRef = useRef<HTMLDivElement>(null);
-  mockLegendListRender({ dataKey, keyExtractor });
+  mockLegendListRender({ alwaysRender, dataKey, keyExtractor });
 
   useImperativeHandle(
     forwardedRef,

@@ -12,6 +12,7 @@ import {
   useDataStreamDispatch,
 } from "../DataStreamProvider";
 import { Messages } from "../Messages";
+import { deriveChatTimelineRows } from "../message-timeline-rows";
 import type { ChatMessage } from "@/types";
 import {
   mockLegendListRender,
@@ -557,6 +558,58 @@ describe("Messages virtualized row invalidation", () => {
     expect(screen.getByTestId("message-editor")).toHaveTextContent(
       "Editing user-1",
     );
+  });
+
+  it("keeps the row of an unsent edit or feedback note mounted, and only that row", async () => {
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={[
+            messages[0],
+            { ...messages[1], metadata: { feedbackType: "negative" } },
+          ]}
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={jest.fn(async () => {})}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+        />
+      </DataStreamProvider>,
+    );
+    // The rows the list never unmounts, matched back to their messages.
+    const rowKeys = Object.fromEntries(
+      deriveChatTimelineRows({
+        messages,
+        status: "ready",
+        lastAssistantMessageIndex: 1,
+        expandedAgentMessageIds: new Set(),
+      }).map((row) => [row.id, row.message.id]),
+    );
+    const pinnedMessages = () =>
+      mockLegendListRender.mock.lastCall?.[0].alwaysRender?.keys.map(
+        (key: string) => rowKeys[key],
+      );
+    expect(pinnedMessages()).toEqual([]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    expect(pinnedMessages()).toEqual(["user-1"]);
+
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Rate assistant-1 negative" }),
+      );
+    });
+    expect(pinnedMessages()).toEqual(["user-1", "assistant-1"]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+    });
+    expect(pinnedMessages()).toEqual([]);
   });
 
   it("opens and closes the feedback editor for a persisted negative vote", async () => {
