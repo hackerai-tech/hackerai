@@ -784,7 +784,6 @@ describe("the parent waits for its subagent", () => {
   });
 
   it("does not pause work when an automatic finding check already finished mid-run, then delivers it at finish", async () => {
-    const run = startRun([createFinding, work(1)]);
     const origList =
       jest.requireMock("@/lib/db/subagents").listSubagentsForParent;
     let firstSawRow = false;
@@ -801,7 +800,9 @@ describe("the parent waits for its subagent", () => {
         }
         return rows;
       });
+    const run = startRun([createFinding, work(1)]);
     await run.stream();
+    expect(firstSawRow).toBe(true);
     expect(run.executedTools).toEqual([
       "create_vulnerability_report",
       "work",
