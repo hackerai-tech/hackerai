@@ -832,7 +832,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           ptySessionManager.get(ptyScopeId, sessionId) ?? justFinished;
         const result = await handler();
         if (session) {
-          await ptySessionManager.checkpoint(session);
+          // The save of a command that just finished is already on its way.
+          if (!justFinished) await ptySessionManager.checkpoint(session);
           // The outcome can become unknown during the checkpoint wait: report
           // it now, not on the next call. A running terminal is unchanged.
           // A result that already reports it, or any error such as a refused
@@ -861,11 +862,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             ),
           );
           result.result.session = sessionId;
-          if (session.recordPath) result.result.recordPath = session.recordPath;
-          Object.assign(
-            result.result,
-            terminalRecordPersistenceFields(session),
-          );
+          if (!justFinished) {
+            if (session.recordPath)
+              result.result.recordPath = session.recordPath;
+            Object.assign(
+              result.result,
+              terminalRecordPersistenceFields(session),
+            );
+          }
         }
         return result;
       }

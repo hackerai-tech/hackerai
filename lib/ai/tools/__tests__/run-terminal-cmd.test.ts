@@ -5213,18 +5213,23 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
             options: unknown,
           ) => Promise<{ result: Record<string, unknown> }>
         )({ action, session }, { toolCallId: "call-2", messages: [] });
+        const askedAt = Date.now();
+        const answered = answer.then(() => Date.now() - askedAt);
         await jest.advanceTimersByTimeAsync(2_000);
-        return (await answer).result;
+        return { ...(await answer).result, waitedMs: await answered };
       };
 
       const early = await interact();
       expect(outcomes(records)).toEqual([]);
+      // Neither the command nor its save, 5 s long, holds up this answer.
+      expect(early.waitedMs).toBeLessThan(100);
       expect(early).toMatchObject({
         session,
         exited: { exitCode: 3 },
         output: "done\n",
       });
       expect(early).not.toHaveProperty("error");
+      expect(recordFields(early)).toEqual([]);
       await jest.advanceTimersByTimeAsync(3_000);
       expect(outcomes(records)).toEqual([["failed", 3]]);
       expect(await interact()).toMatchObject({
