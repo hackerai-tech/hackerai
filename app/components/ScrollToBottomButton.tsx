@@ -1,5 +1,5 @@
 import { ChevronDown } from "lucide-react";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 
 interface ScrollToBottomButtonProps {
   onClick: () => void;
@@ -15,7 +15,7 @@ export const ScrollToBottomButton = ({
   isAtBottom,
   variant = "floating",
 }: ScrollToBottomButtonProps) => {
-  const { isTodoPanelExpanded } = useGlobalState();
+  const { isTodoPanelExpanded } = useGlobalStateCoreCompat();
 
   const shouldShowScrollButton =
     hasMessages && !isAtBottom && !isTodoPanelExpanded;

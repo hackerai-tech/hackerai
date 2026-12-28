@@ -158,18 +158,23 @@ export const getSavedFilesByChatId = query({
       .query("messages")
       .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
       .order("desc")
+      .filter((q) =>
+        q.and(
+          q.eq(q.field("role"), "assistant"),
+          q.eq(q.field("user_id"), identity.subject),
+          q.neq(q.field("is_hidden"), true),
+          q.neq(q.field("file_ids"), undefined),
+        ),
+      )
       .paginate(
-        withMessagePageReadLimit({
+        historyPageLimits({
           ...args.paginationOpts,
           numItems: Math.min(args.paginationOpts.numItems, 14),
         }),
       );
+    // A present file_ids field can still be an empty array.
     const messages = result.page.filter(
-      (message) =>
-        message.role === "assistant" &&
-        message.user_id === identity.subject &&
-        message.is_hidden !== true &&
-        (message.file_ids?.length ?? 0) > 0,
+      (message) => (message.file_ids?.length ?? 0) > 0,
     );
     const fileIds = [...new Set(messages.flatMap((m) => m.file_ids ?? []))];
     const files = await Promise.all(fileIds.map((id) => ctx.db.get(id)));
@@ -272,6 +277,18 @@ const getJsonSize = (value: unknown): number => {
 const CONVEX_DOCUMENT_MAX_BYTES = 1024 * 1024;
 const MESSAGE_DOCUMENT_TARGET_BYTES = 960 * 1024;
 const MIN_SEARCH_CONTENT_CHARS = 256;
+// Exact byte overhead added by inserting a top-level `content` field into a
+// Convex document that does not already define `content` (`"content"` key +
+// terminator, derived lazily from convex/values so tests mocking only `v` can
+// still import this module).
+let cachedContentFieldOverheadBytes: number | undefined;
+const getContentFieldOverheadBytes = (): number => {
+  if (cachedContentFieldOverheadBytes === undefined) {
+    cachedContentFieldOverheadBytes =
+      getConvexSize({ content: "" }) - getConvexSize({}) - getConvexSize("");
+  }
+  return cachedContentFieldOverheadBytes;
+};
 
 const getMessageDocumentSize = (document: Record<string, unknown>): number =>
   getDocumentSize(document as Record<string, Value>);
@@ -334,12 +351,25 @@ const sliceValidUnicodePrefix = (value: string, end: number): string => {
   return sliced;
 };
 
-const fitSearchContentToDocument = (
+export const fitSearchContentToDocument = (
   baseDocument: Record<string, unknown>,
   content: string,
+  baseSizeBytes?: number,
 ): { content?: string; fullSizeBytes: number; indexedSizeBytes?: number } => {
-  const fullDocument = { ...baseDocument, content };
-  const fullSizeBytes = getMessageDocumentSize(fullDocument);
+  // Convex document size is strictly additive over top-level fields. Reuse
+  // the caller's already-computed base document size when `baseDocument` has
+  // no `content` field instead of re-walking and UTF-8-encoding `parts` again.
+  const resolvedBaseSizeBytes =
+    baseSizeBytes !== undefined && baseDocument.content === undefined
+      ? baseSizeBytes
+      : getMessageDocumentSize({ ...baseDocument, content: undefined });
+  const contentFieldOverheadBytes = getContentFieldOverheadBytes();
+  const sizeWithContent = (candidate: string) =>
+    resolvedBaseSizeBytes +
+    contentFieldOverheadBytes +
+    getConvexSize(candidate);
+
+  const fullSizeBytes = sizeWithContent(content);
   if (fullSizeBytes <= MESSAGE_DOCUMENT_TARGET_BYTES) {
     return { content, fullSizeBytes, indexedSizeBytes: fullSizeBytes };
   }
@@ -352,10 +382,7 @@ const fitSearchContentToDocument = (
   while (low <= high) {
     const midpoint = Math.floor((low + high) / 2);
     const candidate = sliceValidUnicodePrefix(content, midpoint);
-    const candidateSize = getMessageDocumentSize({
-      ...baseDocument,
-      content: candidate,
-    });
+    const candidateSize = sizeWithContent(candidate);
 
     if (candidateSize <= MESSAGE_DOCUMENT_TARGET_BYTES) {
       best = candidate;
@@ -962,12 +989,14 @@ export const saveMessage = mutation({
             parts: partsForSave,
             content: undefined,
           };
-          if (getMessageDocumentSize(base) > MESSAGE_DOCUMENT_TARGET_BYTES)
+          const baseDocumentSizeBytes = getMessageDocumentSize(base);
+          if (baseDocumentSizeBytes > MESSAGE_DOCUMENT_TARGET_BYTES)
             throw new Error("Recovered Agent message is too large to save");
           patch.parts = partsForSave;
           patch.content = fitSearchContentToDocument(
             base,
             extractTextFromParts(partsForSave),
+            baseDocumentSizeBytes,
           ).content;
         }
 
@@ -1121,7 +1150,11 @@ export const saveMessage = mutation({
 
       const indexedContent =
         content.length > 0
-          ? fitSearchContentToDocument(messageDocumentBase, content)
+          ? fitSearchContentToDocument(
+              messageDocumentBase,
+              content,
+              baseDocumentSizeBytes,
+            )
           : null;
 
       if (
@@ -1703,7 +1736,11 @@ export const saveAssistantMessage = mutation({
       // Match backend saves: canonical parts remain intact while the duplicated
       // search text uses only the space left in the complete document.
       const indexedContent = content
-        ? fitSearchContentToDocument(messageDocumentBase, content)
+        ? fitSearchContentToDocument(
+            messageDocumentBase,
+            content,
+            baseDocumentSizeBytes,
+          )
         : null;
       await ctx.db.insert("messages", {
         ...messageDocumentBase,
@@ -1790,6 +1827,30 @@ async function readTrailingResponseChain(
 }
 
 /**
+ * Delete files a message no longer uses. A copied message only references the
+ * original task's files, so those stay.
+ */
+async function deleteMessageFiles(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  fileIds: Id<"files">[] = message.file_ids ?? [],
+): Promise<void> {
+  if (message.source_message_id) return;
+  for (const fileId of fileIds) {
+    try {
+      const file = await ctx.db.get(fileId);
+      if (file) {
+        await scheduleUntrackedFileObjectDeletion(ctx, file);
+        await fileCountAggregate.deleteIfExists(ctx, file);
+        await ctx.db.delete(file._id);
+      }
+    } catch (error) {
+      console.error(`Failed to delete file ${fileId}:`, error);
+    }
+  }
+}
+
+/**
  * Shared deletion for a verified trailing chain: model-history and summary
  * invalidation, then file, feedback and message cleanup.
  */
@@ -1818,21 +1879,11 @@ async function deleteTrailingResponseChain(
 
   // Delete files and messages
   for (const msg of messagesToDelete) {
-    if (msg.file_ids && msg.file_ids.length > 0) {
-      for (const fileId of msg.file_ids) {
-        if (protectedFileIds.has(fileId)) continue;
-        try {
-          const file = await ctx.db.get(fileId);
-          if (file) {
-            await scheduleUntrackedFileObjectDeletion(ctx, file);
-            await fileCountAggregate.deleteIfExists(ctx, file);
-            await ctx.db.delete(file._id);
-          }
-        } catch (error) {
-          console.error(`Failed to delete file ${fileId}:`, error);
-        }
-      }
-    }
+    await deleteMessageFiles(
+      ctx,
+      msg,
+      msg.file_ids?.filter((fileId) => !protectedFileIds.has(fileId)),
+    );
     if (msg.feedback_id) {
       try {
         await ctx.db.delete(msg.feedback_id);
@@ -3322,20 +3373,7 @@ export const regenerateWithNewContent = mutation({
         filesToDelete = currentFileIds;
       }
 
-      // Delete removed files
-      for (const fileId of filesToDelete) {
-        try {
-          const file = await ctx.db.get(fileId);
-          if (file) {
-            await scheduleUntrackedFileObjectDeletion(ctx, file);
-            // Delete from aggregate
-            await fileCountAggregate.deleteIfExists(ctx, file);
-            await ctx.db.delete(file._id);
-          }
-        } catch (error) {
-          console.error(`Failed to delete file ${fileId}:`, error);
-        }
-      }
+      await deleteMessageFiles(ctx, message, filesToDelete);
 
       // Build new parts: text + remaining file parts
       const newParts: any[] = [];
@@ -3379,21 +3417,7 @@ export const regenerateWithNewContent = mutation({
       ]);
 
       for (const msg of messages) {
-        if (msg.file_ids && msg.file_ids.length > 0) {
-          for (const fileId of msg.file_ids) {
-            try {
-              const file = await ctx.db.get(fileId);
-              if (file) {
-                await scheduleUntrackedFileObjectDeletion(ctx, file);
-                // Delete from aggregate
-                await fileCountAggregate.deleteIfExists(ctx, file);
-                await ctx.db.delete(file._id);
-              }
-            } catch (error) {
-              console.error(`Failed to delete file ${fileId}:`, error);
-            }
-          }
-        }
+        await deleteMessageFiles(ctx, msg);
 
         if (msg.feedback_id) {
           try {

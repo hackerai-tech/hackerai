@@ -32,7 +32,7 @@ const identity = {
 };
 const run = (fn: unknown, ctx: any, args: any) =>
   (fn as any).handler(ctx, args);
-const POLICY = "automatic-policy-v2";
+const POLICY = "automatic-policy-v3";
 const PROOF = ["wallet_key_theft", "non_consenting_victims"];
 /** A current worker's confirmation with its full proof. */
 const confirmed = {
@@ -426,6 +426,11 @@ describe("new payer automatic policy", () => {
 
   it.each([
     [
+      "a pinned v2 worker",
+      { categories: ["crypto_theft_or_fraud"], policy: "automatic-policy-v2" },
+      "policy_proof_missing",
+    ],
+    [
       "a stale worker without the policy marker",
       { categories: ["crypto_theft_or_fraud"], policy: undefined },
       "policy_proof_missing",
@@ -462,6 +467,11 @@ describe("new payer automatic policy", () => {
   );
 
   it.each([
+    [
+      "an in-flight v2 confirmation",
+      { policy: "automatic-policy-v2" },
+      "policy_proof_missing",
+    ],
     [
       "an in-flight decision from a stale worker",
       {

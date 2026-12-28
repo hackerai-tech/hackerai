@@ -128,6 +128,41 @@ describe("renderAnsiToHtml", () => {
     }
   });
 
+  it.each([
+    [
+      "its BEL terminator",
+      `start${ESC}]0;title\x07next`,
+      '<span class="line">startnext</span>',
+    ],
+    [
+      "a line break",
+      `start${ESC}]8;;https://example.com\nnext line\nlast line`,
+      [
+        '<span class="line">start</span>',
+        '<span class="line">next line</span>',
+        '<span class="line">last line</span>',
+      ].join("\n"),
+    ],
+    [
+      "another escape",
+      `start${ESC}]0;title${ESC}[31mred${ESC}[0m done`,
+      `<span class="line">start<span style="color:${HOUSTON_ANSI_PALETTE[1]}">red</span> done</span>`,
+    ],
+    [
+      // Output is still arriving, so the rest of the title may follow.
+      "nothing yet",
+      `start${ESC}]0;half a ti`,
+      '<span class="line">start</span>',
+    ],
+  ])(
+    "keeps output visible after an OSC sequence ended by %s",
+    (_ending, input, lines) => {
+      expect(renderAnsiToHtml(input)).toBe(
+        `<pre class="shiki houston"><code>${lines}</code></pre>`,
+      );
+    },
+  );
+
   it("strips non-SGR CSI/OSC sequences and safely ignores malformed or truncated escapes", () => {
     const html = renderAnsiToHtml(
       [

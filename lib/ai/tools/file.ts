@@ -38,6 +38,11 @@ import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls"
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
 import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
+  getUserFacingE2BErrorMessage,
+  isE2BFileNotFoundError,
+  TimeoutError,
+} from "./utils/e2b-errors";
+import {
   getSandboxWithFallbackGuard,
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
@@ -921,9 +926,25 @@ else:
                 payload["originalDiffContext"] = sep.join(orig_parts) + omission_note
                 payload["modifiedDiffContext"] = sep.join(mod_parts) + omission_note
 
+def overwrite(fd, data):
+    os.lseek(fd, 0, os.SEEK_SET)
+    remaining = memoryview(data)
+    while remaining:
+        remaining = remaining[os.write(fd, remaining):]
+    os.ftruncate(fd, len(data))
+
+# Emptying the file first would lose it when the disk is full. Write over the
+# old bytes and shorten the file last, so a failed write can put them back.
 encoded_content = encode_js_utf8(content_u16)
-with open(target_path, "wb") as f:
-    f.write(encoded_content)
+target_fd = os.open(target_path, os.O_WRONLY | os.O_CREAT, 0o666)
+try:
+    try:
+        overwrite(target_fd, encoded_content)
+    except OSError:
+        overwrite(target_fd, raw_bytes)
+        raise
+finally:
+    os.close(target_fd)
 
 emit(payload)
 `;
@@ -1423,22 +1444,41 @@ function toWindowsBashPath(path: string): string {
   return path.replace(/\\/g, "/");
 }
 
+const cachedWindowsSandboxShell = new WeakMap<
+  object,
+  Promise<"bash" | "cmd">
+>();
+
 async function detectSandboxShell(
   sandbox: AnySandbox,
 ): Promise<"bash" | "cmd"> {
   if (!isWindowsSandbox(sandbox)) return "bash";
 
-  const probe = await runSandboxCommand(
+  if (
+    isCentrifugoSandbox(sandbox) &&
+    typeof sandbox.detectShell === "function"
+  ) {
+    return sandbox.detectShell();
+  }
+
+  const cached = cachedWindowsSandboxShell.get(sandbox);
+  if (cached) return cached;
+
+  const probePromise = runSandboxCommand(
     sandbox,
     "echo $BASH_VERSION",
     undefined,
     10_000,
-  ).catch(() => null);
-  if (probe?.exitCode === 0 && /^\d/.test(probe.stdout.trim())) {
-    return "bash";
-  }
-
-  return "cmd";
+  )
+    .then((probe): "bash" | "cmd" =>
+      probe?.exitCode === 0 && /^\d/.test(probe.stdout.trim()) ? "bash" : "cmd",
+    )
+    .catch((): "bash" | "cmd" => {
+      cachedWindowsSandboxShell.delete(sandbox);
+      return "cmd";
+    });
+  cachedWindowsSandboxShell.set(sandbox, probePromise);
+  return probePromise;
 }
 
 async function runPythonScript(
@@ -1478,6 +1518,8 @@ async function runPythonScript(
   }
 }
 
+const FILE_STATE_TIMEOUT_MS = 30_000;
+
 async function getSandboxFileState(
   sandbox: AnySandbox,
   path: string,
@@ -1487,12 +1529,56 @@ async function getSandboxFileState(
     return nativeFiles.stat(path);
   }
 
+  // E2B provides a direct envd stat RPC via files.getInfo, avoiding a bash +
+  // python3 subprocess fork on every edit/append/stat. Symlinks and unexpected
+  // errors fall through to FILE_STATE_SCRIPT to preserve Python os.path.isfile
+  // / os.path.getsize semantics.
+  if (
+    isE2BSandbox(sandbox) &&
+    typeof (sandbox.files as { getInfo?: unknown }).getInfo === "function"
+  ) {
+    try {
+      const info = await sandbox.files.getInfo(path, {
+        user: "user" as const,
+        requestTimeoutMs: FILE_STATE_TIMEOUT_MS,
+      });
+      if (
+        info.type === "file" &&
+        !info.symlinkTarget &&
+        typeof info.size === "number" &&
+        Number.isFinite(info.size)
+      ) {
+        return { kind: "file", path, sizeBytes: info.size };
+      }
+      if (info.type === "dir" && !info.symlinkTarget) {
+        return { kind: "not_file", path };
+      }
+    } catch (error) {
+      if (isE2BFileNotFoundError(error)) {
+        return { kind: "missing", path };
+      }
+      // A stopped, unreachable or unresponsive sandbox cannot run the script
+      // either. Report it now instead of waiting through a second timeout. The
+      // SDK raises all three as TimeoutError subclasses.
+      if (error instanceof TimeoutError) {
+        return {
+          kind: "unknown",
+          path,
+          error:
+            getUserFacingE2BErrorMessage(error) ??
+            "Sandbox could not be reached. Please try again.",
+        };
+      }
+      // Fall through to FILE_STATE_SCRIPT for permission/transient edge cases.
+    }
+  }
+
   const pythonPath = getPythonPathForSandbox(sandbox, path);
   const result = await runPythonScript(
     sandbox,
     FILE_STATE_SCRIPT,
     { HACKERAI_FILE_STATE_PATH: pythonPath },
-    30_000,
+    FILE_STATE_TIMEOUT_MS,
   ).catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -1888,9 +1974,9 @@ function applyNormalizedEdits(
   for (const edit of normalizedEdits) {
     const { find, replace, all = false } = edit;
     if (all) {
-      const count = content.split(find).length - 1;
-      content = content.split(find).join(replace);
-      totalReplacements += count;
+      const parts = content.split(find);
+      totalReplacements += parts.length - 1;
+      content = parts.join(replace);
     } else {
       // A replacer function keeps `$$`, `$&`, etc. literal.
       content = content.replace(find, () => replace);
@@ -2577,52 +2663,54 @@ export const createFile = (
                 executionOutcome: "not_executed" as const,
               };
             }
-            const serializedEdits = edits ? JSON.stringify(edits) : undefined;
-            const exactContent =
-              action === "edit" ? serializedEdits : (text ?? undefined);
-            const autoReviewContentComplete =
-              exactContent !== undefined &&
-              exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
-            const approval = await requestApproval?.({
-              toolCallId,
-              toolName,
-              operation:
-                action === "write"
-                  ? "file_write"
-                  : action === "append"
-                    ? "file_append"
-                    : "file_edit",
-              target: path,
-              brief,
-              autoReviewContext: {
-                type: "file_change",
-                action,
-                path,
-                ...(action === "edit"
-                  ? autoReviewContentComplete
-                    ? { edits }
-                    : {}
-                  : exactContent !== undefined
-                    ? {
-                        text: exactContent.slice(
-                          0,
-                          MAX_AUTO_REVIEW_FILE_CHANGE_CHARS,
-                        ),
-                      }
-                    : {}),
-                complete: autoReviewContentComplete,
-              },
-              ...(hostCommandGuard ? { hostCommandGuard } : {}),
-            });
-            if (approval && !approval.approved) {
-              return {
-                error: approval.reason,
-                approvalDenied: true,
-              };
+            if (requestApproval) {
+              const serializedEdits = edits ? JSON.stringify(edits) : undefined;
+              const exactContent =
+                action === "edit" ? serializedEdits : (text ?? undefined);
+              const autoReviewContentComplete =
+                exactContent !== undefined &&
+                exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
+              const approval = await requestApproval({
+                toolCallId,
+                toolName,
+                operation:
+                  action === "write"
+                    ? "file_write"
+                    : action === "append"
+                      ? "file_append"
+                      : "file_edit",
+                target: path,
+                brief,
+                autoReviewContext: {
+                  type: "file_change",
+                  action,
+                  path,
+                  ...(action === "edit"
+                    ? autoReviewContentComplete
+                      ? { edits }
+                      : {}
+                    : exactContent !== undefined
+                      ? {
+                          text: exactContent.slice(
+                            0,
+                            MAX_AUTO_REVIEW_FILE_CHANGE_CHARS,
+                          ),
+                        }
+                      : {}),
+                  complete: autoReviewContentComplete,
+                },
+                ...(hostCommandGuard ? { hostCommandGuard } : {}),
+              });
+              if (approval && !approval.approved) {
+                return {
+                  error: approval.reason,
+                  approvalDenied: true,
+                };
+              }
+              approvedSandboxIdentity = approval?.approved
+                ? approval.sandboxIdentity
+                : undefined;
             }
-            approvedSandboxIdentity = approval?.approved
-              ? approval.sandboxIdentity
-              : undefined;
           }
 
           const { sandbox } = await getSandboxForFileTool(

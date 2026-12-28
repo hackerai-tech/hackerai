@@ -912,3 +912,122 @@ it("never stores a decision on an older version as the latest one", async () => 
     "A newer version (version 3) exists",
   );
 });
+
+describe("a report whose finding was checked independently", () => {
+  const independentCheck = {
+    refuted: true,
+    markdown: "Refuted by independent check. The control returned the same.",
+  };
+  const writeText = jest.fn(async (_text: string) => {});
+  beforeEach(() => {
+    writeText.mockClear();
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    server.latest = () => reply(200, exportable(2, { independentCheck }));
+  });
+
+  it("shows the result and copies a refuted finding only after a warning", async () => {
+    renderReport();
+    expect(await screen.findByText(independentCheck.markdown)).toBeVisible();
+    await userEvent.click(copyButton());
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(/refuted/);
+    await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(requests.some(({ url }) => url.includes("markdown"))).toBe(false);
+    expect(writeText).not.toHaveBeenCalled();
+
+    await userEvent.click(copyButton());
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Copy anyway" }),
+    );
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("# exported"));
+    expect(requests.at(-1)!.url).toContain("confirmRefuted=1");
+  });
+
+  it("asks when the server knows of a refutation the page has not loaded", async () => {
+    server.latest = () => reply(200, exportable(2));
+    server.markdown = () =>
+      requests.at(-1)!.url.includes("confirmRefuted=1")
+        ? { status: 200, text: "# exported" }
+        : reply(409, { error: "refuted", message: "Confirm first." });
+    jest.mocked(downloadFile).mockImplementation(async ({ content }) => {
+      await (content as () => Promise<string>)();
+      return { outcome: "success" };
+    });
+    renderReport();
+    await waitFor(() => expect(downloadButton()).toBeEnabled());
+    await userEvent.click(downloadButton());
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Download anyway" }),
+    );
+    await waitFor(() => expect(downloadFile).toHaveBeenCalledTimes(2));
+    expect(requests.at(-1)!.url).toContain("confirmRefuted=1");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("clears a pending export confirmation when navigating to another version", async () => {
+    server.version = (v) => reply(200, exportable(v));
+    const tree = (version?: number) => (
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <FindingBountyReport findingId="finding-1" version={version} />
+      </SWRConfig>
+    );
+    const { rerender } = render(tree(2));
+    expect(await screen.findByText(independentCheck.markdown)).toBeVisible();
+    await userEvent.click(copyButton());
+    expect(await screen.findByRole("alertdialog")).toBeVisible();
+
+    rerender(tree(1));
+    expect(
+      await screen.findByText("# IDOR on invoices, version 1"),
+    ).toBeVisible();
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(requests.some(({ url }) => url.includes("confirmRefuted=1"))).toBe(
+      false,
+    );
+  });
+
+  it("ignores a stale refuted response from an older version after switching versions", async () => {
+    let rejectOld!: (value: Reply) => void;
+    server.latest = () => reply(200, exportable(2));
+    server.version = (v) => reply(200, exportable(v));
+    server.markdown = () =>
+      new Promise((resolve) => {
+        rejectOld = resolve;
+      });
+    const tree = (version?: number) => (
+      <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+        <FindingBountyReport findingId="finding-1" version={version} />
+      </SWRConfig>
+    );
+    const { rerender } = render(tree(2));
+    await waitFor(() => expect(copyButton()).toBeEnabled());
+    await userEvent.click(copyButton());
+
+    rerender(tree(1));
+    expect(
+      await screen.findByText("# IDOR on invoices, version 1"),
+    ).toBeVisible();
+
+    await act(async () => {
+      rejectOld(reply(409, { error: "refuted", message: "Confirm first." }));
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("still prompts for confirmation when a refuted finding has empty check markdown", async () => {
+    server.latest = () =>
+      reply(
+        200,
+        exportable(2, { independentCheck: { refuted: true, markdown: "" } }),
+      );
+    renderReport();
+    await waitFor(() => expect(copyButton()).toBeEnabled());
+    expect(
+      screen.queryByRole("heading", { name: "Independent check" }),
+    ).toBeNull();
+    await userEvent.click(copyButton());
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(/refuted/);
+  });
+});

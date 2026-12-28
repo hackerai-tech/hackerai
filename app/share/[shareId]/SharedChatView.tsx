@@ -264,7 +264,7 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
   // Invalid UUID format - show not found immediately
   if (!isValidUUID) {
     return (
-      <div className="flex items-center justify-center min-h-screen">
+      <main className="flex items-center justify-center min-h-screen">
         <div className="flex flex-col items-center gap-4 max-w-md text-center p-6">
           <AlertCircle className="h-12 w-12 text-muted-foreground" />
           <h1 className="text-2xl font-semibold">Invalid share link</h1>
@@ -273,28 +273,28 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
             try again.
           </p>
         </div>
-      </div>
+      </main>
     );
   }
 
   // Loading state
   if (chat === undefined) {
     return (
-      <div className="flex items-center justify-center min-h-screen">
+      <main className="flex items-center justify-center min-h-screen">
         <div className="flex flex-col items-center gap-4">
           <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
           <p className="text-sm text-muted-foreground">
             Loading shared task...
           </p>
         </div>
-      </div>
+      </main>
     );
   }
 
   // Chat not found or not shared
   if (chat === null) {
     return (
-      <div className="flex items-center justify-center min-h-screen">
+      <main className="flex items-center justify-center min-h-screen">
         <div className="flex flex-col items-center gap-4 max-w-md text-center p-6">
           <AlertCircle className="h-12 w-12 text-muted-foreground" />
           <h1 className="text-2xl font-semibold">Task not found</h1>
@@ -303,7 +303,7 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
             may have been unshared by the owner.
           </p>
         </div>
-      </div>
+      </main>
     );
   }
 
@@ -339,7 +339,7 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
           {/* Main Content Area - matches normal chat structure */}
           <div className="flex flex-1 min-w-0 relative overflow-hidden">
             {/* Left side - Chat content */}
-            <div className="flex flex-col flex-1 min-w-0 h-full">
+            <main className="flex flex-col flex-1 min-w-0 h-full">
               {/* ChatHeader for logged users - always show title */}
               {(authLoading || user) && (
                 <ChatHeader
@@ -354,8 +354,9 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
 
               {/* Messages area - scrollable */}
               <div className="bg-background flex flex-col flex-1 relative min-h-0 overflow-hidden">
-                <div className="flex-1 overflow-y-auto p-4">
-                  <div className="mx-auto w-full max-w-full sm:max-w-[768px] sm:min-w-[390px] flex flex-col space-y-4 pb-20">
+                <div className="flex-1 overflow-y-auto px-4 pb-4">
+                  {/* The top gap is in here so sticky code headers reach the edge. */}
+                  <div className="mx-auto w-full max-w-full sm:max-w-[768px] sm:min-w-[390px] flex flex-col space-y-4 pt-4 pb-20">
                     {messages === undefined ? (
                       <div className="flex justify-center py-8">
                         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -382,7 +383,7 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
                   />
                 )}
               </div>
-            </div>
+            </main>
 
             {/* Desktop Computer Sidebar - fixed, independent scrolling */}
             {!isMobile && (

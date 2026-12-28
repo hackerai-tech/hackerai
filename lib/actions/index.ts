@@ -145,9 +145,6 @@ You are a helpful assistant that generates short, concise chat titles for an AI 
 ### User Message:
 ${truncateMiddle(message, 8000)}`;
 
-export const DEFAULT_TITLE_GENERATION_PROMPT_TEMPLATE = (message: string) =>
-  buildTitlePromptFromRedactedMessage(redactSensitiveErrorMessage(message));
-
 export const generateTitleFromUserMessage = async (
   truncatedMessages: UIMessage[],
   onCost?: (costDollars: number) => void,

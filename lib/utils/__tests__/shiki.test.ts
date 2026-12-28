@@ -168,4 +168,28 @@ describe("shiki utilities", () => {
       /workspace-files|from\s+["']zod["']/,
     );
   });
+
+  it("caches settled highlightCodeTokens results synchronously while skipping transient cacheable=false prefixes", async () => {
+    const {
+      clearShikiHighlightCache,
+      getCachedHighlightedTokens,
+      highlightCodeTokens,
+    } = await import("../shiki");
+    clearShikiHighlightCache();
+
+    const transient = await highlightCodeTokens("const a = 1;", "ts", {
+      cacheable: false,
+    });
+    expect(transient).not.toBeNull();
+    expect(getCachedHighlightedTokens("const a = 1;", "ts")).toBeNull();
+
+    const settled = await highlightCodeTokens("const b = 2;", "ts");
+    expect(settled).not.toBeNull();
+    const cached = getCachedHighlightedTokens("const b = 2;", "typescript");
+    expect(cached).toBe(settled);
+
+    const repeat = await highlightCodeTokens("const b = 2;", "ts");
+    expect(repeat).toBe(settled);
+    clearShikiHighlightCache();
+  });
 });

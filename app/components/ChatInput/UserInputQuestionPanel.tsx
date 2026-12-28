@@ -122,12 +122,13 @@ export function UserInputQuestionPanel({
             )}
           </span>
           <span
+            dir="auto"
             className={`mt-1 min-w-0 font-semibold text-foreground ${collapsed ? "truncate text-sm" : "text-base leading-6 sm:text-[17px]"}`}
           >
             {question.header}
             {collapsed && (
-              <span className="ml-2 font-normal text-muted-foreground">
-                {question.question}
+              <span className="ms-2 font-normal text-muted-foreground">
+                <span dir="auto">{question.question}</span>
               </span>
             )}
           </span>
@@ -187,7 +188,7 @@ export function UserInputQuestionPanel({
                   showCloseButton={false}
                   className="flex max-h-[80dvh] flex-col"
                 >
-                  <DialogTitle className="shrink-0 pr-8">
+                  <DialogTitle dir="auto" className="shrink-0 pr-8">
                     {question.header}
                   </DialogTitle>
                   <div
@@ -224,14 +225,20 @@ export function UserInputQuestionPanel({
                   aria-pressed={selected}
                   disabled={disabled || answersLocked}
                   onClick={() => select(option.value)}
-                  className={`flex min-h-11 w-full items-start gap-3 rounded-2xl border px-4 py-3 text-left outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${selected ? "border-foreground/40 bg-muted text-foreground" : "border-transparent bg-black/[0.035] text-foreground/90 hover:bg-black/[0.06] dark:bg-white/[0.05] dark:hover:bg-white/[0.08]"}`}
+                  className={`flex min-h-11 w-full items-start gap-3 rounded-2xl border px-4 py-3 text-start outline-none transition-colors focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 ${selected ? "border-foreground/40 bg-muted text-foreground" : "border-transparent bg-black/[0.035] text-foreground/90 hover:bg-black/[0.06] dark:bg-white/[0.05] dark:hover:bg-white/[0.08]"}`}
                 >
                   <span className="min-w-0 flex-1 break-words">
-                    <span className="block text-[15px] font-semibold leading-5">
+                    <span
+                      dir="auto"
+                      className="block text-[15px] font-semibold leading-5"
+                    >
                       {option.label}
                     </span>
                     {option.description && (
-                      <span className="block pt-1 text-sm leading-5 text-muted-foreground">
+                      <span
+                        dir="auto"
+                        className="block pt-1 text-sm leading-5 text-muted-foreground"
+                      >
                         {option.description}
                       </span>
                     )}
