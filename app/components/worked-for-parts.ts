@@ -1,6 +1,7 @@
 import type { ChatMessage } from "@/types";
 import type { FilePart } from "@/types/file";
 import { AGENT_STEER_PART_TYPE } from "@/lib/chat/agent-steer";
+import { scheduleTaskCardTarget } from "@/lib/schedules/task-card";
 
 type MessagePart = ChatMessage["parts"][number];
 
@@ -34,7 +35,7 @@ export type WorkedForParts = {
   trailingTextParts: MessagePart[];
   /** Index of the first trailing text part among non-file parts. */
   trailingTextOffset: number;
-  /** Saved hunt results and read reports, with their message indexes. */
+  /** Saved hunt results, read reports and scheduled tasks, with their indexes. */
   savedResults: IndexedMessagePart[];
 };
 
@@ -766,13 +767,15 @@ export const isSavedHuntResultPart = (part: MessagePart) => {
 };
 
 /**
- * Saved receipts shown outside collapsed work: confirmed hunt results and a
+ * Saved receipts shown outside collapsed work: confirmed hunt results, a
  * successfully read report, whose card carries the Download PDF action the
- * Agent points to. Created, updated and listed reports keep their place.
+ * Agent points to, and a scheduled Agent task waiting for the user to
+ * activate it. Created, updated and listed reports keep their place.
  */
 export const isSavedResultPart = (part: MessagePart) =>
   isSavedHuntResultPart(part) ||
-  (getPartType(part) === "tool-get_report" && reportToolSucceeded(part));
+  (getPartType(part) === "tool-get_report" && reportToolSucceeded(part)) ||
+  scheduleTaskCardTarget(part) !== undefined;
 
 export function splitWorkedForParts(
   parts: ChatMessage["parts"],
