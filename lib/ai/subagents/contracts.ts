@@ -307,6 +307,13 @@ export const securityValidationResultSchema = z
     reproduction_steps: z.array(z.string().trim().min(1).max(500)).max(12),
     evidence_refs: z.array(z.string().trim().min(1).max(500)).max(8),
     limitations: z.array(z.string().trim().min(1).max(500)).max(8),
+    unverified_assumptions: z
+      .array(z.string().trim().min(1).max(500))
+      .max(8)
+      .optional()
+      .describe(
+        "Untested assumptions the verdict depends on. Any entry requires an inconclusive verdict; put minor gaps in limitations.",
+      ),
     recommended_severity: vulnerabilitySeveritySchema,
   })
   .superRefine((value, ctx) => {
@@ -319,6 +326,27 @@ export const securityValidationResultSchema = z
         code: "custom",
         message:
           "A confirmed validation requires at least one reproduction step and one evidence reference.",
+      });
+    }
+    if (
+      value.verdict === "rejected" &&
+      (value.reproduction_steps.length === 0 ||
+        value.evidence_refs.length === 0)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "A rejected validation requires at least one performed control or verification step and one counterevidence reference. Missing access or a failed attempt is inconclusive.",
+      });
+    }
+    if (
+      value.verdict !== "inconclusive" &&
+      value.unverified_assumptions?.length
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        message:
+          "A validation that depends on unverified assumptions must be inconclusive.",
       });
     }
   });
@@ -425,6 +453,7 @@ export const agentValidationResultSchema = z.object({
   reproduction_steps: z.array(z.string().max(500)).max(12).optional(),
   evidence_refs: z.array(z.string().max(500)).max(8),
   limitations: z.array(z.string().max(500)).max(8),
+  unverified_assumptions: z.array(z.string().max(500)).max(8).optional(),
   recommended_severity: vulnerabilitySeveritySchema.nullable(),
 });
 
