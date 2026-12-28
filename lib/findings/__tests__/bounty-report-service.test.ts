@@ -1535,27 +1535,40 @@ describe("the independent check in a bug bounty report", () => {
     }
   });
 
-  it("redacts backtick-wrapped inline headers and colon-free punctuated credential assignments", async () => {
+  it("redacts backtick-wrapped inline headers, escaped wrappers, escaped scheme-prefixed Authorization, and colon-free punctuated credential assignments", async () => {
     const wrappedCookie = "cookie_wrap_778899";
+    const escapedWrapCookie = "cookie_esc_wrap_8899";
     const wrappedDigestNonce = "nonce_wrap_556677";
     const wrappedAuth = "auth_wrap_334455";
+    const escapedBearerRaw = 'devkey\\"part_98765';
+    const escapedBearerUnescaped = 'devkey"part_98765';
     const colonFreeSig = "deadbeef99aabbcc";
     check = {
       status: "confirmed",
       outdated: false,
-      summary: `Sent \`Cookie: sid=${wrappedCookie}\`. Echoed ${wrappedCookie}. Sent Signature=${colonFreeSig}, Echoed ${colonFreeSig}.`,
+      summary: `Sent \`Cookie: sid=${wrappedCookie}\`. Echoed ${wrappedCookie}.`,
       steps: [
+        `Sent Signature=${colonFreeSig}, Echoed ${colonFreeSig}.`,
         `Sent \`Authorization: Digest nonce=${wrappedDigestNonce}\`. Echoed ${wrappedDigestNonce}.`,
         `Sent \`Authorization: ${wrappedAuth}\`. Echoed ${wrappedAuth}.`,
+        `Sent Authorization: Bearer "${escapedBearerRaw}". Echoed ${escapedBearerUnescaped}.`,
+        `Sent \\\`Cookie: sid=${escapedWrapCookie}\\\`. Echoed ${escapedWrapCookie}.`,
       ],
     };
     const view: any = await getBountyReportView(on);
     const download: any = await renderBountyReportDownload(on);
     for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Confirmed by independent check");
+      expect(output).toContain("Sent ");
+      expect(output).not.toContain("Withheld");
       for (const secret of [
         wrappedCookie,
+        escapedWrapCookie,
         wrappedDigestNonce,
         wrappedAuth,
+        escapedBearerRaw,
+        escapedBearerRaw.replaceAll("\\", "\\\\"),
+        escapedBearerUnescaped,
         colonFreeSig,
       ]) {
         expect(output).not.toContain(secret);

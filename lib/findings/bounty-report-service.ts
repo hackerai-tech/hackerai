@@ -619,8 +619,13 @@ const stripTrailingPunctuation = (value: string) =>
 
 const stripOuterWrapperQuote = (value: string, outerQuote: string) => {
   const stripped = stripTrailingPunctuation(value);
-  if (outerQuote && stripped.endsWith(outerQuote)) {
-    return stripped.slice(0, -1);
+  if (outerQuote) {
+    if (stripped.endsWith(`\\${outerQuote}`)) {
+      return stripped.slice(0, -2);
+    }
+    if (stripped.endsWith(outerQuote)) {
+      return stripped.slice(0, -1);
+    }
   }
   return stripped;
 };
@@ -760,8 +765,34 @@ const extractInlineCheckCredentials = (
       const raw = bare ? stripOuterWrapperQuote(bare[1], wrapper) : "";
       if (!raw) continue;
       const lower = raw.toLowerCase();
-      if (KNOWN_AUTH_SCHEMES.has(lower) || PROSE_AUTH_VALUES.has(lower))
+      if (lower === "digest" || PROSE_AUTH_VALUES.has(lower)) continue;
+      if (KNOWN_AUTH_SCHEMES.has(lower)) {
+        let tokenPos = HEADER_BARE_VALUE_STICKY.lastIndex;
+        while (
+          tokenPos < text.length &&
+          (text[tokenPos] === " " || text[tokenPos] === "\t")
+        ) {
+          tokenPos++;
+        }
+        if (tokenPos >= text.length) continue;
+        const val = scanHeaderValue(text, tokenPos, HEADER_BARE_VALUE_STICKY);
+        if (!val.ok) {
+          return { headerLines, values, incomplete: true };
+        }
+        if (val.quoted) {
+          addDecodedVariant(values, val.raw);
+          if (val.unescaped !== val.raw) {
+            addDecodedVariant(values, val.unescaped);
+          }
+        } else {
+          const token = stripOuterWrapperQuote(val.raw, wrapper);
+          if (token) {
+            headerLines.push(`${match[1]}: ${raw} ${token}`);
+            addDecodedVariant(values, token);
+          }
+        }
         continue;
+      }
       headerLines.push(`${match[1]}: ${raw}`);
     }
     for (const match of text.matchAll(INLINE_DIGEST_START)) {
