@@ -6,6 +6,8 @@ import type { SidebarContent } from "@/types/chat";
 
 const mockExtractAllSidebarContent = jest.fn();
 const mockCollectChatFiles = jest.fn();
+const mockBrowserPreview =
+  jest.fn<(props: { onJumpToLive?: () => void }) => void>();
 
 jest.mock("@/lib/utils/sidebar-utils", () => {
   const actual = jest.requireActual<typeof import("@/lib/utils/sidebar-utils")>(
@@ -54,6 +56,12 @@ jest.mock("@/hooks/use-workspace-layout", () => ({
 }));
 jest.mock("../ComputerPanelToggle", () => ({
   useWorkspaceFilesEnabled: () => true,
+}));
+jest.mock("../AgentBrowserPreview", () => ({
+  AgentBrowserPreview: (props: { onJumpToLive?: () => void }) => {
+    mockBrowserPreview(props);
+    return null;
+  },
 }));
 jest.mock("../AgentGoalEditor", () => ({
   AgentGoalEditor: () => null,
@@ -226,5 +234,47 @@ describe("ComputerSidebar streaming compute guards", () => {
     );
 
     expect(mockCollectChatFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps one jump-to-live callback for the browser preview that opens the newest tool", () => {
+    mockBrowserPreview.mockClear();
+    const onNavigate = jest.fn();
+    const sidebar = (messages: unknown[]) => (
+      <ComputerSidebarBase
+        messages={messages as any}
+        sidebarOpen={true}
+        sidebarContent={terminalSelection}
+        browserChatId="chat-1"
+        browserAgentId="main"
+        closeSidebar={jest.fn()}
+        onNavigate={onNavigate}
+        status="streaming"
+      />
+    );
+    const { rerender } = render(sidebar(sampleMessages));
+    const first = mockBrowserPreview.mock.lastCall?.[0].onJumpToLive;
+
+    const newestTool = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "term-2",
+      state: "output-available",
+      input: { command: "whoami" },
+      output: { result: { output: "root\n", exitCode: 0 } },
+    };
+    rerender(
+      sidebar([
+        {
+          ...sampleMessages[0],
+          parts: [...sampleMessages[0].parts, newestTool],
+        },
+      ]),
+    );
+
+    const latest = mockBrowserPreview.mock.lastCall?.[0].onJumpToLive;
+    expect(latest).toBe(first);
+    latest?.();
+    expect(onNavigate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ toolCallId: "term-2" }),
+    );
   });
 });

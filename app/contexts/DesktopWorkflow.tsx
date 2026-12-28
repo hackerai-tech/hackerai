@@ -47,6 +47,41 @@ export const useDesktopWorkflow = () => useContext(DesktopWorkflow);
 const CHECK_INTERVAL_MS = 5 * 60_000;
 const CONFIRMED_OFF_INTERVAL_MS = 60 * 60_000;
 
+type DesktopWorkflowCapabilities = {
+  taskWindows: boolean;
+  dockBadge: boolean;
+};
+
+// Native build capabilities are static per runtime instance; key by the
+// Tauri internals object so isolated test fixtures do not share cache entries.
+const capabilitiesCache = new WeakMap<object, DesktopWorkflowCapabilities>();
+
+async function readDesktopCapabilities(): Promise<
+  DesktopWorkflowCapabilities | undefined
+> {
+  const internals = (window as unknown as { __TAURI_INTERNALS__?: object })
+    .__TAURI_INTERNALS__;
+  if (internals) {
+    const cached = capabilitiesCache.get(internals);
+    if (cached) return cached;
+  }
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    const result = await invoke<DesktopWorkflowCapabilities>(
+      "desktop_workflow_capabilities",
+    );
+    const normalized: DesktopWorkflowCapabilities = {
+      taskWindows: result.taskWindows === true,
+      dockBadge: result.dockBadge === true,
+    };
+    if (internals) capabilitiesCache.set(internals, normalized);
+    return normalized;
+  } catch {
+    // These commands ship separately in the native update.
+    return undefined;
+  }
+}
+
 /** Undefined when nobody answered, so the last confirmed value stands. */
 async function getWorkflow(signal: AbortSignal) {
   const response = await fetch("/api/desktop/workflow", {
@@ -62,21 +97,16 @@ async function getWorkflow(signal: AbortSignal) {
     return { value: disabled, confirmedOff: status === "off" };
   // Older Desktop builds and secondary windows can still use the UI shortcuts.
   if (isTauriEnvironment()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const result = await invoke<{ taskWindows: boolean; dockBadge: boolean }>(
-        "desktop_workflow_capabilities",
-      );
+    const capabilities = await readDesktopCapabilities();
+    if (capabilities) {
       return {
         value: {
           enabled: true,
-          taskWindows: result.taskWindows === true,
-          dockBadge: result.dockBadge === true,
+          taskWindows: capabilities.taskWindows,
+          dockBadge: capabilities.dockBadge,
         },
         confirmedOff: false,
       };
-    } catch {
-      // These commands ship separately in the native update.
     }
   }
   return { value: { ...disabled, enabled: true }, confirmedOff: false };
@@ -111,7 +141,15 @@ export function DesktopWorkflowProvider({
       if (!answer || controller.signal.aborted || request !== latestRequest)
         return;
       if (answer.confirmedOff) confirmedOffAt = Date.now();
-      setAssignment({ owner, value: answer.value });
+      setAssignment((prev) =>
+        prev &&
+        prev.owner === owner &&
+        prev.value.enabled === answer.value.enabled &&
+        prev.value.taskWindows === answer.value.taskWindows &&
+        prev.value.dockBadge === answer.value.dockBadge
+          ? prev
+          : { owner, value: answer.value },
+      );
     };
     void refresh();
     const timer = window.setInterval(() => {
@@ -141,11 +179,12 @@ export function DesktopWorkflowProvider({
   // is captured only for the identified owner and retried when that readiness
   // changes. captureAuthenticatedEvent does not check ownership itself.
   const [analyticsRevision, setAnalyticsRevision] = useState(0);
-  useEffect(
-    () =>
-      subscribeAuthenticatedAnalytics(() => setAnalyticsRevision((n) => n + 1)),
-    [],
-  );
+  useEffect(() => {
+    if (!value.enabled) return;
+    return subscribeAuthenticatedAnalytics(() =>
+      setAnalyticsRevision((n) => n + 1),
+    );
+  }, [value.enabled]);
   useEffect(() => {
     if (!value.enabled) {
       exposed.current = undefined;
