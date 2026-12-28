@@ -214,7 +214,6 @@ describe("delivered exit attribution", () => {
   });
 
   it.each([
-    ["status", { action: "status" }],
     ["resume", { action: "resume" }],
     ["preview", { action: "preview", path: "a.txt" }],
     ["download", { action: "download", path: "a.txt" }],

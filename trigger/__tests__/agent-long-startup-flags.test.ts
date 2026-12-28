@@ -9,6 +9,7 @@ import { AGENT_BUDGET_FINISH_FLAG } from "@/lib/chat/agent-budget-handoff";
 import * as checkpoint from "@/lib/chat/agent-runtime-checkpoint";
 import { AGENT_PRUNE_REPLAY_FLAG } from "@/lib/chat/compaction/prune-replay";
 import * as bounty from "@/lib/findings/bounty-policy";
+import * as independentCheck from "@/lib/findings/independent-check-policy";
 import * as occurrences from "@/lib/findings/project-occurrences-policy";
 import * as recall from "@/lib/notes/recall";
 import * as server from "@/lib/posthog/server";
@@ -58,6 +59,7 @@ const NOTES = recall.NOTES_RELEVANT_RECALL_FLAG;
 const CHECKPOINT = checkpoint.AGENT_RUNTIME_CHECKPOINT_FLAG;
 const PROJECT = occurrences.FINDING_PROJECT_OCCURRENCES_FLAG;
 const LATE = [
+  independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
   savedLogins.SAVED_TEST_LOGINS_FLAG,
   bounty.FINDING_BOUNTY_REPORT_FLAG,
   AGENT_PRUNE_REPLAY_FLAG,
@@ -79,6 +81,7 @@ const DECLARATIONS = new Set([
   "notesRecallAssignment",
   "budgetFinishEligible",
   "lateRunFlags",
+  "findingCheckAssignment",
   "savedLoginAssignment",
   "findingBountyReportAssignment",
   "projectFindingsAssignment",
@@ -115,6 +118,7 @@ const body = ts.transpileModule(
     ${streamState}
     return {
       notesRecall: await notesRecallAssignment,
+      findingCheck: await findingCheckAssignment,
       savedLogins: await savedLoginAssignment,
       bountyReport: await findingBountyReportAssignment,
       projectFindings: await projectFindingsAssignment,
@@ -133,6 +137,7 @@ const allOn = (keys: string[]): Reply =>
   Object.fromEntries(keys.map((key) => [key, { enabled: true }]));
 const ALL_ON = {
   notesRecall: true,
+  findingCheck: true,
   savedLogins: true,
   bountyReport: true,
   projectFindings: true,
@@ -142,6 +147,7 @@ const ALL_ON = {
 };
 const UNKNOWN = {
   notesRecall: false,
+  findingCheck: false,
   savedLogins: false,
   bountyReport: false,
   projectFindings: false,
@@ -156,6 +162,8 @@ async function start({
   scheduled = false,
   notes = true,
   project = true,
+  subscription = "pro",
+  subagentsEnabled = true,
   userId = "user-1",
   stop = new AbortController(),
   processChatMessages = () => after(150, {}),
@@ -164,6 +172,8 @@ async function start({
   scheduled?: boolean;
   notes?: boolean;
   project?: boolean;
+  subscription?: "free" | "pro";
+  subagentsEnabled?: boolean;
   userId?: string;
   stop?: AbortController;
   processChatMessages?: () => Promise<object>;
@@ -171,6 +181,7 @@ async function start({
   const dependencies = {
     ...checkpoint,
     ...bounty,
+    ...independentCheck,
     ...occurrences,
     ...recall,
     ...server,
@@ -178,6 +189,7 @@ async function start({
     AGENT_BUDGET_FINISH_FLAG,
     AGENT_PRUNE_REPLAY_FLAG,
     hasSavedLoginRuntimeIsolation,
+    subagentsEnabled,
     createAgentRuntimeCheckpoint: (options: object) => options,
     processChatMessages,
     accountChecks: () => after(150, undefined),
@@ -194,7 +206,7 @@ async function start({
     chatId: "chat-1",
     messagesForProcessing: [],
     mode: "agent",
-    subscription: "pro",
+    subscription,
     uploadBasePath: undefined,
     selectedModelOverride: undefined,
     extraUsageAvailable: false,
@@ -250,7 +262,42 @@ it("asks twice instead of once per flag, without adding a wait or an exposure", 
 
 it.each([
   ["a goal", { goal: true }, [[NOTES], LATE]],
-  ["a scheduled run", { scheduled: true }, [[NOTES, CHECKPOINT], LATE]],
+  [
+    "a scheduled run",
+    { scheduled: true },
+    [
+      [NOTES, CHECKPOINT],
+      LATE.filter(
+        (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
+      ),
+    ],
+  ],
+  [
+    "a free run",
+    { subscription: "free" as const },
+    [
+      [NOTES, CHECKPOINT],
+      [
+        ...LATE.filter(
+          (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
+        ),
+        BUDGET,
+      ],
+    ],
+  ],
+  [
+    "a run without subagents",
+    { subagentsEnabled: false },
+    [
+      [NOTES, CHECKPOINT],
+      [
+        ...LATE.filter(
+          (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
+        ),
+        BUDGET,
+      ],
+    ],
+  ],
   ["notes off", { notes: false }, [[CHECKPOINT], [...LATE, BUDGET]]],
   ["a goal with notes off", { goal: true, notes: false }, [LATE]],
   [

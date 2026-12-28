@@ -8,9 +8,18 @@ import {
   getAnalyticsConsentDecision,
 } from "@/lib/privacy/analytics-consent";
 
-const assignment = (enabled: boolean) =>
+/**
+ * Pages loaded before `status` existed read only `enabled`. Newer pages slow
+ * their checks after "off" and keep their last value on "error":
+ * - "off": PostHog answered that this user does not have the feature.
+ * - "error": the session or flag lookup failed, so there is no answer.
+ * - "unconfirmed": disabled, but not by an explicit answer for this user.
+ */
+type Status = "on" | "off" | "unconfirmed" | "error";
+
+const assignment = (status: Status) =>
   Response.json(
-    { enabled },
+    { enabled: status === "on", status },
     { headers: { "Cache-Control": "private, no-store" } },
   );
 
@@ -26,18 +35,25 @@ export async function GET(request: NextRequest) {
       countryCode: countryCodeFromHeaders(request.headers),
       failClosed: process.env.NODE_ENV === "production",
     });
-    if (!consent.analyticsAllowed) return assignment(false);
+    if (!consent.analyticsAllowed) return assignment("unconfirmed");
     const userId = await getUserID(request);
     const client = PostHogClient();
-    if (!client) return assignment(false);
-    return assignment(
-      (await getPostHogFlagWithoutExposure(
-        client,
-        "desktop-workflow-shortcuts-v1",
-        userId,
-      )) === true,
+    if (!client) return assignment("unconfirmed");
+    // posthog-node resolves `undefined` both for a failed request and for a
+    // flag PostHog left out, which is how a switched-off flag arrives. Only a
+    // failed request emits an error, and only that may keep the feature on.
+    let failed = false;
+    client.on("error", () => {
+      failed = true;
+    });
+    const flag = await getPostHogFlagWithoutExposure(
+      client,
+      "desktop-workflow-shortcuts-v1",
+      userId,
     );
+    if (flag === undefined) return assignment(failed ? "error" : "unconfirmed");
+    return assignment(flag === true ? "on" : "off");
   } catch {
-    return assignment(false);
+    return assignment("error");
   }
 }

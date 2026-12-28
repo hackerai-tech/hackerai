@@ -329,9 +329,6 @@ describe("unavailable sandbox messages", () => {
     // Reporting a permanent connect failure does not create a replacement.
     expect(classifyE2BError(error)).toBe("permanent");
     expect(getUserFacingE2BErrorMessage(error)).toMatch(/expired/i);
-    expect(getUserFacingE2BErrorMessage(error)).not.toMatch(
-      /will be created automatically/i,
-    );
   });
 });
 

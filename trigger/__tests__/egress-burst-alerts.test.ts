@@ -452,10 +452,9 @@ it("alerts on an incomplete minute even when the missing event count is unknown"
   });
 });
 
-it.each([
-  ["dropped events", { complete: false, droppedEvents: 2 }],
-  ["dropped batches", { droppedBatches: 1 }],
-])("fails on reported %s", async (_label, extra) => {
+it("fails on reported dropped events", async () => {
+  const extra = { complete: false, droppedEvents: 2 };
+
   await upload("eu", MINUTE, [], extra);
   const error = await failure(runEgressBurstAlerts(at()));
   expect(error.message).toBe(

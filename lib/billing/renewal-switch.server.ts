@@ -1,5 +1,6 @@
 import { stripe } from "@/app/api/stripe";
 import type { RenewalSwitchOffer } from "@/lib/billing/api-types";
+import { isLatestPaymentBlockedByStripe } from "@/lib/billing/blocked-payment";
 import { hasRecentCanceledRenewalAtRisk } from "@/lib/billing/canceled-renewal-invoice";
 import { hasConflictingResume } from "@/lib/billing/pause-resume-purchase";
 import {
@@ -24,26 +25,29 @@ export type RenewalSwitchDecision =
 type BillingIdentity = { userId: string; stripeCustomerId: string };
 
 /**
- * Why `/api/subscribe` would refuse a new checkout after the cancellation.
- * Accepting ends the current plan first, so an offer that checkout would then
- * refuse leaves the customer with nothing.
+ * Why a new checkout would be refused after the cancellation, by
+ * `/api/subscribe` or by Stripe when the customer pays. Accepting ends the
+ * current plan first, so such an offer leaves the customer with nothing.
  */
 async function checkoutBlocker({
   userId,
   stripeCustomerId,
 }: BillingIdentity): Promise<string | undefined> {
-  const [suspended, customer, resuming, atRisk] = await Promise.all([
-    hasActiveSuspensionForUser(userId),
-    stripe.customers.retrieve(stripeCustomerId),
-    hasConflictingResume(stripe, stripeCustomerId),
-    hasRecentCanceledRenewalAtRisk(stripe, stripeCustomerId),
-  ]);
+  const [suspended, customer, resuming, atRisk, paymentBlocked] =
+    await Promise.all([
+      hasActiveSuspensionForUser(userId),
+      stripe.customers.retrieve(stripeCustomerId),
+      hasConflictingResume(stripe, stripeCustomerId),
+      hasRecentCanceledRenewalAtRisk(stripe, stripeCustomerId),
+      isLatestPaymentBlockedByStripe(stripe, stripeCustomerId),
+    ]);
   if (suspended) return "account_suspended";
   if (customer.deleted || customer.metadata.blocked === "true") {
     return "customer_blocked";
   }
   if (resuming) return "resume_in_progress";
   if (atRisk) return "previous_renewal_needs_review";
+  if (paymentBlocked) return "payment_blocked";
   return undefined;
 }
 

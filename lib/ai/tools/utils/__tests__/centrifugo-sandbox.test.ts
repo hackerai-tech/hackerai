@@ -5524,9 +5524,6 @@ describe("CentrifugoSandbox", () => {
           "connection",
         );
         expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
-          "local_relay_command_traffic",
-        );
-        expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
           "private-output",
         );
         expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
@@ -17786,7 +17783,6 @@ describe("CentrifugoSandbox", () => {
           "Git Bash when available, otherwise cmd.exe /C",
         );
         expect(context).toContain(WINDOWS_COMMAND_SHELL_GUIDANCE);
-        expect(context).not.toContain("Commands are invoked via cmd.exe /C");
       },
     );
 

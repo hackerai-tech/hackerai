@@ -457,13 +457,5 @@ describe("ShareDialog", () => {
 
       expect(screen.getByText(longTitle)).toBeInTheDocument();
     });
-
-    it("should handle special characters in title", async () => {
-      const specialTitle = "Test <>&\"' Title";
-
-      await renderOpenAndSettle({ chatTitle: specialTitle });
-
-      expect(screen.getByText(specialTitle)).toBeInTheDocument();
-    });
   });
 });

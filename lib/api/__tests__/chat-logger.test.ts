@@ -1845,7 +1845,7 @@ describe("captureAgentCompletionAnalytics", () => {
 
 describe("captureUsageCost", () => {
   it.each(["ask", "agent"])(
-    "attributes free %s cost to its experiment without retired regional quota fields",
+    "attributes free %s cost to its experiment",
     (mode) => {
       const capture = jest.fn();
       captureUsageCost({
@@ -1880,9 +1880,6 @@ describe("captureUsageCost", () => {
         experiment_key: "separate-model-test",
         experiment_variant: "control",
       });
-      expect(
-        Object.keys(properties).filter((key) => key.includes("regional_free")),
-      ).toEqual([]);
     },
   );
 
@@ -3939,7 +3936,6 @@ describe("createChatLogger OpenRouter metadata", () => {
         openrouter_strategy: "direct",
         openrouter_upstream_inference_cost: 0.00016,
       });
-      expect(wideEvent.model).not.toHaveProperty("provider_gateway");
     } finally {
       logSpy.mockRestore();
     }

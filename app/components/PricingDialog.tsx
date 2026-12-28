@@ -700,6 +700,7 @@ const PricingDialog: React.FC<PricingDialogProps> = ({
             </div>
             <button
               onClick={onClose}
+              aria-label="Close"
               className="text-foreground justify-self-end opacity-50 transition hover:opacity-75 md:absolute md:end-6 md:top-6"
             >
               <X className="h-6 w-6" />

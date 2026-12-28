@@ -81,7 +81,15 @@ export function getStoredS3Location(
   return { region, bucket: bucket.trim() };
 }
 
-/** Create an S3 client with optional path-style object addressing. */
+const MAX_CACHED_S3_CLIENTS = 16;
+const s3ClientPool = new Map<string, S3Client>();
+
+/** Clear pooled S3 clients (used by unit tests between mock setups). */
+export function clearS3ClientPool(): void {
+  s3ClientPool.clear();
+}
+
+/** Return a pooled S3 client with optional path-style object addressing. */
 export function getS3Client(
   location?: S3StorageLocation,
   options: { forcePathStyle?: boolean } = {},
@@ -89,10 +97,20 @@ export function getS3Client(
   const accessKeyId = getRequiredEnvVar("AWS_S3_ACCESS_KEY_ID");
   const secretAccessKey = getRequiredEnvVar("AWS_S3_SECRET_ACCESS_KEY");
   const region = location?.region ?? getLegacyS3StorageLocation().region;
+  const forcePathStyle = Boolean(options.forcePathStyle);
+  const cacheKey = `${region}\0${forcePathStyle ? "1" : "0"}\0${accessKeyId}\0${secretAccessKey}`;
 
-  return new S3Client({
+  const existing = s3ClientPool.get(cacheKey);
+  if (existing) {
+    // Refresh insertion order for bounded LRU eviction.
+    s3ClientPool.delete(cacheKey);
+    s3ClientPool.set(cacheKey, existing);
+    return existing;
+  }
+
+  const client = new S3Client({
     region,
-    ...(options.forcePathStyle ? { forcePathStyle: true } : {}),
+    ...(forcePathStyle ? { forcePathStyle: true } : {}),
     // Presigned browser uploads do not provide the body while signing. The
     // SDK's default WHEN_SUPPORTED behavior otherwise signs the CRC32 of an
     // empty body, which S3 rejects when the browser PUTs the real file.
@@ -102,6 +120,14 @@ export function getS3Client(
       secretAccessKey,
     },
   });
+  if (s3ClientPool.size >= MAX_CACHED_S3_CLIENTS) {
+    const oldestKey = s3ClientPool.keys().next().value;
+    if (oldestKey !== undefined) {
+      s3ClientPool.delete(oldestKey);
+    }
+  }
+  s3ClientPool.set(cacheKey, client);
+  return client;
 }
 
 /**

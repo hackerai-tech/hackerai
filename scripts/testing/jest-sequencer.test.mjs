@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const require = createRequire(import.meta.url);
 const Sequencer = require("./jest-sequencer.cjs");
+const suitePath = (file) => relative(root, file).replaceAll("\\", "/");
 
 test("BalancedTestSequencer partitions every test losslessly, deterministically, and balances heavy suites", () => {
   const sizes = new Map([
@@ -35,7 +37,7 @@ test("BalancedTestSequencer partitions every test losslessly, deterministically,
           id: "t",
         },
         hasteFS: {
-          getSize: (p) => sizes.get(p.slice(root.length + 1)) ?? 1_000,
+          getSize: (p) => sizes.get(suitePath(p)) ?? 1_000,
         },
       },
     }));
@@ -53,7 +55,7 @@ test("BalancedTestSequencer partitions every test losslessly, deterministically,
       b.map((t) => t.path),
       `shard ${shardIndex} must be input-order independent`,
     );
-    shardTops.push(a[0].path.slice(root.length + 1));
+    shardTops.push(suitePath(a[0].path));
     for (const t of a) {
       assert.equal(seen.has(t.path), false, `duplicate test ${t.path}`);
       seen.add(t.path);
@@ -73,14 +75,24 @@ test("BalancedTestSequencer partitions every test losslessly, deterministically,
 
   // Cold sort places medium-sized heavy suites ahead of larger fast suites.
   const seq = new Sequencer();
-  const sorted = seq.sort(reversed).map((t) => t.path.slice(root.length + 1));
+  const sorted = seq.sort(reversed).map((t) => suitePath(t.path));
   assert.equal(
     sorted[0],
-    "lib/ai/tools/utils/__tests__/browser-saved-login-program.test.ts",
+    "app/components/__tests__/ChatInput.integration.test.tsx",
   );
   assert.ok(
     sorted.indexOf(
       "lib/ai/tools/utils/__tests__/browser-wrapper-receipt.test.ts",
     ) < sorted.indexOf("lib/large-fast.test.ts"),
+  );
+});
+
+// A renamed or split suite silently loses its weight and unbalances the shards.
+test("every measured slow suite still exists", () => {
+  assert.deepEqual(
+    Object.keys(Sequencer.MEASURED_SECONDS).filter(
+      (file) => !existsSync(join(root, file)),
+    ),
+    [],
   );
 });

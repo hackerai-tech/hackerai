@@ -2,7 +2,7 @@
 
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import TextareaAutosize from "react-textarea-autosize";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import {
   useComposerActions,
   useComposerInput,
@@ -80,7 +80,7 @@ export function ChatInputTextarea({
   const composerInput = useComposerInput();
   const input = answerInput?.value ?? composerInput;
   const { setInput, getInput } = useComposerActions();
-  const { subscription } = useGlobalState();
+  const { subscription } = useGlobalStateCoreCompat();
   const { handlePasteEvent, handlePastedTextAttachment } =
     useFileUpload(chatMode);
   const localTextareaRef = useRef<HTMLTextAreaElement>(null);

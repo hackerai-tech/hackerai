@@ -392,7 +392,8 @@ const getRetryableDatabaseErrorReason = (
   ) {
     return "transient_service_unavailable";
   }
-  if (/TooManyRequests|rate.?limit|429/i.test(errorText)) {
+  // Whole number only: request IDs and document sizes can contain 429.
+  if (/TooManyRequests|rate.?limit|\b429\b/i.test(errorText)) {
     return "convex_rate_limited";
   }
   return undefined;
@@ -1535,7 +1536,20 @@ export async function saveMessage({
   let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
   let partsForSave = message.parts;
-  let persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
+  let cachedDiagnosticsParts: UIMessagePart<any, any>[] | undefined;
+  let cachedPersistenceDiagnostics:
+    ReturnType<typeof getMessagePersistenceDiagnostics> | undefined;
+  const getPersistenceDiagnostics = () => {
+    if (
+      !cachedPersistenceDiagnostics ||
+      cachedDiagnosticsParts !== partsForSave
+    ) {
+      cachedDiagnosticsParts = partsForSave;
+      cachedPersistenceDiagnostics =
+        getMessagePersistenceDiagnostics(partsForSave);
+    }
+    return cachedPersistenceDiagnostics;
+  };
 
   try {
     // Fix incomplete tool invocations for assistant messages (from interrupted streams)
@@ -1581,30 +1595,38 @@ export async function saveMessage({
       });
     }
 
-    partsForSave = sanitizeForConvexValue(storageSafeParts) as UIMessagePart<
-      any,
-      any
-    >[];
-    persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
-    if (
-      message.role === "assistant" &&
-      persistenceDiagnostics.parts_size_bytes > LARGE_MESSAGE_SAVE_WARNING_BYTES
-    ) {
-      console.warn(
-        JSON.stringify({
-          level: "warn",
-          event: "large_message_save_attempt",
-          service: "chat-handler",
-          timestamp: new Date().toISOString(),
-          chat_id: chatId,
-          user_id: userId,
-          message_id: message.id,
-          mode,
-          model,
-          finish_reason: finishReason,
-          ...persistenceDiagnostics,
-        }),
-      );
+    const reusedConvexSafeParts = storageSafeParts === convexSafeParts;
+    partsForSave = reusedConvexSafeParts
+      ? storageSafeParts
+      : (sanitizeForConvexValue(storageSafeParts) as UIMessagePart<any, any>[]);
+    if (message.role === "assistant") {
+      const shouldCheckLargeMessageWarning =
+        !reusedConvexSafeParts ||
+        storageSafeMessage === null ||
+        storageSafeMessage.afterSizeBytes > LARGE_MESSAGE_SAVE_WARNING_BYTES;
+      if (shouldCheckLargeMessageWarning) {
+        const persistenceDiagnostics = getPersistenceDiagnostics();
+        if (
+          persistenceDiagnostics.parts_size_bytes >
+          LARGE_MESSAGE_SAVE_WARNING_BYTES
+        ) {
+          console.warn(
+            JSON.stringify({
+              level: "warn",
+              event: "large_message_save_attempt",
+              service: "chat-handler",
+              timestamp: new Date().toISOString(),
+              chat_id: chatId,
+              user_id: userId,
+              message_id: message.id,
+              mode,
+              model,
+              finish_reason: finishReason,
+              ...persistenceDiagnostics,
+            }),
+          );
+        }
+      }
     }
 
     // Extract file IDs from file parts
@@ -1731,7 +1753,7 @@ export async function saveMessage({
             finish_reason: finishReason,
             update_only: updateOnly === true,
             hidden: isHidden === true,
-            ...persistenceDiagnostics,
+            ...getPersistenceDiagnostics(),
           }),
         );
         if (signal) await abortableDelay(retryDelayMs, signal);
@@ -1756,7 +1778,7 @@ export async function saveMessage({
         was_preemptive_timeout: wasPreemptiveTimeout,
         extra_file_count: extraFileIds?.length ?? 0,
         usage_keys: usage ? Object.keys(usage).sort() : undefined,
-        ...persistenceDiagnostics,
+        ...getPersistenceDiagnostics(),
       },
       signal,
       userTextLoneSurrogate === undefined
@@ -2043,6 +2065,7 @@ export async function getMessagesByChatId({
   let chat = undefined;
   let isNewChat = true;
   let existingMessages: UIMessage[] = [];
+  let historyTruncated = false;
   const abliterationHistory: AbliterationHistoryEntry[] = [];
 
   // Retry payloads can include client history for local attachment restaging.
@@ -2299,6 +2322,7 @@ export async function getMessagesByChatId({
           const reachedLimit = isDone || pagesFetched >= MAX_PAGES;
 
           if (hitBudget || reachedLimit) {
+            if (hitBudget || !isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2306,6 +2330,7 @@ export async function getMessagesByChatId({
           cursor = nextCursor || null;
           if (!cursor) {
             // No more pages
+            if (!isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2425,6 +2450,7 @@ export async function getMessagesByChatId({
 
             return {
               truncatedMessages: truncatedWithSummary,
+              historyTruncated: true,
               ...savedHistory,
               chat,
               isNewChat,
@@ -2476,6 +2502,7 @@ export async function getMessagesByChatId({
           // No summary injection (ask mode or no summary), return as normal
           return {
             truncatedMessages: truncatedFromLoop,
+            historyTruncated,
             ...savedHistory,
             chat,
             isNewChat,
@@ -2485,6 +2512,8 @@ export async function getMessagesByChatId({
           };
         }
       } catch (error) {
+        // Saved history could not be read; callers must treat scope as incomplete.
+        historyTruncated = true;
         logChatMessagePreparationFailure("chat_history_fetch_failed", "warn", {
           chat_id: chatId,
           user_id: userId,
@@ -2608,6 +2637,8 @@ export async function getMessagesByChatId({
 
   return {
     truncatedMessages,
+    historyTruncated:
+      historyTruncated || truncatedMessages.length < allMessages.length,
     chat,
     isNewChat,
     fileTokens,

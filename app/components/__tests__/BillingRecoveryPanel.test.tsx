@@ -69,6 +69,16 @@ function serverActionContexts() {
   );
 }
 
+const usd = (amount: number, compact = false) =>
+  new Intl.NumberFormat(undefined, {
+    style: "currency",
+    currency: "USD",
+    ...(compact && Number.isInteger(amount)
+      ? { minimumFractionDigits: 0, maximumFractionDigits: 0 }
+      : {}),
+  }).format(amount);
+const domText = (value: string) => value.replace(/\s+/g, " ");
+
 const overdue: SubscriptionCancellationStatus = {
   hasActiveSubscription: true,
   cancelAtPeriodEnd: false,
@@ -114,7 +124,7 @@ describe("BillingRecoveryPanel", () => {
   it("shows the actual balance and opens a fresh invoice payment URL", async () => {
     mockInvoice.mockResolvedValue("#invoice");
     draw();
-    expect(screen.getByText("$25.00")).toBeVisible();
+    expect(screen.getByText(domText(usd(25)))).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Pay invoice" }));
     await waitFor(() => expect(window.location.hash).toBe("#invoice"));
     expect(mockInvoice).toHaveBeenCalledWith();
@@ -147,7 +157,7 @@ describe("BillingRecoveryPanel", () => {
       );
 
     it.each([
-      ["compact", "Or switch to Pro+ for $60/month"],
+      ["compact", `Or switch to Pro+ for ${usd(60, true)}/month`],
       ["full", "Switch to Pro+"],
     ] as const)(
       "opens the switch from the %s notice with the unpaid balance",
@@ -161,7 +171,7 @@ describe("BillingRecoveryPanel", () => {
           expect.objectContaining({
             offer: status.renewalSwitch,
             surface: "chat_notice",
-            renewalAmount: "$200.00",
+            renewalAmount: usd(200),
           }),
         );
       },

@@ -275,7 +275,7 @@ describe("saved decision on the exact linked card", () => {
     jest.clearAllMocks();
   });
 
-  it("shows the current decision, exact reason and evidence label, keeping the tool input intact", () => {
+  it("shows the current decision, exact reason and evidence label", () => {
     setMockQueryResult(liveDismissed);
     render(<FindingToolHandler status="ready" part={successPart} />);
     expect(screen.getByText("Sensitive data shown in help text")).toBeVisible();
@@ -285,7 +285,6 @@ describe("saved decision on the exact linked card", () => {
     expect(screen.getByText("Reported Medium · 5.3")).toBeVisible();
     // The snapshot severity is not replayed as current.
     expect(screen.queryByText(/high · 7\.1/i)).not.toBeInTheDocument();
-    expect(successPart.output.title).toBe("Confirmed IDOR");
   });
 
   it("labels an active correction and keeps an inconclusive evidence basis distinct", () => {

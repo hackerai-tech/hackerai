@@ -1133,7 +1133,9 @@ export type AgentStreamContext = {
   canRecoverBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
   browserHandoffGoalObjective?: string;
   waitForBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
-  getBrowserHandoffNotes?: () => Promise<Array<{ id: string; text: string }>>;
+  getBrowserHandoffNotes?: () => Promise<
+    Array<{ id: string; text: string; createdAt?: number }>
+  >;
   /** Follow-ups the user sent to this run, read before each model step. */
   steerInbox?: AgentSteerInbox;
   cacheVisionDescription?: AuxiliaryVisionDescriptionCacheWriter;
@@ -2759,7 +2761,15 @@ export async function createAgentStream(
         ),
     }));
   let lastHistoryResponseCursor = 0;
-  let historyToSave: ModelHistorySnapshot | undefined;
+  let pendingHistorySave:
+    | {
+        sourceBase: ModelMessage[];
+        sourceResponseCursor: number;
+        lastHistoryRequest: ModelMessage[];
+        lastHistoryResponseCursor: number;
+        responseMessages: ModelMessage[];
+      }
+    | undefined;
   let historyExposed = false;
   const exposeHistory = () => {
     if (historyExposed || !historyEnabled) return;
@@ -3373,8 +3383,15 @@ export async function createAgentStream(
           );
           if (historyEnabled) {
             if (options?.commitHistory) {
-              historyReplay.commit(committedMessages, rawModelMessages.length);
-              lastHistoryRequest = structuredClone(committedMessages);
+              // prepareProviderMessages just cloned `committedMessages` into
+              // `trustedHistoryPrefix`; reuse that isolated snapshot across
+              // replay checkpointing and save tracking instead of cloning twice more.
+              historyReplay.commit(
+                trustedHistoryPrefix,
+                rawModelMessages.length,
+                { clone: false },
+              );
+              lastHistoryRequest = trustedHistoryPrefix;
               if (options.updateResponseCursor) {
                 lastHistoryResponseCursor =
                   rawModelMessages.length - initialModelMessages.length;
@@ -4724,7 +4741,7 @@ export async function createAgentStream(
         state.hasCompletedAbliterationStep = true;
       }
       // Never persist an earlier partial candidate after an unsupported final step.
-      historyToSave = undefined;
+      pendingHistorySave = undefined;
       if (
         historyEnabled &&
         response.modelId &&
@@ -4740,29 +4757,13 @@ export async function createAgentStream(
         historyRevision !== undefined &&
         !abortSignal.aborted
       ) {
-        const source = [
-          ...sourceModelMessages,
-          ...response.messages.slice(sourceResponseCursor),
-        ];
-        const digests = sourceMessageDigests(source);
-        const replay = [
-          ...lastHistoryRequest,
-          ...response.messages
-            .slice(lastHistoryResponseCursor)
-            .map(sanitizeToolResultAuthorization),
-        ];
-        if (
-          digests.length === source.length &&
-          isReplayableTextHistory(replay)
-        ) {
-          historyToSave = {
-            version: 1,
-            identity: historyIdentity,
-            source: digests,
-            messages: replay,
-            system: frozenSystemPrompt,
-          };
-        }
+        pendingHistorySave = {
+          sourceBase: sourceModelMessages,
+          sourceResponseCursor,
+          lastHistoryRequest,
+          lastHistoryResponseCursor,
+          responseMessages: response.messages,
+        };
       }
       ctx.onModelStreamFinish?.();
       state.agentStepCount += 1;
@@ -5228,30 +5229,55 @@ export async function createAgentStream(
 
       if (
         historyEnabled &&
-        historyToSave &&
+        pendingHistorySave &&
         historyRevision !== undefined &&
         !abortSignal.aborted &&
         state.streamFinishReason === "stop"
       ) {
-        // Accounting/cleanup above must never wait on optional replay storage.
-        // The database wrapper also bounds the work if no registrar is available.
-        historyTelemetry.save = "pending";
-        const save = saveModelHistory(
-          ctx.chatId,
-          ctx.userId,
-          historyRevision,
-          ctx.streamStartTime,
-          historyToSave,
-        )
-          .then((result) => {
-            historyTelemetry.save = result;
-          })
-          .catch((error) => {
-            historyTelemetry.save =
-              error instanceof ModelHistoryTimeoutError ? "timeout" : "error";
-          });
-        if (ctx.registerBackgroundWork) ctx.registerBackgroundWork(save);
-        else await save;
+        const source = [
+          ...pendingHistorySave.sourceBase,
+          ...pendingHistorySave.responseMessages.slice(
+            pendingHistorySave.sourceResponseCursor,
+          ),
+        ];
+        const digests = sourceMessageDigests(source);
+        const replay = [
+          ...pendingHistorySave.lastHistoryRequest,
+          ...pendingHistorySave.responseMessages
+            .slice(pendingHistorySave.lastHistoryResponseCursor)
+            .map(sanitizeToolResultAuthorization),
+        ];
+        if (
+          digests.length === source.length &&
+          isReplayableTextHistory(replay)
+        ) {
+          const historyToSave: ModelHistorySnapshot = {
+            version: 1,
+            identity: historyIdentity,
+            source: digests,
+            messages: replay,
+            system: frozenSystemPrompt,
+          };
+          // Accounting/cleanup above must never wait on optional replay storage.
+          // The database wrapper also bounds the work if no registrar is available.
+          historyTelemetry.save = "pending";
+          const save = saveModelHistory(
+            ctx.chatId,
+            ctx.userId,
+            historyRevision,
+            ctx.streamStartTime,
+            historyToSave,
+          )
+            .then((result) => {
+              historyTelemetry.save = result;
+            })
+            .catch((error) => {
+              historyTelemetry.save =
+                error instanceof ModelHistoryTimeoutError ? "timeout" : "error";
+            });
+          if (ctx.registerBackgroundWork) ctx.registerBackgroundWork(save);
+          else await save;
+        }
       }
     },
 

@@ -1,10 +1,11 @@
 import "@testing-library/jest-dom";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { UIMessage } from "@ai-sdk/react";
 import { useEffect } from "react";
 import { AgentApprovalPrompt } from "../ChatInput/AgentApprovalPrompt";
 import { MessagePartHandler } from "../MessagePartHandler";
+import { AGENT_AUTO_REVIEW_DISPLAY_DELAY_MS } from "../tools/ToolApprovalControls";
 import {
   AgentApprovalProvider,
   useAgentApproval,
@@ -92,6 +93,66 @@ describe("tool approval message ownership", () => {
       );
     },
   );
+});
+
+describe("auto-review status while a tool waits", () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it.each([
+    "tool-run_terminal_cmd",
+    "tool-file",
+    "tool-file_edit",
+    "tool-file_write",
+  ])("shows and clears Reviewing for %s", (type) => {
+    // The tool part itself does not change during a review. Only a separate
+    // lifecycle part is added to the message.
+    const part = {
+      type,
+      toolCallId: "tool-1",
+      state: "input-available",
+      input:
+        type === "tool-run_terminal_cmd"
+          ? { command: "printf test" }
+          : { action: "write", path: "/tmp/qa.txt", text: "test" },
+    };
+    const lifecycle = (status: "reviewing" | "approved") => ({
+      type: "data-agent-auto-review-lifecycle",
+      data: {
+        approvalId: "approval-1",
+        toolCallId: "tool-1",
+        status,
+        startedAt: 1_000,
+      },
+    });
+    const view = (reviewParts: unknown[]) => (
+      <AgentApprovalProvider>
+        <MessagePartHandler
+          message={
+            {
+              id: "assistant-1",
+              role: "assistant",
+              parts: [part, ...reviewParts],
+            } as UIMessage
+          }
+          part={part}
+          partIndex={0}
+          status="streaming"
+          isLastMessage
+        />
+      </AgentApprovalProvider>
+    );
+    const { rerender } = render(view([]));
+    expect(screen.queryByText(/^Reviewing/)).not.toBeInTheDocument();
+
+    rerender(view([lifecycle("reviewing")]));
+    act(() => jest.advanceTimersByTime(AGENT_AUTO_REVIEW_DISPLAY_DELAY_MS));
+    expect(screen.getByText(/^Reviewing/)).toBeInTheDocument();
+
+    rerender(view([lifecycle("reviewing"), lifecycle("approved")]));
+    act(() => jest.runOnlyPendingTimers());
+    expect(screen.queryByText(/^Reviewing/)).not.toBeInTheDocument();
+  });
 });
 
 describe("terminal session approval card", () => {

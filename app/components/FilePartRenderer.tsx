@@ -364,9 +364,8 @@ const FilePartRendererComponent = ({
           ? "overflow-hidden rounded-lg"
           : "overflow-hidden rounded-lg max-w-64";
 
-        const innerContainerClass = isMultipleImages
-          ? "bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden"
-          : "bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden";
+        const innerContainerClass =
+          "bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden";
 
         const buttonClass = isMultipleImages
           ? "overflow-hidden rounded-lg"

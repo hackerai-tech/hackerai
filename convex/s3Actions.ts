@@ -558,43 +558,43 @@ export const getFileUrlsBatchAction = action({
       return urlMap;
     }
 
-    // Process each file - access control per file
-    for (let index = 0; index < args.fileIds.length; index++) {
-      const fileId = args.fileIds[index];
-      try {
-        const file = files[index];
+    // Process each file in parallel - access control per file
+    await Promise.all(
+      args.fileIds.map(async (fileId, index) => {
+        try {
+          const file = files[index];
 
-        // Skip if file not found
-        if (!file) {
-          continue;
+          // Skip if file not found
+          if (!file) {
+            return;
+          }
+
+          // Skip if user doesn't own this file (access control)
+          if (file.user_id !== identity.subject) {
+            return;
+          }
+
+          // Skip files that no longer have an S3 object reference.
+          if (!file.s3_key) {
+            return;
+          }
+
+          const url = await generateFileDownloadUrl(file);
+          urlMap[fileId] = url;
+        } catch (error) {
+          // Log error but continue processing other files (partial failure handling)
+          convexLogger.error("file_batch_url_generation_failed", {
+            userId: identity.subject,
+            fileId,
+            caller: "user",
+            error:
+              error instanceof Error
+                ? { name: error.name, message: error.message }
+                : String(error),
+          });
         }
-
-        // Skip if user doesn't own this file (access control)
-        if (file.user_id !== identity.subject) {
-          continue;
-        }
-
-        // Skip files that no longer have an S3 object reference.
-        if (!file.s3_key) {
-          continue;
-        }
-
-        const url = await generateFileDownloadUrl(file);
-        urlMap[fileId] = url;
-      } catch (error) {
-        // Log error but continue processing other files (partial failure handling)
-        convexLogger.error("file_batch_url_generation_failed", {
-          userId: identity.subject,
-          fileId,
-          caller: "user",
-          error:
-            error instanceof Error
-              ? { name: error.name, message: error.message }
-              : String(error),
-        });
-        continue;
-      }
-    }
+      }),
+    );
 
     return urlMap;
   },

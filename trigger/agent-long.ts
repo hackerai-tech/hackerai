@@ -16,6 +16,7 @@ import {
   preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
+import { FINDING_INDEPENDENT_CHECK_FLAG } from "@/lib/findings/independent-check-policy";
 import { FINDING_BOUNTY_REPORT_FLAG } from "@/lib/findings/bounty-policy";
 import { FINDING_PROJECT_OCCURRENCES_FLAG } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
@@ -447,7 +448,12 @@ import {
   createListAgentsTool,
   createSendMessageToAgentTool,
   createWaitForAgentsTool,
+  type SubagentToolsRuntimeConfig,
 } from "@/lib/ai/tools/subagent-tools";
+import {
+  findingCheckUserScope,
+  startFindingCheck,
+} from "@/lib/ai/tools/finding-check";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -1882,6 +1888,9 @@ export const agentLongTask = task({
       genericDelegationEnabled = false,
     } = payload;
     const subagentsEnabled = genericDelegationEnabled;
+    // Only this run can create its subagents. Set before the first reservation,
+    // so a lost reply still counts, and never cleared.
+    let subagentMayExist = false;
 
     // Goal continuations and runs queued before a tier rename can still carry
     // a legacy id; the routes coerce, but those payloads never pass back
@@ -2711,6 +2720,11 @@ export const agentLongTask = task({
         loadDecision: () =>
           getPostHogBooleanFlagDecisionsForUser(
             [
+              ...(subagentsEnabled &&
+              subscription !== "free" &&
+              !payload.scheduledRun
+                ? [FINDING_INDEPENDENT_CHECK_FLAG]
+                : []),
               ...(hasSavedLoginRuntimeIsolation()
                 ? [SAVED_TEST_LOGINS_FLAG]
                 : []),
@@ -2726,6 +2740,9 @@ export const agentLongTask = task({
             userId,
           ),
       });
+      const findingCheckAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_INDEPENDENT_CHECK_FLAG] === true,
+      );
       const savedLoginAssignment = lateRunFlags.then(
         (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
       );
@@ -3562,6 +3579,85 @@ export const agentLongTask = task({
             const requestHostCommandApproval = keepFreeRunLock(
               approvalRequesters.requestHostCommandApproval,
             );
+            // What the user adds during this run can narrow a check's scope.
+            const runScopeUpdates: Array<{
+              text: string;
+              orderTime: number;
+              seq: number;
+            }> = [];
+            let runScopeUpdateSeq = 0;
+            const seenHandoffNoteIds = new Set<string>();
+            let steerClaimIncomplete = false;
+            const recordRunScopeUpdate = (text: string, createdAt?: number) => {
+              const orderTime =
+                typeof createdAt === "number" && Number.isFinite(createdAt)
+                  ? createdAt
+                  : Date.now();
+              runScopeUpdates.push({
+                text,
+                orderTime,
+                seq: runScopeUpdateSeq++,
+              });
+            };
+            const recordBrowserHandoffNotes = (
+              notes: ReadonlyArray<{
+                id: string;
+                text: string;
+                createdAt?: number;
+              }>,
+            ) => {
+              for (const note of notes) {
+                if (seenHandoffNoteIds.has(note.id)) continue;
+                seenHandoffNoteIds.add(note.id);
+                recordRunScopeUpdate(note.text, note.createdAt);
+              }
+            };
+            const orderedUserFollowUps = (): string[] =>
+              [...runScopeUpdates]
+                .sort((a, b) => a.orderTime - b.orderTime || a.seq - b.seq)
+                .map((update) => update.text);
+            const delegationConfig = (): SubagentToolsRuntimeConfig & {
+              /** Runs before a child can exist, even if the reservation reply is lost. */
+              onBeforeReserve: () => void;
+            } => {
+              const parentSubagentModel = activeAbliteratedExperiment
+                ? activeAbliteratedExperiment.baselineModel
+                : selectedModel;
+              const parentSubagentSelectedModel: SelectedModel | undefined =
+                subscription === "free" || paidDailyFreeAllowanceReservation
+                  ? undefined
+                  : (selectedModelOverride ?? "auto");
+              return {
+                organizationId,
+                sandboxPreference,
+                localConnectionPin,
+                localConnectionWorkerVersion: localConnectionPin
+                  ? ctx.deployment?.version
+                  : undefined,
+                permissionMode: agentPermissionMode,
+                subscription,
+                parentModel: parentSubagentModel,
+                parentSelectedModel: parentSubagentSelectedModel,
+                billingPolicy:
+                  subagentBillingPolicyFromParent(extraUsageConfig),
+                freeQuotaSubject,
+                freeAllowance,
+                triggerRegion,
+                approvalSessionId,
+                autoReviewAssignment,
+                autoReviewAuthorizationContext:
+                  extractAgentAutoReviewAuthorizationContext(
+                    messagesForProcessing,
+                  ),
+                autoReviewConversationContext:
+                  extractAgentAutoReviewConversationContext(
+                    messagesForProcessing,
+                  ),
+                onBeforeReserve: () => {
+                  subagentMayExist = true;
+                },
+              };
+            };
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3637,6 +3733,43 @@ export const agentLongTask = task({
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
+                // A run rescued by the daily free allowance has no budget left
+                // for a check on the paid model; scheduled runs and approval
+                // mode never start automatic checks.
+                ...((await findingCheckAssignment) &&
+                  !paidDailyFreeAllowanceReservation &&
+                  !payload.scheduledRun &&
+                  (agentPermissionMode === "full_access" ||
+                    agentPermissionMode === "auto_review") && {
+                    checkCreatedFinding: async (toolContext, created) => {
+                      let handoffNotesReadable = true;
+                      try {
+                        await readBrowserHandoffNotes();
+                      } catch {
+                        // Fail closed if takeover exit notes cannot be read:
+                        // they may narrow the user's authorized scope.
+                        handoffNotesReadable = false;
+                      }
+                      return startFindingCheck(
+                        toolContext,
+                        delegationConfig(),
+                        {
+                          ...created,
+                          origin: "automatic",
+                          userScope:
+                            !handoffNotesReadable || steerClaimIncomplete
+                              ? undefined
+                              : findingCheckUserScope(
+                                  messagesForProcessing,
+                                  orderedUserFollowUps(),
+                                  {
+                                    historyTruncated: fetched.historyTruncated,
+                                  },
+                                ),
+                        },
+                      );
+                    },
+                  }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
@@ -3691,46 +3824,17 @@ export const agentLongTask = task({
                           : "wait_for_user",
                       ),
                     revalidateAfterSuspend: revalidateAfterUserWait,
+                    onReply: (text, submittedAt) =>
+                      recordRunScopeUpdate(text, submittedAt),
                   }),
                   ...(subagentsEnabled
                     ? (() => {
-                        const parentSubagentModel = activeAbliteratedExperiment
-                          ? activeAbliteratedExperiment.baselineModel
-                          : selectedModel;
-                        const parentSubagentSelectedModel:
-                          SelectedModel | undefined =
-                          subscription === "free" ||
-                          paidDailyFreeAllowanceReservation
-                            ? undefined
-                            : (selectedModelOverride ?? "auto");
+                        const config = delegationConfig();
                         return {
-                          delegate_task: createDelegateTaskTool(toolContext, {
-                            organizationId,
-                            sandboxPreference,
-                            localConnectionPin,
-                            localConnectionWorkerVersion: localConnectionPin
-                              ? ctx.deployment?.version
-                              : undefined,
-                            permissionMode: agentPermissionMode,
-                            subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
-                            billingPolicy:
-                              subagentBillingPolicyFromParent(extraUsageConfig),
-                            freeQuotaSubject,
-                            freeAllowance,
-                            triggerRegion,
-                            approvalSessionId,
-                            autoReviewAssignment,
-                            autoReviewAuthorizationContext:
-                              extractAgentAutoReviewAuthorizationContext(
-                                messagesForProcessing,
-                              ),
-                            autoReviewConversationContext:
-                              extractAgentAutoReviewConversationContext(
-                                messagesForProcessing,
-                              ),
-                          }),
+                          delegate_task: createDelegateTaskTool(
+                            toolContext,
+                            config,
+                          ),
                           continue_agent: createContinueAgentTool(toolContext, {
                             organizationId,
                             sandboxPreference,
@@ -3740,8 +3844,8 @@ export const agentLongTask = task({
                               : undefined,
                             permissionMode: agentPermissionMode,
                             subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
+                            parentModel: config.parentModel,
+                            parentSelectedModel: config.parentSelectedModel,
                             billingPolicy:
                               subagentBillingPolicyFromParent(extraUsageConfig),
                             freeQuotaSubject,
@@ -3763,6 +3867,11 @@ export const agentLongTask = task({
             );
             const tools = baseTools;
             const getToolsForModel = getBaseToolsForModel;
+            const readBrowserHandoffNotes = async () => {
+              const notes = await getBrowserHandoffNotes();
+              recordBrowserHandoffNotes(notes);
+              return notes;
+            };
             // Auxiliary vision fetches the same user image URLs the provider
             // would; give it the same copy-on-write renewal.
             const withRenewedUserImageUrls = async (
@@ -4399,6 +4508,8 @@ export const agentLongTask = task({
               subagentsEnabled
                 ? {
                     getState: async () => {
+                      if (!subagentMayExist)
+                        return { activeCount: 0, unconsumedSubagentIds: [] };
                       const rows = await listSubagentsForParent({
                         userId,
                         chatId,
@@ -4544,15 +4655,19 @@ export const agentLongTask = task({
               userId,
               chatId,
               runId: ctx.run.id,
-              onError: (error) =>
+              onError: (error) => {
+                steerClaimIncomplete = true;
                 triggerLogger.warn("[agent-long] steer claim failed", {
                   event: "agent_steer_claim_failed",
                   chatId,
                   runId: ctx.run.id,
                   error_name:
                     error instanceof Error ? error.name : "UnknownError",
-                }),
-              onClaimed: (steers) =>
+                });
+              },
+              onClaimed: (steers) => {
+                for (const steer of steers)
+                  recordRunScopeUpdate(steer.text, steer.createdAt);
                 void captureAgentFollowUp("steer_read", {
                   userId,
                   chatId,
@@ -4561,7 +4676,11 @@ export const agentLongTask = task({
                   steerCount: steers.length,
                   dedupeKey: steers.map((steer) => steer.id).join(","),
                   followUpIds: steers.map((steer) => steer.id),
-                }),
+                });
+              },
+              onClaimSuccess: () => {
+                steerClaimIncomplete = false;
+              },
             });
             const budgetFinishAssignment = await budgetFinishDecision;
             let budgetExposed = false;
@@ -4639,7 +4758,7 @@ export const agentLongTask = task({
               budgetFinish,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
-              getBrowserHandoffNotes,
+              getBrowserHandoffNotes: readBrowserHandoffNotes,
               waitForBrowserHandoff,
               steerInbox,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,

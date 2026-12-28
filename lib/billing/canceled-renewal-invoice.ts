@@ -111,6 +111,10 @@ async function renewalAuthenticationIntentsToRetire(
     limit: 100,
   });
   if (payments.has_more) return undefined;
+  const openPayments: Array<{
+    payment: Stripe.InvoicePayment;
+    intentId: string;
+  }> = [];
   for (const payment of payments.data) {
     if (payment.status === "canceled") continue;
     if (
@@ -121,7 +125,16 @@ async function renewalAuthenticationIntentsToRetire(
     }
     const intentId = stripeObjectId(payment.payment.payment_intent);
     if (!intentId) return undefined;
-    const intent = await stripe.paymentIntents.retrieve(intentId);
+    openPayments.push({ payment, intentId });
+  }
+  const intents = await Promise.all(
+    openPayments.map(({ intentId }) =>
+      stripe.paymentIntents.retrieve(intentId),
+    ),
+  );
+  for (let i = 0; i < openPayments.length; i++) {
+    const { payment, intentId } = openPayments[i]!;
+    const intent = intents[i]!;
     if (intent.status === "requires_action") {
       if (
         !payment.is_default ||

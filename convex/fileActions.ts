@@ -135,6 +135,54 @@ export type RateLimitResult = {
   tier: FileUploadRateLimitTier;
 };
 
+let cachedRateLimitDeps:
+  | Promise<{
+      Ratelimit: typeof import("@upstash/ratelimit").Ratelimit;
+      Redis: typeof import("@upstash/redis").Redis;
+    }>
+  | undefined;
+let cachedUploadRedisKey: string | undefined;
+let cachedUploadRedisClient: InstanceType<
+  typeof import("@upstash/redis").Redis
+> | null = null;
+
+async function getUploadRateLimitClients(redisUrl: string, redisToken: string) {
+  if (!cachedRateLimitDeps) {
+    cachedRateLimitDeps = Promise.all([
+      import("@upstash/ratelimit"),
+      import("@upstash/redis"),
+    ])
+      .then(([ratelimitModule, redisModule]) => ({
+        Ratelimit:
+          (
+            ratelimitModule as {
+              default?: {
+                Ratelimit?: typeof import("@upstash/ratelimit").Ratelimit;
+              };
+              Ratelimit?: typeof import("@upstash/ratelimit").Ratelimit;
+            }
+          ).default?.Ratelimit ??
+          (
+            ratelimitModule as {
+              Ratelimit: typeof import("@upstash/ratelimit").Ratelimit;
+            }
+          ).Ratelimit,
+        Redis: redisModule.Redis,
+      }))
+      .catch((error) => {
+        cachedRateLimitDeps = undefined;
+        throw error;
+      });
+  }
+  const { Ratelimit, Redis } = await cachedRateLimitDeps;
+  const key = `${redisUrl}\0${redisToken}`;
+  if (!cachedUploadRedisClient || cachedUploadRedisKey !== key) {
+    cachedUploadRedisClient = new Redis({ url: redisUrl, token: redisToken });
+    cachedUploadRedisKey = key;
+  }
+  return { Ratelimit, redis: cachedUploadRedisClient };
+}
+
 /**
  * Check cloud file upload rate limit using sliding window algorithm.
  * This protects S3 writes and presigned URL generation; local desktop
@@ -162,16 +210,10 @@ export const checkFileUploadRateLimit = async (
 
   try {
     const config = getFileUploadRateLimitConfig(options.entitlements);
-    // Dynamic imports in Convex Node runtime expose modules via .default
-    const ratelimitModule = await import("@upstash/ratelimit");
-    const Ratelimit = ratelimitModule.default.Ratelimit;
-
-    const { Redis } = await import("@upstash/redis");
-
-    const redis = new Redis({
-      url: redisUrl,
-      token: redisToken,
-    });
+    const { Ratelimit, redis } = await getUploadRateLimitClients(
+      redisUrl,
+      redisToken,
+    );
 
     const ratelimit = new Ratelimit({
       redis,
@@ -295,50 +337,45 @@ const processFile = async (
 ): Promise<FileItemChunk[]> => {
   const { fileType, prepend = "" } = options;
 
-  try {
-    switch (fileType) {
-      case "pdf":
-        return await processPdfFile(file as Blob);
+  switch (fileType) {
+    case "pdf":
+      return await processPdfFile(file as Blob);
 
-      case "csv":
-        return await processCsvFile(file as Blob);
+    case "csv":
+      return await processCsvFile(file as Blob);
 
-      case "json":
-        return await processJsonFile(file as Blob);
+    case "json":
+      return await processJsonFile(file as Blob);
 
-      case "txt":
-        return await processTxtFile(file as Blob);
+    case "txt":
+      return await processTxtFile(file as Blob);
 
-      case "md":
-        return await processMarkdownFile(file as Blob, prepend);
+    case "md":
+      return await processMarkdownFile(file as Blob, prepend);
 
-      case "docx":
-        return await processDocxFile(file as Blob, options.fileName);
+    case "docx":
+      return await processDocxFile(file as Blob, options.fileName);
 
-      default: {
-        // Check if the original file is binary before text conversion
-        const blob = file as Blob;
-        const fileBuffer = Buffer.from(await blob.arrayBuffer());
-        const isBinary = await isBinaryFile(fileBuffer);
+    default: {
+      // Check if the original file is binary before text conversion
+      const blob = file as Blob;
+      const fileBuffer = Buffer.from(await blob.arrayBuffer());
+      const isBinary = await isBinaryFile(fileBuffer);
 
-        if (isBinary) {
-          // For binary files, create a single chunk with empty content and 0 tokens
-          return [
-            {
-              content: "",
-              tokens: 0,
-            },
-          ];
-        } else {
-          // For non-binary files, convert to text and process as txt
-          const cleanText = decodeTextBytes(fileBuffer);
-          return await processTxtFile(new Blob([cleanText]));
-        }
+      if (isBinary) {
+        // For binary files, create a single chunk with empty content and 0 tokens
+        return [
+          {
+            content: "",
+            tokens: 0,
+          },
+        ];
+      } else {
+        // For non-binary files, convert to text and process as txt
+        const cleanText = decodeTextBytes(fileBuffer);
+        return await processTxtFile(new Blob([cleanText]));
       }
     }
-  } catch (error) {
-    // Throw clean error message without wrapping
-    throw error;
   }
 };
 
@@ -1047,10 +1084,18 @@ export const saveFile = action({
           chunks[0].content.length > 0;
 
         if (shouldSaveContent) {
-          const rawContent = chunks.map((chunk) => chunk.content).join("\n\n");
-          // Always truncate content to maxFileTokens before saving to database
-          // This ensures database content field stays reasonable even for agent mode files
-          fileContent = truncateContentByTokens(rawContent, maxFileTokens);
+          if (chunks.length === 1 && tokenSize <= maxFileTokens) {
+            // Single chunk already counted by processFileAuto fits within limit;
+            // skip a second full-document BPE encode in truncateContentByTokens.
+            fileContent = chunks[0].content;
+          } else {
+            const rawContent = chunks
+              .map((chunk) => chunk.content)
+              .join("\n\n");
+            // Always truncate content to maxFileTokens before saving to database
+            // This ensures database content field stays reasonable even for agent mode files
+            fileContent = truncateContentByTokens(rawContent, maxFileTokens);
+          }
         }
       }
     } catch (error) {

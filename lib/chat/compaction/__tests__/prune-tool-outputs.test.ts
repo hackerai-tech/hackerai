@@ -225,6 +225,10 @@ describe("pruneToolOutputs", () => {
     expect(result.messages).toBe(messages);
   });
 
+  // The newest output spends the whole budget, so an eligible older part is pruned.
+  const budgetSpender = () =>
+    makeToolPart("run_terminal_cmd", { stdout: "x ".repeat(100), exitCode: 0 });
+
   it("does not prune tool parts that are not output-available", () => {
     const messages: UIMessage[] = [
       makeAssistantMessage([
@@ -234,6 +238,7 @@ describe("pruneToolOutputs", () => {
           { command: "cmd" },
           "input-available",
         ),
+        budgetSpender(),
       ]),
     ];
 
@@ -245,10 +250,11 @@ describe("pruneToolOutputs", () => {
     const messages: UIMessage[] = [
       makeAssistantMessage([
         makeToolPart("run_terminal_cmd", null, { command: "cmd" }),
+        budgetSpender(),
       ]),
     ];
 
-    const result = pruneToolOutputs(messages, 10, NO_MIN);
+    const result = pruneToolOutputs(messages, 10, -Infinity);
     expect(result.prunedCount).toBe(0);
   });
 

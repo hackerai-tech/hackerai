@@ -6,6 +6,7 @@ import ChatItem from "./ChatItem";
 import Loading from "@/components/ui/loading";
 import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import { getSidebarChatStatus } from "./sidebar-chat-status";
+import { useOptionalSidebarSelectedChatId } from "./SidebarSelectedChatContext";
 
 export type SidebarPaginationStatus =
   "LoadingFirstPage" | "CanLoadMore" | "LoadingMore" | "Exhausted";
@@ -30,6 +31,7 @@ const SidebarHistory: React.FC<SidebarHistoryProps> = ({
   const loaderRef = useRef<HTMLDivElement>(null);
   const observerRef = useRef<IntersectionObserver | null>(null);
   const statusRef = useRef(paginationStatus);
+  const selectedChatId = useOptionalSidebarSelectedChatId();
 
   // IntersectionObserver for infinite scroll – reliable vs scroll listener on ref that can be null
   useEffect(() => {
@@ -109,22 +111,30 @@ const SidebarHistory: React.FC<SidebarHistoryProps> = ({
   // Chat list with buttons (same for mobile and desktop)
   return (
     <div className="space-y-1 py-2" data-testid={testId}>
-      {chats.map((chat: any) => (
-        <ChatItem
-          key={chat._id}
-          id={chat.id}
-          title={chat.title}
-          projectId={chat.project_id}
-          isBranched={!!chat.branched_from_chat_id}
-          branchedFromTitle={chat.branched_from_title}
-          shareId={chat.share_id}
-          isPinned={chat.pinned_at != null}
-          isStreaming={getSidebarChatStatus(chat).isStreaming}
-          isAwaitingApproval={!!chat.active_agent_approval_pending}
-          needsInputReason={getSidebarChatStatus(chat).needsInputReason}
-          lastRunFinishedAt={chat.last_run_finished_at}
-        />
-      ))}
+      {chats.map((chat: any) => {
+        const chatStatus = getSidebarChatStatus(chat);
+        return (
+          <ChatItem
+            key={chat._id}
+            id={chat.id}
+            title={chat.title}
+            projectId={chat.project_id}
+            isActive={
+              selectedChatId === undefined
+                ? undefined
+                : selectedChatId === chat.id
+            }
+            isBranched={!!chat.branched_from_chat_id}
+            branchedFromTitle={chat.branched_from_title}
+            shareId={chat.share_id}
+            isPinned={chat.pinned_at != null}
+            isStreaming={chatStatus.isStreaming}
+            isAwaitingApproval={!!chat.active_agent_approval_pending}
+            needsInputReason={chatStatus.needsInputReason}
+            lastRunFinishedAt={chat.last_run_finished_at}
+          />
+        );
+      })}
 
       {/* Loading indicator when loading more */}
       {paginationStatus === "LoadingMore" && (
@@ -148,4 +158,4 @@ const SidebarHistory: React.FC<SidebarHistoryProps> = ({
   );
 };
 
-export default SidebarHistory;
+export default React.memo(SidebarHistory);

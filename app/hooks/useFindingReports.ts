@@ -54,6 +54,8 @@ export async function updateFindingReport(
   definition?: ScheduleDraft,
   /** Saves a retest reminder for this finding instead of a report. */
   findingId?: string,
+  /** Where the user made the change, when not on the Schedules page. */
+  surface?: "chat",
 ) {
   const { prompt, ...schedule } = definition ?? {};
   return request<{ at?: number; posted?: boolean; chatId?: string }>(
@@ -70,6 +72,7 @@ export async function updateFindingReport(
             : undefined,
         definition: definition && schedule,
         findingId,
+        surface,
         ...(prompt !== undefined && { prompt }),
       }),
     },

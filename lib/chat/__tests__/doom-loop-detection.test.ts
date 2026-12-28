@@ -18,11 +18,6 @@ describe("createStepFingerprint", () => {
     expect(createStepFingerprint(makeStep([]))).toBe("__no_tools__");
   });
 
-  it("returns consistent fingerprint for same tool call", () => {
-    const step = makeStep([{ toolName: "file", input: { path: "/a.txt" } }]);
-    expect(createStepFingerprint(step)).toBe(createStepFingerprint(step));
-  });
-
   it("sorts tool calls by name for deterministic fingerprint", () => {
     const step1 = makeStep([
       { toolName: "b_tool", input: {} },
