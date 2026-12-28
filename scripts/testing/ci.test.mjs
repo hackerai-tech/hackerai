@@ -242,8 +242,11 @@ test("components, hooks, snapshots, scripts, and inert README/doc assets avoid u
   assert.deepEqual(egressChange.languages, ["python"]);
 
   const buildChange = selectPlan(["scripts/build.mjs"]);
-  assert.deepEqual(buildChange.integrations, ["build"]);
-  assert.equal(planOutputs(buildChange).integration_needs_node, "true");
+  assert.equal(buildChange.typecheck, true);
+  assert.equal(buildChange.buildCheck, true);
+  assert.deepEqual(buildChange.integrations, []);
+  assert.equal(planOutputs(buildChange).build_check, "true");
+  assert.equal(planOutputs(buildChange).integration_needs_node, "false");
   assert.deepEqual(buildChange.languages, ["javascript-typescript"]);
 
   const desktopWeb = selectPlan(["packages/desktop/scripts/build.js"]);
@@ -416,6 +419,14 @@ test("the aggregate gate rejects each missing or unsuccessful prerequisite and i
   const emptyIntegrations = results(all);
   emptyIntegrations.changes.outputs.integration_suites = "[]";
   rejects(emptyIntegrations);
+  const buildWithoutTypecheck = results(all);
+  buildWithoutTypecheck.changes.outputs.build_check = "true";
+  buildWithoutTypecheck.changes.outputs.typecheck = "false";
+  buildWithoutTypecheck.typecheck.result = "skipped";
+  rejects(buildWithoutTypecheck);
+  const missingBuildCheck = results(all);
+  delete missingBuildCheck.changes.outputs.build_check;
+  rejects(missingBuildCheck);
 });
 
 test("the aggregate CLI accepts intentional skips and reports failures with safe diagnostics", () => {
@@ -486,4 +497,32 @@ test("workflow fetch-depth expressions use truthy string '0' instead of falsy nu
   );
   assert.doesNotMatch(workflow, /fetch-depth:.*&&\s*0\s*\|\|/);
   assert.match(workflow, /fetch-depth:.*&&\s*'0'\s*\|\|\s*'1'/);
+});
+
+test("build compiler isolation runs on the typecheck runner instead of a separate integration runner", () => {
+  const workflow = readFileSync(
+    resolve(root, ".github/workflows/test.yml"),
+    "utf8",
+  ).replaceAll("\r\n", "\n");
+  assert.equal(integrationSuites.includes("build"), false);
+  assert.equal(all.buildCheck, true);
+  assert.match(
+    workflow,
+    /build_check:\s*\$\{\{\s*steps\.plan\.outputs\.build_check\s*\}\}/,
+  );
+  const typecheckBlock = workflow.match(
+    /^  typecheck:\n([\s\S]*?)^  jest:/m,
+  )?.[1];
+  assert.ok(typecheckBlock, "typecheck job must exist");
+  assert.match(
+    typecheckBlock,
+    /needs\.changes\.outputs\.build_check == 'true'/,
+  );
+  assert.match(typecheckBlock, /node --test scripts\/build\.test\.mjs/);
+  const integrationsBlock = workflow.match(
+    /^  integrations:\n([\s\S]*?)^  codeql:/m,
+  )?.[1];
+  assert.ok(integrationsBlock, "integrations job must exist");
+  assert.doesNotMatch(integrationsBlock, /matrix\.suite == 'build'/);
+  assert.doesNotMatch(integrationsBlock, /scripts\/build\.test\.mjs/);
 });
