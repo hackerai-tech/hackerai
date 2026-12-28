@@ -1498,6 +1498,38 @@ describe("the independent check in a bug bounty report", () => {
     }
   });
 
+  it("handles quoted escaped scheme-less Authorization, bare apostrophe cookies, FORM_FIELD trailing punctuation, and preserves explanatory Authorization prose", async () => {
+    const quotedSchemelessRaw = 'scheme_less \\"tok\\" 9988';
+    const quotedSchemelessUnescaped = 'scheme_less "tok" 9988';
+    const apostropheCookieTail = "cookie_tail_apostrophe_7788";
+    const apostropheCookieVal = "ab'cd_secret_998877";
+    const awsSig = "9f8e7d6c5b4a32109f8e7d6c5b4a3210";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: "${quotedSchemelessRaw}". Echoed ${quotedSchemelessUnescaped}. Returns 401. Authorization: required for this endpoint.`,
+      steps: [
+        `Sent Cookie: a=x'y; sid="${apostropheCookieTail}". Echoed ${apostropheCookieTail}.`,
+        `Sent Cookie: sid=${apostropheCookieVal}. Echoed ${apostropheCookieVal}.`,
+        `Sent Authorization: AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261228/us-east-1/s3/aws4_request, Signature=${awsSig}, Echoed ${awsSig}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Authorization: required for this endpoint.");
+      for (const secret of [
+        quotedSchemelessRaw,
+        quotedSchemelessUnescaped,
+        apostropheCookieTail,
+        apostropheCookieVal,
+        awsSig,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
   it("downloads a refuted finding only with the user's confirmation", async () => {
     check = { ...check, status: "refuted" };
     await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
