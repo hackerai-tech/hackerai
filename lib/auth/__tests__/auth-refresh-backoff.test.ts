@@ -8,9 +8,6 @@ import { CrossTabMutex } from "../cross-tab-mutex";
 import { setSharedToken } from "../shared-token";
 import { useAuthFromAuthKit, type AuthKitDeps } from "../use-auth-from-authkit";
 
-let mockPathname: string;
-jest.mock("next/navigation", () => ({ usePathname: () => mockPathname }));
-
 const SECOND = 1_000;
 const MINUTE = 60 * SECOND;
 const user = { id: "user-1" };
@@ -74,15 +71,15 @@ const staleAction = () => {
     `Server Action "${"0a".repeat(21)}" was not found on the server. \nRead more: https://nextjs.org/docs/messages/failed-to-find-server-action`,
   );
 };
-// What it throws for the proxy's 401, and for a signed-out Desktop window's
-// redirect to /desktop-callback, which answers 405.
+// What it throws for a server error, for the proxy's 401, and for a signed-out
+// Desktop window's redirect to /desktop-callback, which answers 405.
 const notAnActionResponse = () => {
   throw new Error("An unexpected response was received from the server.");
 };
 const healthy = () => accessToken(300);
-// The proxy lets an ended session's request reach AuthKit only on public pages.
-const endedSession = () =>
-  mockPathname === "/" ? undefined : notAnActionResponse();
+const networkFailure = () => {
+  throw new TypeError("Failed to fetch");
+};
 
 describe("sign-in refresh that keeps failing", () => {
   const originalTauri = window.__TAURI_INTERNALS__;
@@ -99,7 +96,6 @@ describe("sign-in refresh that keeps failing", () => {
     visibility = jest
       .spyOn(document, "visibilityState", "get")
       .mockReturnValue("visible");
-    mockPathname = "/c/chat-1";
     sessionCheck = () => answer();
   });
 
@@ -184,10 +180,6 @@ describe("sign-in refresh that keeps failing", () => {
     await failRefresh();
     return {
       failRefresh,
-      navigate: async (pathname: string) => {
-        mockPathname = pathname;
-        await act(async () => view.rerender());
-      },
       state: () => {
         const { isLoading, isAuthenticated } = view.result.current;
         return { isLoading, isAuthenticated };
@@ -207,16 +199,14 @@ describe("sign-in refresh that keeps failing", () => {
   const recovering = { isLoading: true, isAuthenticated: true };
   const signedOut = { isLoading: false, isAuthenticated: false };
 
-  it.each<[string, Answer, boolean]>([
-    ["a stale Server Action (409)", staleAction, false],
-    ["a stale Server Action (409) on Desktop", staleAction, true],
-    ["a signed-out Desktop window (405)", notAnActionResponse, true],
-    ["an ended session (401)", endedSession, false],
+  it.each<[string, boolean]>([
+    ["web", false],
+    ["Desktop", true],
   ])(
-    "retries every 10s for a minute, then every 60s, after %s",
-    async (_name, failure, desktop) => {
+    "retries a stale Server Action every 10s for a minute, then every 60s, on %s",
+    async (_name, desktop) => {
       if (desktop) window.__TAURI_INTERNALS__ = {};
-      await openFailingTab(failure);
+      await openFailingTab(staleAction);
       await elapse(29 * MINUTE);
       expect(requestSeconds().slice(0, 9)).toEqual([
         10, 20, 30, 40, 50, 60, 120, 180, 240,
@@ -288,10 +278,9 @@ describe("sign-in refresh that keeps failing", () => {
   );
 
   it("sends one request and keeps one timer for a burst of wake events", async () => {
-    const tab = await openBackedOffTab(staleAction);
+    await openBackedOffTab(staleAction);
     const timers = jest.getTimerCount();
     await fire("online", "pageshow", "visibilitychange", "focus");
-    await tab.navigate("/c/chat-2");
     await elapse(0); // Flush React's own zero-delay tasks.
     expect(requestSeconds()).toEqual([0]);
     expect(jest.getTimerCount()).toBe(timers);
@@ -321,11 +310,28 @@ describe("sign-in refresh that keeps failing", () => {
     expect(requestSeconds()).toEqual([0, 10, 30, 70, 130, 190, 210, 250]);
   });
 
-  it("signs out at once when a backed-off tab with an ended session opens a public page", async () => {
-    const tab = await openBackedOffTab(endedSession);
+  // These can clear by themselves, so an untouched window must notice as soon as
+  // it does today, however long the failure lasted.
+  it.each<[string, Answer, boolean]>([
+    ["a network failure", networkFailure, false],
+    ["a rejected request", notAnActionResponse, false],
+    ["a rejected request on Desktop", notAnActionResponse, true],
+  ])("keeps retrying every 10s after %s", async (_name, failure, desktop) => {
+    if (desktop) window.__TAURI_INTERNALS__ = {};
+    const tab = await openFailingTab(failure);
+    await elapse(29 * MINUTE + 5 * SECOND);
+    expect(requests).toHaveLength(174);
     expect(tab.state()).toEqual(recovering);
-    await tab.navigate("/");
-    expect(tab.state()).toEqual(signedOut);
+    answer = healthy;
+    await elapse(5 * SECOND);
+    expect(tab.state()).toEqual(signedIn);
+  });
+
+  it("returns to 10s retries once a stale action turns into another failure", async () => {
+    await openBackedOffTab(staleAction);
+    answer = networkFailure;
+    await elapse(MINUTE);
+    expect(requestSeconds()).toEqual([30, 40, 50, 60]);
   });
 
   it("keeps checking every 10s when the server returns no token but the session check fails", async () => {
