@@ -21,6 +21,10 @@ export const suites = [
     ],
   },
   {
+    name: "agent-evals",
+    files: ["evals/agent-tooling/cases/preview-sandbox.test.mjs"],
+  },
+  {
     name: "desktop",
     files: [
       "packages/desktop/scripts/build.test.mjs",
@@ -121,6 +125,8 @@ export function selectSuites(paths) {
     if (path.startsWith(".agents/skills/hackerai-user-research/"))
       selected.add("research");
     else if (path.startsWith(".agents/hooks/")) selected.add("agent-hooks");
+    else if (path.startsWith("evals/agent-tooling/"))
+      selected.add("agent-evals");
     else if (
       path.startsWith("scripts/desktop-qa/") ||
       path.startsWith("packages/desktop/") ||

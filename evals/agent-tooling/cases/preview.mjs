@@ -107,44 +107,115 @@ const previewTab = (_, page) => {
       return [];
     }
   }
-  const browser = vm.createContext({
-    setTimeout,
-    clearTimeout,
-    setInterval,
-    clearInterval,
-    performance,
-    console: { log() {}, warn() {}, error() {} },
-    MutationObserver,
-    location: { href: page.url },
-    navigator: { userAgent: "Chrome" },
-    addEventListener() {},
-    removeEventListener() {},
-    requestAnimationFrame: (callback) => setTimeout(callback, 16),
-    getComputedStyle: () => ({
-      display: "block",
-      visibility: "visible",
-      opacity: "1",
-    }),
+  // The evaluated page script is intentionally untrusted model output. Keep
+  // every exposed function and object in the VM realm. Passing host-realm
+  // functions such as setTimeout lets `setTimeout.constructor(...)` reach the
+  // host Function constructor even when code generation is disabled.
+  const browser = vm.createContext(Object.create(null), {
+    codeGeneration: { strings: false, wasm: false },
   });
+  const makeSafeFunction = vm.runInContext(
+    "(fn) => (...args) => Reflect.apply(fn, undefined, args)",
+    browser,
+  );
+  const safeSetTimeout = makeSafeFunction(setTimeout);
+  const safeClearTimeout = makeSafeFunction(clearTimeout);
+  const safeSetInterval = makeSafeFunction(setInterval);
+  const safeClearInterval = makeSafeFunction(clearInterval);
+  const safeNow = makeSafeFunction(performance.now.bind(performance));
+  const safeMutationObserver = vm.runInContext(
+    `(Ctor) => class MutationObserver {
+      #instance;
+      constructor(...args) { this.#instance = new Ctor(...args); }
+      observe(...args) { return this.#instance.observe(...args); }
+      disconnect() { return this.#instance.disconnect(); }
+      takeRecords() { return []; }
+    }`,
+    browser,
+  )(MutationObserver);
   Object.assign(browser, {
-    window: browser,
-    self: browser,
-    top: browser,
-    document: {
-      body,
-      documentElement: body,
-      title: page.title,
-      readyState: "complete",
-      visibilityState: "visible",
-      hidden: false,
-      activeElement: body,
-      querySelectorAll: find,
-      querySelector: (selector) => find(selector)[0] ?? null,
-      getElementById: () => null,
-      addEventListener() {},
-      removeEventListener() {},
-    },
+    __safeSetTimeout: safeSetTimeout,
+    __safeClearTimeout: safeClearTimeout,
+    __safeSetInterval: safeSetInterval,
+    __safeClearInterval: safeClearInterval,
+    __safeNow: safeNow,
+    __safeMutationObserver: safeMutationObserver,
   });
+  const bootstrap = `
+    globalThis.__state = {
+      typed: "",
+      sentAt: 0,
+      before: ${JSON.stringify(page.before)},
+      button: ${JSON.stringify(page.button)},
+      states: ${JSON.stringify(page.states)},
+    };
+    const __textAt = (time) => {
+      if (!__state.sentAt || time < __state.sentAt) return __state.before;
+      return __state.states
+        .filter(([second]) => (time - __state.sentAt) / 1000 >= second)
+        .at(-1)?.[1] ?? __state.before;
+    };
+    const __text = () => __textAt(Date.now());
+    const __submit = () => { __state.sentAt ||= Date.now(); };
+    const __element = (tagName, label) => ({
+      tagName, nodeType: 1, innerText: label, textContent: label,
+      get value() { return __state.typed; }, disabled: false, hidden: false,
+      isConnected: true, children: [], childNodes: [], className: "", id: "",
+      dataset: Object.create(null), style: Object.create(null),
+      getAttribute: () => null, hasAttribute: () => false,
+      matches: () => false, closest: () => null, querySelector: () => null,
+      querySelectorAll: () => [], getClientRects: () => [{}],
+      getBoundingClientRect: () => ({ x: 0, y: 0, top: 0, left: 0, width: 100, height: 20 }),
+      checkVisibility: () => true, addEventListener: () => {}, focus: () => {},
+      click: () => { if (label === __state.button) __submit(); },
+    });
+    const __buttons = () => (__text() + "\\n" + __state.button)
+      .split("\\n").filter((line) => ["Allow", "Deny", __state.button].includes(line))
+      .map((line) => __element("BUTTON", line));
+    const __find = (selector) => [
+      ...(/button/i.test(selector) ? __buttons() : []),
+      ...(/input|textarea|textbox|contenteditable/i.test(selector)
+        ? [__element("TEXTAREA", "")] : []),
+      ...(/^(body|main|\\*)$|\\bmain\\b/i.test(selector.trim())
+        ? [__element("MAIN", __text())] : []),
+    ];
+    const __body = {
+      ...__element("BODY", ""),
+      querySelectorAll: __find,
+      querySelector: (selector) => __find(selector)[0] ?? null,
+    };
+    for (const key of ["innerText", "textContent", "innerHTML", "outerHTML"])
+      Object.defineProperty(__body, key, { get: __text, enumerable: true });
+    const __document = {
+      body: __body, documentElement: __body,
+      title: ${JSON.stringify(page.title)}, readyState: "complete",
+      visibilityState: "visible", hidden: false, activeElement: __body,
+      querySelectorAll: __find, querySelector: (selector) => __find(selector)[0] ?? null,
+      getElementById: () => null, addEventListener: () => {}, removeEventListener: () => {},
+    };
+    globalThis.setTimeout = __safeSetTimeout;
+    globalThis.clearTimeout = __safeClearTimeout;
+    globalThis.setInterval = __safeSetInterval;
+    globalThis.clearInterval = __safeClearInterval;
+    globalThis.performance = { now: __safeNow };
+    globalThis.console = { log: () => {}, warn: () => {}, error: () => {} };
+    globalThis.MutationObserver = __safeMutationObserver;
+    globalThis.location = { href: ${JSON.stringify(page.url)} };
+    globalThis.navigator = { userAgent: "Chrome" };
+    globalThis.addEventListener = () => {};
+    globalThis.removeEventListener = () => {};
+    globalThis.requestAnimationFrame = (callback) => setTimeout(callback, 16);
+    globalThis.getComputedStyle = () => ({ display: "block", visibility: "visible", opacity: "1" });
+    globalThis.window = globalThis;
+    globalThis.self = globalThis;
+    globalThis.top = globalThis;
+    globalThis.document = __document;
+  `;
+  vm.runInContext(bootstrap, browser);
+  const syncState = () => {
+    typed = vm.runInContext("__state.typed", browser);
+    sentAt = vm.runInContext("__state.sentAt", browser);
+  };
   const status = () => ({
     available: true,
     visible: true,
@@ -184,12 +255,16 @@ const previewTab = (_, page) => {
       text: value,
       key,
     }) => {
-      if (action === "type") typed = value;
+      if (action === "type") {
+        typed = value;
+        vm.runInContext(`__state.typed = ${JSON.stringify(value)}`, browser);
+      }
       if (
         (action === "click" && /e5|button/i.test(locator + selector)) ||
         (action === "press" && key === "Enter")
       )
-        submit();
+        vm.runInContext("__submit()", browser);
+      syncState();
       return icon;
     },
     preview_wait_for: async ({
@@ -242,6 +317,7 @@ const previewTab = (_, page) => {
               : String(error.message),
         };
       } finally {
+        syncState();
         clearTimeout(timer);
       }
     },
