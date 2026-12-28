@@ -13,7 +13,8 @@ const customJestConfig = {
   maxWorkers: 2,
   workerIdleMemoryLimit: "1GB",
   testSequencer: "<rootDir>/scripts/testing/jest-sequencer.cjs",
-  testEnvironment: "jest-environment-jsdom",
+  testEnvironment:
+    "<rootDir>/scripts/testing/jest-environment-jsdom-fast-timers.cjs",
   moduleNameMapper: {
     // Exercise the real Markdown parser with Jest's CommonJS runtime.
     "^marked$": "<rootDir>/node_modules/marked/lib/marked.umd.js",

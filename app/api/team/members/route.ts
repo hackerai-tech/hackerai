@@ -34,57 +34,70 @@ export const GET = async (req: NextRequest) => {
         .then((page) => page.autoPagination()),
     ]);
 
-    // Get user details for each member
-    const membersWithDetails = await Promise.all(
-      allMembers.map(async (member) => {
-        const user = await workos.userManagement.getUser(member.userId);
-        return {
-          id: member.id,
-          userId: member.userId,
-          email: user.email,
-          firstName: user.firstName || "",
-          lastName: user.lastName || "",
-          role: member.role?.slug || "member",
-          createdAt: member.createdAt,
-          isCurrentUser: member.userId === userId,
-        };
-      }),
-    );
-
     const currentSeats = allMembers.length;
-    let totalSeats = currentSeats; // Default to current if no Stripe info
-    let billingPeriod: "monthly" | "yearly" | null = null;
 
-    // Get seat limit from Stripe subscription if available
-    if (organization.stripeCustomerId) {
-      try {
-        const subscriptions = await stripe.subscriptions.list({
-          customer: organization.stripeCustomerId,
-          status: "active",
-          limit: 1,
-        });
+    // Fetch member user profiles and Stripe seat/billing metadata in parallel.
+    const [membersWithDetails, stripeMeta] = await Promise.all([
+      Promise.all(
+        allMembers.map(async (member) => {
+          const user = await workos.userManagement.getUser(member.userId);
+          return {
+            id: member.id,
+            userId: member.userId,
+            email: user.email,
+            firstName: user.firstName || "",
+            lastName: user.lastName || "",
+            role: member.role?.slug || "member",
+            createdAt: member.createdAt,
+            isCurrentUser: member.userId === userId,
+          };
+        }),
+      ),
+      (async (): Promise<{
+        totalSeats: number;
+        billingPeriod: "monthly" | "yearly" | null;
+      }> => {
+        let totalSeats = currentSeats;
+        let billingPeriod: "monthly" | "yearly" | null = null;
+        if (!organization.stripeCustomerId) {
+          return { totalSeats, billingPeriod };
+        }
+        try {
+          const subscriptions = await stripe.subscriptions.list({
+            customer: organization.stripeCustomerId,
+            status: "active",
+            limit: 1,
+          });
 
-        if (subscriptions.data.length > 0) {
-          const stripeSubscription = subscriptions.data[0];
-          totalSeats =
-            stripeSubscription.items.data[0]?.quantity || currentSeats;
+          if (subscriptions.data.length > 0) {
+            const stripeSubscription = subscriptions.data[0];
+            const item = stripeSubscription.items.data[0];
+            totalSeats = item?.quantity || currentSeats;
 
-          // Determine billing period from the price
-          const priceId = stripeSubscription.items.data[0]?.price.id;
-          if (priceId) {
-            const price = await stripe.prices.retrieve(priceId);
-            if (price.recurring?.interval === "year") {
+            // Stripe embeds price.recurring on subscription items; only call
+            // prices.retrieve when recurring metadata is missing.
+            const embeddedInterval = item?.price?.recurring?.interval;
+            const interval =
+              embeddedInterval ??
+              (item?.price?.id
+                ? (await stripe.prices.retrieve(item.price.id)).recurring
+                    ?.interval
+                : undefined);
+            if (interval === "year") {
               billingPeriod = "yearly";
-            } else if (price.recurring?.interval === "month") {
+            } else if (interval === "month") {
               billingPeriod = "monthly";
             }
           }
+        } catch (error) {
+          console.error("Failed to fetch Stripe subscription:", error);
+          // Continue with default values
         }
-      } catch (error) {
-        console.error("Failed to fetch Stripe subscription:", error);
-        // Continue with default values
-      }
-    }
+        return { totalSeats, billingPeriod };
+      })(),
+    ]);
+
+    const { totalSeats, billingPeriod } = stripeMeta;
 
     // Get pending invitations (only those not yet accepted/revoked/expired)
     const invitationsWithDetails = allInvitations

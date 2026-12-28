@@ -65,7 +65,6 @@ import {
 } from "./constants";
 import {
   NO_SUMMARIZATION,
-  isAboveTokenThreshold,
   generateSummaryText,
   buildSummaryMessage,
   persistSummary,
@@ -1671,30 +1670,27 @@ export const checkAndSummarizeIfNeeded = async ({
     effectiveMaxTokensOverride,
   );
   const summarizationThreshold = getSummarizationThresholdTokens(maxTokens);
-  const totalEstimatedTokens =
-    countMessagesTokens(uiMessages, fileTokens) + systemPromptTokens;
+  // Defer full-history BPE tokenization until a non-authoritative threshold
+  // check or compaction telemetry actually needs it (eliminates redundant
+  // full-history encodes on authoritative turns and double-encodes on Ask).
+  let cachedEstimatedTokens: number | undefined;
+  const getTotalEstimatedTokens = () =>
+    (cachedEstimatedTokens ??=
+      countMessagesTokens(uiMessages, fileTokens) + systemPromptTokens);
   // Restored or provider-prepared history can exceed the smaller UI estimate.
   // Use the same estimate as the final guard without changing the hard limit.
   const preparedInputPressure = preparedInputTokens > summarizationThreshold;
+  const providerInputPressure = providerInputTokens > summarizationThreshold;
   // An authoritative projection already measures what will be sent (for
   // example after old tool outputs are pruned), so the larger unpruned UI
   // estimate must not force a summary that request does not need.
-  const estimatedInputPressure =
-    preparedInputTokensAuthoritative && preparedInputTokens > 0
-      ? providerInputTokens > summarizationThreshold
-      : isAboveTokenThreshold(
-          uiMessages,
-          subscription,
-          fileTokens,
-          systemPromptTokens,
-          providerInputTokens,
-          effectiveMaxTokensOverride,
-        );
-  if (
-    !providerPromptPressure &&
-    !preparedInputPressure &&
-    !estimatedInputPressure
-  ) {
+  const needsCompaction =
+    Boolean(providerPromptPressure) ||
+    preparedInputPressure ||
+    providerInputPressure ||
+    (!(preparedInputTokensAuthoritative && preparedInputTokens > 0) &&
+      getTotalEstimatedTokens() > summarizationThreshold);
+  if (!needsCompaction) {
     return NO_SUMMARIZATION(uiMessages);
   }
 
@@ -1754,7 +1750,7 @@ export const checkAndSummarizeIfNeeded = async ({
     mode,
     subscription,
     reason: compactionReason,
-    totalEstimatedTokens,
+    totalEstimatedTokens: getTotalEstimatedTokens(),
     systemPromptTokens,
     providerInputTokens,
     preparedInputTokens,
