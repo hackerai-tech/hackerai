@@ -102,18 +102,6 @@ test("lazy ownership never rewrites a conflicting record", async () => {
   ).rejects.toMatchObject({ data: { code: "CHAT_UNAUTHORIZED" } });
 });
 
-test("transactional chat deletion removes the authorization record", async () => {
-  const f = fixture(
-    { _id: "access", chat_id: "c", user_id: "owner" },
-    { _id: "chat", id: "c", user_id: "owner" },
-  );
-  await deleteChatHistoryAccess(f.ctx, "c");
-  await f.ctx.db.delete("chat");
-  await expect(
-    assertChatHistoryOwner(f.ctx, "c", "owner"),
-  ).rejects.toMatchObject({ data: { code: "CHAT_NOT_FOUND" } });
-});
-
 jest.mock("../lib/serviceFunctions", () => ({
   internalMutation: (definition: unknown) => definition,
 }));

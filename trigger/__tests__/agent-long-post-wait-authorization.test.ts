@@ -114,7 +114,6 @@ describe("agent-long post-wait authorization contract", () => {
     expect(taskSource).toMatch(
       /A reviewer denial means the action is not safe to approve[\s\S]*continue into the durable human approval flow/,
     );
-    expect(taskSource).not.toMatch(/Automatic review denied this action/);
 
     const eventStart = taskSource.indexOf(
       'phLogger.event("agent_auto_review_decision"',

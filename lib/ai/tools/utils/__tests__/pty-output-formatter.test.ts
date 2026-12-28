@@ -121,4 +121,72 @@ describe("cleanPtyForUI", () => {
     expect(cleanedAnsi).not.toContain("synthetic-jwt-");
     expect(cleanedAnsi).not.toContain("-tail99");
   });
+
+  it("only calls untrimmed translateToString(false) on wrapped prefix lines during redaction", async () => {
+    const { Terminal } = require("@xterm/headless") as {
+      Terminal: new (opts: {
+        cols: number;
+        rows: number;
+        allowProposedApi: boolean;
+      }) => {
+        buffer: {
+          active: {
+            getLine: (i: number) => {
+              translateToString: (trimRight?: boolean) => string;
+            };
+          };
+        };
+        dispose: () => void;
+      };
+    };
+    const probe = new Terminal({ cols: 80, rows: 5, allowProposedApi: true });
+    const lineProto = Object.getPrototypeOf(probe.buffer.active.getLine(0)) as {
+      translateToString: (trimRight?: boolean) => string;
+    };
+    probe.dispose();
+
+    const spy = jest.spyOn(lineProto, "translateToString");
+    try {
+      // Plain output without redaction must never translate untrimmed lines.
+      const plain = await cleanPtyForUI("alpha\r\nbeta\r\n日本語テスト\r\n");
+      expect(plain).toBe("alpha\nbeta\n日本語テスト");
+      const untrimmedPlainCalls = spy.mock.calls.filter(
+        ([trimRight]) => trimRight === false,
+      );
+      expect(untrimmedPlainCalls).toHaveLength(0);
+
+      // Unwrapped output with redaction also needs zero untrimmed translations.
+      spy.mockClear();
+      const redactor = new SavedLoginRedactor();
+      const longToken = `synthetic-jwt-${"B".repeat(DEFAULT_PTY_COLS + 20)}-end99`;
+      redactor.add([longToken]);
+      const redact = (value: string) => redactor.redact(value);
+
+      const unwrapped = await cleanPtyForUI(
+        "short line 1\r\nshort line 2\r\n",
+        LOG_CONTEXT,
+        redact,
+      );
+      expect(unwrapped).toBe("short line 1\nshort line 2");
+      expect(
+        spy.mock.calls.filter(([trimRight]) => trimRight === false),
+      ).toHaveLength(0);
+
+      // Soft-wrapped output with redaction translates untrimmed only for wrapped prefix rows.
+      spy.mockClear();
+      const splitAt = Math.floor(longToken.length / 2);
+      const wrapped = await cleanPtyForUI(
+        `prefix\r\nToken: \x1b[32m${longToken.slice(0, splitAt)}\x1b[0m${longToken.slice(splitAt)}\r\nsuffix\r\n`,
+        LOG_CONTEXT,
+        redact,
+      );
+      expect(wrapped).toBe(`prefix\nToken: ${SAVED_LOGIN_REDACTION}\nsuffix`);
+      const untrimmedWrappedCalls = spy.mock.calls.filter(
+        ([trimRight]) => trimRight === false,
+      );
+      expect(untrimmedWrappedCalls.length).toBe(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
 });

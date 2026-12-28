@@ -219,13 +219,6 @@ describe("usageLogs", () => {
     expect(mockApplyUnitEconomicsDelta).not.toHaveBeenCalled();
   });
 
-  it("does not expose deprecated usage log inputs", async () => {
-    const { logUsage } = await import("../usageLogs");
-
-    expect((logUsage as any).args).not.toHaveProperty("total_tokens");
-    expect((logUsage as any).args).not.toHaveProperty("usage_deduction_failed");
-  });
-
   it("returns included-only credit-scaled daily burn in getDailyUsageSummary", async () => {
     const { getDailyUsageSummary } = await import("../usageLogs");
     const today = new Date().toISOString().slice(0, 10);

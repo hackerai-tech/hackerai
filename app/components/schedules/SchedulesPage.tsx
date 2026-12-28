@@ -130,12 +130,13 @@ function ScheduleRow({
   schedule: ReportSchedule;
   enabled: boolean;
   pending: boolean;
-  onEdit: () => void;
+  onEdit: (opener: HTMLButtonElement | null) => void;
   onAction: (action: "run" | "pause" | "resume" | "archive") => void;
-  onDelete: () => void;
+  onDelete: (opener: HTMLButtonElement | null) => void;
   openRun?: number;
   onToggleRun: (at: number) => void;
 }) {
+  const actionsButton = useRef<HTMLButtonElement>(null);
   const archived = schedule.state === "archived";
   const active = schedule.state === "active";
   const timezone =
@@ -197,6 +198,7 @@ function ScheduleRow({
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
               <Button
+                ref={actionsButton}
                 size="icon-sm"
                 variant="ghost"
                 disabled={pending}
@@ -207,10 +209,17 @@ function ScheduleRow({
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
               {!archived && enabled && (
-                <DropdownMenuItem onSelect={onEdit}>Edit</DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => onEdit(actionsButton.current)}
+                >
+                  Edit
+                </DropdownMenuItem>
               )}
               {archived ? (
-                <DropdownMenuItem variant="destructive" onSelect={onDelete}>
+                <DropdownMenuItem
+                  variant="destructive"
+                  onSelect={() => onDelete(actionsButton.current)}
+                >
                   Delete schedule and history
                 </DropdownMenuItem>
               ) : (
@@ -280,6 +289,8 @@ export function SchedulesPage() {
   const [openReport, setOpenReport] = useState<{ id: string; at: number }>();
   const [confirmDelete, setConfirmDelete] = useState<ReportSchedule>();
   const viewed = useRef(false);
+  const opener = useRef<HTMLButtonElement | null>(null);
+  const newButton = useRef<HTMLButtonElement>(null);
   const router = useRouter();
   const { setChatSidebarOpen } = useGlobalState();
 
@@ -352,6 +363,14 @@ export function SchedulesPage() {
     await mutate();
   }
 
+  // These dialogs open without a Radix trigger, which would return focus.
+  function returnFocus(event: Event) {
+    event.preventDefault();
+    [opener.current, newButton.current]
+      .find((button) => button?.isConnected && !button.disabled)
+      ?.focus();
+  }
+
   return (
     <main className="h-full overflow-y-auto">
       <div className="@container mx-auto max-w-4xl space-y-5 px-4 py-6 sm:px-6">
@@ -393,7 +412,14 @@ export function SchedulesPage() {
             <div aria-hidden="true" className="h-8 w-34 rounded-md bg-muted" />
           )}
           {data?.enabled && (
-            <Button size="sm" onClick={() => setEditor("new")}>
+            <Button
+              ref={newButton}
+              size="sm"
+              onClick={() => {
+                opener.current = newButton.current;
+                setEditor("new");
+              }}
+            >
               <Plus /> New schedule
             </Button>
           )}
@@ -444,9 +470,15 @@ export function SchedulesPage() {
             schedule={schedule}
             enabled={data.enabled}
             pending={pending === schedule.id}
-            onEdit={() => setEditor(schedule)}
+            onEdit={(button) => {
+              opener.current = button;
+              setEditor(schedule);
+            }}
             onAction={(kind) => void action(schedule, kind)}
-            onDelete={() => setConfirmDelete(schedule)}
+            onDelete={(button) => {
+              opener.current = button;
+              setConfirmDelete(schedule);
+            }}
             openRun={openReport?.id === schedule.id ? openReport.at : undefined}
             onToggleRun={(at) =>
               setOpenReport((previous) =>
@@ -463,6 +495,7 @@ export function SchedulesPage() {
           initial={editor === "new" ? undefined : editor}
           agentEnabled={data?.agentEnabled === true}
           onClose={() => setEditor(undefined)}
+          onCloseAutoFocus={returnFocus}
           onSave={save}
         />
       )}
@@ -472,7 +505,7 @@ export function SchedulesPage() {
           if (!open) setConfirmDelete(undefined);
         }}
       >
-        <AlertDialogContent>
+        <AlertDialogContent onCloseAutoFocus={returnFocus}>
           <AlertDialogHeader>
             <AlertDialogTitle>
               Delete this schedule and its report history?

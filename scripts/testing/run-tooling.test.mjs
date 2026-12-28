@@ -112,7 +112,11 @@ test("collects staged, unstaged, deleted, renamed and untracked paths without qu
   writeFileSync(join(dir, "partial"), "staged");
   git("add", "partial");
   writeFileSync(join(dir, "partial"), "initial");
-  renameSync(join(dir, "renamed"), join(dir, "new name\nwith newline"));
+  const newName =
+    process.platform !== "win32"
+      ? "new name\nwith newline"
+      : "new name [draft] #1";
+  renameSync(join(dir, "renamed"), join(dir, newName));
   rmSync(join(dir, "deleted"));
   writeFileSync(join(dir, "untracked"), "new");
   assert.deepEqual(
@@ -129,13 +133,7 @@ test("collects staged, unstaged, deleted, renamed and untracked paths without qu
         Object.assign(process.env, inherited);
       }
     })(),
-    [
-      "partial",
-      "renamed",
-      "new name\nwith newline",
-      "deleted",
-      "untracked",
-    ].sort(),
+    ["partial", "renamed", newName, "deleted", "untracked"].sort(),
   );
 });
 

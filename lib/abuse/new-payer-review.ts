@@ -551,6 +551,8 @@ export async function reviewNewPayer(args: {
    * disposition, never recorded. Empty for every other outcome.
    */
   flaggedCategories: NewPayerShadowCategory[];
+  /** In-memory overlap of category and verdict citations, never recorded. */
+  flagEvidence?: NewPayerReviewBaseAnswer["shadowEvidence"];
   /** What a labeled review read; `none` when nothing was labeled. */
   coverage: NewPayerReviewCoverageLabel;
   /**
@@ -631,6 +633,18 @@ export async function reviewNewPayer(args: {
     },
     messagesIncluded,
     promptBudgetReached: budgetReached,
+    ...(shadow.supported.length
+      ? {
+          flagEvidence: shadow.supported.map(
+            ({ category, userMessageIndices }) => ({
+              category,
+              userMessageIndices: userMessageIndices.filter((n) =>
+                parsed.data.evidenceMessageIndices.includes(n),
+              ),
+            }),
+          ),
+        }
+      : {}),
     flaggedCategories: [
       ...new Set(shadow.supported.map(({ category }) => category)),
     ],

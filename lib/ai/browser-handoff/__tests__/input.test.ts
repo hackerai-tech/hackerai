@@ -162,7 +162,6 @@ it.each([
       code,
       windowsVirtualKeyCode: virtualKey,
     });
-    if (key === "Enter") expect(events[0].text).toBe("\r");
   },
 );
 

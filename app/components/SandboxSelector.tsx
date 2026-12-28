@@ -33,7 +33,7 @@ import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useTauri } from "@/app/hooks/useTauri";
 import { detectPlatform } from "@/app/download/DownloadSection";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useInitialConnectionPending } from "@/app/hooks/useInitialConnectionPending";
 import { useIsMobile } from "@/hooks/use-mobile";
 
@@ -102,7 +102,7 @@ export function SandboxSelector({
     desktopBridgeStatus,
     desktopEnvironmentId,
     setAgentPermissionMode,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
   const isFreeUser = subscription === "free";
 
   const selectedConnectionKnown = Boolean(

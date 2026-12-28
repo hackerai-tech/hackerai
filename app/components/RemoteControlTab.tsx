@@ -255,6 +255,19 @@ const RemoteControlTab = () => {
               </Button>
             ) : null}
           </div>
+        ) : connections === undefined ? (
+          <div
+            role="status"
+            className="flex flex-col items-center justify-center py-6 px-4 bg-muted/30 rounded-lg"
+          >
+            <div className="h-8 w-8 rounded-full bg-muted flex items-center justify-center mb-2">
+              <LoaderCircle
+                className="h-4 w-4 animate-spin text-muted-foreground motion-reduce:animate-none"
+                aria-hidden="true"
+              />
+            </div>
+            <p className="text-sm font-medium">Checking connections...</p>
+          </div>
         ) : (
           <div className="flex flex-col items-center justify-center py-6 px-4 bg-muted/30 rounded-lg">
             <div className="h-8 w-8 rounded-full bg-muted flex items-center justify-center mb-2">

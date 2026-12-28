@@ -86,8 +86,13 @@ const collectReasoningText = (
   parts: UIMessage["parts"],
   startIndex: number,
 ): string => {
-  const collected: string[] = [];
-  for (let i = startIndex; i < parts.length; i++) {
+  const first = parts[startIndex];
+  if (first?.type !== "reasoning") return "";
+  if (parts[startIndex + 1]?.type !== "reasoning") {
+    return first.text ?? "";
+  }
+  const collected: string[] = [first.text ?? ""];
+  for (let i = startIndex + 1; i < parts.length; i++) {
     const part = parts[i];
     if (part?.type === "reasoning") {
       collected.push(part.text ?? "");
@@ -117,25 +122,63 @@ const isReasoningBlockAtMessageTail = (
 // Hoist regex outside component to avoid recreation
 const REDACTED_PATTERN = /^(\[REDACTED\])+$/;
 
-const findLatestVisibleReasoningBlockStart = (
+const isVisibleReasoningText = (text: string): boolean => {
+  const trimmed = text.trim();
+  return (
+    trimmed.length > 0 &&
+    (trimmed.charCodeAt(0) !== 91 /* '[' */ || !REDACTED_PATTERN.test(trimmed))
+  );
+};
+
+type CachedLatestReasoningEntry = {
+  length: number;
+  lastPart: unknown;
+  lastText: unknown;
+  latestBlockStart: number;
+};
+
+const latestVisibleReasoningCache = new WeakMap<
+  UIMessage["parts"],
+  CachedLatestReasoningEntry
+>();
+
+export const findLatestVisibleReasoningBlockStart = (
   parts: UIMessage["parts"],
 ): number => {
-  let latestBlockStart = -1;
-
-  for (let index = 0; index < parts.length; index++) {
-    if (
-      parts[index]?.type !== "reasoning" ||
-      parts[index - 1]?.type === "reasoning"
-    ) {
-      continue;
-    }
-
-    const text = collectReasoningText(parts, index).trim();
-    if (text && !REDACTED_PATTERN.test(text)) {
-      latestBlockStart = index;
-    }
+  const len = parts.length;
+  if (len === 0) return -1;
+  const lastPart = parts[len - 1];
+  const lastText = lastPart?.type === "reasoning" ? lastPart.text : undefined;
+  const cached = latestVisibleReasoningCache.get(parts);
+  if (
+    cached &&
+    cached.length === len &&
+    cached.lastPart === lastPart &&
+    cached.lastText === lastText
+  ) {
+    return cached.latestBlockStart;
   }
 
+  let latestBlockStart = -1;
+  for (let index = len - 1; index >= 0; index--) {
+    if (parts[index]?.type !== "reasoning") continue;
+    let blockStart = index;
+    while (blockStart > 0 && parts[blockStart - 1]?.type === "reasoning") {
+      blockStart--;
+    }
+    if (isVisibleReasoningText(collectReasoningText(parts, blockStart))) {
+      latestBlockStart = blockStart;
+      break;
+    }
+    index = blockStart;
+  }
+
+  latestVisibleReasoningCache.set(parts, {
+    length: len,
+    lastPart,
+    lastText,
+    latestBlockStart,
+  });
   return latestBlockStart;
 };
 

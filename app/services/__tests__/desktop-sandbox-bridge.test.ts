@@ -3,7 +3,7 @@ jest.mock("@/lib/analytics/diagnostic-sampling", () => ({
   sampleDiagnosticOperation: jest.fn(() => true),
 }));
 import { cancelDesktopRunLocally } from "../desktop-command-cancellation";
-import { waitFor } from "@testing-library/dom";
+import { waitFor as waitForCondition } from "@testing-library/dom";
 import { DesktopSandboxBridge } from "../desktop-sandbox-bridge";
 import { Centrifuge } from "centrifuge";
 import {
@@ -260,6 +260,10 @@ function getPublicationHandler(): (ctx: { data: unknown }) => void {
   if (!pubCall) throw new Error("No publication handler registered");
   return pubCall[1];
 }
+
+// Bridge callbacks update mocks without a DOM mutation. Recheck promptly
+// after a promise settles while preserving Testing Library's timeout.
+const waitFor = (check: () => void) => waitForCondition(check, { interval: 2 });
 
 // ── Setup ─────────────────────────────────────────────────────────────
 
@@ -8506,7 +8510,13 @@ describe("forwardChunk", () => {
 // must preserve FIFO order even when earlier publishes take longer.
 
 describe("pty_data publish ordering", () => {
+  afterEach(() => {
+    mockSubscription.publish.mockResolvedValue(undefined);
+    jest.useRealTimers();
+  });
+
   it("serializes rapid pty_data publishes to preserve FIFO order", async () => {
+    jest.useFakeTimers();
     const config = buildConfig();
     const bridge = new DesktopSandboxBridge(config);
     await bridge.start();
@@ -8547,7 +8557,7 @@ describe("pty_data publish ordering", () => {
       },
     });
 
-    await new Promise((r) => setTimeout(r, 20));
+    await jest.advanceTimersByTimeAsync(20);
     expect(capturedChannel?.onmessage).toBeDefined();
 
     const chunks = Array.from({ length: 10 }, (_, i) => `chunk-${i}`);
@@ -8555,7 +8565,7 @@ describe("pty_data publish ordering", () => {
       capturedChannel!.onmessage!(c);
     }
 
-    await new Promise((r) => setTimeout(r, 400));
+    await jest.advanceTimersByTimeAsync(400);
 
     // With debounce buffering, rapid chunks are batched into fewer publishes.
     // Verify the concatenated content preserves order (FIFO).
@@ -8792,15 +8802,22 @@ describe("desktop lifecycle recovery", () => {
     expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
 
     // A publish that never settles cannot hold shutdown past its bound.
-    const stuck = new DesktopSandboxBridge(buildConfig());
-    await stuck.start();
-    mockSubscription.publish.mockImplementationOnce(
-      () => new Promise<void>(() => {}),
-    );
-    const startedAt = Date.now();
-    await stuck.stop();
-    expect(Date.now() - startedAt).toBeLessThan(3_000);
-    expect(mockClient.disconnect).toHaveBeenCalledTimes(2);
+    jest.useFakeTimers();
+    try {
+      const stuck = new DesktopSandboxBridge(buildConfig());
+      await stuck.start();
+      mockSubscription.publish.mockImplementationOnce(
+        () => new Promise<void>(() => {}),
+      );
+      const shutdown = stuck.stop();
+      await jest.advanceTimersByTimeAsync(999);
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(mockClient.disconnect).toHaveBeenCalledTimes(2);
+      await shutdown;
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   it("leaves a client started during the pending end notice connected", async () => {

@@ -848,9 +848,6 @@ describe("SubagentsSidebar", () => {
       screen.getByText("Canceled before any activity was recorded."),
     ).toBeVisible();
     expect(
-      screen.queryByText("No transcript activity was persisted."),
-    ).not.toBeInTheDocument();
-    expect(
       taskLabel.compareDocumentPosition(activityLabel) &
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();

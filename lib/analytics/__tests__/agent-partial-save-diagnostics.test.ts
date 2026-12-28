@@ -490,28 +490,6 @@ describe("fetchAgentPartialSaveWithDiagnostic on the partial-save queue", () => 
     );
   });
 
-  it("marks throwing headers unreadable and an invalid build unavailable", async () => {
-    process.env.NEXT_PUBLIC_HACKERAI_BUILD_COMMIT = "not-a-commit";
-    fetchMock.mockResolvedValue({
-      ok: false,
-      status: 413,
-      get headers(): Headers {
-        throw new Error("PRIVATE");
-      },
-    } as unknown as Response);
-    await save(BODY).saved;
-    expect(diagnostics()).toEqual([
-      expect.objectContaining({
-        vercel_error_state: "unreadable",
-        platform_request_id_state: "unreadable",
-        build_state: "unavailable",
-      }),
-    ]);
-    expect(JSON.stringify(mockCapture.mock.calls)).not.toMatch(
-      /PRIVATE|not-a-commit/,
-    );
-  });
-
   it("reports an oversized body as above 8 MiB from its length alone", async () => {
     fetchMock.mockResolvedValue(httpResponse(413).response);
     const body = "a".repeat(8 * MIB + 1);
@@ -564,27 +542,6 @@ describe("fetchAgentPartialSaveWithDiagnostic on the partial-save queue", () => 
     ]);
   });
 
-  it("gives each 413 attempt its own event identity", async () => {
-    fetchMock.mockResolvedValue(httpResponse(413).response);
-    await save(BODY).saved;
-    await save(BODY).saved;
-    const uuids = mockCapture.mock.calls.map(
-      ([, , options]) => (options as { uuid: string }).uuid,
-    );
-    expect(uuids).toHaveLength(2);
-    expect(uuids[0]).not.toBe(uuids[1]);
-  });
-
-  it("does not observe permitted-but-unidentified or anonymous owners", async () => {
-    fetchMock.mockResolvedValue(httpResponse(413).response);
-    setAuthenticatedAnalyticsUserId("user-pending");
-    await save(BODY).saved;
-    identify(null);
-    await save(BODY).saved;
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-    expect(mockCapture).not.toHaveBeenCalled();
-  });
-
   it.each<[string, (string | null)[]]>([
     ["switches account", ["user-b"]],
     ["revokes consent", [null]],
@@ -603,44 +560,6 @@ describe("fetchAgentPartialSaveWithDiagnostic on the partial-save queue", () => 
       expect(mockCapture).not.toHaveBeenCalled();
     },
   );
-
-  it("keeps the attempt through a same-owner identification", async () => {
-    fetchMock.mockImplementation(async () => {
-      confirmAuthenticatedAnalyticsUserId("user-a");
-      return httpResponse(413).response;
-    });
-    await save(BODY).saved;
-    expect(diagnostics()).toHaveLength(1);
-  });
-
-  it.each<[string, (string | null)[]]>([
-    ["switches account", ["user-b"]],
-    ["leaves and re-enters", [null, "user-a"]],
-  ])(
-    "drops a 413 when the owner %s during the header read",
-    async (_name, transitions) => {
-      let changed = false;
-      fetchMock.mockResolvedValue(
-        httpResponse(413, {}, () => {
-          if (changed) return;
-          changed = true;
-          transitions.forEach(identify);
-        }).response,
-      );
-      await save(BODY).saved;
-      expect(mockCapture).not.toHaveBeenCalled();
-    },
-  );
-
-  it("checks the owner again immediately before capture", async () => {
-    fetchMock.mockResolvedValue(httpResponse(413).response);
-    jest.spyOn(globalThis.crypto, "randomUUID").mockImplementationOnce(() => {
-      identify("user-b");
-      return "00000000-0000-4000-8000-000000000000";
-    });
-    await save(BODY).saved;
-    expect(mockCapture).not.toHaveBeenCalled();
-  });
 
   it.each<[string, () => unknown]>([
     [

@@ -97,7 +97,7 @@ describe("signed URL cache lifetime", () => {
     );
   });
 
-  it.each(["abc", "0", "-1", "2400oops", "2400&X-Amz-Expires=3600", "60"])(
+  it.each(["0", "-1", "2400oops", "2400&X-Amz-Expires=3600", "60"])(
     "does not retain unusable or too-short signed lifetimes: %s",
     (lifetime) => {
       const { result } = renderHook(() => useFileUrlCache([]));

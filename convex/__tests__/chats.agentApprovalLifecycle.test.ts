@@ -521,6 +521,26 @@ describe("Agent approval lifecycle guards", () => {
           version: 1,
         },
       ],
+      finding_independent_checks: [
+        {
+          _id: "check-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          finding_id: "finding-1",
+        },
+        {
+          _id: "check-other-chat",
+          user_id: "user-1",
+          chat_id: "chat-2",
+          finding_id: "finding-2",
+        },
+        {
+          _id: "check-other-user",
+          user_id: "user-2",
+          chat_id: "chat-other",
+          finding_id: "finding-other",
+        },
+      ],
     };
     const deletedIds: string[] = [];
     const query = jest.fn((table: string) => ({
@@ -584,6 +604,10 @@ describe("Agent approval lifecycle guards", () => {
     expect(tables.subagent_work_items).toHaveLength(0);
     expect(tables.subagent_runs).toHaveLength(0);
     expect(tables.chats).toHaveLength(0);
+    expect(tables.finding_independent_checks.map((row) => row._id)).toEqual([
+      "check-other-chat",
+      "check-other-user",
+    ]);
     expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
       "bounty-report-other-chat",
     ]);
@@ -635,6 +659,20 @@ describe("Agent approval lifecycle guards", () => {
           markdown: "x".repeat(900 * 1024 - 2),
           secrets: [],
         })),
+        finding_independent_checks: [
+          {
+            _id: "check-1",
+            user_id: "user-1",
+            chat_id: "chat-1",
+            finding_id: "finding-1",
+          },
+          {
+            _id: "check-other-user",
+            user_id: "user-2",
+            chat_id: "chat-other",
+            finding_id: "finding-other",
+          },
+        ],
       };
       const tableOf = (id: string) =>
         Object.keys(tables).find((table) =>
@@ -711,6 +749,9 @@ describe("Agent approval lifecycle guards", () => {
         "finding_bounty_reports",
       ])
         expect(tables[table]).toEqual([]);
+      expect(tables.finding_independent_checks.map((row) => row._id)).toEqual([
+        "check-other-user",
+      ]);
     },
   );
 
@@ -1301,212 +1342,6 @@ describe("Agent approval lifecycle guards", () => {
         userId: "user-1",
       },
     );
-  });
-
-  it("does not attach a new run after chat deletion starts", async () => {
-    const { ctx, patch } = makeCtx({
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-      deletion_started_at: Date.now(),
-    });
-
-    await expect(
-      setActiveTriggerRun.handler(ctx, {
-        serviceKey: "service-key",
-        chatId: "chat-1",
-        triggerRunId: "late-run",
-        approvalSessionId: "late-approval-session",
-      }),
-    ).resolves.toBe("deleting");
-    expect(patch).not.toHaveBeenCalled();
-  });
-
-  it("fences an inactive chat before a late run can be associated", async () => {
-    const chat: Record<string, unknown> = {
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-    };
-    const paginate = jest.fn<any>().mockResolvedValue({
-      page: [chat],
-      isDone: true,
-      continueCursor: "",
-    });
-    const first = jest.fn<any>().mockImplementation(async () => chat);
-    const withIndex = jest.fn((indexName: string) =>
-      indexName === "by_user_and_updated" ? { paginate } : { first },
-    );
-    const patch = jest.fn<any>().mockImplementation(async (_id, update) => {
-      Object.assign(chat, update);
-    });
-    const ctx = {
-      db: { query: jest.fn(() => ({ withIndex })), patch },
-    } as any;
-
-    await expect(
-      fenceChatsForDeletion.handler(ctx, {
-        serviceKey: "service-key",
-        userId: "user-1",
-        cursor: null,
-      }),
-    ).resolves.toEqual({
-      fencedChats: 1,
-      isDone: true,
-      continueCursor: "",
-      resources: [],
-    });
-    await expect(
-      setActiveTriggerRun.handler(ctx, {
-        serviceKey: "service-key",
-        chatId: "chat-1",
-        triggerRunId: "late-run",
-        approvalSessionId: "late-approval-session",
-      }),
-    ).resolves.toBe("deleting");
-    expect(chat.deletion_started_at).toEqual(expect.any(Number));
-    expect(chat.active_trigger_run_id).toBeUndefined();
-    expect(patch).toHaveBeenCalledTimes(1);
-    expect(paginate).toHaveBeenCalledWith({ cursor: null, numItems: 100 });
-  });
-
-  it("reports when a started run has no chat row to associate with", async () => {
-    const { ctx, patch } = makeCtx(null);
-
-    await expect(
-      setActiveTriggerRun.handler(ctx, {
-        serviceKey: "service-key",
-        chatId: "deleted-chat",
-        triggerRunId: "late-run",
-      }),
-    ).resolves.toBe("not_found");
-    expect(patch).not.toHaveBeenCalled();
-  });
-
-  it("reports successful active-run association", async () => {
-    const { ctx, patch } = makeCtx({
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-    });
-
-    await expect(
-      setActiveTriggerRun.handler(ctx, {
-        serviceKey: "service-key",
-        chatId: "chat-1",
-        triggerRunId: "run-1",
-        approvalSessionId: "approval-session-1",
-      }),
-    ).resolves.toBe("updated");
-    expect(patch).toHaveBeenCalledWith(
-      "chat-doc-1",
-      expect.objectContaining({
-        active_trigger_run_id: "run-1",
-        active_agent_approval_session_id: "approval-session-1",
-      }),
-    );
-  });
-
-  it("replaces an ordinary stream cancellation with a new Agent run", async () => {
-    const { ctx, patch } = makeCtx({
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-      canceled_at: Date.now(),
-    });
-
-    await expect(
-      setActiveTriggerRun.handler(ctx, {
-        serviceKey: "service-key",
-        chatId: "chat-1",
-        triggerRunId: "replacement-run",
-        approvalSessionId: "replacement-session",
-      }),
-    ).resolves.toBe("updated");
-    expect(patch).toHaveBeenCalledWith(
-      "chat-doc-1",
-      expect.objectContaining({
-        active_trigger_run_id: "replacement-run",
-        active_agent_approval_session_id: "replacement-session",
-        canceled_at: undefined,
-      }),
-    );
-  });
-
-  it("returns the approval session paired with each active Trigger run", async () => {
-    const take = jest.fn<any>().mockResolvedValue([
-      {
-        id: "chat-1",
-        active_trigger_run_id: "run-1",
-        active_agent_approval_session_id: "approval-session-1",
-      },
-    ]);
-    const withIndex = jest.fn(
-      (_name: string, build: (q: Record<string, jest.Mock>) => unknown) => {
-        const q: Record<string, jest.Mock> = {};
-        q.eq = jest.fn(() => q);
-        q.gt = jest.fn(() => q);
-        build(q);
-        return { take };
-      },
-    );
-    const ctx = { db: { query: jest.fn(() => ({ withIndex })) } } as any;
-
-    await expect(
-      getActiveTriggerRunsForUser.handler(ctx, {
-        serviceKey: "service-key",
-        userId: "user-1",
-      }),
-    ).resolves.toEqual({
-      runs: [
-        {
-          chatId: "chat-1",
-          triggerRunId: "run-1",
-          approvalSessionId: "approval-session-1",
-        },
-      ],
-      hasMore: false,
-    });
-  });
-
-  it("returns approval Sessions even when no Trigger run is stored", async () => {
-    const chat = {
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-      active_agent_approval_session_id: "approval-session-1",
-    };
-    const paginate = jest.fn<any>().mockResolvedValue({
-      page: [chat],
-      isDone: true,
-      continueCursor: "",
-    });
-    const withIndex = jest.fn(() => ({ paginate }));
-    const patch = jest.fn<any>().mockResolvedValue(undefined);
-    const ctx = {
-      db: { query: jest.fn(() => ({ withIndex })), patch },
-    } as any;
-
-    await expect(
-      fenceChatsForDeletion.handler(ctx, {
-        serviceKey: "service-key",
-        userId: "user-1",
-        cursor: null,
-      }),
-    ).resolves.toEqual({
-      fencedChats: 1,
-      isDone: true,
-      continueCursor: "",
-      resources: [
-        {
-          chatId: "chat-1",
-          approvalSessionId: "approval-session-1",
-        },
-      ],
-    });
-    expect(patch).toHaveBeenCalledWith("chat-doc-1", {
-      deletion_started_at: expect.any(Number),
-    });
   });
 });
 

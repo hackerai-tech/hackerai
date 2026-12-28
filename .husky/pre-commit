@@ -1,1 +1,5 @@
-pnpm lint-staged && pnpm typecheck && pnpm test:changed
+# Jest 30 parses --bail=1 as false. The bare flag stops after one failure.
+pnpm lint-staged &&
+  pnpm typecheck &&
+  pnpm exec jest --onlyChanged --runInBand --passWithNoTests --bail &&
+  node scripts/testing/run-tooling.mjs --changed

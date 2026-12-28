@@ -195,6 +195,33 @@ describe("AgentApprovalPrompt", () => {
     expect(screen.getByRole("button", { name: "Allow once" })).toBeEnabled();
   });
 
+  it("gives the reasons their own reading direction without changing the action", () => {
+    const purpose = "בדיקה אם example.com זמין לפני הסריקה.";
+    const rationale = "הסריקה של example.com חורגת מההיקף שאושר.";
+    render(
+      <AgentApprovalPrompt
+        request={{
+          ...request,
+          justification: purpose,
+          autoReview: {
+            verdict: "deny",
+            riskCategory: "scope_expansion",
+            rationale,
+            rolloutPhase: "enforce",
+          },
+        }}
+        onRetryConnection={mockOnRetryConnection}
+        onStop={mockOnStop}
+      />,
+    );
+
+    expect(screen.getByText(purpose)).toHaveAttribute("dir", "auto");
+    expect(screen.getByText(rationale)).toHaveAttribute("dir", "auto");
+    const action = screen.getByTestId("agent-approval-target");
+    expect(action).toHaveTextContent("ping -c 4 hackerone.com");
+    expect(action).not.toHaveAttribute("dir");
+  });
+
   it("uses plain language when automatic review fails closed", () => {
     render(
       <AgentApprovalPrompt

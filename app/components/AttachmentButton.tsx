@@ -15,7 +15,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { useGlobalState } from "../contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "../contexts/sidebar-selectors";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useEffect, useId, useRef, useState } from "react";
 import { redirectToPricing } from "../hooks/usePricingDialog";
@@ -42,7 +42,7 @@ export const AttachmentButton = ({
   goalMenu,
   disabled = false,
 }: AttachmentButtonProps) => {
-  const { subscription, isCheckingProPlan } = useGlobalState();
+  const { subscription, isCheckingProPlan } = useGlobalStateCoreCompat();
   const billingEnabled = useBillingEnabled();
   const [popoverOpen, setPopoverOpen] = useState(false);
   const capturedImpressionRef = useRef(false);

@@ -22,7 +22,7 @@ import {
   Zap,
 } from "lucide-react";
 import Link from "next/link";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { getUserInitials } from "./user-initials";
 import { redirectToPricing } from "../hooks/usePricingDialog";
@@ -79,7 +79,7 @@ const XIcon = ({ className, ...props }: React.SVGProps<SVGSVGElement>) => (
 
 // Upgrade banner component
 const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
-  const { isCheckingProPlan, subscription } = useGlobalState();
+  const { isCheckingProPlan, subscription } = useGlobalStateCoreCompat();
   const billingEnabled = useBillingEnabled();
   const isProUser = subscription !== "free";
 
@@ -150,7 +150,7 @@ const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
 const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
   const { user } = useAuth();
   const isMac = useShortcutPlatform();
-  const { subscription } = useGlobalState();
+  const { subscription } = useGlobalStateCoreCompat();
   const billingEnabled = useBillingEnabled();
   const [menuOpen, setMenuOpen] = useState(false);
   const [rateLimitsExpanded, setRateLimitsExpanded] = useState(false);

@@ -19,7 +19,6 @@ describe("token-bucket async functions", () => {
   // Mock functions we can control
   const mockCreateRedisClient = jest.fn();
   const mockLimitFn = jest.fn();
-  const mockHincrbyFn = jest.fn();
   const mockHgetFn = jest.fn();
   const mockHsetFn = jest.fn();
   const mockExistsFn = jest.fn();
@@ -49,7 +48,6 @@ describe("token-bucket async functions", () => {
       reset: Date.now() + 3600000,
       limit: 10000,
     });
-    mockHincrbyFn.mockResolvedValue(5000);
     mockHgetFn.mockResolvedValue(null);
     mockHsetFn.mockResolvedValue(1);
     mockExistsFn.mockResolvedValue(1);
@@ -79,7 +77,6 @@ describe("token-bucket async functions", () => {
       newBalanceDollars: 10,
     });
     mockCreateRedisClient.mockReturnValue({
-      hincrby: mockHincrbyFn,
       hget: mockHgetFn,
       hset: mockHsetFn,
       exists: mockExistsFn,
@@ -131,7 +128,6 @@ describe("token-bucket async functions", () => {
 
       jest.doMock("@upstash/redis", () => ({
         Redis: jest.fn().mockImplementation(() => ({
-          hincrby: mockHincrbyFn,
           hget: mockHgetFn,
           hset: mockHsetFn,
           exists: mockExistsFn,
@@ -559,7 +555,7 @@ describe("token-bucket async functions", () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
 
       mockLimitFn.mockResolvedValue({
-        success: true,
+        success: false,
         remaining: 0,
         reset: Date.now() + 3600000,
         limit: 250000,
@@ -603,7 +599,7 @@ describe("token-bucket async functions", () => {
         );
         expect(
           mockLimitFn.mock.calls.map(([, options]: any) => options),
-        ).toEqual([{ rate: 0 }, { rate: 0 }]);
+        ).toEqual([{ rate: 0 }]);
         const refused: any = await checkTokenBucketLimit(
           "user-123",
           "pro",
@@ -686,49 +682,30 @@ describe("token-bucket async functions", () => {
 
     it("enforces a stored price-specific cycle allocation", async () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
-      mockEvalFn.mockResolvedValue([200_000, 200_000, 50_000]);
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 250_000,
-          reset: Date.now() + 3600000,
-          limit: 250_000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 199_993,
-          reset: Date.now() + 3600000,
-          limit: 250_000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 199_993,
+        reset: Date.now() + 3600000,
+        limit: 200_000,
+      });
 
       const result = await checkTokenBucketLimit("user-123", "pro", 1000);
 
-      expect(mockEvalFn).toHaveBeenCalledWith(
-        expect.any(String),
-        ["usage:monthly:user-123:pro"],
-        [],
-      );
-      expect(mockLimitFn).toHaveBeenCalledTimes(2);
+      expect(mockEvalFn).not.toHaveBeenCalled();
+      expect(mockLimitFn).toHaveBeenCalledTimes(1);
       expect(result.limit).toBe(200_000);
       expect(result.monthly?.limit).toBe(200_000);
     });
 
-    it("should throw when the final monthly deduction fails after a successful peek", async () => {
+    it("should throw when the atomic monthly deduction is rejected", async () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 7,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: false,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
 
       try {
         await checkTokenBucketLimit("user-123", "pro", 1000);
@@ -736,6 +713,7 @@ describe("token-bucket async functions", () => {
       } catch (error: any) {
         expect(error.cause).toContain("monthly usage limit");
       }
+      expect(mockLimitFn).toHaveBeenCalledTimes(1);
     });
 
     it.each(["denied", "throws"])(
@@ -743,7 +721,7 @@ describe("token-bucket async functions", () => {
       async (failure) => {
         const { checkTokenBucketLimit } = getIsolatedModule();
         mockLimitFn.mockResolvedValueOnce({
-          success: true,
+          success: false,
           remaining: 3,
           reset: Date.now() + 3600000,
           limit: 250000,
@@ -791,7 +769,7 @@ describe("token-bucket async functions", () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
 
       mockLimitFn.mockResolvedValue({
-        success: true,
+        success: false,
         remaining: 0,
         reset: Date.now() + 3600000,
         limit: 250000,
@@ -827,7 +805,7 @@ describe("token-bucket async functions", () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
 
       mockLimitFn.mockResolvedValue({
-        success: true,
+        success: false,
         remaining: 0,
         reset: Date.now() + 3600000,
         limit: 250000,
@@ -863,7 +841,7 @@ describe("token-bucket async functions", () => {
     it("rejects a large prompt when only an assumed cache hit would fit", async () => {
       const { checkTokenBucketLimit } = getIsolatedModule();
       mockLimitFn.mockResolvedValueOnce({
-        success: true,
+        success: false,
         remaining: 200,
         reset: Date.now() + 3600000,
       });
@@ -887,14 +865,12 @@ describe("token-bucket async functions", () => {
       const { checkTokenBucketLimit, deductUsage } = getIsolatedModule();
       const model = "deepseek/deepseek-v4.1-flash-1214";
       const reset = Date.now() + 3600000;
-      mockLimitFn
-        .mockResolvedValueOnce({ success: true, remaining: 360, reset })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset,
-          includedUsageDebit: held(360),
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 0,
+        reset,
+        includedUsageDebit: held(360),
+      });
       const reservation = await checkTokenBucketLimit(
         "user-123",
         "pro",
@@ -1070,10 +1046,11 @@ describe("token-bucket async functions", () => {
     it("should use extra usage when bucket depleted", async () => {
       const { deductUsage } = getIsolatedModule();
 
-      // Atomic deduction goes negative when bucket is depleted
+      // Atomic allowPartial deduction consumes 0 when bucket is depleted.
       mockLimitFn.mockResolvedValue({
-        success: true,
-        remaining: -30,
+        success: false,
+        remaining: 0,
+        deducted: 0,
         reset: Date.now() + 3600000,
         limit: 250000,
       });
@@ -1096,8 +1073,9 @@ describe("token-bucket async functions", () => {
       const { deductUsage } = getIsolatedModule();
 
       mockLimitFn.mockResolvedValue({
-        success: true,
-        remaining: -30,
+        success: false,
+        remaining: 0,
+        deducted: 0,
         reset: Date.now() + 3600000,
         limit: 250000,
       });
@@ -1200,6 +1178,7 @@ describe("token-bucket async functions", () => {
         undefined,
         {
           pointsDeducted: 17,
+          includedUsageDebit: held(17),
           extraUsagePointsDeducted: 38,
           extraUsageDebits: [
             { operationId: "admission", remainingPoints: 24 },
@@ -1212,9 +1191,10 @@ describe("token-bucket async functions", () => {
         { operationId: "step", amountPoints: 14, remainingPoints: 0 },
         { operationId: "admission", amountPoints: 5, remainingPoints: 19 },
       ]);
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       expect(result).toEqual({
         includedPointsDeducted: 17,
+        includedUsageDebit: held(17),
         extraUsagePointsDeducted: 19,
         extraUsageDebits: [{ operationId: "admission", remainingPoints: 19 }],
         uncoveredPoints: 0,
@@ -1227,12 +1207,6 @@ describe("token-bucket async functions", () => {
       const consoleSpy = jest
         .spyOn(console, "error")
         .mockImplementation(() => {});
-      mockLimitFn.mockResolvedValueOnce({
-        success: true,
-        remaining: 10,
-        reset: Date.now() + 3600000,
-        limit: 250000,
-      });
       mockLimitFn.mockRejectedValueOnce(new Error("upstash unavailable"));
 
       const result = await deductUsage(
@@ -1324,10 +1298,14 @@ describe("token-bucket async functions", () => {
         0,
         undefined,
         providerCostDollars,
+        undefined,
+        0,
+        undefined,
+        { pointsDeducted: 60, includedUsageDebit: held(60) },
       );
 
       // Should neither refund nor charge additional
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       expect(mockLimitFn).not.toHaveBeenCalled();
     });
 
@@ -1348,10 +1326,14 @@ describe("token-bucket async functions", () => {
         1000,
         undefined,
         providerCostDollars,
+        undefined,
+        0,
+        undefined,
+        { pointsDeducted: 6, includedUsageDebit: held(6) },
       );
 
       // Should NOT refund
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       // Should charge additional via limiter
       expect(mockLimitFn).toHaveBeenCalled();
     });
@@ -1525,9 +1507,18 @@ describe("token-bucket async functions", () => {
     it("should not refund if no points deducted", async () => {
       const { refundUsage } = getIsolatedModule();
 
-      const result = await refundUsage("user-123", "pro", 0, 0);
+      const result = await refundUsage(
+        "user-123",
+        "pro",
+        0,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        held(100),
+      );
 
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       expect(mockRefundToBalance).not.toHaveBeenCalled();
       expect(result).toEqual({
         includedPointsRefunded: 0,
@@ -2177,8 +2168,9 @@ describe("token-bucket async functions", () => {
 
       // Ten points remain by the time the provider cost is known.
       mockLimitFn.mockResolvedValueOnce({
-        success: true,
-        remaining: 10,
+        success: false,
+        remaining: 0,
+        deducted: 10,
         reset: Date.now() + 3600000,
       });
       const settled = await deductUsage(
@@ -2259,18 +2251,12 @@ describe("token-bucket async functions", () => {
 
     it("uses the remaining included points when another settlement wins the race", async () => {
       const { deductUsage } = getIsolatedModule();
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 100,
-          reset: Date.now() + 3600000,
-        })
-        .mockResolvedValueOnce({
-          success: false,
-          remaining: 0,
-          deducted: 40,
-          reset: Date.now() + 3600000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 40,
+        reset: Date.now() + 3600000,
+      });
 
       const result = await deductUsage(
         "user-123",
@@ -2286,6 +2272,7 @@ describe("token-bucket async functions", () => {
         { pointsDeducted: 0, extraUsagePointsDeducted: 0 },
       );
 
+      expect(mockLimitFn).toHaveBeenCalledTimes(1);
       expect(mockLimitFn).toHaveBeenLastCalledWith("user-123:pro", {
         rate: 100,
         allowPartial: true,
@@ -2307,24 +2294,18 @@ describe("token-bucket async functions", () => {
     it("should deduct overflow from extra usage when bucket has insufficient balance", async () => {
       const { deductUsage } = getIsolatedModule();
 
-      // Peek: bucket has 10 remaining
+      // Atomic partial debit consumes the 10 remaining points in one round-trip.
       mockLimitFn.mockResolvedValueOnce({
-        success: true,
-        remaining: 10,
-        reset: Date.now() + 3600000,
-        limit: 250000,
-      });
-      // Deduct fromBucket (10) from bucket
-      mockLimitFn.mockResolvedValueOnce({
-        success: true,
+        success: false,
         remaining: 0,
+        deducted: 10,
         reset: Date.now() + 3600000,
         limit: 250000,
       });
 
-      // Estimated 1000 input = 7 included points, actual provider cost = $0.005 = 65 included points.
-      // Difference = 58 additional included points. The bucket covers 10, and
-      // the remaining 48 points are deducted from Extra Usage at the same rate.
+      // Estimated 1000 input = 6 included points, actual provider cost = $0.005 = 60 included points.
+      // Difference = 54 additional included points. The bucket covers 10, and
+      // the remaining 44 points are deducted from Extra Usage at the same rate.
       const result = await deductUsage(
         "user-123",
         "pro",
@@ -2335,14 +2316,11 @@ describe("token-bucket async functions", () => {
         0.005,
       );
 
-      // Should peek first (rate: 0), then deduct only what bucket can cover (rate: 10)
+      // Should perform a single atomic allowPartial debit for the full additional cost.
+      expect(mockLimitFn).toHaveBeenCalledTimes(1);
       expect(mockLimitFn).toHaveBeenCalledWith(
         expect.any(String),
-        expect.objectContaining({ rate: 0 }),
-      );
-      expect(mockLimitFn).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({ rate: 10 }),
+        expect.objectContaining({ rate: 54, allowPartial: true }),
       );
       // Should deduct the converted overflow from Extra Usage.
       expect(mockDeductFromBalance).toHaveBeenCalledWith(
@@ -2369,14 +2347,9 @@ describe("token-bucket async functions", () => {
       const { deductUsage } = getIsolatedModule();
 
       mockLimitFn.mockResolvedValueOnce({
-        success: true,
-        remaining: 10,
-        reset: Date.now() + 3600000,
-        limit: 250000,
-      });
-      mockLimitFn.mockResolvedValueOnce({
-        success: true,
+        success: false,
         remaining: 0,
+        deducted: 10,
         reset: Date.now() + 3600000,
         limit: 250000,
       });
@@ -2415,19 +2388,13 @@ describe("token-bucket async functions", () => {
     it("reports monthly cap failures when overflow extra usage deduction fails", async () => {
       const { deductUsage } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 10,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
       mockDeductFromBalance.mockResolvedValueOnce({
         success: false,
         newBalanceDollars: 20,
@@ -2457,19 +2424,13 @@ describe("token-bucket async functions", () => {
     it("reports auto-reload failures when overflow extra usage deduction fails", async () => {
       const { deductUsage } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 10,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
       mockDeductFromBalance.mockResolvedValueOnce({
         success: false,
         newBalanceDollars: 0,
@@ -2501,19 +2462,13 @@ describe("token-bucket async functions", () => {
     it("reports team member cap failures when team overflow deduction fails", async () => {
       const { deductUsage } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 10,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
       mockDeductFromTeamBalance.mockResolvedValueOnce({
         success: false,
         newBalanceDollars: 20,
@@ -2556,17 +2511,11 @@ describe("token-bucket async functions", () => {
     it("should not call extra usage when bucket covers the full amount", async () => {
       const { deductUsage } = getIsolatedModule();
 
-      // Peek: bucket has plenty remaining
+      // Single atomic allowPartial call deducts the full additional cost (54) from bucket.
       mockLimitFn.mockResolvedValueOnce({
         success: true,
-        remaining: 100,
-        reset: Date.now() + 3600000,
-        limit: 250000,
-      });
-      // Deduct full additional cost (63) from bucket
-      mockLimitFn.mockResolvedValueOnce({
-        success: true,
-        remaining: 37,
+        remaining: 46,
+        deducted: 54,
         reset: Date.now() + 3600000,
         limit: 250000,
       });
@@ -2589,19 +2538,13 @@ describe("token-bucket async functions", () => {
     it("deducts a mid-run delta from included bucket first and extra usage second", async () => {
       const { deductUsageDelta } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 10,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
 
       const result = await deductUsageDelta("user-123", "pro", 43, {
         enabled: true,
@@ -2609,13 +2552,10 @@ describe("token-bucket async functions", () => {
         autoReloadEnabled: false,
       });
 
+      expect(mockLimitFn).toHaveBeenCalledTimes(1);
       expect(mockLimitFn).toHaveBeenCalledWith(
         expect.any(String),
-        expect.objectContaining({ rate: 0 }),
-      );
-      expect(mockLimitFn).toHaveBeenCalledWith(
-        expect.any(String),
-        expect.objectContaining({ rate: 10 }),
+        expect.objectContaining({ rate: 43, allowPartial: true }),
       );
       expect(mockDeductFromBalance).toHaveBeenCalledWith(
         "user-123",
@@ -2671,19 +2611,13 @@ describe("token-bucket async functions", () => {
     it("forwards a settlement ID to the mid-run extra usage deduction", async () => {
       const { deductUsageDelta } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 10,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
 
       await deductUsageDelta(
         "user-123",
@@ -2706,19 +2640,13 @@ describe("token-bucket async functions", () => {
     it("reports uncovered mid-run delta when extra usage cannot cover overflow", async () => {
       const { deductUsageDelta } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 10,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
       mockDeductFromBalance.mockResolvedValueOnce({
         success: false,
         newBalanceDollars: 0,
@@ -2741,22 +2669,16 @@ describe("token-bucket async functions", () => {
       });
     });
 
-    it("falls back to extra usage when included bucket debit fails after peek", async () => {
+    it("falls back to extra usage when included bucket has zero balance", async () => {
       const { deductUsageDelta } = getIsolatedModule();
 
-      mockLimitFn
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 10,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        })
-        .mockResolvedValueOnce({
-          success: false,
-          remaining: 0,
-          reset: Date.now() + 3600000,
-          limit: 250000,
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: false,
+        remaining: 0,
+        deducted: 0,
+        reset: Date.now() + 3600000,
+        limit: 250000,
+      });
 
       const result = await deductUsageDelta("user-123", "pro", 43, {
         enabled: true,
@@ -2791,19 +2713,13 @@ describe("token-bucket async functions", () => {
       try {
         const { deductUsageDelta } = getIsolatedModule();
 
-        mockLimitFn
-          .mockResolvedValueOnce({
-            success: true,
-            remaining: 10,
-            reset: Date.now() + 3600000,
-            limit: 250000,
-          })
-          .mockResolvedValueOnce({
-            success: true,
-            remaining: 0,
-            reset: Date.now() + 3600000,
-            limit: 250000,
-          });
+        mockLimitFn.mockResolvedValueOnce({
+          success: false,
+          remaining: 0,
+          deducted: 10,
+          reset: Date.now() + 3600000,
+          limit: 250000,
+        });
         mockDeductFromBalance.mockRejectedValueOnce(new Error("stripe down"));
 
         const result = await deductUsageDelta("user-123", "pro", 43, {
@@ -2864,7 +2780,7 @@ describe("token-bucket async functions", () => {
         return [-1, -1, 0];
       });
       mockLimitFn.mockResolvedValue({
-        success: true,
+        success: false,
         remaining: 0,
         reset: Date.now() + 3600000,
       });
@@ -2968,7 +2884,6 @@ describe("token-bucket async functions", () => {
       // Both paths should execute without error
       await deductUsage("user-123", "pro", estimatedInput, 10000, 1000);
       mockLimitFn.mockClear();
-      mockHincrbyFn.mockClear();
 
       await deductUsage(
         "user-123",
@@ -2995,19 +2910,17 @@ describe("token-bucket async functions", () => {
 
       await deductUsage("user-123", "pro", 2000, 2500, 800);
 
-      expect(mockLimitFn.mock.calls.length).toBeGreaterThan(2);
+      expect(mockLimitFn.mock.calls.length).toBe(2);
     });
 
-    it("uses the debit cycle even if the allowance changed after the peek", async () => {
+    it("uses the debit cycle returned by the atomic admission debit", async () => {
       const { checkTokenBucketLimit, refundUsage } = getIsolatedModule();
-      mockLimitFn
-        .mockResolvedValueOnce({ success: true, remaining: 100, reset: 1000 })
-        .mockResolvedValueOnce({
-          success: true,
-          remaining: 249988,
-          reset: 2000,
-          includedUsageDebit: held(12),
-        });
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 249988,
+        reset: 2000,
+        includedUsageDebit: held(12),
+      });
       const info = await checkTokenBucketLimit("user-123", "pro", 2000);
       expect(info.pointsDeducted).toBe(12);
       await refundUsage(

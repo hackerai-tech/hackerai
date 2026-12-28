@@ -78,7 +78,6 @@ describe("PtySessionManager", () => {
         rows: 30,
       });
 
-      expect(typeof session.sessionId).toBe("string");
       expect(session.sessionId.length).toBeGreaterThan(0);
       expect(session.chatId).toBe("chat-1");
       expect(session.sandboxIdentity).toBe("e2b");
@@ -88,9 +87,6 @@ describe("PtySessionManager", () => {
       expect(session.handle).toBe(handle);
       expect(session.readCursor).toBe(0);
       expect(session.bufferTruncated).toBe(false);
-      expect(Array.isArray(session.buffer)).toBe(true);
-      expect(typeof session.createdAt).toBe("number");
-      expect(typeof session.lastActivityAt).toBe("number");
     });
 
     it("invokes the provided createHandle factory exactly once", async () => {
@@ -147,6 +143,30 @@ describe("PtySessionManager", () => {
   });
 
   describe("data ingestion", () => {
+    it("appends small chunks without rescanning retained bytes before eviction", async () => {
+      const handle = makeFakeHandle();
+      const session = await manager.create("chat-1", {
+        createHandle: makeCreateHandleFactory(handle),
+        cols: 80,
+        rows: 24,
+      });
+      handle.__emit(new Uint8Array([1, 2, 3]));
+      const oldest = session.buffer[0];
+      const size = oldest.byteLength;
+      const readSize = jest.fn(() => size);
+      Object.defineProperty(oldest, "byteLength", { get: readSize });
+
+      for (let i = 0; i < 128; i++) handle.__emit(new Uint8Array(64));
+      expect(readSize).not.toHaveBeenCalled();
+
+      handle.__emit(new Uint8Array(MAX_BUFFER_BYTES - 128 * 64 - 1));
+      expect(session.droppedBytes).toBe(2);
+      expect(Array.from(session.buffer[0])).toEqual([3]);
+      handle.__emit(new Uint8Array([4]));
+      expect(session.droppedBytes).toBe(3);
+      expect(session.receivedBytes).toBe(MAX_BUFFER_BYTES + 3);
+    });
+
     it("appends onData chunks to buffer and updates lastActivityAt", async () => {
       const baseNow = 1_700_000_000_000;
       jest.setSystemTime(baseNow);

@@ -47,6 +47,13 @@ export const get = query({
   handler: async (ctx, args) => {
     const user = await ctx.auth.getUserIdentity();
     if (!user) return null;
+    // Before the chat: reading it re-runs this query on every chat write.
+    // `first`, since `unique` could throw before the owner check.
+    const anyGoal = await ctx.db
+      .query("agent_goals")
+      .withIndex("by_chatId", (q) => q.eq("chatId", args.chatId))
+      .first();
+    if (!anyGoal) return null;
     try {
       await owned(ctx, args.chatId, user.subject);
     } catch (error) {

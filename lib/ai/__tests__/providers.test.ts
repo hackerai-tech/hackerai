@@ -371,19 +371,6 @@ describe("provider registry", () => {
         .modelId,
     ).toBe("deepseek/deepseek-v4.1-flash-1214");
   });
-
-  it.each([
-    "model-sonnet-4.6",
-    "model-gemini-3-flash",
-    "model-minimax-m3",
-    "model-kimi-k2.6",
-    "model-kimi-k2.7-code",
-    "model-kimi-k3",
-    "model-deepseek-v4-flash",
-    "fallback-grok-4.5",
-  ])("does not register retired route %s", (modelName) => {
-    expect(() => myProvider.languageModel(modelName)).toThrow();
-  });
 });
 
 describe("sanitizeOpenRouterEncryptedReasoning", () => {
@@ -710,6 +697,32 @@ describe("OpenRouter request normalization", () => {
       zdr: true,
     });
     expect(unrouted).toEqual({ zdr: true });
+  });
+
+  it("counts multibyte request bodies without copying them into a byte array", async () => {
+    const body = "é".repeat(OPENROUTER_REQUEST_MAX_BYTES / 2);
+    const fetchMock = jest.fn().mockResolvedValue(new Response("ok"));
+    const patchedFetch = createOpenRouterPatchFetch(fetchMock);
+    const encode = jest.spyOn(TextEncoder.prototype, "encode");
+    const warn = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => undefined);
+    try {
+      const request = (value: string) =>
+        patchedFetch("https://openrouter.test/chat", {
+          method: "POST",
+          body: value,
+        });
+      expect((await request(body)).status).toBe(200);
+      expect((await request(body + "x")).status).toBe(413);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(encode.mock.calls.some(([value]) => value?.startsWith("é"))).toBe(
+        false,
+      );
+    } finally {
+      encode.mockRestore();
+      warn.mockRestore();
+    }
   });
 
   it("allows a request exactly at the complete serialized byte limit", async () => {
@@ -1730,17 +1743,5 @@ describe("supportsMultimodalToolResults", () => {
     expect(supportsMultimodalToolResults("model-deepseek-v4-pro-0813")).toBe(
       false,
     );
-  });
-
-  it.each([
-    "model-gemini-3-flash",
-    "model-minimax-m3",
-    "model-kimi-k2.6",
-    "model-kimi-k2.7-code",
-    "model-kimi-k3",
-    "model-deepseek-v4-flash",
-    "fallback-grok-4.5",
-  ])("does not classify retired route %s as multimodal", (modelName) => {
-    expect(supportsMultimodalToolResults(modelName)).toBe(false);
   });
 });

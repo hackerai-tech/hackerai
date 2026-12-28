@@ -1473,4 +1473,129 @@ describe("deriveChatTimelineRows", () => {
     expect(second.result[0]).toBe(first.result[0]);
     expect(second.result.at(-1)).not.toBe(first.result.at(-1));
   });
+
+  it("stabilizes settled non-sandbox intermediate text rows while active streaming continues", () => {
+    const userMessage = {
+      id: "user-1",
+      role: "user",
+      parts: [{ type: "text", text: "audit" }],
+    } as ChatMessage;
+    const firstParts = [
+      { type: "text", text: "Scanning target endpoints..." },
+      { type: "text", text: "Check sandbox:/tmp/out.txt for details" },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "cmd-1",
+        state: "input-available",
+        input: { command: "nmap target" },
+      },
+    ] as ChatMessage["parts"];
+    const nextParts = [
+      { type: "text", text: "Scanning target endpoints..." },
+      { type: "text", text: "Check sandbox:/tmp/out.txt for details" },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "cmd-1",
+        state: "output-available",
+        input: { command: "nmap target" },
+        output: { result: { output: "80/tcp open" } },
+      },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "cmd-2",
+        state: "input-available",
+        input: { command: "curl target" },
+      },
+    ] as ChatMessage["parts"];
+
+    const first = stabilizeChatTimelineRows(
+      deriveChatTimelineRows({
+        messages: [userMessage, { ...agentMessage(firstParts), id: "a-1" }],
+        status: "streaming",
+        lastAssistantMessageIndex: 1,
+        expandedAgentMessageIds: new Set(),
+      }),
+      createStableChatTimelineRowsState(),
+    );
+    const second = stabilizeChatTimelineRows(
+      deriveChatTimelineRows({
+        messages: [userMessage, { ...agentMessage(nextParts), id: "a-1" }],
+        status: "streaming",
+        lastAssistantMessageIndex: 1,
+        expandedAgentMessageIds: new Set(),
+      }),
+      first,
+    );
+
+    const firstPlainRow = first.result.find(
+      (r) =>
+        r.kind === "agent-activity" &&
+        (r.part as { text?: string }).text === "Scanning target endpoints...",
+    );
+    const secondPlainRow = second.result.find(
+      (r) =>
+        r.kind === "agent-activity" &&
+        (r.part as { text?: string }).text === "Scanning target endpoints...",
+    );
+    const firstSandboxRow = first.result.find(
+      (r) =>
+        r.kind === "agent-activity" &&
+        (r.part as { text?: string }).text ===
+          "Check sandbox:/tmp/out.txt for details",
+    );
+    const secondSandboxRow = second.result.find(
+      (r) =>
+        r.kind === "agent-activity" &&
+        (r.part as { text?: string }).text ===
+          "Check sandbox:/tmp/out.txt for details",
+    );
+    expect(firstPlainRow).toBeDefined();
+    expect(secondPlainRow).toBe(firstPlainRow);
+    // Sandbox-link text rows still refresh when new parts/receipts arrive.
+    expect(firstSandboxRow).toBeDefined();
+    expect(secondSandboxRow).not.toBe(firstSandboxRow);
+  });
+
+  it("caches settled historical Agent projections across streaming ticks and skips tool grouping when collapsed", () => {
+    const historicalParts = [
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "hist-1",
+        state: "output-available",
+        input: { command: "ls" },
+        output: { result: { output: "ok" } },
+      },
+      { type: "text", text: "Done." },
+    ] as ChatMessage["parts"];
+    const historical = { ...agentMessage(historicalParts), id: "hist-msg" };
+    const live = (suffix: string) =>
+      ({
+        ...agentMessage([
+          { type: "text", text: `live ${suffix}` },
+        ] as ChatMessage["parts"]),
+        id: "live-msg",
+      }) as ChatMessage;
+
+    const firstRows = deriveChatTimelineRows({
+      messages: [historical, live("1")],
+      status: "streaming",
+      lastAssistantMessageIndex: 1,
+      expandedAgentMessageIds: new Set(["hist-msg"]),
+    });
+    const secondRows = deriveChatTimelineRows({
+      messages: [historical, live("2")],
+      status: "streaming",
+      lastAssistantMessageIndex: 1,
+      expandedAgentMessageIds: new Set(["hist-msg"]),
+    });
+
+    const firstGroup = firstRows.find((r) => r.kind === "agent-tool-group");
+    const secondGroup = secondRows.find((r) => r.kind === "agent-tool-group");
+    expect(firstGroup).toBeDefined();
+    expect(secondGroup).toBeDefined();
+    // Cached projection shares the exact terminalChunksByToolCallId Map reference.
+    expect(secondGroup?.terminalChunksByToolCallId).toBe(
+      firstGroup?.terminalChunksByToolCallId,
+    );
+  });
 });

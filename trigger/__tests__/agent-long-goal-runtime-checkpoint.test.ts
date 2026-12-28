@@ -126,6 +126,8 @@ async function setup({
     projectContext: {},
     NOTES_RELEVANT_RECALL_FLAG: "notes",
     hasSavedLoginRuntimeIsolation: () => false,
+    subagentsEnabled: false,
+    FINDING_INDEPENDENT_CHECK_FLAG: "finding-independent-check-v1",
     FINDING_BOUNTY_REPORT_FLAG: "bounty",
     FINDING_PROJECT_OCCURRENCES_FLAG: "occurrences",
     getAgentLongMaxDurationMs: () => maxDurationMs,

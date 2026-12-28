@@ -70,13 +70,21 @@ function areFilePropsEqual(
 ): boolean {
   if (prev.status !== next.status) return false;
   if (prev.canRequestApproval !== next.canRequestApproval) return false;
-  if (prev.message.parts.length !== next.message.parts.length) return false;
   if (prev.part.state !== next.part.state) return false;
   if (prev.part.toolCallId !== next.part.toolCallId) return false;
   if (prev.part.output !== next.part.output) return false;
   if (prev.part.approval?.id !== next.part.approval?.id) return false;
   if (prev.part.errorText !== next.part.errorText) return false;
   if (prev.part.input !== next.part.input) return false;
+  // Only live/awaiting-approval file parts read auto-review entries from message.parts.
+  const needsPartsCheck =
+    next.part.state === "input-available" ||
+    next.part.state === "approval-requested";
+  if (
+    needsPartsCheck &&
+    prev.message.parts.length !== next.message.parts.length
+  )
+    return false;
   return true;
 }
 
@@ -296,18 +304,24 @@ export const FileHandler = memo(function FileHandler({
   });
 
   const isClickable = !!sidebarContent;
+  const approvalId = part.approval?.id;
+  const needsAutoReviewLifecycle =
+    part.state === "input-available" || part.state === "approval-requested";
   const autoReview = useMemo(
     () =>
-      getStreamedAgentAutoReviewSummary({
-        parts: message.parts,
-        approvalId: part.approval?.id,
-        toolCallId: part.toolCallId,
-      }),
-    [message.parts, part.approval?.id, part.toolCallId],
+      approvalId
+        ? getStreamedAgentAutoReviewSummary({
+            parts: message.parts,
+            approvalId,
+            toolCallId: part.toolCallId,
+          })
+        : undefined,
+    [message.parts, approvalId, part.toolCallId],
   );
   const autoReviewLifecycle = useAgentAutoReviewLifecycleDisplay({
     parts: message.parts,
     toolCallId: part.toolCallId,
+    enabled: needsAutoReviewLifecycle,
   });
   const autoReviewDisplay = getAgentAutoReviewDisplayState(autoReviewLifecycle);
   const renderApprovalRequest = ({
