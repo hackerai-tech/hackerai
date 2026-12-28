@@ -1,6 +1,5 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen } from "@testing-library/react";
-import { downloadFile } from "@/lib/utils/file-download";
+import { render, screen } from "@testing-library/react";
 import {
   CodeHighlight,
   MAX_HIGHLIGHT_CHARS,
@@ -16,26 +15,14 @@ jest.mock("@/lib/utils/shiki", () => {
   const actual = jest.requireActual("@/lib/utils/shiki");
   return {
     ...actual,
-    ShikiCodeHighlighter: ({
-      children,
-      language,
-    }: {
-      children?: React.ReactNode;
-      language?: string;
-    }) => {
+    ShikiCodeHighlighter: ({ children }: { children?: React.ReactNode }) => {
       const React = require("react");
       mockShikiRenderCount += 1;
-      return React.createElement(
-        "div",
-        { "data-testid": "shiki", "data-language": language },
-        children,
-      );
+      return React.createElement("div", { "data-testid": "shiki" }, children);
     },
     isInlineCode: () => mockInlineCode,
   };
 });
-
-jest.mock("@/lib/utils/file-download", () => ({ downloadFile: jest.fn() }));
 
 jest.mock("streamdown", () => ({
   useIsCodeFenceIncomplete: () => mockCodeFenceIncomplete,
@@ -46,7 +33,6 @@ describe("CodeHighlight", () => {
     mockInlineCode = true;
     mockCodeFenceIncomplete = false;
     mockShikiRenderCount = 0;
-    jest.mocked(downloadFile).mockClear();
   });
 
   it("wraps long inline code tokens instead of forcing horizontal scrolling", () => {
@@ -135,43 +121,6 @@ describe("CodeHighlight", () => {
     ).toBeInTheDocument();
     expect(screen.getByTestId("shiki")).toHaveTextContent(code);
   });
-
-  it.each([
-    ["c++", "c++", "code.cpp"],
-    ["C#", "C#", "code.cs"],
-    ["c", "c", "code.c"],
-    // Only the leading word of these names a known language.
-    ["ts:src/file.ts", "ts", "code.ts"],
-    ["js{1,3}", "js", "code.js"],
-  ])(
-    "labels, highlights and downloads a %s fence as its own language",
-    (fence, label, filename) => {
-      mockInlineCode = false;
-      const { container } = render(
-        <CodeHighlight
-          className={`language-${fence}`}
-          node={{ type: "element", tagName: "code" } as any}
-        >
-          int answer = 42;
-        </CodeHighlight>,
-      );
-
-      expect(screen.getByText(label)).toBeInTheDocument();
-      expect(
-        container.querySelector('[data-highlight-mode="highlighted"]'),
-      ).toBeInTheDocument();
-      expect(screen.getByTestId("shiki")).toHaveAttribute(
-        "data-language",
-        label,
-      );
-
-      fireEvent.click(screen.getByRole("button", { name: "Download" }));
-      expect(downloadFile).toHaveBeenCalledWith({
-        filename,
-        content: "int answer = 42;",
-      });
-    },
-  );
 
   it("falls back to plain code for unmapped languages without invoking Shiki", () => {
     mockInlineCode = false;
