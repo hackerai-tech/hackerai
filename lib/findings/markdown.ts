@@ -36,9 +36,7 @@ export type FindingCheckTextFormat = "markdown" | "plain";
 const oneLine = (text: string) => text.replace(/\s+/g, " ").trim();
 
 const escapeMarkdownListItem = (text: string) =>
-  oneLine(text)
-    .replace(/([\\`~[\]!])/g, "\\$1")
-    .replace(/^</, "\\<");
+  oneLine(text).replace(/([\\`~[\]!<])/g, "\\$1");
 
 /** Escape backslashes, fence markers, HTML block openers, and block prefixes so untrusted check text cannot hijack Markdown structure. */
 const escapeMarkdownLine = (text: string) =>

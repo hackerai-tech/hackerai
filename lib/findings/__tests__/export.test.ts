@@ -294,7 +294,7 @@ describe("independent check in an exported finding", () => {
       tildeAndComment.indexOf("## Independent check"),
       tildeAndComment.indexOf("## Description"),
     );
-    expect(sec).toContain("\\~\\~\\~summary <\\!-- hidden");
+    expect(sec).toContain("\\~\\~\\~summary \\<\\!-- hidden");
     expect(sec).toContain("1. \\<\\!-- step comment");
     expect(sec).not.toMatch(/(^|\n)~~~(\s|$)/);
     expect(tildeAndComment).toContain("## Description");
@@ -302,7 +302,9 @@ describe("independent check in an exported finding", () => {
     const linkAndImage = renderFindingsMarkdown(
       withCheck({
         ...check,
-        summary: "see ![x](http://host/a) and [y](https://example.test)",
+        summary:
+          'see ![x](http://host/a) and [y](https://example.test) and <img src="https://example.test/a">',
+        steps: ["inline <script>alert(1)</script>"],
       }),
     );
     const mediaSec = linkAndImage.slice(
@@ -310,8 +312,9 @@ describe("independent check in an exported finding", () => {
       linkAndImage.indexOf("## Description"),
     );
     expect(mediaSec).toContain(
-      "see \\!\\[x\\](http://host/a) and \\[y\\](https://example.test)",
+      'see \\!\\[x\\](http://host/a) and \\[y\\](https://example.test) and \\<img src="https://example.test/a">',
     );
+    expect(mediaSec).toContain("1. inline \\<script>alert(1)\\</script>");
   });
 
   it("preserves literal Windows backslashes in HTML and PDF while escaping them in Markdown", async () => {

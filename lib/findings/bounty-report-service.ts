@@ -538,20 +538,34 @@ const loadCheckedReport = async (
 /** The finding's independent check, as the page and the download show it. */
 export type BountyReportCheck = { refuted: boolean; markdown: string };
 
+const KNOWN_AUTH_SCHEMES = new Set([
+  "bearer",
+  "basic",
+  "token",
+  "digest",
+  "negotiate",
+  "ntlm",
+  "apikey",
+]);
 const INLINE_AUTH_HEADER =
   /\b((?:proxy-)?authorization)[ \t]*:[ \t]*["'`]?(bearer|basic|token|negotiate|ntlm|apikey)[ \t]+["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
+const INLINE_SCHEMELESS_AUTH_HEADER =
+  /\b((?:proxy-)?authorization)[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 const INLINE_DIGEST_START =
   /\b(?:proxy-)?authorization[ \t]*:[ \t]*["'`]?digest[ \t]+/gi;
-const DIGEST_PARAM_STICKY =
-  /([A-Za-z0-9_.-]{1,64})[ \t]*=[ \t]*(?:"([^"\r\n]{0,1024})"|'([^'\r\n]{0,1024})'|`([^`\r\n]{0,1024})`|([^\s,;'"`)\]]{0,1024}))/y;
-const DIGEST_SEP_STICKY = /[ \t]*,[ \t]*/y;
-const DIGEST_SENSITIVE_PARAM = /^(?:response|nonce|cnonce)$/i;
 const INLINE_COOKIE_START = /\b((?:set-)?cookie)[ \t]*:[ \t]*["'`]?/gi;
-const COOKIE_PAIR_STICKY =
-  /([A-Za-z0-9_.-]{1,64})=(?:"([^";\r\n]{0,1024})"|'([^';\r\n]{0,1024})'|`([^`;\r\n]{0,1024})`|([^\s,;'"`)\]]{0,1024}))/y;
-const COOKIE_SEP_STICKY = /[ \t]*;[ \t]*/y;
 const INLINE_TOKEN_HEADER =
   /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
+const DIGEST_SENSITIVE_PARAM = /^(?:response|nonce|cnonce)$/i;
+const HEADER_TOKEN_NAME_STICKY = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)[ \t]*=/y;
+const COOKIE_NAME_STICKY = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)=/y;
+const HEADER_BARE_VALUE_STICKY = /([^\s,;'"`)\]]*)/y;
+const COOKIE_BARE_VALUE_STICKY = /([^\s,;'"`)\]]*)/y;
+const DIGEST_SEP_STICKY = /[ \t]*,[ \t]*/y;
+const COOKIE_SEP_STICKY = /[ \t]*;[ \t]*/y;
+
+const WITHHELD_CHECK_RESULT =
+  "Withheld: this result could not be scanned for secrets.";
 
 const stripTrailingPunctuation = (value: string) =>
   value.replace(/[.,;:!?]+$/, "");
@@ -571,33 +585,118 @@ const addDecodedVariant = (values: string[], raw: string) => {
 };
 
 /**
+ * Scan a quoted parameter/cookie value supporting backslash-escaped characters
+ * with no length cap. Returns `closed: false` if the closing quote is missing.
+ */
+const scanQuotedHeaderValue = (
+  text: string,
+  start: number,
+  quote: string,
+):
+  | { closed: true; raw: string; unescaped: string; next: number }
+  | { closed: false } => {
+  let i = start + 1;
+  let unescaped = "";
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\r" || ch === "\n") return { closed: false };
+    if (ch === "\\" && i + 1 < text.length) {
+      const nextCh = text[i + 1];
+      if (nextCh === "\r" || nextCh === "\n") return { closed: false };
+      unescaped += nextCh;
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return {
+        closed: true,
+        raw: text.slice(start + 1, i),
+        unescaped,
+        next: i + 1,
+      };
+    }
+    unescaped += ch;
+    i++;
+  }
+  return { closed: false };
+};
+
+const scanHeaderValue = (
+  text: string,
+  pos: number,
+  bareRegex: RegExp,
+):
+  | { ok: true; quoted: boolean; raw: string; unescaped: string; next: number }
+  | { ok: false } => {
+  const ch = text[pos];
+  if (ch === '"' || ch === "'" || ch === "`") {
+    const scanned = scanQuotedHeaderValue(text, pos, ch);
+    if (!scanned.closed) return { ok: false };
+    return {
+      ok: true,
+      quoted: true,
+      raw: scanned.raw,
+      unescaped: scanned.unescaped,
+      next: scanned.next,
+    };
+  }
+  bareRegex.lastIndex = pos;
+  const bare = bareRegex.exec(text);
+  if (!bare) return { ok: false };
+  return {
+    ok: true,
+    quoted: false,
+    raw: bare[1],
+    unescaped: bare[1],
+    next: bareRegex.lastIndex,
+  };
+};
+
+/**
  * Validator summaries and steps are prose, so headers often appear mid-sentence
- * rather than at line start. Scan inline credential headers linearly without
- * pair-count caps so late Cookie pairs and quoted Digest parameters (including
- * values containing spaces or double quotes) are always captured.
+ * rather than at line start. Scan inline credential headers linearly with RFC
+ * token names, escaped-quote support, and no pair/length caps. Signals
+ * `incomplete: true` when parsing cannot finish safely so the caller withholds
+ * the prose instead of returning a partially scanned result.
  */
 const extractInlineCheckCredentials = (
   text: string,
-): { headerLines: string[]; values: string[] } => {
-  if (!text.includes(":")) return { headerLines: [], values: [] };
+): { headerLines: string[]; values: string[]; incomplete: boolean } => {
+  if (!text.includes(":")) {
+    return { headerLines: [], values: [], incomplete: false };
+  }
   const headerLines: string[] = [];
   const values: string[] = [];
   for (const match of text.matchAll(INLINE_AUTH_HEADER)) {
     const token = stripTrailingPunctuation(match[3]);
     if (token) headerLines.push(`${match[1]}: ${match[2]} ${token}`);
   }
+  for (const match of text.matchAll(INLINE_SCHEMELESS_AUTH_HEADER)) {
+    const raw = stripTrailingPunctuation(match[2]);
+    if (!raw || KNOWN_AUTH_SCHEMES.has(raw.toLowerCase())) continue;
+    headerLines.push(`${match[1]}: ${raw}`);
+  }
   for (const match of text.matchAll(INLINE_DIGEST_START)) {
     let pos = (match.index ?? 0) + match[0].length;
     while (pos < text.length) {
-      DIGEST_PARAM_STICKY.lastIndex = pos;
-      const param = DIGEST_PARAM_STICKY.exec(text);
-      if (!param) break;
-      pos = DIGEST_PARAM_STICKY.lastIndex;
-      if (DIGEST_SENSITIVE_PARAM.test(param[1])) {
-        const quoted = param[2] ?? param[3] ?? param[4];
-        const raw =
-          quoted !== undefined ? quoted : stripTrailingPunctuation(param[5]);
+      HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
+      const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);
+      if (!nameMatch) break;
+      pos = HEADER_TOKEN_NAME_STICKY.lastIndex;
+      while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+        pos++;
+      }
+      const val = scanHeaderValue(text, pos, HEADER_BARE_VALUE_STICKY);
+      if (!val.ok) {
+        return { headerLines, values, incomplete: true };
+      }
+      pos = val.next;
+      if (DIGEST_SENSITIVE_PARAM.test(nameMatch[1])) {
+        const raw = val.quoted ? val.raw : stripTrailingPunctuation(val.raw);
         addDecodedVariant(values, raw);
+        if (val.unescaped !== val.raw) {
+          addDecodedVariant(values, val.unescaped);
+        }
       }
       DIGEST_SEP_STICKY.lastIndex = pos;
       const sep = DIGEST_SEP_STICKY.exec(text);
@@ -610,15 +709,21 @@ const extractInlineCheckCredentials = (
     const isSetCookie = match[1].toLowerCase() === "set-cookie";
     let pairIndex = 0;
     while (pos < text.length) {
-      COOKIE_PAIR_STICKY.lastIndex = pos;
-      const pair = COOKIE_PAIR_STICKY.exec(text);
-      if (!pair) break;
-      pos = COOKIE_PAIR_STICKY.lastIndex;
+      COOKIE_NAME_STICKY.lastIndex = pos;
+      const nameMatch = COOKIE_NAME_STICKY.exec(text);
+      if (!nameMatch) break;
+      pos = COOKIE_NAME_STICKY.lastIndex;
+      const val = scanHeaderValue(text, pos, COOKIE_BARE_VALUE_STICKY);
+      if (!val.ok) {
+        return { headerLines, values, incomplete: true };
+      }
+      pos = val.next;
       if (!isSetCookie || pairIndex === 0) {
-        const quoted = pair[2] ?? pair[3] ?? pair[4];
-        const raw =
-          quoted !== undefined ? quoted : stripTrailingPunctuation(pair[5]);
+        const raw = val.quoted ? val.raw : stripTrailingPunctuation(val.raw);
         addDecodedVariant(values, raw);
+        if (val.unescaped !== val.raw) {
+          addDecodedVariant(values, val.unescaped);
+        }
       }
       pairIndex++;
       if (isSetCookie) break;
@@ -632,7 +737,7 @@ const extractInlineCheckCredentials = (
     const token = stripTrailingPunctuation(match[2]);
     if (token) headerLines.push(`${match[1]}: ${token}`);
   }
-  return { headerLines, values };
+  return { headerLines, values, incomplete: false };
 };
 
 /**
@@ -658,6 +763,9 @@ const redactCheckForBounty = (
       ...(check.unverified_assumptions ?? []),
     ];
     const inline = rawCheckSources.map(extractInlineCheckCredentials);
+    if (inline.some((entry) => entry.incomplete)) {
+      return WITHHELD_CHECK_RESULT;
+    }
     const inlineHeaders = inline.flatMap((entry) => entry.headerLines);
     const inlineValues = inline.flatMap((entry) => entry.values);
     const matcher = createValueMatcher([

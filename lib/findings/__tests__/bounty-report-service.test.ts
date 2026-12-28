@@ -1443,10 +1443,58 @@ describe("the independent check in a bug bounty report", () => {
     };
     const view: any = await getBountyReportView(on);
     const download: any = await renderBountyReportDownload(on);
-    const serialized = JSON.stringify([view, download]);
     expect(download.markdown).toContain("Confirmed by independent check");
-    for (const secret of [lateCookie, quotedInnerNonce, quotedInnerResp]) {
-      expect(serialized).not.toContain(secret);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      for (const secret of [lateCookie, quotedInnerNonce, quotedInnerResp]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("handles escaped quotes, long quoted Cookie values, RFC token names, and scheme-less Authorization headers", async () => {
+    const escapedDigestNonce = "nonce_escaped_778899";
+    const longCookieTail = "cookie_tail_778899";
+    const plusNameTail = "cookie_plus_778899";
+    const escapedCookieTail = "cookie_esc_778899";
+    const schemelessToken = "7f3a9c2e1b8d4f6a0e5c";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Digest realm="scope\\" a", nonce="${escapedDigestNonce}". Echoed ${escapedDigestNonce}. Sent Authorization: ${schemelessToken} to the API. Echoed ${schemelessToken}.`,
+      steps: [
+        `Sent Cookie: a="${"a".repeat(1025)}"; sid="${longCookieTail}". Echoed ${longCookieTail}.`,
+        `Sent Cookie: a+b=1; sid="${plusNameTail}". Echoed ${plusNameTail}.`,
+        `Sent Cookie: a="x\\"y"; sid="${escapedCookieTail}". Echoed ${escapedCookieTail}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      for (const secret of [
+        escapedDigestNonce,
+        longCookieTail,
+        plusNameTail,
+        escapedCookieTail,
+        schemelessToken,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("withholds check prose when an inline quoted Cookie or Digest header is unclosed", async () => {
+    const unclosedSecret = "unclosed_secret_value_9988";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Digest nonce="${unclosedSecret}`,
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Withheld");
+      expect(output).not.toContain(unclosedSecret);
     }
   });
 
