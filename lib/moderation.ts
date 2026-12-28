@@ -26,6 +26,17 @@ const emptyModerationResult = (): ModerationResult => ({
   moderationText: "",
 });
 
+let cachedOpenAI: { apiKey: string; client: OpenAI } | null = null;
+
+function getOpenAIClient(apiKey: string): OpenAI {
+  if (cachedOpenAI && cachedOpenAI.apiKey === apiKey) {
+    return cachedOpenAI.client;
+  }
+  const client = new OpenAI({ apiKey });
+  cachedOpenAI = { apiKey, client };
+  return client;
+}
+
 export async function getModerationResult(
   messages: any[],
   isPaidUser: boolean,
@@ -36,7 +47,7 @@ export async function getModerationResult(
     return emptyModerationResult();
   }
 
-  const openai = new OpenAI({ apiKey: openaiApiKey });
+  const openai = getOpenAIClient(openaiApiKey);
 
   // Include recent user context so short follow-ups and authorization
   // restatements are moderated as continuations of the active request.

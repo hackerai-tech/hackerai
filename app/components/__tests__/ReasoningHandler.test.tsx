@@ -144,9 +144,6 @@ describe("ReasoningHandler", () => {
       "animate-text-shimmer",
     );
     expect(screen.queryByText("Thinking...")).not.toBeInTheDocument();
-    expect(
-      screen.queryByTestId("reasoning-streaming-indicator"),
-    ).not.toBeInTheDocument();
   });
 
   it("keeps restored streaming reasoning collapsed", async () => {

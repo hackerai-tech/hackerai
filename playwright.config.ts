@@ -13,6 +13,15 @@ const isLocalBaseURL = ["localhost", "127.0.0.1", "[::1]"].includes(
 const localDevServerPort =
   parsedBaseURL.port || (parsedBaseURL.protocol === "https:" ? "443" : "80");
 
+export function browserProject(name: string, device: string) {
+  return {
+    name,
+    use: devices[device],
+    dependencies: ["setup"],
+    testIgnore: /.*\.setup\.ts/,
+  };
+}
+
 /**
  * See https://playwright.dev/docs/test-configuration.
  */
@@ -38,13 +47,7 @@ export default defineConfig({
       name: "setup",
       testMatch: /.*\.setup\.ts/,
     },
-    // Main test project - depends on setup
-    {
-      name: "chromium",
-      use: { ...devices["Desktop Chrome"] },
-      dependencies: ["setup"],
-      testIgnore: /.*\.setup\.ts/,
-    },
+    browserProject("chromium", "Desktop Chrome"),
   ],
 
   /* Run your local dev server before starting the tests */

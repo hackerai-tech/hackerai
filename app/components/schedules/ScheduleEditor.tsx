@@ -57,12 +57,14 @@ export function ScheduleEditor({
   initial,
   agentEnabled = false,
   onClose,
+  onCloseAutoFocus,
   onSave,
 }: {
   initial?: ScheduleDraft;
   /** Whether a new schedule can be an Agent task. */
   agentEnabled?: boolean;
   onClose: () => void;
+  onCloseAutoFocus?: (event: Event) => void;
   onSave: (definition: ScheduleDraft) => Promise<void>;
 }) {
   const current = initial?.timing;
@@ -137,7 +139,10 @@ export function ScheduleEditor({
         if (!open && !saving) onClose();
       }}
     >
-      <DialogContent className="grid max-h-[90dvh] overflow-y-auto sm:max-w-lg">
+      <DialogContent
+        className="grid max-h-[90dvh] overflow-y-auto sm:max-w-lg"
+        onCloseAutoFocus={onCloseAutoFocus}
+      >
         <DialogHeader>
           <DialogTitle>
             {initial ? "Edit schedule" : "New schedule"}

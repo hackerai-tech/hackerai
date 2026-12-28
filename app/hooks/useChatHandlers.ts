@@ -13,7 +13,11 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useMutation } from "convex/react";
 import { getConvexSize, type Value } from "convex/values";
 import { api } from "@/convex/_generated/api";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarActionsCompat,
+  useSidebarSnapshotGetterCompat,
+} from "../contexts/sidebar-selectors";
 import { useCommittedRef, useLatestRef } from "@/app/hooks/useLatestRef";
 import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
 import {
@@ -338,12 +342,10 @@ export const useChatHandlers = ({
     desktopEnvironmentId,
     agentPermissionMode,
     selectedModel,
-    sidebarOpen,
-    sidebarContent,
-    setSidebarContent,
-    closeSidebar,
     freeAskAwaitsAdmission,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { setSidebarContent, closeSidebar } = useSidebarActionsCompat();
+  const getSidebarSnapshot = useSidebarSnapshotGetterCompat();
   const requestSelectedModel = normalizeSelectedModelForSubscription(
     selectedModel,
     subscription,
@@ -499,8 +501,7 @@ export const useChatHandlers = ({
       });
   }, [status]);
   const [sendNowReleaseVersion, setSendNowReleaseVersion] = useState(0);
-  const sidebarOpenRef = useLatestRef(sidebarOpen);
-  const sidebarContentRef = useLatestRef(sidebarContent);
+  const getSidebarSnapshotRef = useLatestRef(getSidebarSnapshot);
   const computerTabsEnabledRef = useLatestRef(computerTabsEnabled);
   const [summarySteer, setSummarySteer] = useState<{
     chatId: string;
@@ -1936,14 +1937,17 @@ export const useChatHandlers = ({
   // Response replacement is an explicit deletion, so reconcile immediately
   // instead of waiting for the sidebar's reconnect grace period.
   const reconcileSidebar = (remainingMessages: ChatMessage[]) => {
-    const currentSidebarContent = sidebarContentRef.current;
+    const {
+      sidebarOpen: currentSidebarOpen,
+      sidebarContent: currentSidebarContent,
+    } = getSidebarSnapshotRef.current();
     if (
       currentSidebarContent &&
       "kind" in currentSidebarContent &&
       currentSidebarContent.kind === "goal"
     )
       return;
-    if (sidebarOpenRef.current && currentSidebarContent) {
+    if (currentSidebarOpen && currentSidebarContent) {
       const nextSidebarContent = reconcileSidebarContentAfterRegeneration(
         remainingMessages,
         currentSidebarContent,

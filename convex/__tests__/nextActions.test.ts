@@ -57,6 +57,14 @@ function context(overrides: Record<string, unknown> = {}) {
   };
   return { db, rows };
 }
+const readsOf = (ctx: ReturnType<typeof context>, table: string) =>
+  ctx.db.query.mock.calls.filter(([name]) => name === table).length;
+const savedFor = (messageId: string) => ({
+  messageId,
+  finishedAt: 123,
+  consumed: false,
+  batch: { ...batch, messageId },
+});
 beforeEach(() => jest.clearAllMocks());
 it("saves and restores the same bounded batch without changing the sidebar sort time", async () => {
   const ctx = context();
@@ -138,9 +146,37 @@ it("does not return or overwrite a stale message, completion, or mode", async ()
   restored.rows.chats.default_model_slug = "agent";
   expect(await getForBackend.handler(restored, args)).toBeNull();
 });
+it("reads the newest message for a re-check only when this message has saved suggestions", async () => {
+  const nothingSaved = context();
+  expect(await getForBackend.handler(nothingSaved, args)).toBeNull();
+  expect(readsOf(nothingSaved, "messages")).toBe(0);
+
+  const savedForOlderAnswer = context();
+  savedForOlderAnswer.rows.chats.next_actions = savedFor("older-answer");
+  expect(await getForBackend.handler(savedForOlderAnswer, args)).toBeNull();
+  expect(readsOf(savedForOlderAnswer, "messages")).toBe(0);
+
+  // Saved suggestions must still be withheld once a newer message exists.
+  const newerMessage = context({
+    messages: { id: "new", role: "user", user_id: "owner" },
+  });
+  newerMessage.rows.chats.next_actions = savedFor("answer");
+  expect(await getForBackend.handler(newerMessage, args)).toBeNull();
+  expect(readsOf(newerMessage, "messages")).toBe(1);
+});
+it("saving and consuming always check the newest message", async () => {
+  const saving = context();
+  await saveForBackend.handler(saving, { ...args, finishedAt: 123, batch });
+  expect(readsOf(saving, "messages")).toBe(1);
+  const consuming = context();
+  await consumeForBackend.handler(consuming, args);
+  expect(readsOf(consuming, "messages")).toBe(1);
+});
 it("honors account deletion and authorization before accessing saved content", async () => {
   const ctx = context({ user_deletion_fences: { user_id: "owner" } });
+  ctx.rows.chats.next_actions = savedFor("answer");
   expect(await getForBackend.handler(ctx, args)).toBeNull();
+  expect(readsOf(ctx, "chats")).toBe(0);
   mockValidate.mockImplementationOnce(() => {
     throw new Error("Unauthorized");
   });

@@ -19,7 +19,6 @@ describe("token-bucket async functions", () => {
   // Mock functions we can control
   const mockCreateRedisClient = jest.fn();
   const mockLimitFn = jest.fn();
-  const mockHincrbyFn = jest.fn();
   const mockHgetFn = jest.fn();
   const mockHsetFn = jest.fn();
   const mockExistsFn = jest.fn();
@@ -49,7 +48,6 @@ describe("token-bucket async functions", () => {
       reset: Date.now() + 3600000,
       limit: 10000,
     });
-    mockHincrbyFn.mockResolvedValue(5000);
     mockHgetFn.mockResolvedValue(null);
     mockHsetFn.mockResolvedValue(1);
     mockExistsFn.mockResolvedValue(1);
@@ -79,7 +77,6 @@ describe("token-bucket async functions", () => {
       newBalanceDollars: 10,
     });
     mockCreateRedisClient.mockReturnValue({
-      hincrby: mockHincrbyFn,
       hget: mockHgetFn,
       hset: mockHsetFn,
       exists: mockExistsFn,
@@ -131,7 +128,6 @@ describe("token-bucket async functions", () => {
 
       jest.doMock("@upstash/redis", () => ({
         Redis: jest.fn().mockImplementation(() => ({
-          hincrby: mockHincrbyFn,
           hget: mockHgetFn,
           hset: mockHsetFn,
           exists: mockExistsFn,
@@ -1200,6 +1196,7 @@ describe("token-bucket async functions", () => {
         undefined,
         {
           pointsDeducted: 17,
+          includedUsageDebit: held(17),
           extraUsagePointsDeducted: 38,
           extraUsageDebits: [
             { operationId: "admission", remainingPoints: 24 },
@@ -1212,9 +1209,10 @@ describe("token-bucket async functions", () => {
         { operationId: "step", amountPoints: 14, remainingPoints: 0 },
         { operationId: "admission", amountPoints: 5, remainingPoints: 19 },
       ]);
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       expect(result).toEqual({
         includedPointsDeducted: 17,
+        includedUsageDebit: held(17),
         extraUsagePointsDeducted: 19,
         extraUsageDebits: [{ operationId: "admission", remainingPoints: 19 }],
         uncoveredPoints: 0,
@@ -1324,10 +1322,14 @@ describe("token-bucket async functions", () => {
         0,
         undefined,
         providerCostDollars,
+        undefined,
+        0,
+        undefined,
+        { pointsDeducted: 60, includedUsageDebit: held(60) },
       );
 
       // Should neither refund nor charge additional
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       expect(mockLimitFn).not.toHaveBeenCalled();
     });
 
@@ -1348,10 +1350,14 @@ describe("token-bucket async functions", () => {
         1000,
         undefined,
         providerCostDollars,
+        undefined,
+        0,
+        undefined,
+        { pointsDeducted: 6, includedUsageDebit: held(6) },
       );
 
       // Should NOT refund
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       // Should charge additional via limiter
       expect(mockLimitFn).toHaveBeenCalled();
     });
@@ -1525,9 +1531,18 @@ describe("token-bucket async functions", () => {
     it("should not refund if no points deducted", async () => {
       const { refundUsage } = getIsolatedModule();
 
-      const result = await refundUsage("user-123", "pro", 0, 0);
+      const result = await refundUsage(
+        "user-123",
+        "pro",
+        0,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        held(100),
+      );
 
-      expect(mockHincrbyFn).not.toHaveBeenCalled();
+      expect(mockEvalFn).not.toHaveBeenCalled();
       expect(mockRefundToBalance).not.toHaveBeenCalled();
       expect(result).toEqual({
         includedPointsRefunded: 0,
@@ -2968,7 +2983,6 @@ describe("token-bucket async functions", () => {
       // Both paths should execute without error
       await deductUsage("user-123", "pro", estimatedInput, 10000, 1000);
       mockLimitFn.mockClear();
-      mockHincrbyFn.mockClear();
 
       await deductUsage(
         "user-123",

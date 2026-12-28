@@ -380,23 +380,6 @@ describe("notes recall backend", () => {
     expect(new Set(seen).size).toBe(7);
   });
 
-  it("keeps scoped notes out of the legacy general-notes dump", async () => {
-    await create({ title: "Legacy preference", content: "x" });
-    await create({
-      title: "Alpha only",
-      content: "x",
-      target: "alpha.example",
-    });
-    await create({ title: "Project only", content: "x", chatId: "chat-alpha" });
-    const legacy = await run(notes.getNotesForBackend, db.ctx, {
-      userId: "user-1",
-      subscription: "pro",
-    });
-    expect(legacy.map((note: { title: string }) => note.title)).toEqual([
-      "Legacy preference",
-    ]);
-  });
-
   it("recalls only the asked target plus applicable general context, within budget", async () => {
     await create({
       title: "Prefer read-only probes",

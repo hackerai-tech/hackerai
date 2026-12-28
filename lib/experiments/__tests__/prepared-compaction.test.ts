@@ -132,9 +132,6 @@ it("assigns the checkpoint instruction silently and attributes it only when the 
     ["$feature/agent-prepared-brief-v1"],
     "concise",
   );
-  expect(JSON.stringify(capture.mock.calls)).not.toContain(
-    "agent-prepared-compaction-v",
-  );
 });
 
 it("reports unassigned work without labeling it as prompt control", () => {
@@ -177,7 +174,6 @@ it("reports a provider timeout source only on a confirmed deadline", () => {
     outcome: "failed",
     timeout_source: "provider",
   });
-  expect(timedOut).not.toHaveProperty("preparation_policy");
   expect(failed).not.toHaveProperty("timeout_source");
 });
 

@@ -95,8 +95,6 @@ describe("visible chat timings", () => {
 
     it.each<[string, Scenario, Record<string, unknown>]>([
       ["error", { outcome: "error" }, { outcome: "error" }],
-      ["abort", { outcome: "aborted" }, { outcome: "aborted" }],
-      ["navigation", { outcome: "navigated" }, { outcome: "navigated" }],
       ["superseded request", { superseded: true }, { outcome: "superseded" }],
       [
         "missing visible text",

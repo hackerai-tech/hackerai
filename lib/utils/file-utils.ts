@@ -5,10 +5,8 @@ import {
 } from "@/types/file";
 import type { ChatMode } from "@/types/chat";
 import {
-  AGENT_MODE_MAX_FILES_LIMIT,
   getMaxFilesLimitForUploadMode,
   isSupportedImageMediaType,
-  MAX_ASK_FILE_SIZE_BYTES,
   MAX_PROVIDER_IMAGE_SIZE_BYTES,
   validateUploadPolicy,
 } from "./upload-policy";
@@ -32,18 +30,12 @@ export type UploadUrlResult = {
   rateLimit?: RateLimitInfo;
 };
 
-/** Maximum file size allowed (10MB) */
-export const MAX_FILE_SIZE = MAX_ASK_FILE_SIZE_BYTES;
-
 /**
  * Maximum image size allowed (5MB).
  * Anthropic's Vertex/API endpoints reject base64 images over 5 MiB of raw bytes,
  * and OpenRouter re-encodes our S3 URLs as base64 before forwarding.
  */
 export const MAX_IMAGE_SIZE = MAX_PROVIDER_IMAGE_SIZE_BYTES;
-
-/** Maximum number of files allowed to be uploaded at once */
-export const MAX_FILES_LIMIT = AGENT_MODE_MAX_FILES_LIMIT;
 
 export function getMaxFilesLimitForMode(mode: ChatMode): number {
   return getMaxFilesLimitForUploadMode(mode);
@@ -284,8 +276,13 @@ export function isTextViewableFile(file: File | LocalDesktopFile): boolean {
   if (TEXT_VIEWABLE_EXTENSIONS.has(extension)) return true;
 
   const basename = file.name.split(/[\\/]/).pop()?.toLowerCase() ?? "";
-  // Linux can identify the Go module manifest as music or an object file.
-  if (mediaType === "audio/x-mod" || mediaType === "application/x-object") {
+  // Linux can identify the Go module manifest as music or an object file, and
+  // Windows as MPEG video.
+  if (
+    mediaType === "audio/x-mod" ||
+    mediaType === "application/x-object" ||
+    mediaType === "video/mpeg"
+  ) {
     return basename === "go.mod";
   }
   if (mediaType && mediaType !== "application/octet-stream") return false;

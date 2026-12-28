@@ -13,7 +13,8 @@ const customJestConfig = {
   maxWorkers: 2,
   workerIdleMemoryLimit: "1GB",
   testSequencer: "<rootDir>/scripts/testing/jest-sequencer.cjs",
-  testEnvironment: "jest-environment-jsdom",
+  testEnvironment:
+    "<rootDir>/scripts/testing/jest-environment-jsdom-fast-timers.cjs",
   moduleNameMapper: {
     // Exercise the real Markdown parser with Jest's CommonJS runtime.
     "^marked$": "<rootDir>/node_modules/marked/lib/marked.umd.js",
@@ -45,7 +46,14 @@ const customJestConfig = {
     "node_modules/(?!(uuid|@ai-sdk|ai|convex|streamdown|remark-.*|unified|bail|is-plain-obj|trough|vfile|unist-.*|mdast-.*|micromark.*|decode-named-character-reference|character-entities|escape-string-regexp|markdown-table|property-information|hast-.*|space-separated-tokens|comma-separated-tokens|zwitch|html-void-elements|ccount|devlop|superjson)/)",
   ],
   testMatch: ["**/__tests__/**/*.[jt]s?(x)", "**/?(*.)+(spec|test).[jt]s?(x)"],
-  testPathIgnorePatterns: ["/node_modules/", "/.next/", "/e2e/", "/dist/"],
+  testPathIgnorePatterns: [
+    "/node_modules/",
+    "/.next/",
+    "/e2e/",
+    "/dist/",
+    // Fixtures shared by several test files, not tests themselves.
+    "/__tests__/support/",
+  ],
   collectCoverageFrom: [
     "app/**/*.{js,jsx,ts,tsx}",
     "convex/**/*.{js,jsx,ts,tsx}",

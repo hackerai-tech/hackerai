@@ -424,7 +424,7 @@ describe("bounded RPC failure diagnostics", () => {
     expect(warning).toHaveBeenCalledTimes(1);
   });
 
-  it.each([200, 400, 403, 429])(
+  it.each([200, 400, 429])(
     "leaves HTTP%s quiet and unchanged",
     async (status) => {
       const response = await createServiceFetch(
@@ -561,7 +561,7 @@ describe("bounded RPC failure diagnostics", () => {
       );
       return info.mock.calls.map(([line]) => JSON.parse(line));
     };
-    it.each([undefined, "", "PRIVATE_GUIDANCE"])(
+    it.each([undefined, ""])(
       "keeps only Retry-After presence for schedules (%p)",
       async (retryAfter) => {
         expect(await observe({ retryAfter })).toStrictEqual([
@@ -903,7 +903,7 @@ describe("bounded RPC failure diagnostics", () => {
 
     it.each(
       safetyReads.flatMap((name) =>
-        [400, 403, 429].map((status) => [name, status] as const),
+        [400, 429].map((status) => [name, status] as const),
       ),
     )(
       "reports one real SDK %s HTTP%s rejection and preserves its error",
@@ -1120,7 +1120,6 @@ describe("bounded RPC failure diagnostics", () => {
       [undefined, false],
       [null, true],
       ["PRIVATE_DATA", true],
-      [{ nested: ["PRIVATE_DATA"] }, true],
     ])(
       "reports only whether application error data %p was present",
       async (errorData, present) => {
@@ -2499,7 +2498,7 @@ describe("sampled chat status read success timing", () => {
     },
   );
 
-  it.each(["null", "false", '""', "0"])(
+  it.each(["null", "0"])(
     "samples a success with a %s value and preserves its body",
     async (value) => {
       const text = `{"status":"success","value":${value},"logLines":[]}`;

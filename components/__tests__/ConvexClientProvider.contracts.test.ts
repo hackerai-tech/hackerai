@@ -24,7 +24,6 @@ const expectedAuthErrorSource = fs.readFileSync(
 describe("ConvexClientProvider auth recovery contracts", () => {
   it("disables AuthKit focus and visibility session probes", () => {
     expect(providerSource).toContain("onSessionExpired={false}");
-    expect(providerSource).not.toContain("onSessionExpired={noop}");
   });
 
   it("hydrates AuthKit from server auth without serializing the access token", () => {

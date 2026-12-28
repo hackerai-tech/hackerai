@@ -27,6 +27,7 @@ jobs:
     outputs:
       jest: ${{ steps.plan.outputs.jest }}
       typecheck: ${{ steps.plan.outputs.typecheck }}
+      build_check: ${{ steps.plan.outputs.build_check }}
       lint: ${{ steps.plan.outputs.lint }}
       lint_full: ${{ steps.plan.outputs.lint_full }}
       tooling: ${{ steps.plan.outputs.tooling }}
@@ -44,15 +45,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
-          filter: ${{ github.event_name == 'pull_request' && 'blob:none' || '' }}
+          # Comparing against the base needs commit history but not file contents.
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Verify planning and failure propagation
         run: node --test scripts/testing/ci.test.mjs
       - name: Select affected checks
         id: plan
         env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CI_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: node scripts/testing/ci.mjs plan
 
   lint:
@@ -100,6 +102,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
+        with:
+          save: "true"
       - name: Restore TypeScript incremental cache
         id: tsbuildinfo-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -116,6 +120,9 @@ jobs:
           path: tsconfig.tsbuildinfo
           key: tsbuildinfo-v2-${{ hashFiles('pnpm-lock.yaml', 'tsconfig.json', 'packages/local/tsconfig.json') }}-${{ github.sha }}
       - run: pnpm skills:sync:strix:check
+      - name: Verify build compiler isolation and failure gate
+        if: needs.changes.outputs.build_check == 'true'
+        run: node --test scripts/build.test.mjs
 
   jest:
     name: Jest (${{ matrix.shard }}/${{ needs.changes.outputs.shard_count }})
@@ -174,7 +181,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-ci-deps
-        if: matrix.suite == 'build' || matrix.suite == 'redis'
+        if: matrix.suite == 'redis'
       - name: Test pip bootstrap integrity
         if: matrix.suite == 'docker'
         run: python3 -B -m unittest discover -s docker -p 'test_pip_bootstrap.py' -v
@@ -231,10 +238,6 @@ jobs:
         timeout-minutes: 5
         # The test run has no network.
         run: docker run --rm --network none hackerai-egress-attribution-test
-
-      - name: Verify build compiler isolation and failure gate
-        if: matrix.suite == 'build'
-        run: node --test scripts/build.test.mjs
 
       - name: Verify Debian post-install helpers cannot hang installation
         if: matrix.suite == 'desktop-linux'
@@ -308,6 +311,10 @@ jobs:
         with:
           category: /language:${{ matrix.language }}
           output: codeql-results
+          # Zipping and uploading the database adds about a minute (sometimes
+          # six) to every main scan. Alerts come from the SARIF upload, so the
+          # nightly run keeps a downloadable copy and main pushes skip it.
+          upload-database: ${{ github.event_name == 'schedule' }}
           # During migration, default setup stays active while this replacement
           # is verified. Remove the temporary repository variable after handoff.
           upload: ${{ vars.HACKERAI_CODEQL_UPLOAD == 'false' && 'never' || 'always' }}

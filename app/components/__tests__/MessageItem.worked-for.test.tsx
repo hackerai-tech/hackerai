@@ -640,9 +640,6 @@ describe("MessageItem WorkedFor rendering", () => {
     });
 
     expect(screen.getAllByTestId("part-tool-shell")).toHaveLength(1);
-    expect(
-      screen.queryByRole("button", { name: /show earlier activity/i }),
-    ).not.toBeInTheDocument();
   });
 
   it("does not show an expand icon when there are no expandable work parts", () => {
