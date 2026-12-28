@@ -12,6 +12,7 @@ import { extractAgentAutoReviewAuthorizationContext } from "@/lib/chat/agent-aut
 import { splitAgentSteerMessages } from "@/lib/chat/agent-steer";
 import { isCompactPlaceholderOutput } from "@/lib/chat/compaction/storage-compaction";
 import { getReport } from "@/lib/db/actions";
+import { findingCheckRequest } from "@/lib/findings/independent-check";
 import { reserveSubagent } from "@/lib/db/subagents";
 import { phLogger } from "@/lib/posthog/server";
 import type { ToolContext } from "@/types";
@@ -99,6 +100,30 @@ export const findingCheckUserScope = (
   return complete && text ? text : undefined;
 };
 
+/**
+ * What the user asks for now: their latest message and what they added while
+ * this run was working. An earlier turn, its steers and its replies are not
+ * part of it, so they cannot authorize anything again. Neither can a goal's
+ * automatic continuation, which the server writes and which repeats the goal.
+ */
+export const currentUserRequest = (
+  messages: UIMessage[],
+  followUps: readonly string[],
+  options?: { isAutomaticContinuation?: boolean },
+): string => {
+  const latest = options?.isAutomaticContinuation
+    ? undefined
+    : messages.findLast((message) => message.role === "user");
+  const written =
+    latest && !isServerGeneratedContinuation(latest) ? latest : undefined;
+  return [
+    ...(written?.parts ?? []).flatMap((part) =>
+      part.type === "text" ? [part.text] : [],
+    ),
+    ...followUps,
+  ].join("\n\n");
+};
+
 export type FindingCheckStart =
   { started: true; agentId: string } | { started: false; reason: string };
 
@@ -108,6 +133,8 @@ type FindingCheckRequest = {
   toolCallId: string;
   /** From findingCheckUserScope. Without it, no check may start. */
   userScope: string | undefined;
+  /** From currentUserRequest. A check on demand must be asked for in it. */
+  currentRequest: string;
   abortSignal?: AbortSignal;
 };
 
@@ -146,6 +173,7 @@ async function reserveAndStart(
     origin,
     toolCallId,
     userScope,
+    currentRequest,
     abortSignal,
   }: FindingCheckRequest,
 ): Promise<FindingCheckStart> {
@@ -168,6 +196,13 @@ async function reserveAndStart(
   )
     return refuse("cloud_only");
   if (!userScope) return refuse("scope_unavailable");
+  // A check on demand costs credits, so the user must be asking for this one
+  // now. A request from an earlier turn stays in userScope but is spent.
+  if (
+    origin === "on_demand" &&
+    !currentRequest.includes(findingCheckRequest(findingId))
+  )
+    return refuse("not_requested");
 
   const saved = await getReport({
     userId: context.userID,

@@ -1,6 +1,6 @@
 /** @jest-environment node */
 import { readFileSync } from "node:fs";
-import { PDFDocument } from "pdf-lib";
+import { PDFDocument, PDFPage } from "pdf-lib";
 import {
   createFindingsReport,
   exportFindingsReport,
@@ -214,5 +214,143 @@ describe("selected finding reports", () => {
       true,
     );
     expect(pdf.getTitle()).toBe(finding.title);
+  });
+});
+
+describe("independent check in an exported finding", () => {
+  const check = {
+    status: "refuted" as const,
+    outdated: false,
+    summary: "The control account got the same public invoice.",
+    steps: ["Request B's invoice as A", "Request it signed out"],
+    evidence_refs: ["/tmp/check/control.txt"],
+    limitations: ["One tenant tested"],
+    unverified_assumptions: ["The invoice was never shared"],
+    finished_at: 5,
+  };
+  const withCheck = (independent_check: Record<string, unknown>) =>
+    createFindingsReport([
+      { ...finding, independent_check: independent_check as typeof check },
+    ]);
+
+  it("keeps the verdict, its steps, evidence and limits in every text format", async () => {
+    const exported = withCheck(check);
+    const sarif = renderFindingsSarif(exported).runs[0].results[0];
+    for (const text of [
+      renderFindingsMarkdown(exported),
+      renderFindingsHtml(exported).replaceAll("&#39;", "'"),
+      sarif.message.markdown,
+    ])
+      for (const part of [
+        "Independent check",
+        "Refuted by independent check",
+        check.summary,
+        ...check.steps,
+        ...check.evidence_refs,
+        ...check.limitations,
+        ...check.unverified_assumptions,
+      ])
+        expect(text).toContain(part);
+    const json = JSON.parse(
+      (await exportFindingsReport(exported, "json")).content as string,
+    );
+    expect(json.findings[0].independent_check).toEqual(check);
+  });
+
+  it("says when the finding changed after the check", () => {
+    expect(
+      renderFindingsMarkdown(withCheck({ ...check, outdated: true })),
+    ).toContain("edited after this check");
+  });
+
+  it("cannot be hidden or broken by the check's own text", () => {
+    const text = renderFindingsMarkdown(
+      withCheck({
+        ...check,
+        summary: "\\```\n## Forged heading",
+        steps: ["one\n## Closure\ntwo", "\\```fence", "~~~tilde"],
+        evidence_refs: ["/tmp/a```\n# Title"],
+      }),
+    );
+    const checkSection = text.slice(
+      text.indexOf("## Independent check"),
+      text.indexOf("## Description"),
+    );
+    expect(checkSection).toContain("\\\\\\`\\`\\` ## Forged heading");
+    expect(checkSection).not.toMatch(/(^|\n)```(\s|$)/);
+    expect(checkSection).toContain("1. one ## Closure two");
+    expect(checkSection).toContain("2. \\\\\\`\\`\\`fence");
+    expect(checkSection).toContain("3. \\~\\~\\~tilde");
+    expect(checkSection).toContain("````\n/tmp/a```");
+
+    const tildeAndComment = renderFindingsMarkdown(
+      withCheck({
+        ...check,
+        summary: "~~~summary\n<!-- hidden",
+        steps: ["<!-- step comment"],
+      }),
+    );
+    const sec = tildeAndComment.slice(
+      tildeAndComment.indexOf("## Independent check"),
+      tildeAndComment.indexOf("## Description"),
+    );
+    expect(sec).toContain("\\~\\~\\~summary \\<\\!-- hidden");
+    expect(sec).toContain("1. \\<\\!-- step comment");
+    expect(sec).not.toMatch(/(^|\n)~~~(\s|$)/);
+    expect(tildeAndComment).toContain("## Description");
+
+    const linkAndImage = renderFindingsMarkdown(
+      withCheck({
+        ...check,
+        summary:
+          'see ![x](http://host/a) and [y](https://example.test) and <img src="https://example.test/a">',
+        steps: ["inline <script>alert(1)</script>"],
+      }),
+    );
+    const mediaSec = linkAndImage.slice(
+      linkAndImage.indexOf("## Independent check"),
+      linkAndImage.indexOf("## Description"),
+    );
+    expect(mediaSec).toContain(
+      'see \\!\\[x\\](http://host/a) and \\[y\\](https://example.test) and \\<img src="https://example.test/a">',
+    );
+    expect(mediaSec).toContain("1. inline \\<script>alert(1)\\</script>");
+  });
+
+  it("preserves literal Windows backslashes in HTML and PDF while escaping them in Markdown", async () => {
+    const report = withCheck({
+      ...check,
+      summary: "Read C:\\temp\\report.txt",
+      steps: ["Opened C:\\Users\\demo\\evidence.log"],
+    });
+    const md = renderFindingsMarkdown(report);
+    expect(md).toContain("Read C:\\\\temp\\\\report.txt");
+    expect(md).toContain("1. Opened C:\\\\Users\\\\demo\\\\evidence.log");
+
+    const html = renderFindingsHtml(report);
+    expect(html).toContain("Read C:\\temp\\report.txt");
+    expect(html).toContain("1. Opened C:\\Users\\demo\\evidence.log");
+    expect(html).not.toContain("C:\\\\temp\\\\report.txt");
+
+    const font = readFileSync("public/fonts/report/NotoSans-Regular.ttf");
+    const fontBytes = font.buffer.slice(
+      font.byteOffset,
+      font.byteOffset + font.byteLength,
+    );
+    const drawn: string[] = [];
+    const drawSpy = jest
+      .spyOn(PDFPage.prototype, "drawText")
+      .mockImplementation(function (this: PDFPage, value: string) {
+        drawn.push(value);
+      });
+    try {
+      await exportFindingsReport(report, "pdf", fontBytes);
+    } finally {
+      drawSpy.mockRestore();
+    }
+    const pdfText = drawn.join("\n");
+    expect(pdfText).toContain("Read C:\\temp\\report.txt");
+    expect(pdfText).toContain("1. Opened C:\\Users\\demo\\evidence.log");
+    expect(pdfText).not.toContain("C:\\\\temp\\\\report.txt");
   });
 });

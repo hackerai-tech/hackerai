@@ -178,10 +178,13 @@ import {
   createDelegateTaskTool,
   createWaitForAgentsTool,
 } from "@/lib/ai/tools/subagent-tools";
+import { createCheckFindingIndependently } from "@/lib/ai/tools/check-finding-independently";
 import {
+  currentUserRequest,
   findingCheckUserScope,
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
+import { findingFollowupPrompt } from "@/lib/findings/followup";
 import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
 import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
 import { UsageTracker } from "@/lib/usage-tracker";
@@ -253,12 +256,20 @@ const body = ts.transpileModule(
     },
   );
   ${declaration("delegationConfig")}
+  ${declaration("startCheck")}
   const config = delegationConfig();
-  const { checkCreatedFinding } = { ${namedProperty("checkCreatedFinding")} };
+  const { checkCreatedFinding, checkFindingOnDemand } = {
+    ${namedProperty("checkCreatedFinding")},
+    ${namedProperty("checkFindingOnDemand")},
+  };
   const tools = {
     ...otherTools,
     record_follow_up: createFollowUpTool(recordRunScopeUpdate),
     create_vulnerability_report: createFindingTool(checkCreatedFinding),
+    check_finding_independently: createCheckFindingIndependently(
+      toolContext,
+      checkFindingOnDemand,
+    ),
     ${property("delegate_task")},
     ${property("continue_agent")},
   };
@@ -291,6 +302,14 @@ const createFinding: Call = {
   tool: "create_vulnerability_report",
   input: {},
 };
+const checkFindingOnDemand: Call = {
+  tool: "check_finding_independently",
+  input: { finding_id: "finding-1" },
+};
+const onDemandPrompt = findingFollowupPrompt(
+  { finding_id: "finding-1", updated_at: 100 },
+  "check",
+);
 const recordFollowUp = (text: string, createdAt?: number): Call => ({
   tool: "record_follow_up",
   input: { text, ...(createdAt !== undefined ? { createdAt } : {}) },
@@ -305,6 +324,9 @@ function startRun(
   failRequest?: number,
   options?: {
     historyTruncated?: boolean;
+    userText?: string;
+    isAutoContinue?: boolean;
+    isAutomaticContinuation?: boolean;
     getBrowserHandoffNotes?: () => Promise<
       Array<{ id: string; text: string; createdAt?: number }>
     >;
@@ -376,7 +398,11 @@ function startRun(
     });
 
   const history: UIMessage[] = [
-    { id: "user-1", role: "user", parts: [{ type: "text", text: "Go" }] },
+    {
+      id: "user-1",
+      role: "user",
+      parts: [{ type: "text", text: options?.userText ?? "Go" }],
+    },
   ];
   const state = initAgentStreamState(history, {
     usedTokens: 0,
@@ -504,8 +530,12 @@ function startRun(
         return { success: true, finding_id: "finding-1", check };
       },
     }),
+    createCheckFindingIndependently,
     startFindingCheck,
     findingCheckUserScope,
+    currentUserRequest,
+    isAutoContinue: options?.isAutoContinue ?? false,
+    isAutomaticContinuation: options?.isAutomaticContinuation ?? false,
     getBrowserHandoffNotes: options?.getBrowserHandoffNotes ?? (async () => []),
     fetched: { historyTruncated: options?.historyTruncated ?? false },
     activeAbliteratedExperiment: undefined,
@@ -758,6 +788,58 @@ describe("the parent waits for its subagent", () => {
     await run.stream();
     expect(forced(run)).toEqual([undefined, undefined]);
     expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("after an on-demand finding check starts", async () => {
+    const run = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+    });
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("when an on-demand finding check reservation was saved but its reply was lost", async () => {
+    mockLoseReservationReply = true;
+    const run = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+    });
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
+  });
+
+  it("never looks up subagents when an on-demand finding check was not requested", async () => {
+    const run = startRun([checkFindingOnDemand]);
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, undefined]);
+    expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("excludes an earlier turn's on-demand request on an automatic continuation unless asked again in-run", async () => {
+    const resumed = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+      isAutomaticContinuation: true,
+    });
+    await resumed.stream();
+    expect(forced(resumed)).toEqual([undefined, undefined]);
+    expect(mockLookups).not.toHaveBeenCalled();
+
+    const reasked = startRun([checkFindingOnDemand], undefined, {
+      userText: "Test app.example.test",
+      isAutomaticContinuation: true,
+      claimSteers: async () => [
+        { id: "steer-req", text: onDemandPrompt, createdAt: 1_000 },
+      ],
+    });
+    await reasked.stream();
+    expect(forced(reasked)).toEqual([undefined, WAIT, undefined]);
+    expect(reasked.requests.at(-1)?.sawResult).toBe(true);
   });
 });
 
