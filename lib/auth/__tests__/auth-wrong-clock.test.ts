@@ -12,8 +12,6 @@ import {
 } from "../use-auth-from-authkit";
 import { tokenMatchesWorkOSSession } from "../workos-token-scope";
 
-jest.mock("next/navigation", () => ({ usePathname: () => "/c/chat-1" }));
-
 // The real Convex client and provider: they decide when a token is fetched,
 // and whether the app is signed in. Jest maps the package itself to a mock.
 const convexDist = "../../../node_modules/convex/dist/cjs/react";
