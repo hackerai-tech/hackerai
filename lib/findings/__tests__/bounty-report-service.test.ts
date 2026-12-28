@@ -1576,6 +1576,37 @@ describe("the independent check in a bug bounty report", () => {
     }
   });
 
+  it("redacts JSON Authorization headers and cookies containing internal brackets", async () => {
+    const jsonBearerRaw = 'json_devkey\\"part_98765';
+    const jsonBearerUnescaped = 'json_devkey"part_98765';
+    const parenTail = "marmalade_paren_99";
+    const bracketTail = "marmalade_bracket_88";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent {"Authorization":"Bearer ${jsonBearerRaw}"}. Echoed ${jsonBearerUnescaped}.`,
+      steps: [
+        `Sent Cookie: a=x)y; sid="${parenTail}". Echoed ${parenTail}.`,
+        `Sent Cookie: a=x]y; sid="${bracketTail}". Echoed ${bracketTail}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Confirmed by independent check");
+      expect(output).not.toContain("Withheld");
+      for (const secret of [
+        jsonBearerRaw,
+        jsonBearerRaw.replaceAll("\\", "\\\\"),
+        jsonBearerUnescaped,
+        parenTail,
+        bracketTail,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
   it("downloads a refuted finding only with the user's confirmation", async () => {
     check = { ...check, status: "refuted" };
     await expect(renderBountyReportDownload(on)).resolves.toMatchObject({

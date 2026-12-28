@@ -592,11 +592,11 @@ const PROSE_AUTH_VALUES = new Set([
   "valid",
 ]);
 const INLINE_AUTH_HEADER =
-  /\b((?:proxy-)?authorization)[ \t]*:[ \t]*["'`]?(bearer|basic|token|negotiate|ntlm|apikey)[ \t]+["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
-const INLINE_AUTH_START = /\b((?:proxy-)?authorization)[ \t]*:[ \t]*/gi;
+  /\b((?:proxy-)?authorization)["'`]?[ \t]*:[ \t]*["'`]?(bearer|basic|token|negotiate|ntlm|apikey)[ \t]+["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
+const INLINE_AUTH_START = /\b((?:proxy-)?authorization)["'`]?[ \t]*:[ \t]*/gi;
 const INLINE_DIGEST_START =
-  /\b(?:proxy-)?authorization[ \t]*:[ \t]*["'`]?digest[ \t]+/gi;
-const INLINE_COOKIE_START = /\b((?:set-)?cookie)[ \t]*:[ \t]*(["'`]?)/gi;
+  /\b(?:proxy-)?authorization["'`]?[ \t]*:[ \t]*["'`]?digest[ \t]+/gi;
+const INLINE_COOKIE_START = /\b((?:set-)?cookie)["'`]?[ \t]*:[ \t]*(["'`]?)/gi;
 const INLINE_TOKEN_HEADER =
   /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 const INLINE_SIGNATURE_OR_CRED_PARAM =
@@ -604,10 +604,10 @@ const INLINE_SIGNATURE_OR_CRED_PARAM =
 const DIGEST_SENSITIVE_PARAM = /^(?:response|nonce|cnonce)$/i;
 const HEADER_TOKEN_NAME_STICKY = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)[ \t]*=/y;
 const COOKIE_NAME_STICKY = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)=/y;
-// Bare Cookie/Digest values may contain apostrophes or backticks; keep scanning
-// until whitespace or header/prose delimiters rather than truncating silently.
+// Bare Cookie/Digest values may contain apostrophes, backticks, or internal
+// brackets; strip unmatched trailing ")" or "]" when prose wraps the header.
 const HEADER_BARE_VALUE_STICKY = /([^\s,;)\]]*)/y;
-const COOKIE_BARE_VALUE_STICKY = /([^\s,;)\]]*)/y;
+const COOKIE_BARE_VALUE_STICKY = /([^\s,;]*)/y;
 const DIGEST_SEP_STICKY = /[ \t]*,[ \t]*/y;
 const COOKIE_SEP_STICKY = /[ \t]*;[ \t]*/y;
 
@@ -618,7 +618,13 @@ const stripTrailingPunctuation = (value: string) =>
   value.replace(/[.,;:!?]+$/, "");
 
 const stripOuterWrapperQuote = (value: string, outerQuote: string) => {
-  const stripped = stripTrailingPunctuation(value);
+  let stripped = stripTrailingPunctuation(value);
+  while (
+    (stripped.endsWith(")") && !stripped.includes("(")) ||
+    (stripped.endsWith("]") && !stripped.includes("["))
+  ) {
+    stripped = stripTrailingPunctuation(stripped.slice(0, -1));
+  }
   if (outerQuote) {
     if (stripped.endsWith(`\\${outerQuote}`)) {
       return stripped.slice(0, -2);
@@ -725,6 +731,41 @@ const preHeaderWrapperQuote = (text: string, index: number): string => {
   return prev === '"' || prev === "'" || prev === "`" ? prev : "";
 };
 
+const scanDigestParams = (
+  text: string,
+  startPos: number,
+  wrapper: string,
+  values: string[],
+): boolean => {
+  let pos = startPos;
+  while (pos < text.length) {
+    HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
+    const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);
+    if (!nameMatch) break;
+    pos = HEADER_TOKEN_NAME_STICKY.lastIndex;
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+      pos++;
+    }
+    const val = scanHeaderValue(text, pos, HEADER_BARE_VALUE_STICKY);
+    if (!val.ok) return false;
+    pos = val.next;
+    if (DIGEST_SENSITIVE_PARAM.test(nameMatch[1])) {
+      const raw = val.quoted
+        ? val.raw
+        : stripOuterWrapperQuote(val.raw, wrapper);
+      addDecodedVariant(values, raw);
+      if (val.unescaped !== val.raw) {
+        addDecodedVariant(values, val.unescaped);
+      }
+    }
+    DIGEST_SEP_STICKY.lastIndex = pos;
+    const sep = DIGEST_SEP_STICKY.exec(text);
+    if (!sep) break;
+    pos = DIGEST_SEP_STICKY.lastIndex;
+  }
+  return true;
+};
+
 const extractInlineCheckCredentials = (
   text: string,
 ): { headerLines: string[]; values: string[]; incomplete: boolean } => {
@@ -750,10 +791,32 @@ const extractInlineCheckCredentials = (
         if (!scanned.closed) {
           return { headerLines, values, incomplete: true };
         }
-        const trimmed = scanned.raw.trim();
-        const firstWord = trimmed.split(/\s+/)[0]?.toLowerCase() ?? "";
-        // Skip scheme-prefixed quoted headers (handled by scheme/Digest scanners).
-        if (KNOWN_AUTH_SCHEMES.has(firstWord)) continue;
+        const trimmedRaw = scanned.raw.trim();
+        const schemeMatch = trimmedRaw.match(/^([A-Za-z]+)[ \t]+(.+)$/);
+        const scheme = schemeMatch?.[1]?.toLowerCase() ?? "";
+        if (schemeMatch && KNOWN_AUTH_SCHEMES.has(scheme)) {
+          if (scheme === "digest") {
+            const unescapedTail = scanned.unescaped
+              .trim()
+              .replace(/^digest[ \t]+/i, "");
+            if (
+              !scanDigestParams(unescapedTail, 0, "", values) ||
+              !scanDigestParams(schemeMatch[2], 0, "", values)
+            ) {
+              return { headerLines, values, incomplete: true };
+            }
+          } else {
+            addDecodedVariant(values, schemeMatch[2]);
+            const unescapedTail = scanned.unescaped
+              .trim()
+              .replace(/^[A-Za-z]+[ \t]+/, "");
+            if (unescapedTail !== schemeMatch[2]) {
+              addDecodedVariant(values, unescapedTail);
+            }
+          }
+          continue;
+        }
+        if (KNOWN_AUTH_SCHEMES.has(trimmedRaw.toLowerCase())) continue;
         addDecodedVariant(values, scanned.raw);
         if (scanned.unescaped !== scanned.raw) {
           addDecodedVariant(values, scanned.unescaped);
@@ -796,34 +859,10 @@ const extractInlineCheckCredentials = (
       headerLines.push(`${match[1]}: ${raw}`);
     }
     for (const match of text.matchAll(INLINE_DIGEST_START)) {
-      let pos = (match.index ?? 0) + match[0].length;
+      const startPos = (match.index ?? 0) + match[0].length;
       const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
-      while (pos < text.length) {
-        HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
-        const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);
-        if (!nameMatch) break;
-        pos = HEADER_TOKEN_NAME_STICKY.lastIndex;
-        while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
-          pos++;
-        }
-        const val = scanHeaderValue(text, pos, HEADER_BARE_VALUE_STICKY);
-        if (!val.ok) {
-          return { headerLines, values, incomplete: true };
-        }
-        pos = val.next;
-        if (DIGEST_SENSITIVE_PARAM.test(nameMatch[1])) {
-          const raw = val.quoted
-            ? val.raw
-            : stripOuterWrapperQuote(val.raw, wrapper);
-          addDecodedVariant(values, raw);
-          if (val.unescaped !== val.raw) {
-            addDecodedVariant(values, val.unescaped);
-          }
-        }
-        DIGEST_SEP_STICKY.lastIndex = pos;
-        const sep = DIGEST_SEP_STICKY.exec(text);
-        if (!sep) break;
-        pos = DIGEST_SEP_STICKY.lastIndex;
+      if (!scanDigestParams(text, startPos, wrapper, values)) {
+        return { headerLines, values, incomplete: true };
       }
     }
     for (const match of text.matchAll(INLINE_COOKIE_START)) {
