@@ -44,15 +44,6 @@ const helper = existsSync(HELPER_PATH) ? await load(HELPER_PATH) : undefined;
 const { createChildCompletionProbe } = await load(
   join(ENTRY, "child-completion-probe.js"),
 );
-const [
-  { dropInheritedRunToken },
-  { dropInheritedTelemetryToken },
-  { pickStartupOnlyEnv, startupOnlyEnvNotApplied },
-] = await Promise.all(
-  ["runTokenEnv.js", "telemetryTokenEnv.js", "startupEnv.js"].map((file) =>
-    load(join(ENTRY, file)),
-  ),
-);
 // A baseline worker never calls the helper; a missing one fails loudly if used.
 const missingHelper = () => {
   throw new Error("S2 uncaught helper is not installed");
@@ -78,8 +69,6 @@ export function workerParts(source = readFileSync(WORKER_SOURCE, "utf8")) {
     )
       add(node.name.text, node);
     else if (
-      // The image warm-up mode registers its own handler inside a function.
-      node.parent === sf &&
       ts.isExpressionStatement(node) &&
       ts.isCallExpression(node.expression) &&
       node.expression.expression.getText(sf) === "process.on" &&
@@ -119,9 +108,8 @@ const parts = workerParts();
 const instantiate = new Function(
   "h",
   `
- const { process, console, populateEnv, standardInputStreamManager, standardTraceContextManager, initializeUsageManager, getEnvVar, getNumberEnvVar, standardRunTimelineMetricsManager, TaskRunContext, taskContext, bootstrap, resourceCatalog, runMetadataManager, TaskExecutor, TaskRunErrorCodes, standardHeartbeatsManager, usage, timeout, NO_FILE_CONTEXT, standardLocalsManager, standardLifecycleHooksManager, waitUntilManager, standardRealtimeStreamsManager, standardSessionStreamManager, durableClock, resetIdempotencyKeyCatalog, waitUntil, createChildCompletionProbe, createS2UncaughtProbe, annotateS2Uncaught, pickStartupOnlyEnv, startupOnlyEnvNotApplied, dropInheritedRunToken, dropInheritedTelemetryToken, initializeApiManagers, standardSignalsManager } = h;
- let _execution, _isRunning = false, _isCancelled = false, _tracingSDK, _executionMeasurement, _cancelController = new AbortController(), _lastFlushPromise, _sharedWorkerRuntime, _parentFlushReceipt, _s2UncaughtProbe, _lastEnv, _executionCount = 0, _preloaded;
- const _startupEnv = pickStartupOnlyEnv(process.env ?? {});
+ const { process, console, populateEnv, standardInputStreamManager, standardTraceContextManager, initializeUsageManager, getEnvVar, getNumberEnvVar, standardRunTimelineMetricsManager, TaskRunContext, taskContext, bootstrap, resourceCatalog, runMetadataManager, TaskExecutor, TaskRunErrorCodes, standardHeartbeatsManager, usage, timeout, NO_FILE_CONTEXT, standardLocalsManager, standardLifecycleHooksManager, waitUntilManager, standardRealtimeStreamsManager, standardSessionStreamManager, durableClock, resetIdempotencyKeyCatalog, waitUntil, createChildCompletionProbe, createS2UncaughtProbe, annotateS2Uncaught } = h;
+ let _execution, _isRunning = false, _isCancelled = false, _tracingSDK, _executionMeasurement, _cancelController = new AbortController(), _lastFlushPromise, _sharedWorkerRuntime, _parentFlushReceipt, _s2UncaughtProbe, _lastEnv, _executionCount = 0;
  ${parts.safeSend}
  ${parts.reset}
  ${parts.uncaught}
@@ -240,12 +228,6 @@ export function createWorker({
     createChildCompletionProbe,
     createS2UncaughtProbe: helper?.createS2UncaughtProbe ?? missingHelper,
     annotateS2Uncaught: helper?.annotateS2Uncaught ?? missingHelper,
-    pickStartupOnlyEnv,
-    startupOnlyEnvNotApplied,
-    dropInheritedRunToken,
-    dropInheritedTelemetryToken,
-    initializeApiManagers() {},
-    standardSignalsManager: reset,
   });
   return {
     ...scope,

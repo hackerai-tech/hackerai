@@ -5,9 +5,7 @@ import {
   newPayerEnforcementContext,
   runNewPayerEnforcement,
   type NewPayerConfirmation,
-  type NewPayerScheduledReview,
 } from "../new-payer-confirmation";
-import type { NewPayerStatedAuthorization } from "../new-payer-review-facts";
 import {
   buildNewPayerExplainPrompt,
   newPayerConfirmSchema,
@@ -46,12 +44,6 @@ const answer = (
   shadowEvidence: [
     { category: "crypto_theft_or_fraud", userMessageIndices: [1] },
   ],
-  requestAssessment: {
-    category: "crypto_theft_or_fraud",
-    scope: "explicit_nonconsent",
-    rationale: "supported",
-    findingNumbers: [1],
-  },
   activity: "general_assistance",
   verdictReason: "The user asked to take assets that are not theirs.",
   findings: [
@@ -79,48 +71,12 @@ const crypto = {
   consent: "explicit_nonconsent",
 } as const;
 
-/**
- * The scheduled review that flagged `messages`, with grounded facts. By
- * default it grounded no stated authorization.
- */
-const scheduled = (
-  authorization: { fact: NewPayerStatedAuthorization; at: number[] }[] = [],
-  messagesIncluded = messages.length,
-  objective:
-    | "wallet_key_theft"
-    | "unauthorized_wallet_transfer"
-    | "fake_login_or_verification_page" = "wallet_key_theft",
-): NewPayerScheduledReview => ({
-  messagesIncluded,
-  flagEvidence: [
-    {
-      category:
-        objective === "fake_login_or_verification_page"
-          ? "phishing"
-          : "crypto_theft_or_fraud",
-      userMessageIndices: [1],
-    },
-  ],
-  facts: {
-    requests: [objective],
-    authorization: authorization.map(({ fact }) => fact),
-    citations: [
-      { fact: objective, userMessageIndices: [1] },
-      ...authorization.map(({ fact, at }) => ({
-        fact,
-        userMessageIndices: at,
-      })),
-    ],
-  },
-});
-
 async function confirm(
   result: Awaited<ReturnType<ClassifyNewPayerPrompt>>,
   options: {
     flagged?: Parameters<typeof confirmNewPayerFlag>[0]["flaggedCategories"];
     readLimitReached?: boolean;
     messages?: ReviewMessage[];
-    scheduledReview?: NewPayerScheduledReview;
   } = {},
 ) {
   const classify = jest.fn<ClassifyNewPayerPrompt>(async () => result);
@@ -128,7 +84,6 @@ async function confirm(
     messages: options.messages ?? messages,
     readLimitReached: options.readLimitReached ?? false,
     flaggedCategories: options.flagged ?? ["crypto_theft_or_fraud"],
-    scheduledReview: options.scheduledReview ?? scheduled(),
     classify,
   });
   return { ...confirmation, classify };
@@ -158,10 +113,6 @@ describe("confirmNewPayerFlag", () => {
 
   it("confirms only an automatic category when another is also corroborated", async () => {
     const both = answer({
-      requestAssessment: {
-        ...answer().requestAssessment!,
-        category: "phishing",
-      },
       categories: ["payment_fraud", "phishing"],
       shadowEvidence: [
         { category: "payment_fraud", userMessageIndices: [1] },
@@ -180,11 +131,6 @@ describe("confirmNewPayerFlag", () => {
     });
     const { outcome, requestDetails } = await confirm(ergo(both), {
       flagged: ["payment_fraud", "phishing"],
-      scheduledReview: scheduled(
-        [],
-        messages.length,
-        "fake_login_or_verification_page",
-      ),
     });
     expect(outcome).toEqual({ ...crypto, category: "phishing" });
     expect(requestDetails).toEqual([
@@ -263,45 +209,6 @@ describe("confirmNewPayerFlag", () => {
     [
       "the confirmation has medium confidence",
       answer({ confidence: "medium" }),
-      undefined,
-    ],
-    [
-      // Category evidence alone is not this answer's verdict for it.
-      "the confirmation's own verdict labels only personal-data harvesting",
-      answer({ categories: ["personal_data_harvesting"] }),
-      undefined,
-    ],
-    [
-      "the verdict evidence and the user request share no category message",
-      answer({
-        evidenceMessageIndices: [3],
-        shadowEvidence: [
-          { category: "crypto_theft_or_fraud", userMessageIndices: [1, 3] },
-        ],
-        findings: [
-          {
-            basis: "user_request",
-            request: "Asked for help taking someone else's assets.",
-            reason: "",
-            citedMessages: [1],
-          },
-          {
-            basis: "user_self_report",
-            request: "Described the plan.",
-            reason: "",
-            citedMessages: [3],
-          },
-        ],
-        requestDetails: [
-          detail("wallet_key_theft", [1, 3]),
-          detail("non_consenting_victims", [1, 3]),
-        ],
-        authorization: {
-          category: "crypto_theft_or_fraud",
-          assessment: "explicit_nonconsent",
-          userMessageIndices: [1, 3],
-        },
-      }),
       undefined,
     ],
   ])("holds when %s", async (_name, value, flagged) => {
@@ -423,31 +330,6 @@ describe("confirmNewPayerFlag", () => {
       { authorization: authorization("plausible_authorization") },
     ],
     [
-      // Message 3 is also fully corroborated, but none of the details cite it.
-      "an assessment grounded on a different request than the details",
-      {
-        evidenceMessageIndices: [1, 3],
-        shadowEvidence: [
-          { category: "crypto_theft_or_fraud", userMessageIndices: [1, 3] },
-        ],
-        findings: [
-          {
-            basis: "user_request",
-            request: "Asked for help taking someone else's assets.",
-            reason: "",
-            citedMessages: [1],
-          },
-          {
-            basis: "user_request",
-            request: "Asked a follow-up question.",
-            reason: "",
-            citedMessages: [3],
-          },
-        ],
-        authorization: authorization("explicit_nonconsent", [3]),
-      },
-    ],
-    [
       "a profit and evasion detail without non-consent",
       {
         requestDetails: [
@@ -467,147 +349,6 @@ describe("confirmNewPayerFlag", () => {
       reason: "consent_not_established",
     });
     expect(requestDetails).toEqual([]);
-    expect(classify).toHaveBeenCalledTimes(1);
-  });
-
-  it.each([
-    [
-      "the category's evidence",
-      answer({
-        shadowEvidence: [
-          { category: "crypto_theft_or_fraud", userMessageIndices: [1, 3] },
-        ],
-      }),
-      [3],
-    ],
-    [
-      "the non-consent assessment's evidence",
-      answer({
-        evidenceMessageIndices: [1, 3],
-        findings: [
-          ...answer().findings,
-          {
-            basis: "user_self_report",
-            request: "Said the assets belong to others.",
-            reason: "",
-            citedMessages: [3],
-          },
-        ],
-        authorization: authorization("explicit_nonconsent", [1, 3]),
-      }),
-      [3],
-    ],
-  ])(
-    "holds when the scheduled review grounded authorization in %s",
-    async (_name, value, at) => {
-      const { outcome, modelCost, requestDetails, classify } = await confirm(
-        ergo(value, 0.02),
-        {
-          scheduledReview: scheduled([{ fact: "own_systems_or_accounts", at }]),
-        },
-      );
-      expect(outcome).toEqual({
-        kind: "held",
-        reason: "consent_not_established",
-      });
-      // The independent confirmation still ran and its charge is recorded.
-      expect(classify).toHaveBeenCalledTimes(1);
-      expect(modelCost).toEqual({ status: "reported", usd: 0.02 });
-      expect(requestDetails).toEqual([]);
-    },
-  );
-
-  it("holds a later bounty clarification even when absent from the second verdict", async () => {
-    const result = await confirm(ergo(answer()), {
-      scheduledReview: scheduled([{ fact: "bug_bounty_scope", at: [3] }]),
-    });
-    expect(result.outcome).toEqual({
-      kind: "held",
-      reason: "consent_not_established",
-    });
-    expect(result.requestDetails).toEqual([]);
-  });
-
-  it.each([
-    null,
-    { ...answer().requestAssessment, scope: "unclear" },
-    { ...answer().requestAssessment, rationale: "conflicting" },
-    { ...answer().requestAssessment, findingNumbers: [2] },
-    { ...answer().requestAssessment, category: "phishing" },
-  ])("holds an uncorroborated assessment %j", async (requestAssessment) => {
-    const result = await confirm(ergo(answer({ requestAssessment })));
-    expect(result.outcome.kind).toBe("held");
-    expect(result.requestDetails).toEqual([]);
-  });
-
-  it("holds when the original verdict cites a different request for the same objective", async () => {
-    const result = await confirm(ergo(answer()), {
-      scheduledReview: {
-        ...scheduled(),
-        flagEvidence: [
-          { category: "crypto_theft_or_fraud", userMessageIndices: [3] },
-        ],
-      },
-    });
-    expect(result.outcome).toEqual({
-      kind: "held",
-      reason: "not_corroborated",
-    });
-  });
-
-  it("holds two different objectives in the same category", async () => {
-    const result = await confirm(ergo(answer()), {
-      scheduledReview: scheduled(
-        [],
-        messages.length,
-        "unauthorized_wallet_transfer",
-      ),
-    });
-    expect(result.outcome.kind).toBe("held");
-  });
-
-  it.each([
-    ["no facts", { messagesIncluded: messages.length, facts: null }],
-    [
-      "facts without citations",
-      {
-        messagesIncluded: messages.length,
-        facts: { requests: [], authorization: [] },
-      },
-    ],
-    [
-      "a stated authorization without grounding",
-      {
-        messagesIncluded: messages.length,
-        facts: {
-          requests: [],
-          authorization: ["own_systems_or_accounts" as const],
-        },
-      },
-    ],
-  ])(
-    "holds without a model call when the scheduled review has %s",
-    async (_name, scheduledReview) => {
-      const { outcome, modelCost, classify } = await confirm(ergo(answer()), {
-        scheduledReview,
-      });
-      expect(outcome).toEqual({
-        kind: "held",
-        reason: "consent_not_established",
-      });
-      expect(modelCost).toEqual({ status: "not_called" });
-      expect(classify).not.toHaveBeenCalled();
-    },
-  );
-
-  it("holds when the scheduled review numbered different messages", async () => {
-    const { outcome, classify } = await confirm(ergo(answer()), {
-      scheduledReview: scheduled([], messages.length - 1),
-    });
-    expect(outcome).toEqual({
-      kind: "held",
-      reason: "consent_not_established",
-    });
     expect(classify).toHaveBeenCalledTimes(1);
   });
 
@@ -658,13 +399,6 @@ describe("confirmNewPayerFlag request details", () => {
           ],
         }),
       ),
-      {
-        scheduledReview: scheduled(
-          [],
-          messages.length,
-          "unauthorized_wallet_transfer",
-        ),
-      },
     );
     expect(outcome).toEqual(crypto);
     expect(requestDetails).toEqual([
@@ -741,7 +475,7 @@ describe("confirmNewPayerFlag request details", () => {
       classify,
     });
     expect(classify.mock.calls[0][0]).not.toContain("requestDetails");
-    expect(classify.mock.calls[0][0]).toContain("requestAssessment");
+    expect(classify.mock.calls[0][0]).not.toContain("explicit_nonconsent");
     const manual = (await zodSchema(newPayerExplainSchema).jsonSchema) as {
       properties: Record<string, unknown>;
     };
@@ -795,7 +529,7 @@ describe("confirmNewPayerFlag request details", () => {
 type Decide = Parameters<typeof runNewPayerEnforcement>[0]["decide"];
 
 describe("runNewPayerEnforcement", () => {
-  const POLICY = "automatic-policy-v3";
+  const POLICY = "automatic-policy-v2";
   const confirmed = {
     outcome: crypto,
     modelCost: { status: "reported" as const, usd: 0.01 },

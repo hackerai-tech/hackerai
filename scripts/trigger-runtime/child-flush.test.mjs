@@ -65,7 +65,7 @@ const { createS2UncaughtProbe } = part("completion").includes(
 const instantiate = new Function(
   "h",
   `
- const { standardLocalsManager, standardLifecycleHooksManager, standardRunTimelineMetricsManager, usage, timeout, runMetadataManager, waitUntilManager, standardRealtimeStreamsManager, standardInputStreamManager, standardSessionStreamManager, durableClock, taskContext, standardTraceContextManager, standardHeartbeatsManager, resetIdempotencyKeyCatalog, waitUntil, promiseWithResolvers, setTimeout, resourceCatalog, NO_FILE_CONTEXT, getNumberEnvVar, tracer, process, console, createChildCompletionProbe, createS2UncaughtProbe, startupEnvNotApplied, standardSignalsManager } = h;
+ const { standardLocalsManager, standardLifecycleHooksManager, standardRunTimelineMetricsManager, usage, timeout, runMetadataManager, waitUntilManager, standardRealtimeStreamsManager, standardInputStreamManager, standardSessionStreamManager, durableClock, taskContext, standardTraceContextManager, standardHeartbeatsManager, resetIdempotencyKeyCatalog, waitUntil, promiseWithResolvers, setTimeout, resourceCatalog, NO_FILE_CONTEXT, getNumberEnvVar, tracer, process, console, createChildCompletionProbe, createS2UncaughtProbe } = h;
  let _execution, _isRunning = false, _isCancelled = false, _tracingSDK = h.tracingSDK, _executionMeasurement, _cancelController = new AbortController(), _lastFlushPromise, _sharedWorkerRuntime, _parentFlushReceipt, _s2UncaughtProbe;
  ${functions.map(part).join("\n")}
  const FLUSH = ${part("FLUSH")};
@@ -105,8 +105,6 @@ function worker() {
     standardRealtimeStreamsManager: noop,
     standardInputStreamManager: noop,
     standardSessionStreamManager: noop,
-    standardSignalsManager: noop,
-    startupEnvNotApplied: [],
     durableClock: noop,
     resetIdempotencyKeyCatalog() {},
     waitUntil: { register() {} },
@@ -252,10 +250,10 @@ function execute(
 /** Expected receipt attributes; undefined overrides mean the field is omitted. */
 function receiptOf(phase, overrides = {}) {
   const attributes = {
-    version: 2,
+    version: 1,
     association: "current_child_context",
     phase,
-    parent_keeps_process: true,
+    disable_context: true,
     worker_running: false,
     worker_cancelled: false,
     process_connected: true,
@@ -314,29 +312,6 @@ test("completion cleanup FLUSH ends one live receipt before the original flush e
   assert.doesNotMatch(JSON.stringify(w.spans), /PRIVATE_/);
 });
 
-test("the parent sets the receipt's parent_keeps_process flag only when it leaves the process running", async () => {
-  const { TaskRunProcess } = await import(
-    pathToFileURL(join(cli, "dist/esm/executions/taskRunProcess.js"))
-  );
-  const flagSentBy = async (act) => {
-    const process = new TaskRunProcess({});
-    const sent = [];
-    process._ipc = {
-      async sendWithAck(type, message) {
-        sent.push([type, message.disableContext]);
-      },
-    };
-    await act(process);
-    return sent;
-  };
-  assert.deepEqual(await flagSentBy((p) => p.cleanup(true)), [
-    ["FLUSH", false],
-  ]);
-  assert.deepEqual(await flagSentBy((p) => p.cleanup(false)), [
-    ["FLUSH", true],
-  ]);
-});
-
 test("FLUSH before any completion probe emits nothing and keeps the original flush", async () => {
   const w = worker();
   await flush(w);
@@ -369,7 +344,7 @@ test("FLUSH after probe creation but before the packet is the ambiguity control,
   assert.deepEqual(
     w.receipts()[0].attributes,
     receiptOf("packet_pending", {
-      parent_keeps_process: false,
+      disable_context: false,
       worker_running: true,
     }),
   );
@@ -525,7 +500,7 @@ test("hostile values are reduced to strict booleans and omitted attempts", async
   assert.deepEqual(
     w.receipts()[0].attributes,
     receiptOf("returned_unacknowledged", {
-      parent_keeps_process: false,
+      disable_context: false,
       process_connected: false,
       result_ok: false,
       attempt: undefined,

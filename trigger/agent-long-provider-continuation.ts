@@ -2,7 +2,7 @@
  * Trigger Sessions replaces a session's dead run by re-triggering its saved
  * base payload with `continuation: true`, the session's `sessionId`, the dead
  * run's `previousRunId`, and `messages`, `message` and `trigger` set to
- * undefined (Trigger v4.9.10 `ensureRunForSession`). JSON drops those keys, so
+ * undefined (Trigger v4.7.7 `ensureRunForSession`). JSON drops those keys, so
  * the replacement carries no input and owns no work: agent-long keeps no
  * Trigger session state to resume. App flags never select this path.
  */

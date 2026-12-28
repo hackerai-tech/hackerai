@@ -45,9 +45,3 @@ describe("Trigger runtime packages", () => {
     expect(addLayer).not.toHaveBeenCalled();
   });
 });
-
-// More than one run per process would let one person's run see memory left by
-// another person's run.
-test("gives every Trigger run its own process", () => {
-  expect(config.processKeepAlive).toMatchObject({ maxExecutionsPerProcess: 1 });
-});

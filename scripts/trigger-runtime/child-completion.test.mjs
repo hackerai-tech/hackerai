@@ -57,7 +57,7 @@ const { createS2UncaughtProbe } = completion.includes("createS2UncaughtProbe")
 const execute = new (Object.getPrototypeOf(async function () {}).constructor)(
   "h",
   `
- const { execution, executor, ctx, standardHeartbeatsManager, runMetadataManager, usage, timeout, _cancelController, resourceCatalog, NO_FILE_CONTEXT, sender, tracer, standardTraceContextManager, process, console, createChildCompletionProbe, createS2UncaughtProbe, taskContext, startupEnvNotApplied, standardSignalsManager } = h;
+ const { execution, executor, ctx, standardHeartbeatsManager, runMetadataManager, usage, timeout, _cancelController, resourceCatalog, NO_FILE_CONTEXT, sender, tracer, standardTraceContextManager, process, console, createChildCompletionProbe, createS2UncaughtProbe, taskContext } = h;
  let _execution, _isRunning=false, _isCancelled=false, _executionMeasurement, completionProbe, _s2UncaughtProbe;
  const getNumberEnvVar = (_name, fallback) => fallback;
  const signalState = { setRunning: (v) => _isRunning=v, setCancelled: (v) => _isCancelled=v };
@@ -193,8 +193,6 @@ function fixture({
     createChildCompletionProbe,
     createS2UncaughtProbe,
     taskContext: { isRunDisabled: false },
-    startupEnvNotApplied: [],
-    standardSignalsManager: { reset() {} },
   };
   return { h, events, spans, packets, result, run: () => execute(h) };
 }

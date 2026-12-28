@@ -107,10 +107,10 @@ const ORIGIN = "https://api.trigger.dev";
 const MARKER = JSON.stringify({ type: "agent_wait_stopped" });
 const tokensByKey = new Map();
 const tokensById = new Map();
-const json = (status, body, headers) =>
+const json = (status, body) =>
   new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json", ...headers },
+    headers: { "content-type": "application/json" },
   });
 /** Never answers; rejects once the caller's own signal aborts. */
 const stalled = (signal, attempt) =>
@@ -179,17 +179,11 @@ globalThis.fetch = async (input, init = {}) => {
     const origin = current.foreignCallback
       ? "https://callbacks.fixture.invalid"
       : ORIGIN;
-    // The platform signs the token's public access; without this header the SDK
-    // sends a second request for it.
-    return json(
-      200,
-      {
-        id: token.id,
-        isCached: Boolean(cached),
-        url: `${origin}/api/v1/waitpoints/tokens/${token.id}/callback/${token.hash}`,
-      },
-      { "x-trigger-jwt": "fixture-not-a-credential" },
-    );
+    return json(200, {
+      id: token.id,
+      isCached: Boolean(cached),
+      url: `${origin}/api/v1/waitpoints/tokens/${token.id}/callback/${token.hash}`,
+    });
   }
   // /engine/v1/runs/{run}/waitpoints/tokens/{id}/wait
   if (path[1] === "engine" && path[8] === "wait") {

@@ -19,7 +19,7 @@ export type AgentApprovalWaitCancellationRecord =
 
 /** The subset of a Trigger Session `.in` channel used by approval waits. */
 export type AgentApprovalSessionInput<T> = {
-  // SDK 4.9.10 accepts only a period string here, not a Date.
+  // SDK 4.7.7 accepts only a period string here, not a Date.
   wait(options: {
     timeout: string;
   }): PromiseLike<AgentApprovalSessionWaitResult<T>>;

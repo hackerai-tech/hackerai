@@ -792,7 +792,7 @@ describe("web request correlation at Agent dispatch", () => {
   );
 
   describe("Trigger sessions.start on a closed session", () => {
-    // Shape of the pinned Trigger 4.9.10 ConflictError for this JSON error;
+    // Shape of the pinned Trigger 4.7.7 ConflictError for this JSON error;
     // Trigger rejects it before creating or reusing a run.
     const closedSession = () =>
       Object.assign(
@@ -839,10 +839,10 @@ describe("web request correlation at Agent dispatch", () => {
   });
 
   describe("Trigger sessions.start body limit", () => {
-    // Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.9.10)
-    // caps the JSON body at 32 KiB and returns this 413 before creating a
-    // session or run. The SDK posts JSON.stringify(body) unchanged, so this
-    // fake measures that exact serialized envelope.
+    // Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.7.7,
+    // unchanged in v4.8.4) caps the JSON body at 32 KiB and returns this 413
+    // before creating a session or run. The SDK posts JSON.stringify(body)
+    // unchanged, so this fake measures that exact serialized envelope.
     const TRIGGER_SESSIONS_START_MAX_BYTES = 32 * 1024;
     const serializedBytes = (body: unknown) =>
       Buffer.byteLength(JSON.stringify(body), "utf8");

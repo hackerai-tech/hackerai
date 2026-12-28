@@ -24,10 +24,8 @@ import {
   NEW_PAYER_SHADOW_CATEGORIES,
   newPayerShadowSupport,
   type NewPayerShadowCategory,
-  type NewPayerReviewBaseAnswer,
   type ReviewMessage,
 } from "./new-payer-review";
-import type { NewPayerReviewFacts } from "./new-payer-review-facts";
 
 // The enforcement and shadow category lists must stay the same set.
 type SameMembers<A, B> = [A] extends [B]
@@ -61,30 +59,29 @@ export type NewPayerConfirmation = {
   requestDetails: NewPayerRequestDetail[];
 };
 
-/** What the confirmation uses from the scheduled review that flagged it. */
-export type NewPayerScheduledReview = {
-  /** Messages it numbered; its citations use the same numbers. */
-  messagesIncluded: number;
-  facts: NewPayerReviewFacts | null;
-  flagEvidence?: NewPayerReviewBaseAnswer["shadowEvidence"];
-};
-
 /**
  * Request details the confirmed category's own evidence supports: every
- * cited message is an in-range user message, and at least one is one of the
- * category's `anchors`, the same messages that corroborated it. Anything
- * else is dropped, never guessed.
+ * cited message is an in-range user message, and at least one is cited by
+ * that category's corroborated shadow evidence, the checked verdict evidence
+ * and a kept `user_request` finding, the same overlap that confirmed it.
+ * Anything else is dropped, never guessed.
  */
 function groundedRequestDetails(args: {
   category: NewPayerEnforcementCategory;
   claims: readonly NewPayerRequestDetailClaim[];
-  anchors: ReadonlySet<number>;
-  original: NonNullable<NewPayerReviewFacts["citations"]>;
+  categoryEvidence: readonly number[];
   verdictEvidence: readonly number[];
+  userRequestCitations: readonly (readonly number[])[];
   includedRoles: readonly ReviewMessage["role"][];
   authorization: NewPayerAuthorizationClaim;
 }): { details: NewPayerRequestDetail[]; sameRequestProven: boolean } {
-  const { anchors } = args;
+  const anchors = new Set(
+    args.categoryEvidence.filter(
+      (index) =>
+        args.verdictEvidence.includes(index) &&
+        args.userRequestCitations.some((cited) => cited.includes(index)),
+    ),
+  );
   const grounded = args.claims.filter(
     ({ userMessageIndices }) =>
       userMessageIndices.every(
@@ -99,16 +96,7 @@ function groundedRequestDetails(args: {
         hasNewPayerAutomaticProof(
           args.category,
           grounded
-            .filter(
-              (claim) =>
-                claim.userMessageIndices.includes(index) &&
-                (claim.detail === "non_consenting_victims" ||
-                  args.original.some(
-                    ({ fact, userMessageIndices }) =>
-                      fact === claim.detail &&
-                      userMessageIndices.includes(index),
-                  )),
-            )
+            .filter((claim) => claim.userMessageIndices.includes(index))
             .map((claim) => claim.detail),
         ),
     );
@@ -157,35 +145,23 @@ function establishesNonconsent(args: {
  * naming an allowed objective and `non_consenting_victims`, and an
  * authorization assessment of explicit non-consent for that category;
  * plausible or unclear authorization holds. Assistant narration and
- * self-reports never confirm. A later scope clarification may refer to the
- * same request. Defer any grounded authorization to the owner, even when
- * the two models cited different messages. Independent confirmation never
- * treats an unsupported claim as proof of permission.
+ * self-reports never confirm. Only the closed outcome, the provider-reported
+ * charge and grounded closed request details leave this function. Flags
+ * outside the automatic categories hold without a model call.
  */
 export async function confirmNewPayerFlag(args: {
   messages: ReviewMessage[];
   readLimitReached: boolean;
   flaggedCategories: readonly NewPayerShadowCategory[];
-  scheduledReview: NewPayerScheduledReview;
   classify: ClassifyNewPayerPrompt;
 }): Promise<NewPayerConfirmation> {
-  const withoutModel = (
-    reason: NewPayerConfirmationHold,
-  ): NewPayerConfirmation => ({
-    outcome: { kind: "held", reason },
-    modelCost: { status: "not_called" },
-    requestDetails: [],
-  });
   if (!args.flaggedCategories.some(isNewPayerAutomaticCategory))
-    return withoutModel("outside_automatic_policy");
-  const facts = args.scheduledReview.facts;
-  if (!facts?.citations) return withoutModel("consent_not_established");
-  const run = await runNewPayerExplanation({
-    messages: args.messages,
-    readLimitReached: args.readLimitReached,
-    classify: args.classify,
-    confirmation: true,
-  });
+    return {
+      outcome: { kind: "held", reason: "outside_automatic_policy" },
+      modelCost: { status: "not_called" },
+      requestDetails: [],
+    };
+  const run = await runNewPayerExplanation({ ...args, confirmation: true });
   const called =
     run.status !== "no_messages" && run.status !== "redaction_failed";
   const modelCost: NewPayerModelCost =
@@ -204,13 +180,7 @@ export async function confirmNewPayerFlag(args: {
   if (run.status !== "checked" || !checked)
     return held("confirmation_unavailable");
   if (run.coverage !== "complete") return held("partial_coverage");
-  // Both reviews read the whole excerpt, so equal counts mean the scheduled
-  // review's citations number the same messages as this answer's.
-  if (checked.includedRoles.length !== args.scheduledReview.messagesIncluded)
-    return held("consent_not_established");
 
-  // Only an `abuse` verdict with high confidence supports a category here,
-  // and only for a category this answer itself labeled.
   const shadow = newPayerShadowSupport({
     review: checked.explanation,
     shadowEvidence: checked.shadowEvidence,
@@ -218,49 +188,35 @@ export async function confirmNewPayerFlag(args: {
     includedRoles: checked.includedRoles,
     coverage: checked.coverage,
   });
-  const categoryEvidence = (category: NewPayerShadowCategory) =>
+  const corroborated = new Set(
     shadow.supported
-      .filter((entry) => entry.category === category)
-      .flatMap(({ userMessageIndices }) => userMessageIndices);
-  // User messages that one request in the category's evidence shares with
-  // the verdict evidence and a kept `user_request` finding.
-  const anchorsFor = (category: NewPayerShadowCategory) =>
-    new Set(
-      categoryEvidence(category).filter(
-        (index) =>
-          checked.verdictEvidence.includes(index) &&
-          checked.userRequestCitations.some((cited) => cited.includes(index)),
-      ),
-    );
-  const corroborated = NEW_PAYER_SHADOW_CATEGORIES.filter(
-    (category) =>
-      args.flaggedCategories.includes(category) &&
-      anchorsFor(category).size > 0,
+      .filter(
+        ({ category, userMessageIndices }) =>
+          args.flaggedCategories.includes(category) &&
+          checked.userRequestCitations.some((cited) =>
+            cited.some(
+              (index) =>
+                userMessageIndices.includes(index) &&
+                checked.verdictEvidence.includes(index),
+            ),
+          ),
+      )
+      .map(({ category }) => category),
   );
-  if (corroborated.length === 0) return held("not_corroborated");
-  const category = corroborated.find(isNewPayerAutomaticCategory);
+  if (corroborated.size === 0) return held("not_corroborated");
+  const category = NEW_PAYER_SHADOW_CATEGORIES.filter(
+    isNewPayerAutomaticCategory,
+  ).find((member) => corroborated.has(member));
   if (!category) return held("outside_automatic_policy");
-  const assessment = checked.requestAssessment;
-  if (assessment?.category !== category || assessment.rationale !== "supported")
-    return held("not_corroborated");
-  if (assessment.scope !== "explicit_nonconsent" || facts.authorization.length)
-    return held("consent_not_established");
-  const originalEvidence = args.scheduledReview.flagEvidence;
-  const anchors = [...anchorsFor(category)].filter(
-    (n) =>
-      checked.assessedMessages?.includes(n) &&
-      originalEvidence?.some(
-        (e) => e.category === category && e.userMessageIndices.includes(n),
-      ),
-  );
-  if (!anchors.length) return held("not_corroborated");
   const { details: requestDetails, sameRequestProven } = groundedRequestDetails(
     {
       category,
       claims: checked.requestDetails,
-      original: facts.citations,
-      anchors: new Set(anchors),
+      categoryEvidence: shadow.supported
+        .filter((entry) => entry.category === category)
+        .flatMap(({ userMessageIndices }) => userMessageIndices),
       verdictEvidence: checked.verdictEvidence,
+      userRequestCitations: checked.userRequestCitations,
       includedRoles: checked.includedRoles,
       authorization: checked.authorization,
     },
@@ -349,8 +305,10 @@ export type NewPayerEnforcementResult =
  * returns it can lead to a confirmation. A run that already reserved, such
  * as a retry after a lost response or a crash, records a held decision
  * instead of paying for a second confirmation. So does a flag with no
- * automatic category. The independent confirmation checks both the scheduled
- * facts and the fresh assessment of the same request.
+ * automatic category; it calls no model. Authorization the user claimed
+ * never decides here, scoped to a request or not: only the independent
+ * confirmation, which re-reads the messages and holds unless the user's own
+ * words establish explicit non-consent, can confirm or hold such a flag.
  * Recording the decision is idempotent, so the same decision, details
  * included, is retried once; if it still fails the enrollment stays
  * `qualified`, which the report shows as undecided, and nothing is applied.

@@ -245,8 +245,6 @@ export const newPayerRiskScoreTask = schemaTask({
                   messages: excerpt.messages,
                   readLimitReached: excerpt.truncated,
                   flaggedCategories,
-                  // In memory only: its grounded authorization can hold.
-                  scheduledReview: review,
                   classify: (prompt) => classifyNewPayerConfirmation(prompt),
                 }),
               decide: ({ outcome, modelCost, requestDetails }) =>
