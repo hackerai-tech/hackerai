@@ -369,11 +369,19 @@ describe("POST /api/schedules Agent tasks", () => {
       rejection_reason: "agent_tasks_unavailable",
     });
     mockAgentRuns.mockResolvedValue(true);
-    expect((await post(resume)).status).toBe(200);
+    expect((await post({ ...resume, surface: "chat" })).status).toBe(200);
     expect(mockMutation.mock.calls[0][1]).toMatchObject({
       id: "task-1",
       state: "active",
       confirmedRevision: 4,
+    });
+    // Only an activation from the chat card says so.
+    expect(events("schedule_operation")[0][1]).not.toHaveProperty("surface");
+    expect(events("schedule_operation")[1][1]).toMatchObject({
+      operation: "resume",
+      outcome: "success",
+      kind: "agent",
+      surface: "chat",
     });
   });
 

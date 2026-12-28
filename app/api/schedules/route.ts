@@ -438,6 +438,10 @@ async function handlePost(
         userId,
         operation: action as Tracked["operation"],
         ...(action === "run" && { trigger: "manual" as const }),
+        ...(body.surface === "chat" && {
+          surface: "chat" as const,
+          kind: "agent" as const,
+        }),
         ...(action === "save" && {
           created: !id,
           ...(["once", "interval", "weekly"].includes(cadence) && { cadence }),
