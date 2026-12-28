@@ -931,11 +931,6 @@ const generateSummaryTextWithRetry = async ({
               index === 0 ? "primary" : "fallback",
               modelName,
             );
-            if (index > 0 && primary?.late && !abortSignal?.aborted) {
-              const lateSummary = await primary.late;
-              if (lateSummary) return finishWithPrimary(lateSummary);
-              abortSignal?.throwIfAborted();
-            }
             if (
               !abortSignal?.aborted &&
               // Both Max experiment arms keep the same compaction recovery.
@@ -963,8 +958,15 @@ const generateSummaryTextWithRetry = async ({
                 isMalformedProviderJsonError(error) ||
                 isRecoverableStartupCompactionError(error)
               )
-            )
+            ) {
+              // No model is left to start, so wait for a first attempt that is
+              // still running.
+              const lateSummary =
+                index > 0 && !abortSignal?.aborted && (await primary?.late);
+              if (lateSummary) return finishWithPrimary(lateSummary);
+              abortSignal?.throwIfAborted();
               throw error;
+            }
             onRetry?.();
           }
         }

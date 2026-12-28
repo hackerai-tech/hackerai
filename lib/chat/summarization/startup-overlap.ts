@@ -9,8 +9,7 @@ export const STARTUP_PRIMARY_LIMIT_MS = 60_000;
 /**
  * One more minute: a typical second attempt (median 49 s) has answered by then,
  * and if first attempts keep finishing at the rate measured just before the
- * limit (17-25% every 5 s), about nine in ten have too. It also caps how much
- * later the third model can start when the second fails early.
+ * limit (17-25% every 5 s), about nine in ten have too.
  */
 export const STARTUP_PRIMARY_HARD_STOP_MS = 120_000;
 
@@ -24,8 +23,8 @@ export type LatePrimaryReceipt = {
 };
 
 /**
- * One of two startup summary requests that can run at the same time. Stop
- * reaches both through the run's signal; `cancel` ends only this one.
+ * One of the startup summary requests that can run at the same time. Stop
+ * reaches all of them through the run's signal; `cancel` ends only this one.
  */
 export class StartupSummaryAttempt {
   readonly signal: AbortSignal;

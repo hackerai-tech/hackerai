@@ -480,10 +480,14 @@ describe("startup summary that outlives its 60 second limit", () => {
     },
   );
 
-  it("Stop cancels a first attempt that is running alone after the second failed", async () => {
+  it("Stop cancels the first and third attempts after the second failed", async () => {
     const controller = new AbortController();
     const attempt = run(
-      { first: { ms: NEVER }, second: { ms: 5_000, reply: "empty" } },
+      {
+        first: { ms: NEVER },
+        second: { ms: 5_000, reply: "empty" },
+        third: { ms: NEVER },
+      },
       { signal: controller.signal },
     );
     await jest.advanceTimersByTimeAsync(80_000);
@@ -494,7 +498,8 @@ describe("startup summary that outlives its 60 second limit", () => {
       error: { name: "AbortError" },
     });
     expect(attempt.first.canceledAt).toBe(80_000);
-    expect(attempt.calls()).toEqual([1, 1, 0]);
+    expect(attempt.third.canceledAt).toBe(80_000);
+    expect(attempt.calls()).toEqual([1, 1, 1]);
     expect(saveSummary).not.toHaveBeenCalled();
   });
 
@@ -510,7 +515,7 @@ describe("startup summary that outlives its 60 second limit", () => {
         expect(attempt.calls()).toEqual([1, 1, 0]);
       });
 
-      it("cannot win from the second attempt; the first continues", async () => {
+      it("cannot win from the second attempt; the first continues beside the third", async () => {
         const attempt = run({
           first: { ms: 90_000 },
           second: { ms: 10_000, reply },
@@ -518,7 +523,8 @@ describe("startup summary that outlives its 60 second limit", () => {
         await attempt.finish();
         expect(attempt.outcome.at).toBe(90_000);
         expect(attempt.outcome.text).toContain(`written by ${FIRST}`);
-        expect(attempt.calls()).toEqual([1, 1, 0]);
+        expect(attempt.calls()).toEqual([1, 1, 1]);
+        expect(attempt.third.canceledAt).toBe(90_000);
         // The rejected second attempt is charged today as well.
         expect(attempt.usage.summarizationInputTokens).toBe(
           INPUT_TOKENS[FIRST] + INPUT_TOKENS[SECOND],
@@ -527,37 +533,29 @@ describe("startup summary that outlives its 60 second limit", () => {
     },
   );
 
+  // As before this change: a first attempt that is still running never delays it.
   it.each([
-    {
-      name: "waits no longer than the first attempt's hard stop",
-      first: { ms: NEVER },
-      second: { ms: 1_000, reply: "empty" as const },
-      thirdStartsAt: 120_000,
+    { secondFailsAfter: 1_000, thirdStartsAt: 61_000 },
+    { secondFailsAfter: 80_000, thirdStartsAt: 140_000 },
+  ])(
+    "starts the third model as soon as the second fails, at $thirdStartsAt ms",
+    async ({ secondFailsAfter, thirdStartsAt }) => {
+      const attempt = run({
+        first: { ms: NEVER },
+        second: { ms: secondFailsAfter, reply: "empty" },
+        third: { ms: 30_000 },
+      });
+      await attempt.finish();
+      expect(attempt.third.startedAt).toBe(thirdStartsAt);
+      expect(attempt.outcome.at).toBe(thirdStartsAt + 30_000);
+      expect(attempt.outcome.text).toContain(`written by ${THIRD}`);
+      expect(attempt.calls()).toEqual([1, 1, 1]);
+      // The first attempt was past its limit, so its rejected output is free.
+      expect(attempt.usage.summarizationInputTokens).toBe(
+        INPUT_TOKENS[SECOND] + INPUT_TOKENS[THIRD],
+      );
     },
-    {
-      name: "starts as soon as the first attempt also ends invalid",
-      first: { ms: 75_000, reply: "empty" as const },
-      second: { ms: 1_000, reply: "empty" as const },
-      thirdStartsAt: 75_000,
-    },
-    {
-      name: "starts when it does today if the second fails last",
-      first: { ms: NEVER },
-      second: { ms: 80_000, reply: "empty" as const },
-      thirdStartsAt: 140_000,
-    },
-  ])("third model $name", async ({ first, second, thirdStartsAt }) => {
-    const attempt = run({ first, second, third: { ms: 30_000 } });
-    await attempt.finish();
-    expect(attempt.third.startedAt).toBe(thirdStartsAt);
-    expect(attempt.outcome.at).toBe(thirdStartsAt + 30_000);
-    expect(attempt.outcome.text).toContain(`written by ${THIRD}`);
-    expect(attempt.calls()).toEqual([1, 1, 1]);
-    // The first attempt was past its limit, so its rejected output is free.
-    expect(attempt.usage.summarizationInputTokens).toBe(
-      INPUT_TOKENS[SECOND] + INPUT_TOKENS[THIRD],
-    );
-  });
+  );
 
   it("still uses the first attempt when the last model in the chain fails", async () => {
     inferenceConfigured.mockReturnValue(false);
