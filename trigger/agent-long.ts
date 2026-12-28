@@ -3575,17 +3575,41 @@ export const agentLongTask = task({
               approvalRequesters.requestHostCommandApproval,
             );
             // What the user adds during this run can narrow a check's scope.
-            const userFollowUps: string[] = [];
+            const runScopeUpdates: Array<{
+              text: string;
+              orderTime: number;
+              seq: number;
+            }> = [];
+            let runScopeUpdateSeq = 0;
             const seenHandoffNoteIds = new Set<string>();
+            const recordRunScopeUpdate = (text: string, createdAt?: number) => {
+              const orderTime =
+                typeof createdAt === "number" && Number.isFinite(createdAt)
+                  ? createdAt
+                  : Date.now();
+              runScopeUpdates.push({
+                text,
+                orderTime,
+                seq: runScopeUpdateSeq++,
+              });
+            };
             const recordBrowserHandoffNotes = (
-              notes: ReadonlyArray<{ id: string; text: string }>,
+              notes: ReadonlyArray<{
+                id: string;
+                text: string;
+                createdAt?: number;
+              }>,
             ) => {
               for (const note of notes) {
                 if (seenHandoffNoteIds.has(note.id)) continue;
                 seenHandoffNoteIds.add(note.id);
-                userFollowUps.push(note.text);
+                recordRunScopeUpdate(note.text, note.createdAt);
               }
             };
+            const orderedUserFollowUps = (): string[] =>
+              [...runScopeUpdates]
+                .sort((a, b) => a.orderTime - b.orderTime || a.seq - b.seq)
+                .map((update) => update.text);
             const delegationConfig = (): SubagentToolsRuntimeConfig & {
               /** Runs before a child can exist, even if the reservation reply is lost. */
               onBeforeReserve: () => void;
@@ -3730,7 +3754,7 @@ export const agentLongTask = task({
                             ? undefined
                             : findingCheckUserScope(
                                 messagesForProcessing,
-                                userFollowUps,
+                                orderedUserFollowUps(),
                                 {
                                   historyTruncated: fetched.historyTruncated,
                                 },
@@ -3793,7 +3817,7 @@ export const agentLongTask = task({
                           : "wait_for_user",
                       ),
                     revalidateAfterSuspend: revalidateAfterUserWait,
-                    onReply: (text) => userFollowUps.push(text),
+                    onReply: (text) => recordRunScopeUpdate(text, Date.now()),
                   }),
                   ...(subagentsEnabled
                     ? (() => {
@@ -4631,7 +4655,8 @@ export const agentLongTask = task({
                     error instanceof Error ? error.name : "UnknownError",
                 }),
               onClaimed: (steers) => {
-                userFollowUps.push(...steers.map((steer) => steer.text));
+                for (const steer of steers)
+                  recordRunScopeUpdate(steer.text, steer.createdAt);
                 void captureAgentFollowUp("steer_read", {
                   userId,
                   chatId,

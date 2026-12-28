@@ -1129,7 +1129,9 @@ export type AgentStreamContext = {
   canRecoverBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
   browserHandoffGoalObjective?: string;
   waitForBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
-  getBrowserHandoffNotes?: () => Promise<Array<{ id: string; text: string }>>;
+  getBrowserHandoffNotes?: () => Promise<
+    Array<{ id: string; text: string; createdAt?: number }>
+  >;
   /** Follow-ups the user sent to this run, read before each model step. */
   steerInbox?: AgentSteerInbox;
   cacheVisionDescription?: AuxiliaryVisionDescriptionCacheWriter;

@@ -182,6 +182,7 @@ import {
   findingCheckUserScope,
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
+import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
 import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
 import { UsageTracker } from "@/lib/usage-tracker";
 
@@ -236,17 +237,21 @@ const body = ts.transpileModule(
   `let activeModelName, terminalRequestedModelSlug;
   ${declaration("settleSubagentsForParentRun")}
   ${declaration("subagentMayExist")}
-  ${declaration("userFollowUps")}
+  ${declaration("runScopeUpdates")}
+  ${declaration("runScopeUpdateSeq")}
   ${declaration("seenHandoffNoteIds")}
+  ${declaration("recordRunScopeUpdate")}
   ${declaration("recordBrowserHandoffNotes")}
+  ${declaration("orderedUserFollowUps")}
   ${declaration("readBrowserHandoffNotes")}
   streamCtx.getBrowserHandoffNotes = readBrowserHandoffNotes;
+  streamCtx.steerInbox = createSteerInbox(recordRunScopeUpdate);
   ${declaration("delegationConfig")}
   const config = delegationConfig();
   const { checkCreatedFinding } = { ${namedProperty("checkCreatedFinding")} };
   const tools = {
     ...otherTools,
-    record_follow_up: createFollowUpTool(userFollowUps),
+    record_follow_up: createFollowUpTool(recordRunScopeUpdate),
     create_vulnerability_report: createFindingTool(checkCreatedFinding),
     ${property("delegate_task")},
     ${property("continue_agent")},
@@ -280,9 +285,9 @@ const createFinding: Call = {
   tool: "create_vulnerability_report",
   input: {},
 };
-const recordFollowUp = (text: string): Call => ({
+const recordFollowUp = (text: string, createdAt?: number): Call => ({
   tool: "record_follow_up",
-  input: { text },
+  input: { text, ...(createdAt !== undefined ? { createdAt } : {}) },
 });
 
 /**
@@ -294,7 +299,10 @@ function startRun(
   failRequest?: number,
   options?: {
     historyTruncated?: boolean;
-    getBrowserHandoffNotes?: () => Promise<Array<{ id: string; text: string }>>;
+    getBrowserHandoffNotes?: () => Promise<
+      Array<{ id: string; text: string; createdAt?: number }>
+    >;
+    claimSteers?: () => Promise<AgentSteer[]>;
   },
 ) {
   const requests: Array<{
@@ -445,13 +453,30 @@ function startRun(
     },
     createDelegateTaskTool,
     createContinueAgentTool,
-    createFollowUpTool: (followUps: string[]) => ({
+    createSteerInbox: (
+      recordScope: (text: string, createdAt?: number) => void,
+    ) =>
+      options?.claimSteers
+        ? createAgentSteerInbox({
+            claim: options.claimSteers,
+            onClaimed: (steers) => {
+              for (const steer of steers)
+                recordScope(steer.text, steer.createdAt);
+            },
+          })
+        : undefined,
+    createFollowUpTool: (
+      recordScope: (text: string, createdAt?: number) => void,
+    ) => ({
       inputSchema: jsonSchema({
         type: "object",
-        properties: { text: { type: "string" } },
+        properties: {
+          text: { type: "string" },
+          createdAt: { type: "number" },
+        },
       }),
-      execute: async (input: { text: string }) => {
-        followUps.push(input.text);
+      execute: async (input: { text: string; createdAt?: number }) => {
+        recordScope(input.text, input.createdAt);
         return "recorded";
       },
     }),
@@ -637,10 +662,12 @@ describe("the parent waits for its subagent", () => {
     const olderNote = "Test staging.example.test only.";
     const newerRestriction = "Do not touch staging.example.test; test prod.";
     const run = startRun(
-      [recordFollowUp(newerRestriction), createFinding],
+      [recordFollowUp(newerRestriction, 2_000), createFinding],
       undefined,
       {
-        getBrowserHandoffNotes: async () => [{ id: "note-1", text: olderNote }],
+        getBrowserHandoffNotes: async () => [
+          { id: "note-1", text: olderNote, createdAt: 1_000 },
+        ],
       },
     );
     await run.stream();
@@ -651,6 +678,26 @@ describe("the parent waits for its subagent", () => {
       objective.indexOf(olderNote),
     );
     expect(objective.split(olderNote)).toHaveLength(2);
+  });
+
+  it("preserves chronological order when an older steer is claimed after a newer handoff note is read", async () => {
+    const olderSteer = "Test staging.example.test only.";
+    const newerNote = "Do not touch staging.example.test; test prod.";
+    const run = startRun([createFinding], undefined, {
+      getBrowserHandoffNotes: async () => [
+        { id: "note-2", text: newerNote, createdAt: 2_000 },
+      ],
+      claimSteers: async () => [
+        { id: "steer-1", text: olderSteer, createdAt: 1_000 },
+      ],
+    });
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderSteer)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerNote)).toBeGreaterThan(
+      objective.indexOf(olderSteer),
+    );
   });
 
   it("never looks up subagents when a finding check refuses before reserving", async () => {

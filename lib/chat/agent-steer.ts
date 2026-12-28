@@ -12,7 +12,7 @@ export const AGENT_STEER_PART_TYPE = "data-agent-steer";
 export const AGENT_STEER_MAX_TEXT_LENGTH = 20_000;
 export const AGENT_STEER_MAX_PENDING = 10;
 
-export type AgentSteer = { id: string; text: string };
+export type AgentSteer = { id: string; text: string; createdAt?: number };
 
 export type AgentSteerPart = {
   type: typeof AGENT_STEER_PART_TYPE;
