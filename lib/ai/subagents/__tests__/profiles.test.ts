@@ -129,6 +129,73 @@ describe("subagent profiles", () => {
     );
   });
 
+  describe("security validation instructions", () => {
+    const instructionsFor = (
+      name: "general" | "security_task" | "security_validation",
+    ) => {
+      const profile = getSubagentProfileDefinition(name);
+      return [
+        profile.buildSystemPrompt({ objective: "Check" }),
+        profile.buildPrompt({ objective: "Check" }, []),
+      ].join("\n");
+    };
+    const validation = instructionsFor("security_validation");
+
+    it("never reuses another Agent's captures as evidence", () => {
+      expect(validation).not.toContain("Reuse sufficient existing captures");
+      expect(validation).not.toContain("collect only missing evidence");
+      expect(validation).toContain(
+        "Make every observation yourself during this check",
+      );
+      expect(validation).toContain(
+        "Files that were already in the shared sandbox",
+      );
+      expect(validation).toContain("are never evidence");
+    });
+
+    it("keeps capture reuse for ordinary delegated tasks", () => {
+      for (const name of ["general", "security_task"] as const) {
+        expect(instructionsFor(name)).toContain(
+          "Reuse sufficient existing captures",
+        );
+        expect(instructionsFor(name)).not.toContain("<validation_method>");
+      }
+    });
+
+    it.each([
+      ["the strongest alternative", /strongest alternative explanation/],
+      [
+        "a differential test",
+        /confirmed only after a differential test or negative control that you ran: baseline versus payload, role A versus role B, or paired timing measurements/,
+      ],
+      [
+        "working access before rejecting",
+        /rejected only when you had working access/,
+      ],
+      [
+        "unverified assumptions",
+        /unverified_assumptions\. If there is any, the verdict is inconclusive/,
+      ],
+      [
+        "blocked access",
+        /login redirect, a WAF or bot block, a 429, .*saved login that only the parent can use is inconclusive, never rejected/,
+      ],
+      [
+        "state changes",
+        /Never repeat a destructive or state-changing request\. .*return inconclusive/,
+      ],
+    ])("requires %s", (_rule, pattern) => {
+      expect(validation).toMatch(pattern);
+    });
+
+    it("does not offer rejected as the fallback for missing evidence", () => {
+      expect(validation).not.toContain(
+        "otherwise return rejected or inconclusive",
+      );
+      expect(validation).toContain("otherwise return inconclusive");
+    });
+  });
+
   it.each(["ask_approval", "auto_review", "full_access"] as const)(
     "preserves the shared child tools in %s mode",
     (permissionMode) => {

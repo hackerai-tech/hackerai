@@ -38,6 +38,17 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 function bytesToBase64(bytes: Uint8Array): string {
+  if ("toBase64" in bytes && typeof bytes.toBase64 === "function") {
+    return bytes.toBase64();
+  }
+  if (typeof Buffer !== "undefined") {
+    return Buffer.from(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.byteLength,
+    ).toString("base64");
+  }
+
   let binary = "";
   const batchSize = 0x8000;
 
@@ -51,6 +62,13 @@ function bytesToBase64(bytes: Uint8Array): string {
 }
 
 function base64ToBytes(value: string): Uint8Array {
+  if (
+    "fromBase64" in Uint8Array &&
+    typeof Uint8Array.fromBase64 === "function"
+  ) {
+    return Uint8Array.fromBase64(value);
+  }
+  // Buffer's decoder silently skips invalid characters in relay fragments.
   const binary = atob(value);
   const bytes = new Uint8Array(binary.length);
   for (let index = 0; index < binary.length; index += 1) {

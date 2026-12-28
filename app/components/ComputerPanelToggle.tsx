@@ -5,10 +5,14 @@ import { Folder } from "lucide-react";
 import { useConvex, useConvexAuth } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarActionsCompat,
+  useSidebarVisibilityCompat,
+} from "../contexts/sidebar-selectors";
 import { SAVED_CHAT_FILES_PAGE_SIZE } from "../hooks/useSavedChatFiles";
 import {
-  collectChatFiles,
+  hasChatFiles,
   type FileMessage,
 } from "@/lib/workspace-preview/chat-files";
 import { canBrowseSelectedLocalWorkspace } from "@/lib/sandbox/environment";
@@ -74,13 +78,13 @@ export function WorkspaceFilesShortcut({
   hasOlderMessages?: boolean;
 }) {
   const {
-    sidebarOpen,
-    openSidebar,
     subscription,
     chatModeAccessResolved,
     sandboxPreference,
     localConnections,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { sidebarOpen } = useSidebarVisibilityCompat();
+  const { openSidebar } = useSidebarActionsCompat();
   const enabled = useWorkspaceFilesEnabled(chatId);
   const free = subscription === "free";
   const checkFree = enabled && free;
@@ -88,7 +92,7 @@ export function WorkspaceFilesShortcut({
     checkFree &&
     canBrowseSelectedLocalWorkspace(localConnections, sandboxPreference);
   const loadedFiles = useMemo(
-    () => checkFree && !localReadable && collectChatFiles(messages).length > 0,
+    () => checkFree && !localReadable && hasChatFiles(messages),
     [checkFree, localReadable, messages],
   );
   const checkOlderFiles =

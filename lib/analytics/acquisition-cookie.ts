@@ -8,7 +8,6 @@ import {
 
 const SIGNED_COOKIE_PREFIX = "v1";
 const SIGNING_CONTEXT = "hackerai:first-touch-attribution-cookie:v1";
-const LEGACY_COOKIE_ACCEPT_UNTIL = Date.parse("2026-11-15T00:00:00.000Z");
 
 function signingKey(): Buffer | null {
   const secret = process.env.WORKOS_COOKIE_PASSWORD;
@@ -72,19 +71,8 @@ function parseSignedFirstTouchAttribution(
 
 export function parseFirstTouchAttributionCookie(
   value: string | undefined,
-  now = new Date(),
 ): FirstTouchAttribution | null {
   if (!value || value.length > 2_048) return null;
 
-  const signed = parseSignedFirstTouchAttribution(value);
-  if (signed) return signed;
-
-  // Cookies written before signed attribution shipped remain useful during
-  // their original 90-day lifetime. Values are still strictly allowlisted by
-  // parseFirstTouchAttribution. Remove this compatibility path after cutoff.
-  if (now.getTime() < LEGACY_COOKIE_ACCEPT_UNTIL) {
-    return parseFirstTouchAttribution(value);
-  }
-
-  return null;
+  return parseSignedFirstTouchAttribution(value);
 }

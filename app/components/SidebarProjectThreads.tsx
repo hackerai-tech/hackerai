@@ -8,6 +8,7 @@ import { useProjectThreads } from "@/app/hooks/useProjects";
 import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import ChatItem from "./ChatItem";
 import { getSidebarChatStatus } from "./sidebar-chat-status";
+import { useOptionalSidebarSelectedChatId } from "./SidebarSelectedChatContext";
 
 interface SidebarProjectThreadsProps {
   project: Doc<"projects">;
@@ -15,6 +16,7 @@ interface SidebarProjectThreadsProps {
 
 export function SidebarProjectThreads({ project }: SidebarProjectThreadsProps) {
   const { results, status, loadMore } = useProjectThreads(project._id);
+  const selectedChatId = useOptionalSidebarSelectedChatId();
   const routePresentation = useOptionalChatRoutePresentation();
   const cachedResults =
     status === "LoadingFirstPage"
@@ -56,23 +58,31 @@ export function SidebarProjectThreads({ project }: SidebarProjectThreadsProps) {
   return (
     <div data-testid={`project-${project._id}-threads`}>
       <div className="flex w-full flex-col gap-px">
-        {displayResults.map((chat) => (
-          <ChatItem
-            key={chat._id}
-            id={chat.id}
-            title={chat.title}
-            projectId={project._id}
-            indentContent
-            isBranched={!!chat.branched_from_chat_id}
-            branchedFromTitle={chat.branched_from_title}
-            shareId={chat.share_id}
-            isPinned={chat.pinned_at != null}
-            isStreaming={getSidebarChatStatus(chat).isStreaming}
-            isAwaitingApproval={!!chat.active_agent_approval_pending}
-            needsInputReason={getSidebarChatStatus(chat).needsInputReason}
-            lastRunFinishedAt={chat.last_run_finished_at}
-          />
-        ))}
+        {displayResults.map((chat) => {
+          const chatStatus = getSidebarChatStatus(chat);
+          return (
+            <ChatItem
+              key={chat._id}
+              id={chat.id}
+              title={chat.title}
+              projectId={project._id}
+              indentContent
+              isActive={
+                selectedChatId === undefined
+                  ? undefined
+                  : selectedChatId === chat.id
+              }
+              isBranched={!!chat.branched_from_chat_id}
+              branchedFromTitle={chat.branched_from_title}
+              shareId={chat.share_id}
+              isPinned={chat.pinned_at != null}
+              isStreaming={chatStatus.isStreaming}
+              isAwaitingApproval={!!chat.active_agent_approval_pending}
+              needsInputReason={chatStatus.needsInputReason}
+              lastRunFinishedAt={chat.last_run_finished_at}
+            />
+          );
+        })}
       </div>
 
       {status === "LoadingMore" ? (

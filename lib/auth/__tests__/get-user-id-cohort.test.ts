@@ -191,4 +191,36 @@ describe("authentication phase observer", () => {
     expect(authkit).toHaveBeenCalledTimes(1);
     expect(observer).toHaveBeenCalledTimes(2);
   });
+
+  it("skips entitlement resolution and quota derivation when skipEntitlements is true", async () => {
+    authkit.mockResolvedValueOnce({
+      session: {
+        user: {
+          id: "synthetic",
+          email: "practitioner@example.org",
+          emailVerified: true,
+          createdAt: "2026-11-15T09:00:00.000Z",
+        },
+        entitlements: ["pro-plan"],
+        organizationId: "org_123",
+      },
+    });
+    const phases: unknown[] = [];
+    const result = await getUserIDAndPro(
+      {} as never,
+      (phase) => phases.push(phase),
+      undefined,
+      { skipEntitlements: true },
+    );
+    expect(result).toEqual({
+      userId: "synthetic",
+      organizationId: "org_123",
+      emailVerified: true,
+      analyticsAccountCohort: "non_internal",
+      accountCreatedAt: "2026-11-15T09:00:00.000Z",
+    });
+    expect(result).not.toHaveProperty("subscription");
+    expect(result).not.toHaveProperty("freeQuotaSubject");
+    expect(phases).toEqual(["load_sdk", "session"]);
+  });
 });

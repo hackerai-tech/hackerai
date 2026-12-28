@@ -12,12 +12,14 @@ export function createRunSteerInbox({
   runId,
   onError,
   onClaimed,
+  onClaimSuccess,
 }: {
   userId: string;
   chatId: string;
   runId: string;
   onError?: (error: unknown) => void;
   onClaimed?: (steers: AgentSteer[]) => void;
+  onClaimSuccess?: () => void;
 }) {
   return createAgentSteerInbox({
     claim: () =>
@@ -32,5 +34,6 @@ export function createRunSteerInbox({
       ),
     onError,
     onClaimed,
+    onClaimSuccess,
   });
 }

@@ -21,6 +21,7 @@ import type {
   WorkspaceEntry,
   WorkspaceListing,
 } from "@/lib/sandbox/workspace-files";
+import { includesIgnoringCase } from "@/lib/utils/text-match";
 import {
   workspaceImageTypes,
   workspaceTextExtensions,
@@ -133,9 +134,7 @@ function Directory({
     data?.entries.filter(
       (entry) =>
         entry.kind === "directory" ||
-        entry.name
-          .toLocaleLowerCase()
-          .includes(props.filter.toLocaleLowerCase()),
+        includesIgnoringCase(entry.name, props.filter),
     ) ?? [];
   return (
     <div>
