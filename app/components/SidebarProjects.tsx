@@ -16,7 +16,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useMoveChatToProject } from "@/app/hooks/useProjects";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
@@ -43,7 +43,7 @@ export function SidebarProjects({
   paginationStatus,
   loadMore,
 }: SidebarProjectsProps) {
-  const { desktopBridgeActive } = useGlobalState();
+  const { desktopBridgeActive } = useGlobalStateCoreCompat();
   const moveChatToProject = useMoveChatToProject();
   const startNewChat = useStartNewChat();
   const [isCreateOpen, setIsCreateOpen] = useState(false);

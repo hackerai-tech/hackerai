@@ -5,7 +5,11 @@ import { Folder } from "lucide-react";
 import { useConvex, useConvexAuth } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarActionsCompat,
+  useSidebarVisibilityCompat,
+} from "../contexts/sidebar-selectors";
 import { SAVED_CHAT_FILES_PAGE_SIZE } from "../hooks/useSavedChatFiles";
 import {
   hasChatFiles,
@@ -74,13 +78,13 @@ export function WorkspaceFilesShortcut({
   hasOlderMessages?: boolean;
 }) {
   const {
-    sidebarOpen,
-    openSidebar,
     subscription,
     chatModeAccessResolved,
     sandboxPreference,
     localConnections,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { sidebarOpen } = useSidebarVisibilityCompat();
+  const { openSidebar } = useSidebarActionsCompat();
   const enabled = useWorkspaceFilesEnabled(chatId);
   const free = subscription === "free";
   const checkFree = enabled && free;
