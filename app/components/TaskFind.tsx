@@ -1,16 +1,76 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { recordDesktopAction } from "../contexts/DesktopWorkflow";
 import { extractMessageText } from "@/lib/utils/message-utils";
-import { includesIgnoringCase } from "@/lib/utils/text-match";
 import {
   hasOpenShortcutOverlay,
   isShortcutTargetBlocked,
   matchesShortcut,
 } from "@/lib/keyboard-shortcuts";
 import type { ChatMessage } from "@/types";
+
+type CachedMessageSearchText = {
+  partTexts: string[];
+  text: string;
+  lower: string;
+  localeLower?: string;
+};
+
+const messageSearchTextCache = new WeakMap<
+  ChatMessage["parts"],
+  CachedMessageSearchText
+>();
+
+function collectTextPartStrings(parts: ChatMessage["parts"]): string[] {
+  const texts: string[] = [];
+  if (!Array.isArray(parts)) return texts;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part && part.type === "text" && typeof part.text === "string") {
+      texts.push(part.text);
+    }
+  }
+  return texts;
+}
+
+function matchesCachedPartTexts(
+  parts: ChatMessage["parts"],
+  cachedTexts: string[],
+): boolean {
+  if (!Array.isArray(parts)) return cachedTexts.length === 0;
+  let textIndex = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (part && part.type === "text" && typeof part.text === "string") {
+      if (
+        textIndex >= cachedTexts.length ||
+        cachedTexts[textIndex] !== part.text
+      ) {
+        return false;
+      }
+      textIndex++;
+    }
+  }
+  return textIndex === cachedTexts.length;
+}
+
+function getMessageSearchText(
+  parts: ChatMessage["parts"],
+): CachedMessageSearchText {
+  let cached = messageSearchTextCache.get(parts);
+  if (!cached || !matchesCachedPartTexts(parts, cached.partTexts)) {
+    const text = extractMessageText(parts);
+    cached = {
+      partTexts: collectTextPartStrings(parts),
+      text,
+      lower: text.toLowerCase(),
+    };
+    messageSearchTextCache.set(parts, cached);
+  }
+  return cached;
+}
 
 interface TaskFindProps {
   messages: ChatMessage[];
@@ -23,7 +83,7 @@ interface TaskFindProps {
 
 // The timeline is virtualized. Search message data, including rows outside the
 // DOM, and ask the existing timeline navigator to mount the selected result.
-export function TaskFind({
+export const TaskFind = memo(function TaskFind({
   messages,
   reveal,
   highlight,
@@ -37,20 +97,30 @@ export function TaskFind({
   const restore = useRef<HTMLElement | null>(null);
   const lastShown = useRef<string | undefined>(undefined);
   const term = query?.trim();
-  const results = useMemo(
-    () =>
-      term
-        ? messages
-            .filter((message) =>
-              includesIgnoringCase(extractMessageText(message.parts), term),
-            )
-            .map((message) => message.id)
-        : [],
-    [messages, term],
-  );
-  const selected =
-    selection && results.includes(selection) ? selection : results.at(-1);
-  const index = selected ? results.indexOf(selected) : -1;
+  const results = useMemo(() => {
+    if (!term) return [];
+    const termLower = term.toLowerCase();
+    const termLocaleLower = term.toLocaleLowerCase();
+    const matched: string[] = [];
+    for (let i = 0; i < messages.length; i++) {
+      const message = messages[i];
+      const entry = getMessageSearchText(message.parts);
+      if (entry.lower.includes(termLower)) {
+        matched.push(message.id);
+        continue;
+      }
+      if (entry.localeLower === undefined) {
+        entry.localeLower = entry.text.toLocaleLowerCase();
+      }
+      if (entry.localeLower.includes(termLocaleLower)) {
+        matched.push(message.id);
+      }
+    }
+    return matched;
+  }, [messages, term]);
+  const selectionIndex = selection ? results.indexOf(selection) : -1;
+  const index = selectionIndex >= 0 ? selectionIndex : results.length - 1;
+  const selected = index >= 0 ? results[index] : undefined;
 
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
@@ -177,4 +247,4 @@ export function TaskFind({
       </button>
     </div>
   );
-}
+});

@@ -367,35 +367,17 @@ export async function waitForSandboxReady(
   try {
     await retryWithBackoff(
       async () => {
-        let observedMetrics = false;
-
-        // isRunning() is a useful diagnostic, but it is not authoritative for
-        // readiness: a paused E2B sandbox can be resumed by the command below.
-        if (isE2BSandbox(sandbox)) {
-          let running = false;
-          try {
-            running = await sandbox.isRunning({
-              requestTimeoutMs: HEALTH_PROBE_REQUEST_TIMEOUT_MS,
-              ...(signal ? { signal } : {}),
-            });
-          } catch {
-            // A transient control-plane status failure should not prevent the
-            // command path from proving that the sandbox is usable.
-          }
-
-          if (running) {
-            // Check resource metrics for early warning without making metrics
-            // availability part of the readiness decision.
-            const metrics = await checkSandboxMetricsWithTimeout(
+        const isCloud = isE2BSandbox(sandbox);
+        // Launch metrics sampling concurrently with the authoritative
+        // `echo ready` probe, skipping the extra non-authoritative isRunning()
+        // control-plane round-trip.
+        const initialMetricsPromise = isCloud
+          ? checkSandboxMetricsWithTimeout(
               sandbox,
               FAILURE_METRICS_TIMEOUT_MS,
               signal,
-            );
-            lastMetricsSampledAt.set(sandbox, Date.now());
-            if (metrics) observedMetrics = true;
-            reportMetricsSample(metrics, onResourceMetrics);
-          }
-        }
+            ).catch(() => null)
+          : Promise.resolve(null);
 
         // Verify it can actually execute commands with a simple test
         try {
@@ -403,7 +385,7 @@ export async function waitForSandboxReady(
             timeoutMs: HEALTH_PROBE_REQUEST_TIMEOUT_MS, // 5 second timeout for health check (envd can be slow under CPU pressure)
             // Hide from local CLI output (empty string = hide)
             displayName: "",
-            ...(isE2BSandbox(sandbox)
+            ...(isCloud
               ? {
                   requestTimeoutMs: HEALTH_PROBE_REQUEST_TIMEOUT_MS,
                   ...(signal ? { signal } : {}),
@@ -416,23 +398,33 @@ export async function waitForSandboxReady(
             signal?: AbortSignal;
           });
 
-          // If the status probe saw a paused sandbox (or failed), the command
-          // above is the operation that can auto-resume it. Sample metrics only
-          // after that succeeds so a paused state is not treated as a failure.
-          if (isE2BSandbox(sandbox) && !observedMetrics) {
-            const metrics = await checkSandboxMetricsWithTimeout(
-              sandbox,
-              FAILURE_METRICS_TIMEOUT_MS,
-              signal,
-            );
+          if (isCloud) {
+            let metrics = await initialMetricsPromise;
+            // If the sandbox was paused when the concurrent metrics probe ran,
+            // `echo ready` above auto-resumed it; sample once post-resume so
+            // health_sample still captures active metrics.
+            if (!metrics) {
+              metrics = await checkSandboxMetricsWithTimeout(
+                sandbox,
+                FAILURE_METRICS_TIMEOUT_MS,
+                signal,
+              );
+            }
             lastMetricsSampledAt.set(sandbox, Date.now());
             reportMetricsSample(metrics, onResourceMetrics);
           }
         } catch (error) {
-          // Enrich error with metrics context for debugging
+          // Enrich error with metrics context for debugging, reusing the
+          // concurrent metrics sample when available to avoid a duplicate RPC.
           let metricsContext = "";
           try {
-            metricsContext = ` [${await getSandboxDiagnostics(sandbox, signal)}]`;
+            const initialMetrics = await initialMetricsPromise;
+            const summary = initialMetrics
+              ? `CPU: ${initialMetrics.cpuPct.toFixed(0)}%, Memory: ${initialMetrics.memPct.toFixed(0)}%, Disk: ${initialMetrics.diskPct.toFixed(0)}%`
+              : isCloud
+                ? "metrics unavailable"
+                : await getSandboxDiagnostics(sandbox, signal);
+            metricsContext = ` [${summary}]`;
           } catch {
             // Don't let metrics failure mask the real error
           }

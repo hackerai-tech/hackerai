@@ -48,9 +48,19 @@ function areTerminalPropsEqual(
   if (prev.part.input !== next.part.input) return false;
   if (prev.part.errorText !== next.part.errorText) return false;
   if (prev.part.approval?.id !== next.part.approval?.id) return false;
-  // Compare message.parts length for streaming output updates
-  if (prev.message.parts.length !== next.message.parts.length) return false;
   if (prev.precomputedStreamingOutput !== next.precomputedStreamingOutput)
+    return false;
+  // Terminal tools with resolved output/precomputed streaming output do not
+  // need to re-render whenever unrelated message parts append during streaming.
+  const isSettledTerminal =
+    (next.part.state === "output-available" ||
+      next.part.state === "output-error") &&
+    (next.precomputedStreamingOutput !== undefined ||
+      next.part.output !== undefined);
+  if (
+    !isSettledTerminal &&
+    prev.message.parts.length !== next.message.parts.length
+  )
     return false;
   return true;
 }
@@ -88,26 +98,35 @@ export const TerminalToolHandler = memo(function TerminalToolHandler({
       return precomputedStreamingOutput;
     return getStreamingTerminalOutput(message.parts, effectiveToolCallId);
   }, [precomputedStreamingOutput, message.parts, effectiveToolCallId]);
+  const approvalId = part.approval?.id;
   const autoReview = useMemo(
     () =>
-      getStreamedAgentAutoReviewSummary({
-        parts: message.parts,
-        approvalId: part.approval?.id,
-        toolCallId,
-      }),
-    [message.parts, part.approval?.id, toolCallId],
+      approvalId
+        ? getStreamedAgentAutoReviewSummary({
+            parts: message.parts,
+            approvalId,
+            toolCallId,
+          })
+        : undefined,
+    [message.parts, approvalId, toolCallId],
   );
+  const needsAutoReviewLifecycle =
+    state === "input-available" || state === "approval-requested";
   const streamedAutoReviewLifecycle = useMemo(
     () =>
-      getStreamedAgentAutoReviewLifecycle({
-        parts: message.parts,
-        toolCallId,
-      }),
-    [message.parts, toolCallId],
+      needsAutoReviewLifecycle
+        ? getStreamedAgentAutoReviewLifecycle({
+            parts: message.parts,
+            toolCallId,
+          })
+        : undefined,
+    [needsAutoReviewLifecycle, message.parts, toolCallId],
   );
   const autoReviewLifecycleDisplay = useAgentAutoReviewLifecycleDisplay({
     parts: message.parts,
     toolCallId,
+    enabled: needsAutoReviewLifecycle,
+    lifecycle: streamedAutoReviewLifecycle,
   });
   const autoReviewDisplay = getAgentAutoReviewDisplayState(
     autoReviewLifecycleDisplay,

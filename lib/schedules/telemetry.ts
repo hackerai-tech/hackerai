@@ -13,6 +13,8 @@ export type ScheduleOperation =
   | "view"
   | "open_report"
   | "open_agent_result"
+  /** A chat showed an Agent task the user can activate. */
+  | "view_task_card"
   | "save"
   | "pause"
   | "resume"
@@ -37,6 +39,8 @@ export interface ScheduleEvent {
   trigger?: "manual" | "scheduled";
   /** Set for changes the Agent made from chat; page actions omit it. */
   source?: "agent";
+  /** Set for the user's own actions on a task card in chat. */
+  surface?: "chat";
   created?: boolean;
   cadence?: "once" | "interval" | "weekly";
   run_status?: "completed" | "skipped" | "failed";
@@ -64,6 +68,7 @@ export function scheduleEventProperties(event: ScheduleEvent) {
     outcome: event.outcome,
     ...(event.trigger && { trigger: event.trigger }),
     ...(event.source && { source: event.source }),
+    ...(event.surface && { surface: event.surface }),
     ...(event.created !== undefined && { created: event.created }),
     ...(event.cadence && { cadence: event.cadence }),
     ...(event.run_status && { run_status: event.run_status }),

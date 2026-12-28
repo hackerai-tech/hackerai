@@ -86,63 +86,114 @@ export async function readBundleCapUsage(
   let usedDollars = 0;
   let pendingDollars = 0;
   const pendingHolds: PendingBundleHold[] = [];
+  const knownReservationSessionIds = new Set<string>();
 
-  for (const status of ["reserved", "consumed"] as const) {
-    const rows: Reservation[] = await ctx.db
-      .query("extra_usage_bundle_reservations")
-      .withIndex("by_user_period_status_bundle", (q) =>
-        q
-          .eq("user_id", userId)
-          .eq("period_month", periodMonth)
-          .eq("status", status),
-      )
-      .take(BUNDLE_CAP_READ_LIMIT);
-    if (rows.length >= BUNDLE_CAP_READ_LIMIT) {
-      return {
-        ...base,
-        complete: false,
-        reason: "reservation_history_incomplete",
-      };
-    }
-    for (const row of rows) {
-      if (status === "consumed") {
-        usedDollars += row.credit_dollars;
-        continue;
-      }
-      pendingDollars += row.credit_dollars;
-      pendingHolds.push({
-        kind: "reservation",
-        reservationId: row._id,
-        bundleId: row.bundle_id,
-        stripeCheckoutSessionId: row.stripe_checkout_session_id,
-        stripeCustomerId: row.stripe_customer_id,
-        createdAt: row.created_at,
-      });
-    }
+  const [reservedRows, consumedRows] = await Promise.all(
+    (["reserved", "consumed"] as const).map((status): Promise<Reservation[]> =>
+      ctx.db
+        .query("extra_usage_bundle_reservations")
+        .withIndex("by_user_period_status_bundle", (q) =>
+          q
+            .eq("user_id", userId)
+            .eq("period_month", periodMonth)
+            .eq("status", status),
+        )
+        .take(BUNDLE_CAP_READ_LIMIT),
+    ),
+  );
+
+  if (
+    reservedRows.length >= BUNDLE_CAP_READ_LIMIT ||
+    consumedRows.length >= BUNDLE_CAP_READ_LIMIT
+  ) {
+    return {
+      ...base,
+      complete: false,
+      reason: "reservation_history_incomplete",
+    };
   }
 
-  for (const offer of EXTRA_USAGE_BUNDLES) {
-    const rows = await ctx.db
-      .query("extra_usage_purchases")
-      .withIndex("by_user_bundle_created_at", (q) =>
-        q
-          .eq("user_id", userId)
-          .eq("bundle_id", offer.id)
-          .gte("created_at", periodStart)
-          .lt("created_at", resetsAt),
-      )
-      .take(BUNDLE_CAP_READ_LIMIT);
+  for (const row of reservedRows) {
+    if (row.stripe_checkout_session_id) {
+      knownReservationSessionIds.add(row.stripe_checkout_session_id);
+    }
+    pendingDollars += row.credit_dollars;
+    pendingHolds.push({
+      kind: "reservation",
+      reservationId: row._id,
+      bundleId: row.bundle_id,
+      stripeCheckoutSessionId: row.stripe_checkout_session_id,
+      stripeCustomerId: row.stripe_customer_id,
+      createdAt: row.created_at,
+    });
+  }
+
+  for (const row of consumedRows) {
+    if (row.stripe_checkout_session_id) {
+      knownReservationSessionIds.add(row.stripe_checkout_session_id);
+    }
+    usedDollars += row.credit_dollars;
+  }
+
+  const purchasePages = await Promise.all(
+    EXTRA_USAGE_BUNDLES.map((offer) =>
+      ctx.db
+        .query("extra_usage_purchases")
+        .withIndex("by_user_bundle_created_at", (q) =>
+          q
+            .eq("user_id", userId)
+            .eq("bundle_id", offer.id)
+            .gte("created_at", periodStart)
+            .lt("created_at", resetsAt),
+        )
+        .take(BUNDLE_CAP_READ_LIMIT),
+    ),
+  );
+
+  for (const rows of purchasePages) {
     if (rows.length >= BUNDLE_CAP_READ_LIMIT) {
       return { ...base, complete: false, reason: "ledger_history_incomplete" };
     }
+  }
+
+  // Reservations loaded above already cover all current-month reserved and
+  // consumed checkouts. Only unmatched purchase rows (released/cross-month/
+  // legacy sessions) require a by_stripe_checkout_session_id lookup.
+  const unmatchedSessionIds = new Set<string>();
+  for (const rows of purchasePages) {
     for (const row of rows) {
-      const claimed = await ctx.db
-        .query("extra_usage_bundle_reservations")
-        .withIndex("by_stripe_checkout_session_id", (q) =>
-          q.eq("stripe_checkout_session_id", row.stripe_checkout_session_id),
-        )
-        .first();
-      if (claimed) continue;
+      if (!knownReservationSessionIds.has(row.stripe_checkout_session_id)) {
+        unmatchedSessionIds.add(row.stripe_checkout_session_id);
+      }
+    }
+  }
+
+  if (unmatchedSessionIds.size > 0) {
+    const unmatchedList = [...unmatchedSessionIds];
+    const lookupResults = await Promise.all(
+      unmatchedList.map((sessionId) =>
+        ctx.db
+          .query("extra_usage_bundle_reservations")
+          .withIndex("by_stripe_checkout_session_id", (q) =>
+            q.eq("stripe_checkout_session_id", sessionId),
+          )
+          .first(),
+      ),
+    );
+    for (let i = 0; i < unmatchedList.length; i++) {
+      if (lookupResults[i]) {
+        knownReservationSessionIds.add(unmatchedList[i]!);
+      }
+    }
+  }
+
+  for (let i = 0; i < EXTRA_USAGE_BUNDLES.length; i++) {
+    const offer = EXTRA_USAGE_BUNDLES[i]!;
+    const rows = purchasePages[i]!;
+    for (const row of rows) {
+      if (knownReservationSessionIds.has(row.stripe_checkout_session_id)) {
+        continue;
+      }
       if (row.status === "created") {
         // A pre-cap session may still be paid; hold it until Stripe confirms.
         pendingDollars += row.amount_dollars;

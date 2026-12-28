@@ -786,4 +786,98 @@ describe("notes recall backend", () => {
     expect(metadataOnlyUpdate.modified.content.length).toBeLessThanOrEqual(281);
     expect(metadataOnlyUpdate.modified.content.endsWith("…")).toBe(true);
   });
+
+  it("dispatches note recall queries concurrently in a single parallel wave", async () => {
+    await create({
+      title: "Alpha target",
+      content: "alpha endpoint finding",
+      category: "findings",
+      target: "alpha.example",
+    });
+    await create({
+      title: "Beta target",
+      content: "beta endpoint finding",
+      category: "findings",
+      target: "beta.example",
+    });
+    await create({
+      title: "General note",
+      content: "alpha methodology checklist",
+      category: "general",
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalQueries = 0;
+    const origQuery = db.ctx.db.query.bind(db.ctx.db);
+    const wrappedDb = {
+      ...db.ctx.db,
+      query(table: string) {
+        const builder = origQuery(table);
+        const wrapTake = (inner: any) => ({
+          ...inner,
+          order(direction: "asc" | "desc") {
+            return wrapTake(inner.order(direction));
+          },
+          async take(n: number) {
+            totalQueries++;
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const rows = await inner.take(n);
+            inFlight--;
+            return rows;
+          },
+        });
+        return {
+          withIndex: (name: string, build: (q: any) => unknown) =>
+            wrapTake(builder.withIndex(name, build)),
+          withSearchIndex: (name: string, build: (q: any) => unknown) =>
+            wrapTake(builder.withSearchIndex(name, build)),
+        };
+      },
+    };
+
+    const recalled = await run(
+      notes.getNoteRecallCandidatesForBackend,
+      { ...db.ctx, db: wrappedDb },
+      {
+        userId: "user-1",
+        targets: ["alpha.example", "beta.example"],
+        searchText: "alpha methodology",
+      },
+    );
+
+    expect(totalQueries).toBe(5);
+    expect(maxInFlight).toBe(5);
+    expect(recalled).toHaveLength(3);
+  });
+
+  it("deletes every note before the request returns", async () => {
+    for (let i = 0; i < 25; i++) {
+      await create({ title: `Note ${i}`, content: `Body ${i}` });
+    }
+    db.tables.notes.push({
+      ...db.tables.notes[0]!,
+      _id: "notes:other",
+      user_id: "user-2",
+      note_id: "other",
+    });
+
+    await (notes.deleteAllUserNotes as any).handler(
+      {
+        ...db.ctx,
+        db: {
+          ...db.ctx.db,
+          delete: async (id: string) => {
+            db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+          },
+        },
+        auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+      },
+      {},
+    );
+
+    expect(db.tables.notes.map((note) => note.note_id)).toEqual(["other"]);
+  });
 });

@@ -1,4 +1,5 @@
 jest.mock("../lib/serviceFunctions", () => ({
+  internalMutation: (config: unknown) => config,
   mutation: (config: unknown) => config,
   query: (config: unknown) => config,
 }));
@@ -110,6 +111,7 @@ test("reviewed containment is scoped and resolution leaves billing and independe
   const ctx = database();
   await caseWithReview(ctx);
   await ctx.db.insert("subagent_runs", {
+    subagent_id: "sa_child",
     user_id: "subject",
     chat_id: "chat",
     parent_trigger_run_id: "run_root",
@@ -117,11 +119,41 @@ test("reviewed containment is scoped and resolution leaves billing and independe
     status: "running",
   });
   await ctx.db.insert("subagent_runs", {
+    subagent_id: "sa_queued_check",
+    user_id: "subject",
+    chat_id: "chat",
+    parent_trigger_run_id: "run_root",
+    status: "queued",
+    finding_check: { finding_id: "finding_1" },
+  });
+  await ctx.db.insert("finding_independent_checks", {
+    user_id: "subject",
+    chat_id: "chat",
+    finding_id: "finding_1",
+    subagent_id: "sa_queued_check",
+    origin: "automatic",
+    claim_revision: "rev_1",
+    status: "checking",
+    started_at: 1,
+  });
+  await ctx.db.insert("subagent_runs", {
+    subagent_id: "sa_other",
     user_id: "other",
     chat_id: "other",
     parent_trigger_run_id: "run_other",
     trigger_run_id: "run_other_child",
     status: "running",
+    finding_check: { finding_id: "finding_other" },
+  });
+  await ctx.db.insert("finding_independent_checks", {
+    user_id: "other",
+    chat_id: "other",
+    finding_id: "finding_other",
+    subagent_id: "sa_other",
+    origin: "automatic",
+    claim_revision: "rev_other",
+    status: "checking",
+    started_at: 1,
   });
   await ctx.db.insert("user_suspensions", {
     user_id: "subject",
@@ -162,7 +194,17 @@ test("reviewed containment is scoped and resolution leaves billing and independe
   expect(row.containment.childRunIds).toEqual(["run_child"]);
   expect(ctx.tables.subagent_runs.map((child) => child.status)).toEqual([
     "canceled",
+    "canceled",
     "running",
+  ]);
+  expect(
+    ctx.tables.finding_independent_checks.map((check) => ({
+      finding_id: check.finding_id,
+      status: check.status,
+    })),
+  ).toEqual([
+    { finding_id: "finding_1", status: "not_checked" },
+    { finding_id: "finding_other", status: "checking" },
   ]);
   await expect(
     invoke("resolve", ctx, {
