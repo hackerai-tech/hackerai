@@ -3576,6 +3576,16 @@ export const agentLongTask = task({
             );
             // What the user adds during this run can narrow a check's scope.
             const userFollowUps: string[] = [];
+            const seenHandoffNoteIds = new Set<string>();
+            const recordBrowserHandoffNotes = (
+              notes: ReadonlyArray<{ id: string; text: string }>,
+            ) => {
+              for (const note of notes) {
+                if (seenHandoffNoteIds.has(note.id)) continue;
+                seenHandoffNoteIds.add(note.id);
+                userFollowUps.push(note.text);
+              }
+            };
             const delegationConfig = (): SubagentToolsRuntimeConfig & {
               /** Runs before a child can exist, even if the reservation reply is lost. */
               onBeforeReserve: () => void;
@@ -3702,15 +3712,13 @@ export const agentLongTask = task({
                   (agentPermissionMode === "full_access" ||
                     agentPermissionMode === "auto_review") && {
                     checkCreatedFinding: async (toolContext, created) => {
-                      let handoffNoteTexts: string[] | undefined;
+                      let handoffNotesReadable = true;
                       try {
-                        handoffNoteTexts = (await getBrowserHandoffNotes()).map(
-                          (note) => note.text,
-                        );
+                        await readBrowserHandoffNotes();
                       } catch {
                         // Fail closed if takeover exit notes cannot be read:
                         // they may narrow the user's authorized scope.
-                        handoffNoteTexts = undefined;
+                        handoffNotesReadable = false;
                       }
                       return startFindingCheck(
                         toolContext,
@@ -3718,16 +3726,15 @@ export const agentLongTask = task({
                         {
                           ...created,
                           origin: "automatic",
-                          userScope:
-                            handoffNoteTexts === undefined
-                              ? undefined
-                              : findingCheckUserScope(
-                                  messagesForProcessing,
-                                  [...userFollowUps, ...handoffNoteTexts],
-                                  {
-                                    historyTruncated: fetched.historyTruncated,
-                                  },
-                                ),
+                          userScope: !handoffNotesReadable
+                            ? undefined
+                            : findingCheckUserScope(
+                                messagesForProcessing,
+                                userFollowUps,
+                                {
+                                  historyTruncated: fetched.historyTruncated,
+                                },
+                              ),
                         },
                       );
                     },
@@ -3828,6 +3835,11 @@ export const agentLongTask = task({
             );
             const tools = baseTools;
             const getToolsForModel = getBaseToolsForModel;
+            const readBrowserHandoffNotes = async () => {
+              const notes = await getBrowserHandoffNotes();
+              recordBrowserHandoffNotes(notes);
+              return notes;
+            };
             // Auxiliary vision fetches the same user image URLs the provider
             // would; give it the same copy-on-write renewal.
             const withRenewedUserImageUrls = async (
@@ -4707,7 +4719,7 @@ export const agentLongTask = task({
               budgetFinish,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
-              getBrowserHandoffNotes,
+              getBrowserHandoffNotes: readBrowserHandoffNotes,
               waitForBrowserHandoff,
               steerInbox,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,
