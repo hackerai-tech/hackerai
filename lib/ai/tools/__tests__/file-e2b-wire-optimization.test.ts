@@ -31,6 +31,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
+import {
+  FileNotFoundError,
+  SandboxNotRunningError,
+  SandboxUnreachableError,
+  TimeoutError,
+} from "@e2b/code-interpreter";
 import { createFile } from "../file";
 import { uploadSandboxFileToConvex } from "../utils/sandbox-file-uploader";
 import { truncateOutput } from "@/lib/token-utils";
@@ -1296,4 +1302,131 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
     expect(result.executionOutcome).toBe("not_executed");
     expect(write).not.toHaveBeenCalled();
   });
+
+  test("uses native E2B files.getInfo for small file edits without spawning python FILE_STATE_SCRIPT", async () => {
+    const filePath = join(workDir, "small-getinfo.txt");
+    writeFileSync(filePath, "alpha\nbeta\ngamma\n", "utf8");
+
+    const { sandbox } = makeRealBashE2BSandbox(workDir);
+    const runSpy = jest.spyOn(sandbox.commands, "run");
+    const getInfo = jest.fn(async () => ({
+      name: "small-getinfo.txt",
+      type: "file" as const,
+      path: filePath,
+      size: Buffer.byteLength("alpha\nbeta\ngamma\n", "utf8"),
+      mode: 0o644,
+      permissions: "-rw-r--r--",
+      owner: "user",
+      group: "user",
+    }));
+    (sandbox.files as Record<string, unknown>).getInfo = getInfo;
+
+    const tool = createFile(makeContext(sandbox));
+    const result = (await runFileTool(tool, {
+      action: "edit",
+      path: filePath,
+      brief: "Replace beta with delta",
+      edits: [{ find: "beta", replace: "delta" }],
+    })) as { content?: string };
+
+    expect(result.content).toContain("Multi-edit completed");
+    expect(getInfo).toHaveBeenCalledTimes(1);
+    expect(getInfo).toHaveBeenCalledWith(filePath, {
+      user: "user",
+      requestTimeoutMs: 30_000,
+    });
+    // Small edit uses files.getInfo + files.read + files.write with 0 subprocess forks.
+    expect(runSpy).not.toHaveBeenCalled();
+    expect(readFileSync(filePath, "utf8")).toBe("alpha\ndelta\ngamma\n");
+  });
+
+  test("edits the target of a symlink instead of reporting it as not a file", async () => {
+    const targetPath = join(workDir, "symlink-target.txt");
+    const linkPath = join(workDir, "symlink.txt");
+    writeFileSync(targetPath, "hello world\n", "utf8");
+    symlinkSync(targetPath, linkPath);
+
+    const { sandbox, run } = makeRealBashE2BSandbox(workDir);
+    (sandbox.files as Record<string, unknown>).getInfo = jest.fn(async () => ({
+      name: "symlink.txt",
+      type: "symlink" as const,
+      path: linkPath,
+      size: Buffer.byteLength(targetPath, "utf8"),
+      mode: 0o777,
+      permissions: "lrwxrwxrwx",
+      owner: "user",
+      group: "user",
+      symlinkTarget: targetPath,
+    }));
+
+    const result = (await runFileTool(createFile(makeContext(sandbox)), {
+      action: "edit",
+      path: linkPath,
+      brief: "Edit through symlink",
+      edits: [{ find: "hello", replace: "hi" }],
+    })) as { content?: string };
+
+    expect(result.content).toContain("Multi-edit completed");
+    // The link's own size is not the file's size, so the script resolves it.
+    expect(run).toHaveBeenCalledTimes(1);
+    expect(readFileSync(targetPath, "utf8")).toBe("hi world\n");
+  });
+
+  test("reports a missing file when E2B says the path does not exist", async () => {
+    const { sandbox, run } = makeRealBashE2BSandbox(workDir);
+    (sandbox.files as Record<string, unknown>).getInfo = jest.fn(async () => {
+      throw new FileNotFoundError("path not found: /tmp/none.txt");
+    });
+
+    const result = (await runFileTool(createFile(makeContext(sandbox)), {
+      action: "edit",
+      path: "/tmp/none.txt",
+      brief: "Edit a missing file",
+      edits: [{ find: "a", replace: "b" }],
+    })) as { error?: string };
+
+    expect(result.error).toContain("does not exist");
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    {
+      state: "stopped",
+      error: new SandboxNotRunningError("The sandbox was not found"),
+      message: "Sandbox has expired.",
+    },
+    {
+      state: "hung",
+      error: new TimeoutError("[canceled] This operation was aborted"),
+      message: "Sandbox operation timed out.",
+    },
+    {
+      state: "unreachable",
+      error: new SandboxUnreachableError("The sandbox could not be reached", {
+        cause: new Error("read ECONNRESET"),
+      }),
+      message: "Sandbox could not be reached.",
+    },
+  ])(
+    "reports a $state sandbox instead of a missing file, after one attempt",
+    async ({ error, message }) => {
+      const { sandbox, run, write } = makeRealBashE2BSandbox(workDir);
+      (sandbox.files as Record<string, unknown>).getInfo = jest.fn(async () => {
+        throw error;
+      });
+
+      const result = (await runFileTool(createFile(makeContext(sandbox)), {
+        action: "edit",
+        path: "/tmp/report.md",
+        brief: "Edit in an unavailable sandbox",
+        edits: [{ find: "a", replace: "b" }],
+      })) as { error?: string };
+
+      expect(result.error).toContain(message);
+      expect(result.error).not.toContain("does not exist");
+      // The script fallback would wait through its own 30 seconds.
+      expect(run).not.toHaveBeenCalled();
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
 });
