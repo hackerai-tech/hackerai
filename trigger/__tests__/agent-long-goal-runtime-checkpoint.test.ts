@@ -129,7 +129,6 @@ async function setup({
     subagentsEnabled: false,
     FINDING_INDEPENDENT_CHECK_FLAG: "finding-independent-check-v1",
     FINDING_BOUNTY_REPORT_FLAG: "bounty",
-    AGENT_PRUNE_REPLAY_FLAG: "prune-replay",
     FINDING_PROJECT_OCCURRENCES_FLAG: "occurrences",
     getAgentLongMaxDurationMs: () => maxDurationMs,
     // Keep the former cap available so restoring it fails the duration assertion.

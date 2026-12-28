@@ -286,7 +286,6 @@ import {
   finishAgentBudgetTurn,
 } from "@/lib/chat/agent-budget-handoff";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
-import { AGENT_PRUNE_REPLAY_FLAG } from "@/lib/chat/compaction/prune-replay";
 import {
   evaluateFlashRouting,
   getActiveFlashRoutingAssignment,
@@ -367,7 +366,6 @@ import {
   sanitizeAgentLongRealtimeChunk,
   type AgentLongStreamChunk,
 } from "@/lib/chat/agent-long-realtime-sanitizer";
-import { withAgentStreamEnd } from "@/lib/chat/agent-stream-end";
 import {
   optimizeUiStreamForWire,
   stripUiStreamProviderMetadata,
@@ -1656,8 +1654,6 @@ export type AgentLongPayload = {
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
   triggerRegion?: TriggerRunRegion;
-  /** The region geography chose, for analytics only. Absent in old payloads. */
-  requestRegion?: TriggerRunRegion;
   /** Request geography kept separate from Trigger's execution placement. */
   requestRegionClass?: RequestRegionClass;
   isAutoContinue?: boolean;
@@ -2163,10 +2159,6 @@ export const agentLongTask = task({
       subscription,
       endpoint,
       isAutoContinue: !!isAutoContinue,
-      regions: {
-        workerRegion: triggerRegion,
-        requestRegion: payload.requestRegion,
-      },
       resumeFromFinishReason,
       resumeTrigger,
       getFailureSignalContext: (error) =>
@@ -2736,7 +2728,6 @@ export const agentLongTask = task({
                 ? [SAVED_TEST_LOGINS_FLAG]
                 : []),
               FINDING_BOUNTY_REPORT_FLAG,
-              AGENT_PRUNE_REPLAY_FLAG,
               // Outside a project the wider scope reaches nothing, and its tool
               // wording would point the Agent at reports it cannot open.
               ...(projectContext.projectId
@@ -2758,9 +2749,6 @@ export const agentLongTask = task({
       );
       const projectFindingsAssignment = lateRunFlags.then(
         (flags) => flags?.[FINDING_PROJECT_OCCURRENCES_FLAG] === true,
-      );
-      const pruneReplayAssignment = lateRunFlags.then(
-        (flags) => flags?.[AGENT_PRUNE_REPLAY_FLAG] ?? null,
       );
       const scheduleToolsEnabled = canUseSchedules(subscription);
 
@@ -4196,7 +4184,6 @@ export const agentLongTask = task({
                 ? truncatedMessages
                 : processedMessages;
             terminalAgentState = state;
-            state.pruneReplay = { assignment: await pruneReplayAssignment };
 
             const budgetSnapshot = captureBudgetSnapshot({
               rateLimitInfo,
@@ -5353,7 +5340,6 @@ export const agentLongTask = task({
                 });
               runReporting.captureTerminal(captureAgentCompletionAnalytics, {
                 responseMessageId: retryMessageId,
-                pruneReplay: state.pruneReplay,
                 budgetFinishAssignment,
                 budgetFinishResult,
                 // The synthesized empty answer and other failures can both
@@ -7005,7 +6991,6 @@ export const agentLongTask = task({
                         captureAgentCompletionAnalytics,
                         {
                           responseMessageId: assistantMessageId,
-                          pruneReplay: state.pruneReplay,
                           budgetFinishAssignment,
                           budgetFinishResult,
                           cacheHistoryTelemetry: state.cacheHistoryTelemetry,
@@ -7388,9 +7373,7 @@ export const agentLongTask = task({
         .set("status", "streaming")
         .set("model", selectedModel)
         .set("setupBeforeStreamMs", Date.now() - taskStartTime);
-      const streamPipe = agentUiStream.pipe(
-        withAgentStreamEnd(optimizeUiStreamForWire(uiStream)),
-      );
+      const streamPipe = agentUiStream.pipe(optimizeUiStreamForWire(uiStream));
       streamPiped = true;
       try {
         await waitForAgentUiStream(streamPipe);
