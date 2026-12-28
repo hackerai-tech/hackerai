@@ -64,7 +64,9 @@ export const WaitForUserToolHandler = memo(function WaitForUserToolHandler({
           <span className="block text-xs font-medium text-muted-foreground">
             Your reply
           </span>
-          <p className="mt-1 whitespace-pre-wrap break-words">{reply}</p>
+          <p dir="auto" className="mt-1 whitespace-pre-wrap break-words">
+            {reply}
+          </p>
         </div>
       )}
     </div>

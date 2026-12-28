@@ -26,6 +26,7 @@ describe("wait_for_user tool row", () => {
     expect(screen.getByTestId("wait-for-user-tool-1")).toHaveTextContent(
       "Option A Then B",
     );
+    expect(screen.getByText(/Option A/)).toHaveAttribute("dir", "auto");
   });
 
   it("does not show a stale waiting label after cancellation", () => {
