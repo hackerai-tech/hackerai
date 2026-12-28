@@ -17,6 +17,9 @@ export default defineConfig({
   // Default ceiling; agent-long overrides this with its own runtime budget
   // and reserves time for cleanup before Trigger.dev stops the worker.
   maxDuration: 4 * 60 * 60,
+  // TEST ONLY, reverted. One run per process, so no memory is shared between
+  // runs; the next process loads the Agent's code while the machine waits.
+  processKeepAlive: { enabled: true, maxExecutionsPerProcess: 1 },
   retries: {
     enabledInDev: false,
     default: {
