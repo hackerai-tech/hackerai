@@ -77,7 +77,7 @@ export function useSavedLoginsEnabled(shouldFetch = true): boolean | undefined {
 
 export function useSavedLoginsList(
   shouldFetch = true,
-  projectId?: Id<"projects"> | null,
+  projectId?: string | null,
 ): SavedLoginSummary[] | undefined {
   const { isAuthenticated, isLoading } = useConvexAuth();
   const logins = useQuery(

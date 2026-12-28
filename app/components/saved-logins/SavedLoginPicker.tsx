@@ -36,13 +36,9 @@ export function SavedLoginPicker({ chatId }: { chatId: string }) {
   );
   const existing = chat ?? null;
   const projectId = existing ? existing.project_id : activeProjectId;
-  // Wait for saved-chat scope resolution only when chat query is still loading
-  // if needed; using `projectId ?? null` scopes the Convex subscription strictly
-  // to personal logins (+ this single project if any) without cross-project churn.
-  const logins = useSavedLoginsList(
-    enabled === true,
-    (projectId as Id<"projects"> | undefined) ?? null,
-  );
+  // Scoped to personal logins plus this project, so other projects' changes do
+  // not re-render the composer.
+  const logins = useSavedLoginsList(enabled === true, projectId ?? null);
   const pending = usePendingSavedLoginIds(chatId);
   const setForChat = useSetChatSavedLogins();
   const [optimistic, setOptimistic] = useState<{

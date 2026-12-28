@@ -17,14 +17,6 @@ jest.mock("../lib/evidenceHolds", () => ({
 jest.mock("../lib/serviceFunctions", () => ({
   query: (config: unknown) => config,
   mutation: (config: unknown) => config,
-  internalMutation: (config: unknown) => config,
-}));
-jest.mock("../_generated/api", () => ({
-  internal: {
-    notes: {
-      deleteAllUserNotesBatch: "notes:deleteAllUserNotesBatch",
-    },
-  },
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
 // These accounts are not banned; ban refusals are covered in
@@ -51,7 +43,6 @@ type Doc = Record<string, any> & { _id: string; _creationTime: number };
 
 const INDEXES: Record<string, string[]> = {
   by_note_id: ["note_id"],
-  by_user_and_category: ["user_id", "category"],
   by_user_and_updated: ["user_id", "updated_at"],
   by_user_and_category_and_updated: ["user_id", "category", "updated_at"],
   by_user_and_target_and_updated: ["user_id", "target", "updated_at"],
@@ -151,13 +142,6 @@ function createDb() {
               ranges.push([
                 field,
                 (v) => v !== undefined && compare(v, value) < 0,
-              ]),
-              q
-            ),
-            lte: (field: string, value: unknown) => (
-              ranges.push([
-                field,
-                (v) => v !== undefined && compare(v, value) <= 0,
               ]),
               q
             ),
@@ -869,271 +853,31 @@ describe("notes recall backend", () => {
     expect(recalled).toHaveLength(3);
   });
 
-  it("deletes user notes in bounded batches and schedules continuation batches", async () => {
+  it("deletes every note before the request returns", async () => {
     for (let i = 0; i < 25; i++) {
-      await create({
-        title: `Note ${i}`,
-        content: `Body ${i}`,
-      });
+      await create({ title: `Note ${i}`, content: `Body ${i}` });
     }
-    expect(db.tables.notes).toHaveLength(25);
+    db.tables.notes.push({
+      ...db.tables.notes[0]!,
+      _id: "notes:other",
+      user_id: "user-2",
+      note_id: "other",
+    });
 
-    const scheduled: Array<{ fn: unknown; args: unknown }> = [];
-    const ctxWithScheduler = {
-      ...db.ctx,
-      db: {
-        ...db.ctx.db,
-        delete: async (id: string) => {
-          db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
-        },
-      },
-      auth: {
-        getUserIdentity: async () => ({ subject: "user-1" }),
-      },
-      scheduler: {
-        runAfter: jest.fn(
-          async (_delay: number, fn: unknown, args: unknown) => {
-            scheduled.push({ fn, args });
-          },
-        ),
-      },
-    };
-
-    await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
-    expect(db.tables.notes).toHaveLength(21);
-    expect(scheduled).toHaveLength(1);
-    const continuationArgs = scheduled[0]!.args as {
-      userId: string;
-      maxCreationTime: number;
-    };
-    expect(scheduled[0]!.fn).toBe("notes:deleteAllUserNotesBatch");
-    expect(continuationArgs.userId).toBe("user-1");
-    expect(typeof continuationArgs.maxCreationTime).toBe("number");
-
-    // Editing a remaining pre-request note between batches (advancing
-    // updated_at and moving its category) must not exempt it from deletion.
-    const remainingToEdit = db.tables.notes[db.tables.notes.length - 1]!;
-    const cutoffUpdatedAt = remainingToEdit.updated_at;
-    remainingToEdit.updated_at = cutoffUpdatedAt + 10_000;
-    remainingToEdit.category = "plan";
-
-    // Both a post-request note sharing the exact cutoff updated_at millisecond
-    // (higher _creationTime) and one saved later must survive all continuations.
-    db.tables.notes.push(
+    await (notes.deleteAllUserNotes as any).handler(
       {
-        _id: "notes:post-same-ms",
-        _creationTime: continuationArgs.maxCreationTime + 0.001,
-        user_id: "user-1",
-        note_id: "postSameMs",
-        title: "Saved in same millisecond after delete-all",
-        content: "Must remain available",
-        category: "findings",
-        tags: [],
-        updated_at: cutoffUpdatedAt,
-        tokens: 10,
-      },
-      {
-        _id: "notes:post-later-ms",
-        _creationTime: continuationArgs.maxCreationTime + 50,
-        user_id: "user-1",
-        note_id: "postLaterMs",
-        title: "Saved after delete-all",
-        content: "Must remain available",
-        category: "findings",
-        tags: [],
-        updated_at: cutoffUpdatedAt + 50,
-        tokens: 10,
-      },
-    );
-
-    let nextArgs: unknown = continuationArgs;
-    while (nextArgs) {
-      scheduled.length = 0;
-      await (notes.deleteAllUserNotesBatch as any).handler(
-        ctxWithScheduler,
-        nextArgs,
-      );
-      nextArgs = scheduled[0]?.args;
-    }
-    expect(db.tables.notes.map((n) => n.note_id)).toEqual([
-      "postSameMs",
-      "postLaterMs",
-    ]);
-    expect(scheduled).toEqual([]);
-  });
-
-  it("respects the 4 MiB byte cap per batch when deleting large notes", async () => {
-    const bigBody = "a".repeat(1_500_000);
-    for (let i = 0; i < 5; i++) {
-      db.tables.notes.push({
-        _id: `notes:big-${i}`,
-        _creationTime: i + 1,
-        user_id: "user-1",
-        note_id: `big${i}`,
-        title: `Big ${i}`,
-        content: bigBody,
-        category: "general",
-        tags: [],
-        updated_at: i + 1,
-        tokens: 1,
-      });
-    }
-
-    const scheduled: Array<{ fn: unknown; args: unknown }> = [];
-    const ctxWithScheduler = {
-      ...db.ctx,
-      db: {
-        ...db.ctx.db,
-        delete: async (id: string) => {
-          db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+        ...db.ctx,
+        db: {
+          ...db.ctx.db,
+          delete: async (id: string) => {
+            db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+          },
         },
+        auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
       },
-      auth: {
-        getUserIdentity: async () => ({ subject: "user-1" }),
-      },
-      scheduler: {
-        runAfter: jest.fn(
-          async (_delay: number, fn: unknown, args: unknown) => {
-            scheduled.push({ fn, args });
-          },
-        ),
-      },
-    };
-
-    await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
-    // Each note is ~1.5 MiB, so only 2 fit within the 4 MiB batch byte cap.
-    expect(db.tables.notes).toHaveLength(3);
-    expect(scheduled).toHaveLength(1);
-    const batch1Args = scheduled[0]!.args;
-
-    scheduled.length = 0;
-    await (notes.deleteAllUserNotesBatch as any).handler(
-      ctxWithScheduler,
-      batch1Args,
+      {},
     );
-    expect(db.tables.notes).toHaveLength(1);
-    expect(scheduled).toHaveLength(1);
-    const batch2Args = scheduled[0]!.args;
 
-    scheduled.length = 0;
-    await (notes.deleteAllUserNotesBatch as any).handler(
-      ctxWithScheduler,
-      batch2Args,
-    );
-    expect(db.tables.notes).toHaveLength(0);
-    expect(scheduled).toEqual([]);
-  });
-
-  it("deletes 17 ~1 MiB notes across continuations while staying under the 16 MiB transaction read cap", async () => {
-    const oneMiB = "x".repeat(1024 * 1024);
-    const categories = [
-      "general",
-      "findings",
-      "methodology",
-      "questions",
-      "plan",
-    ];
-    for (let i = 0; i < 17; i++) {
-      db.tables.notes.push({
-        _id: `notes:huge-${i}`,
-        _creationTime: i + 1,
-        user_id: "user-1",
-        note_id: `huge${i}`,
-        title: `Huge ${i}`,
-        content: oneMiB,
-        category: categories[i % categories.length],
-        tags: [],
-        updated_at: i + 1,
-        tokens: 1,
-      });
-    }
-
-    const CONVEX_READ_LIMIT = 16 * 1024 * 1024;
-    let currentTxReadBytes = 0;
-    let maxTxReadBytes = 0;
-    const scheduled: Array<{ fn: unknown; args: unknown }> = [];
-
-    const recordRows = (rows: Array<Record<string, unknown>>) => {
-      for (const row of rows) {
-        currentTxReadBytes += Buffer.byteLength(JSON.stringify(row), "utf8");
-      }
-      if (currentTxReadBytes > maxTxReadBytes) {
-        maxTxReadBytes = currentTxReadBytes;
-      }
-      if (currentTxReadBytes >= CONVEX_READ_LIMIT) {
-        throw new Error(
-          `Simulated Convex 16 MiB read limit exceeded: ${currentTxReadBytes}`,
-        );
-      }
-    };
-
-    const boundedDb = {
-      ...db.ctx.db,
-      query(table: string) {
-        const builder = db.ctx.db.query(table);
-        const wrapResults = (res: any): any => ({
-          ...res,
-          order(direction: "asc" | "desc") {
-            return wrapResults(res.order(direction));
-          },
-          async first() {
-            const row = await res.first();
-            if (row) recordRows([row]);
-            return row;
-          },
-          async take(n: number) {
-            const rows = await res.take(n);
-            recordRows(rows);
-            return rows;
-          },
-        });
-        return {
-          withIndex: (name: string, build: (q: any) => unknown) =>
-            wrapResults(builder.withIndex(name, build)),
-          withSearchIndex: (name: string, build: (q: any) => unknown) =>
-            wrapResults(builder.withSearchIndex(name, build)),
-        };
-      },
-      delete: async (id: string) => {
-        const existing = db.tables.notes.find((row) => row._id === id);
-        if (existing) {
-          recordRows([existing]);
-        }
-        db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
-      },
-    };
-
-    const ctxWithScheduler = {
-      ...db.ctx,
-      db: boundedDb,
-      auth: {
-        getUserIdentity: async () => ({ subject: "user-1" }),
-      },
-      scheduler: {
-        runAfter: jest.fn(
-          async (_delay: number, fn: unknown, args: unknown) => {
-            scheduled.push({ fn, args });
-          },
-        ),
-      },
-    };
-
-    currentTxReadBytes = 0;
-    await (notes.deleteAllUserNotes as any).handler(ctxWithScheduler, {});
-
-    let continuations = 0;
-    while (scheduled.length > 0) {
-      const next = scheduled.shift()!;
-      continuations++;
-      currentTxReadBytes = 0;
-      await (notes.deleteAllUserNotesBatch as any).handler(
-        ctxWithScheduler,
-        next.args,
-      );
-    }
-
-    expect(db.tables.notes).toHaveLength(0);
-    expect(continuations).toBeGreaterThanOrEqual(4);
-    expect(maxTxReadBytes).toBeLessThan(CONVEX_READ_LIMIT);
+    expect(db.tables.notes.map((note) => note.note_id)).toEqual(["other"]);
   });
 });

@@ -1,14 +1,12 @@
 import { normalizeSearchText } from "./lib/searchText";
-import { internalMutation, mutation, query } from "./lib/serviceFunctions";
-import { v, ConvexError, getDocumentSize } from "convex/values";
+import { mutation, query } from "./lib/serviceFunctions";
+import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
-import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import type { MutationCtx } from "./_generated/server";
 import {
   buildNoteSearchMetadata,
   buildRecallExcerpt,
@@ -1163,86 +1161,8 @@ export const deleteUserNote = mutation({
   },
 });
 
-// Fixed schema categories on the notes table; querying by_user_and_category
-// orders rows by immutable _creationTime without requiring a new schema index.
-const DELETE_ALL_NOTES_CATEGORIES = [
-  "general",
-  "findings",
-  "methodology",
-  "questions",
-  "plan",
-] as const;
-
-// Cap candidate reads so even max-size (~1 MiB) notes plus cutoff probes and
-// delete re-reads stay safely under Convex's 16 MiB transaction read limit.
-const DELETE_ALL_NOTES_INITIAL_BATCH_SIZE = 4;
-const DELETE_ALL_NOTES_BATCH_SIZE = 7;
-const DELETE_ALL_NOTES_MAX_BYTES = 4 * 1024 * 1024;
-
-async function deleteNextUserNotesBatch(
-  ctx: Pick<MutationCtx, "db" | "scheduler">,
-  userId: string,
-  maxCreationTime: number,
-  batchSize = DELETE_ALL_NOTES_BATCH_SIZE,
-  skipAccessCheck = false,
-): Promise<boolean> {
-  if (!skipAccessCheck) {
-    await assertUserCanAccessChatHistory(ctx, userId);
-  }
-
-  const candidateLimit = batchSize + 1;
-  const candidates: Array<Doc<"notes">> = [];
-
-  for (const category of DELETE_ALL_NOTES_CATEGORIES) {
-    const remaining = candidateLimit - candidates.length;
-    if (remaining <= 0) break;
-    const rows = await ctx.db
-      .query("notes")
-      .withIndex("by_user_and_category", (q) =>
-        q
-          .eq("user_id", userId)
-          .eq("category", category)
-          .lte("_creationTime", maxCreationTime),
-      )
-      .take(remaining);
-    candidates.push(...rows);
-  }
-
-  if (candidates.length === 0) {
-    return false;
-  }
-
-  const pageLimit = Math.min(candidates.length, batchSize);
-  const batch: Array<Doc<"notes">> = [];
-  let bytes = 0;
-
-  for (let i = 0; i < pageLimit; i++) {
-    const note = candidates[i]!;
-    const noteBytes = getDocumentSize(note);
-    if (batch.length > 0 && bytes + noteBytes > DELETE_ALL_NOTES_MAX_BYTES) {
-      break;
-    }
-    batch.push(note);
-    bytes += noteBytes;
-  }
-
-  await Promise.all(
-    batch.map((note) => deleteLoadedDocument(ctx.db, "notes", note)),
-  );
-
-  if (batch.length < candidates.length) {
-    await ctx.scheduler.runAfter(0, internal.notes.deleteAllUserNotesBatch, {
-      userId,
-      maxCreationTime,
-    });
-    return true;
-  }
-
-  return false;
-}
-
 /**
- * Delete all notes for the authenticated user in bounded batches.
+ * Delete all notes for the authenticated user
  */
 export const deleteAllUserNotes = mutation({
   args: {},
@@ -1257,37 +1177,19 @@ export const deleteAllUserNotes = mutation({
     }
 
     try {
-      await assertUserCanAccessChatHistory(ctx, identity.subject);
-      const latestByCategory = await Promise.all(
-        DELETE_ALL_NOTES_CATEGORIES.map((category) =>
-          ctx.db
-            .query("notes")
-            .withIndex("by_user_and_category", (q) =>
-              q.eq("user_id", identity.subject).eq("category", category),
-            )
-            .order("desc")
-            .first(),
-        ),
-      );
-      let maxCreationTime: number | null = null;
-      for (const note of latestByCategory) {
-        if (
-          note &&
-          (maxCreationTime === null || note._creationTime > maxCreationTime)
-        ) {
-          maxCreationTime = note._creationTime;
-        }
+      const notes = await ctx.db
+        .query("notes")
+        .withIndex("by_user_and_updated", (q) =>
+          q.eq("user_id", identity.subject),
+        )
+        .collect();
+
+      // Everything goes in one transaction, so a returned call means every note
+      // is gone. The loaded delete reads each note twice instead of three times.
+      for (const note of notes) {
+        await deleteLoadedDocument(ctx.db, "notes", note);
       }
-      if (maxCreationTime === null) {
-        return null;
-      }
-      await deleteNextUserNotesBatch(
-        ctx,
-        identity.subject,
-        maxCreationTime,
-        DELETE_ALL_NOTES_INITIAL_BATCH_SIZE,
-        true,
-      );
+
       return null;
     } catch (error) {
       console.error("Failed to delete all notes:", error);
@@ -1300,17 +1202,5 @@ export const deleteAllUserNotes = mutation({
           error instanceof Error ? error.message : "Failed to delete notes",
       });
     }
-  },
-});
-
-export const deleteAllUserNotesBatch = internalMutation({
-  args: {
-    userId: v.string(),
-    maxCreationTime: v.number(),
-  },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    await deleteNextUserNotesBatch(ctx, args.userId, args.maxCreationTime);
-    return null;
   },
 });

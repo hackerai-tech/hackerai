@@ -172,7 +172,9 @@ async function usableInChat(
 
 export const list = query({
   args: {
-    projectId: v.optional(v.union(v.id("projects"), v.null())),
+    // The picker passes `?project=` from the page URL, so accept any text. A
+    // validator error here would crash the chat page.
+    projectId: v.optional(v.union(v.string(), v.null())),
   },
   returns: v.array(savedLoginSummary),
   handler: async (ctx, args) => {
@@ -181,37 +183,28 @@ export const list = query({
     // Scoped chat picker path: query only personal rows (and optionally one
     // project's rows) via the existing `by_user_and_project` index so other
     // projects' `updated_at` writes never invalidate this subscription.
-    if (args.projectId === null) {
-      const personalRows = await ctx.db
-        .query("saved_logins")
-        .withIndex("by_user_and_project", (q) =>
-          q.eq("user_id", userId).eq("project_id", undefined),
-        )
-        .take(MAX_PERSONAL_SAVED_LOGINS);
-      return personalRows.map(summarize);
-    }
-
     if (args.projectId !== undefined) {
-      const targetProjectId = args.projectId;
-      const [personalRows, projectRows, project] = await Promise.all([
+      const project =
+        args.projectId === null
+          ? null
+          : await ownedProject(ctx, userId, args.projectId);
+      const [personalRows, projectRows] = await Promise.all([
         ctx.db
           .query("saved_logins")
           .withIndex("by_user_and_project", (q) =>
             q.eq("user_id", userId).eq("project_id", undefined),
           )
           .take(MAX_PERSONAL_SAVED_LOGINS),
-        ctx.db
-          .query("saved_logins")
-          .withIndex("by_user_and_project", (q) =>
-            q.eq("user_id", userId).eq("project_id", targetProjectId),
-          )
-          .take(MAX_PROJECT_SAVED_LOGINS),
-        ownedProject(ctx, userId, targetProjectId),
+        project
+          ? ctx.db
+              .query("saved_logins")
+              .withIndex("by_user_and_project", (q) =>
+                q.eq("user_id", userId).eq("project_id", project._id),
+              )
+              .take(MAX_PROJECT_SAVED_LOGINS)
+          : [],
       ]);
-      const scopedRows = project
-        ? [...personalRows, ...projectRows]
-        : personalRows;
-      return scopedRows.map(summarize);
+      return [...personalRows, ...projectRows].map(summarize);
     }
 
     const rows = await ctx.db

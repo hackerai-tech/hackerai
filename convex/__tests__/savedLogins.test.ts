@@ -1595,6 +1595,37 @@ describe("saved logins", () => {
       expect(getSpy).toHaveBeenCalledWith(PROJECT_A);
     });
 
+    it.each(["not-a-project", "projects:missing", ""])(
+      "lists personal logins for the unusable project link %p",
+      async (projectId) => {
+        const db = createDb({ projects: projects() });
+        await create(db, { ...personal, name: "Personal" });
+
+        const rows = await savedLogins.list.handler(
+          { db, auth: asUser("user-1") } as any,
+          { projectId } as any,
+        );
+
+        expect(rows.map((r: any) => r.name)).toEqual(["Personal"]);
+      },
+    );
+
+    it("never lists another user's project logins", async () => {
+      const db = createDb({ projects: projects() });
+      await create(db, {
+        scope: "project",
+        name: "Alpha",
+        projectId: PROJECT_A,
+      });
+
+      const rows = await savedLogins.list.handler(
+        { db, auth: asUser("user-2") } as any,
+        { projectId: PROJECT_A } as any,
+      );
+
+      expect(rows).toEqual([]);
+    });
+
     it("hydrates distinct project names concurrently for unscoped listings", async () => {
       const db = createDb({ projects: projects() });
       await create(db, {

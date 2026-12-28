@@ -1,7 +1,6 @@
 jest.mock("../lib/serviceFunctions", () => ({
   query: (config: unknown) => config,
   mutation: (config: unknown) => config,
-  internalMutation: (config: unknown) => config,
 }));
 jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
 
