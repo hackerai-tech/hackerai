@@ -689,6 +689,9 @@ const scanCookiePairs = (
   values: string[],
 ): boolean => {
   let pos = startPos;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos++;
+  }
   let pairIndex = 0;
   while (pos < text.length) {
     COOKIE_NAME_STICKY.lastIndex = pos;
@@ -821,6 +824,9 @@ const scanDigestParams = (
   values: string[],
 ): boolean => {
   let pos = startPos;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos++;
+  }
   while (pos < text.length) {
     HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
     const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);

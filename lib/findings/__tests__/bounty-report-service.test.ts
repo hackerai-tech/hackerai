@@ -1580,6 +1580,8 @@ describe("the independent check in a bug bounty report", () => {
     const jsonBearerRaw = 'json_devkey\\"part_98765';
     const jsonBearerUnescaped = 'json_devkey"part_98765';
     const jsonCookieVal = "marmalade_json_cookie";
+    const jsonSpacedCookieVal = "marmalade_spaced_cookie";
+    const jsonSpacedSetCookieVal = "marmalade_spaced_setcookie";
     const balancedCookieVal = "marma(lade)";
     const innerQuotedAuthVal = "marmalade_inner_auth";
     const unicodeEscapedAuth = "marma\\u006cade_u";
@@ -1591,6 +1593,8 @@ describe("the independent check in a bug bounty report", () => {
       outdated: false,
       summary: `Sent {"Authorization":"Bearer ${jsonBearerRaw}"}. Echoed ${jsonBearerUnescaped}. Sent {"Cookie":"sid=${jsonCookieVal}"}. Echoed ${jsonCookieVal}.`,
       steps: [
+        `Sent {"Cookie":" sid=${jsonSpacedCookieVal}"}. Echoed ${jsonSpacedCookieVal}.`,
+        `Sent {"Set-Cookie":"\\tsid=${jsonSpacedSetCookieVal}; Path=/"}. Echoed ${jsonSpacedSetCookieVal}.`,
         `Sent (Cookie: sid=${balancedCookieVal}). Echoed ${balancedCookieVal}.`,
         `Sent {"Authorization":"Bearer \\"${innerQuotedAuthVal}\\""}. Echoed ${innerQuotedAuthVal}.`,
         `Sent {"Authorization":"Bearer ${unicodeEscapedAuth}"}. Echoed ${unicodeDecodedAuth}.`,
@@ -1608,6 +1612,8 @@ describe("the independent check in a bug bounty report", () => {
         jsonBearerRaw.replaceAll("\\", "\\\\"),
         jsonBearerUnescaped,
         jsonCookieVal,
+        jsonSpacedCookieVal,
+        jsonSpacedSetCookieVal,
         balancedCookieVal,
         innerQuotedAuthVal,
         unicodeDecodedAuth,
