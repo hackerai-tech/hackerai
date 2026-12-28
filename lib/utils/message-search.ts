@@ -178,11 +178,31 @@ const SEARCH_COLLATOR = new Intl.Collator(undefined, {
   sensitivity: "accent",
 });
 
+const PRINTABLE_ASCII_RE = /^[\t\n\r\x20-\x7e]+$/;
+
 const findCaseInsensitiveMatch = (
   text: string,
   query: string,
   fromIndex: number,
+  lowerText?: string,
+  lowerQuery?: string,
 ): number => {
+  if (lowerText !== undefined && lowerQuery !== undefined) {
+    let candidate = lowerText.indexOf(lowerQuery, fromIndex);
+    while (candidate !== -1) {
+      if (
+        SEARCH_COLLATOR.compare(
+          text.slice(candidate, candidate + query.length),
+          query,
+        ) === 0
+      ) {
+        return candidate;
+      }
+      candidate = lowerText.indexOf(lowerQuery, candidate + 1);
+    }
+    return -1;
+  }
+
   const lastStartIndex = text.length - query.length;
   for (let index = fromIndex; index <= lastStartIndex; index += 1) {
     if (
@@ -211,11 +231,24 @@ export function splitTextBySearchTerm(
     return [{ text, isMatch: false }];
   }
 
+  const useAsciiPrefilter =
+    text.length >= query.length &&
+    PRINTABLE_ASCII_RE.test(query) &&
+    PRINTABLE_ASCII_RE.test(text);
+  const lowerText = useAsciiPrefilter ? text.toLowerCase() : undefined;
+  const lowerQuery = useAsciiPrefilter ? query.toLowerCase() : undefined;
+
   const segments: MessageSearchTextSegment[] = [];
   let cursor = 0;
 
   while (cursor < text.length) {
-    const matchIndex = findCaseInsensitiveMatch(text, query, cursor);
+    const matchIndex = findCaseInsensitiveMatch(
+      text,
+      query,
+      cursor,
+      lowerText,
+      lowerQuery,
+    );
     if (matchIndex === -1) break;
 
     if (matchIndex > cursor) {
