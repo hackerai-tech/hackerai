@@ -1,5 +1,11 @@
 import "@testing-library/jest-dom";
-import { act, render, renderHook, screen } from "@testing-library/react";
+import {
+  act,
+  isInaccessible,
+  render,
+  renderHook,
+  screen,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   beforeAll,
@@ -121,7 +127,11 @@ describe("ChatContextDetails", () => {
     expect(trigger()).toHaveAccessibleName(summary);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(summary);
     // The passive preview shows usage against the threshold, never the count.
-    expect(screen.getByText("124k / 200k tokens")).toBeInTheDocument();
+    const visibleTokens = screen.getByText("124k / 200k tokens");
+    expect(visibleTokens).toBeVisible();
+    // The tooltip role already speaks the summary; the lines must not repeat it.
+    expect(isInaccessible(visibleTokens)).toBe(true);
+    expect(isInaccessible(screen.getByText("62%"))).toBe(true);
     expect(screen.queryByText(/compactions/i)).not.toBeInTheDocument();
 
     await user.keyboard("{Enter}");

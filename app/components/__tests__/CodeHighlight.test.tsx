@@ -173,6 +173,26 @@ describe("CodeHighlight", () => {
     },
   );
 
+  it("keeps the code actions in view while a long block scrolls", () => {
+    mockInlineCode = false;
+    const { container } = render(
+      <CodeHighlight
+        className="language-ts"
+        node={{ type: "element", tagName: "code" } as any}
+      >
+        const answer = 42;
+      </CodeHighlight>,
+    );
+
+    const block = container.querySelector("[data-highlight-mode]")!;
+    expect(
+      screen.getByRole("button", { name: "Copy" }).closest(".sticky.top-0"),
+    ).toBe(block.firstElementChild);
+    // A hidden overflow would make the block itself the sticky header's scroller.
+    expect(block).toHaveClass("overflow-clip");
+    expect(block).not.toHaveClass("overflow-hidden");
+  });
+
   it("falls back to plain code for unmapped languages without invoking Shiki", () => {
     mockInlineCode = false;
     const code = "custom-dsl-token = 123";
@@ -230,5 +250,43 @@ describe("CodeHighlight", () => {
       container.querySelector('[data-highlight-mode="plain-large"]'),
     ).toBeInTheDocument();
     expect(mockShikiRenderCount).toBe(0);
+  });
+
+  it("skips re-rendering finished blocks when only the HAST node object reference changes", () => {
+    mockInlineCode = false;
+    const code = "const x = 1;";
+
+    const { rerender } = render(
+      <CodeHighlight
+        className="language-js"
+        node={
+          {
+            type: "element",
+            tagName: "code",
+            position: { start: { line: 1 } },
+          } as any
+        }
+      >
+        {code}
+      </CodeHighlight>,
+    );
+    expect(mockShikiRenderCount).toBe(1);
+
+    // Passing a brand-new HAST node object with identical inline semantics must keep memo hit.
+    rerender(
+      <CodeHighlight
+        className="language-js"
+        node={
+          {
+            type: "element",
+            tagName: "code",
+            position: { start: { line: 2 } },
+          } as any
+        }
+      >
+        {code}
+      </CodeHighlight>,
+    );
+    expect(mockShikiRenderCount).toBe(1);
   });
 });

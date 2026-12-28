@@ -27,6 +27,7 @@ import { ComputerCodeBlock } from "./ComputerCodeBlock";
 import { TerminalCodeBlock } from "./TerminalCodeBlock";
 import { ExpandedTerminalButton } from "./ExpandedTerminalButton";
 import { CodeActionButtons } from "@/components/ui/code-action-buttons";
+import { useCommittedRef } from "../hooks/useLatestRef";
 import { useSidebarNavigation } from "../hooks/useSidebarNavigation";
 import {
   Tooltip,
@@ -456,12 +457,15 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
     !!detectAgentBrowserUsage(sidebarContent.command);
   const showingLiveContent = isAtLive || missingBrowserSelection;
 
+  // Stable while output streams, so the memoized browser preview can skip
+  // updates that only change the tool list.
+  const latestToolRef = useCommittedRef(toolExecutions.at(-1));
   const handleJumpToLive = useCallback(() => {
-    const latestTool = toolExecutions.at(-1);
+    const latestTool = latestToolRef.current;
     if (!latestTool || !onNavigate) return;
     setIsFollowingLive(true);
     onNavigate(latestTool);
-  }, [onNavigate, toolExecutions]);
+  }, [latestToolRef, onNavigate]);
 
   // When showing a terminal, use live data from toolExecutions so streaming output updates in real time
   const resolvedTerminal = useMemo(() => {

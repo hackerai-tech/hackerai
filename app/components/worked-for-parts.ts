@@ -583,6 +583,54 @@ function firstSeenExplicitStepByActivityId(
   return { highestStep, stepByActivityId };
 }
 
+type CachedSplitWorkedForParts = {
+  length: number;
+  lastPart: unknown;
+  lastPartType: unknown;
+  result: WorkedForParts;
+};
+
+type CachedAgentWorkProjection = {
+  length: number;
+  lastPart: unknown;
+  lastPartType: unknown;
+  result: AgentWorkProjection;
+};
+
+type CachedTimelineItemsEntry = {
+  parts: ChatMessage["parts"];
+  workPartIndexes: readonly number[];
+  partsLength: number;
+  lastPart: unknown;
+  result: AgentWorkTimelineItem[];
+};
+
+const splitWorkedForPartsCache = new WeakMap<
+  ChatMessage["parts"],
+  CachedSplitWorkedForParts
+>();
+const agentWorkProjectionCache = new WeakMap<
+  ChatMessage["parts"],
+  WeakMap<readonly number[], CachedAgentWorkProjection>
+>();
+const agentWorkTimelineItemsCache = new WeakMap<
+  readonly AgentWorkActivity[],
+  {
+    settled?: CachedTimelineItemsEntry;
+    unsettled?: CachedTimelineItemsEntry;
+  }
+>();
+
+const hasUnsettledToolPart = (parts: ChatMessage["parts"]): boolean => {
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (isToolPart(part) && !isTerminalToolPart(part)) {
+      return true;
+    }
+  }
+  return false;
+};
+
 /**
  * Projects each run of consecutive tool calls in a step into one stable
  * `tool-group` item from the first tool call onward. The item id derives from
@@ -604,6 +652,19 @@ export function projectAgentWorkTimelineItems({
   parts: ChatMessage["parts"];
   workPartIndexes: readonly number[];
 }): AgentWorkTimelineItem[] {
+  const lastPart = parts.length > 0 ? parts[parts.length - 1] : undefined;
+  const bucket = agentWorkTimelineItemsCache.get(activities);
+  const cached = messageSettled ? bucket?.settled : bucket?.unsettled;
+  if (
+    cached &&
+    cached.parts === parts &&
+    cached.workPartIndexes === workPartIndexes &&
+    cached.partsLength === parts.length &&
+    cached.lastPart === lastPart
+  ) {
+    return cached.result;
+  }
+
   const { highestStep, stepByActivityId } = firstSeenExplicitStepByActivityId(
     parts,
     workPartIndexes,
@@ -654,6 +715,20 @@ export function projectAgentWorkTimelineItems({
     index = cursor - 1;
   }
 
+  if (messageSettled || !hasUnsettledToolPart(parts)) {
+    const entry: CachedTimelineItemsEntry = {
+      parts,
+      workPartIndexes,
+      partsLength: parts.length,
+      lastPart,
+      result: items,
+    };
+    const nextBucket = bucket ?? {};
+    if (messageSettled) nextBucket.settled = entry;
+    else nextBucket.unsettled = entry;
+    agentWorkTimelineItemsCache.set(activities, nextBucket);
+  }
+
   return items;
 }
 
@@ -668,14 +743,31 @@ export function projectAgentWorkParts(
   parts: ChatMessage["parts"],
   workPartIndexes: readonly number[],
 ): AgentWorkProjection {
+  const lastPart = parts.length > 0 ? parts[parts.length - 1] : undefined;
+  const lastPartType = (lastPart as { type?: unknown } | undefined)?.type;
+  const byIndexes = agentWorkProjectionCache.get(parts);
+  const cached = byIndexes?.get(workPartIndexes);
+  if (
+    cached &&
+    cached.length === parts.length &&
+    cached.lastPart === lastPart &&
+    cached.lastPartType === lastPartType
+  ) {
+    return cached.result;
+  }
+
   const activities: AgentWorkActivity[] = [];
   const activityIndexByToolCallId = new Map<string, number>();
   const terminalChunksByToolCallId = new Map<string, string[]>();
   let previousProjectedType: string | undefined;
+  let unsettledToolSeen = false;
 
   for (const partIndex of workPartIndexes) {
     const part = parts[partIndex];
     if (!part) continue;
+    if (isToolPart(part) && !isTerminalToolPart(part)) {
+      unsettledToolSeen = true;
+    }
 
     const type = (part as { type?: string }).type;
     if (type === "step-start") {
@@ -737,13 +829,29 @@ export function projectAgentWorkParts(
     groupRepeatedSubagentWaits(activities),
   );
 
-  return {
+  const result: AgentWorkProjection = {
     activities: groupedActivities,
     hasExpandableWork: groupedActivities.some(({ part }) =>
       isExpandableWorkedForPart(part),
     ),
     terminalChunksByToolCallId,
   };
+
+  if (!unsettledToolSeen) {
+    let targetMap = byIndexes;
+    if (!targetMap) {
+      targetMap = new WeakMap<readonly number[], CachedAgentWorkProjection>();
+      agentWorkProjectionCache.set(parts, targetMap);
+    }
+    targetMap.set(workPartIndexes, {
+      length: parts.length,
+      lastPart,
+      lastPartType,
+      result,
+    });
+  }
+
+  return result;
 }
 
 /**
@@ -780,12 +888,28 @@ export const isSavedResultPart = (part: MessagePart) =>
 export function splitWorkedForParts(
   parts: ChatMessage["parts"],
 ): WorkedForParts {
+  const lastPart = parts.length > 0 ? parts[parts.length - 1] : undefined;
+  const lastPartType = (lastPart as { type?: unknown } | undefined)?.type;
+  const cached = splitWorkedForPartsCache.get(parts);
+  if (
+    cached &&
+    cached.length === parts.length &&
+    cached.lastPart === lastPart &&
+    cached.lastPartType === lastPartType
+  ) {
+    return cached.result;
+  }
+
   const fileParts: FilePart[] = [];
   const indexedNonFileParts: Array<{ part: MessagePart; partIndex: number }> =
     [];
+  let unsettledToolSeen = false;
 
   for (let partIndex = 0; partIndex < parts.length; partIndex++) {
     const part = parts[partIndex];
+    if (isToolPart(part) && !isTerminalToolPart(part)) {
+      unsettledToolSeen = true;
+    }
     if (part.type === "file") {
       fileParts.push(part as FilePart);
     } else {
@@ -818,7 +942,7 @@ export function splitWorkedForParts(
     (isSavedResultPart(indexed.part) ? savedResults : work).push(indexed);
   }
 
-  return {
+  const result: WorkedForParts = {
     fileParts,
     nonFileParts,
     workParts: work.map(({ part }) => part),
@@ -827,4 +951,15 @@ export function splitWorkedForParts(
     trailingTextOffset: trailingStart,
     savedResults,
   };
+
+  if (!unsettledToolSeen) {
+    splitWorkedForPartsCache.set(parts, {
+      length: parts.length,
+      lastPart,
+      lastPartType,
+      result,
+    });
+  }
+
+  return result;
 }

@@ -521,6 +521,26 @@ describe("Agent approval lifecycle guards", () => {
           version: 1,
         },
       ],
+      finding_independent_checks: [
+        {
+          _id: "check-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          finding_id: "finding-1",
+        },
+        {
+          _id: "check-other-chat",
+          user_id: "user-1",
+          chat_id: "chat-2",
+          finding_id: "finding-2",
+        },
+        {
+          _id: "check-other-user",
+          user_id: "user-2",
+          chat_id: "chat-other",
+          finding_id: "finding-other",
+        },
+      ],
     };
     const deletedIds: string[] = [];
     const query = jest.fn((table: string) => ({
@@ -584,6 +604,10 @@ describe("Agent approval lifecycle guards", () => {
     expect(tables.subagent_work_items).toHaveLength(0);
     expect(tables.subagent_runs).toHaveLength(0);
     expect(tables.chats).toHaveLength(0);
+    expect(tables.finding_independent_checks.map((row) => row._id)).toEqual([
+      "check-other-chat",
+      "check-other-user",
+    ]);
     expect(tables.finding_bounty_reports.map((row) => row._id)).toEqual([
       "bounty-report-other-chat",
     ]);
@@ -635,6 +659,20 @@ describe("Agent approval lifecycle guards", () => {
           markdown: "x".repeat(900 * 1024 - 2),
           secrets: [],
         })),
+        finding_independent_checks: [
+          {
+            _id: "check-1",
+            user_id: "user-1",
+            chat_id: "chat-1",
+            finding_id: "finding-1",
+          },
+          {
+            _id: "check-other-user",
+            user_id: "user-2",
+            chat_id: "chat-other",
+            finding_id: "finding-other",
+          },
+        ],
       };
       const tableOf = (id: string) =>
         Object.keys(tables).find((table) =>
@@ -711,6 +749,9 @@ describe("Agent approval lifecycle guards", () => {
         "finding_bounty_reports",
       ])
         expect(tables[table]).toEqual([]);
+      expect(tables.finding_independent_checks.map((row) => row._id)).toEqual([
+        "check-other-user",
+      ]);
     },
   );
 

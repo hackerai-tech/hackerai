@@ -291,14 +291,14 @@ describe("sandbox health resource observations", () => {
 
     try {
       await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
-      expect(sandbox.isRunning).toHaveBeenCalledTimes(1);
+      expect(sandbox.isRunning).not.toHaveBeenCalled();
       expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
       expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
 
-      // Within TTL: skip isRunning + echo ready + metrics.
+      // Within TTL: skip echo ready + metrics.
       now += SANDBOX_READINESS_CACHE_TTL_MS / 2;
       await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
-      expect(sandbox.isRunning).toHaveBeenCalledTimes(1);
+      expect(sandbox.isRunning).not.toHaveBeenCalled();
       expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
       expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
 
@@ -361,10 +361,7 @@ describe("sandbox health resource observations", () => {
         await settled;
         // Permanent dead-sandbox errors stop after attempt 1 instead of burning 5 retries.
         expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
-        expect(sandbox.isRunning).toHaveBeenCalledWith({
-          requestTimeoutMs: 5000,
-          signal: abortController.signal,
-        });
+        expect(sandbox.isRunning).not.toHaveBeenCalled();
         expect(sandbox.commands.run).toHaveBeenCalledWith("echo ready", {
           timeoutMs: 5000,
           requestTimeoutMs: 5000,
@@ -375,5 +372,44 @@ describe("sandbox health resource observations", () => {
         jest.useRealTimers();
       }
     }
+  });
+
+  test("skips non-authoritative isRunning() and overlaps getMetrics() with echo ready concurrently", async () => {
+    const sandbox = makeE2BSandbox();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    (sandbox.getMetrics as jest.Mock).mockImplementation(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight--;
+      return [
+        {
+          cpuUsedPct: 12,
+          memUsed: 256,
+          memTotal: 1024,
+          diskUsed: 100,
+          diskTotal: 1000,
+        },
+      ];
+    });
+    (sandbox.commands.run as jest.Mock).mockImplementation(async () => {
+      inFlight++;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+      inFlight--;
+      return { stdout: "ready\n", stderr: "", exitCode: 0 };
+    });
+
+    const onResourceMetrics = jest.fn();
+    await waitForSandboxReady(sandbox, 1, undefined, onResourceMetrics);
+
+    expect(sandbox.isRunning).not.toHaveBeenCalled();
+    expect(maxInFlight).toBe(2);
+    expect(sandbox.getMetrics).toHaveBeenCalledTimes(1);
+    expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
+    expect(onResourceMetrics).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "health_sample" }),
+    );
   });
 });

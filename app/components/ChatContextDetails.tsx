@@ -147,7 +147,7 @@ export function ChatContextDetails({
         </TooltipTrigger>
         {/* The label is what assistive tech reads; the lines are visual. */}
         <TooltipContent side="top" sideOffset={6} aria-label={summary}>
-          <div className="text-center">
+          <div aria-hidden="true" className="text-center">
             <ThresholdLine snapshot={snapshot} />
             <p className="text-primary-foreground/70 tabular-nums">
               {formatTokens(snapshot)}
