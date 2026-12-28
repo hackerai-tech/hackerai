@@ -762,7 +762,7 @@ export function FindingBountyReport({
             ) : (
               <MemoizedMarkdown content={report.markdown} />
             )}
-            {report.independentCheck ? (
+            {report.independentCheck?.markdown ? (
               <section
                 aria-labelledby="bounty-independent-check"
                 className="mt-8 border-t border-border pt-6"

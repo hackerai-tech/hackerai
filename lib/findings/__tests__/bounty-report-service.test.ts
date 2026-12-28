@@ -1348,6 +1348,28 @@ describe("the independent check in a bug bounty report", () => {
     }
   });
 
+  it("redacts quoted and backtick-wrapped inline credentials and their echoes", async () => {
+    const quotedBearer = "devkey_98765";
+    const backtickKey = "tok_wrap_442211";
+    const singleKey = "single_quote_key_99";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Bearer "${quotedBearer}". Echoed ${quotedBearer}.`,
+      steps: [
+        `Sent X-Api-Key: \`${backtickKey}\` and echoed ${backtickKey}`,
+        `Also used X-Api-Key: '${singleKey}' then saw ${singleKey}`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [quotedBearer, backtickKey, singleKey]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
   it("downloads a refuted finding only with the user's confirmation", async () => {
     check = { ...check, status: "refuted" };
     await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
@@ -1451,5 +1473,30 @@ describe("the independent check in a bug bounty report", () => {
     expect(download.success).toBe(true);
     expect(download.markdown).not.toContain("Independent check");
     expect(download.markdown).not.toContain("claim B");
+  });
+
+  it("still requires refutation confirmation without attaching check text when a refuted finding updated_at changed", async () => {
+    // Closing a refuted finding updates updated_at without changing the claim.
+    finding.updated_at = 200;
+    check = {
+      status: "refuted",
+      outdated: false,
+      summary: "Refuted on the control account.",
+    };
+    const view: any = await getBountyReportView({ ...on, version: 1 });
+    expect(view.independentCheck).toEqual({ refuted: true, markdown: "" });
+
+    await expect(
+      renderBountyReportDownload({ ...on, version: 1 }),
+    ).resolves.toMatchObject({ success: false, error: "refuted" });
+
+    const confirmed: any = await renderBountyReportDownload({
+      ...on,
+      version: 1,
+      confirmRefuted: true,
+    });
+    expect(confirmed.success).toBe(true);
+    expect(confirmed.markdown).not.toContain("## Independent check");
+    expect(confirmed.markdown).not.toContain("Refuted on the control account.");
   });
 });

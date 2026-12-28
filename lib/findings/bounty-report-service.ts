@@ -539,11 +539,11 @@ const loadCheckedReport = async (
 export type BountyReportCheck = { refuted: boolean; markdown: string };
 
 const INLINE_AUTH_HEADER =
-  /\b((?:proxy-)?authorization)[ \t]*:[ \t]*(bearer|basic|token|apikey)[ \t]+([^\s,;'"`)\]]{6,1024})/gi;
+  /\b((?:proxy-)?authorization)[ \t]*:[ \t]*(bearer|basic|token|apikey)[ \t]+["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 const INLINE_COOKIE_HEADER =
-  /\b((?:set-)?cookie)[ \t]*:[ \t]*([A-Za-z0-9_.-]{1,64}=[^\s,;'"`)\]]{1,1024}(?:[ \t]*;[ \t]*[A-Za-z0-9_.-]{1,64}=[^\s,;'"`)\]]{1,1024}){0,32})/gi;
+  /\b((?:set-)?cookie)[ \t]*:[ \t]*["'`]?([A-Za-z0-9_.-]{1,64}=[^\s,;'"`)\]]{1,1024}(?:[ \t]*;[ \t]*[A-Za-z0-9_.-]{1,64}=[^\s,;'"`)\]]{1,1024}){0,32})["'`]?/gi;
 const INLINE_TOKEN_HEADER =
-  /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*([^\s,;'"`)\]]{6,1024})/gi;
+  /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
 
 const stripTrailingPunctuation = (value: string) =>
   value.replace(/[.,;:!?]+$/, "");
@@ -655,9 +655,15 @@ const loadIndependentCheck = async (
   if (!finding) {
     throw new Error("Independent check is unavailable.");
   }
-  // Attach a check only when this report version matches the finding revision
-  // currently on record, so a verdict for claim B never attaches to report A.
-  if (reportFindingUpdatedAt !== finding.updated_at) return undefined;
+  // Attach check text only when this report version matches the finding
+  // revision currently on record, so a verdict for claim B never attaches to
+  // report A. Preserve the refutation gate with empty markdown when refuted so
+  // closing or updating a refuted finding cannot bypass export confirmation.
+  if (reportFindingUpdatedAt !== finding.updated_at) {
+    return check.status === "refuted"
+      ? { refuted: true, markdown: "" }
+      : undefined;
+  }
   // An outdated check evaluated an earlier revision whose removed credentials
   // are no longer in the current finding; withhold its prose rather than
   // risking disclosure, while preserving status and refutation confirmation.
@@ -815,7 +821,7 @@ export async function renderBountyReportDownload({
   const withCheck = (report: string) => ({
     success: true as const,
     version: row.version,
-    markdown: check
+    markdown: check?.markdown
       ? `${report.trimEnd()}\n\n## Independent check\n\n${check.markdown}\n`
       : report,
   });

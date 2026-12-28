@@ -1292,15 +1292,19 @@ describe("independent check", () => {
   });
 
   it("leaves a refuted finding open and lets the user close it as a false positive", async () => {
+    const mutation = useMutation({} as any) as jest.Mock;
+    mutation.mockClear();
     await show({ ...verdict, status: "refuted" });
     const region = await section();
     expect(screen.queryByText(/^Closed/)).toBeNull();
+    expect(mutation).not.toHaveBeenCalled();
     fireEvent.click(
       within(region).getByRole("button", {
         name: "Close as false positive…",
       }),
     );
     const dialog = screen.getByRole("dialog", { name: "Close finding" });
+    expect(mutation).not.toHaveBeenCalled();
     expect(
       within(dialog).getByRole("radio", { name: "False positive" }),
     ).toBeChecked();

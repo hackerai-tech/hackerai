@@ -1015,4 +1015,19 @@ describe("a report whose finding was checked independently", () => {
     });
     expect(screen.queryByRole("alertdialog")).toBeNull();
   });
+
+  it("still prompts for confirmation when a refuted finding has empty check markdown", async () => {
+    server.latest = () =>
+      reply(
+        200,
+        exportable(2, { independentCheck: { refuted: true, markdown: "" } }),
+      );
+    renderReport();
+    await waitFor(() => expect(copyButton()).toBeEnabled());
+    expect(
+      screen.queryByRole("heading", { name: "Independent check" }),
+    ).toBeNull();
+    await userEvent.click(copyButton());
+    expect(await screen.findByRole("alertdialog")).toHaveTextContent(/refuted/);
+  });
 });
