@@ -19,6 +19,12 @@ export type FreeRunConcurrencyLock = {
   rateLimitSkipped?: boolean;
 };
 
+// A stopped run frees its lock at the end of its cleanup, so a message sent
+// right after a Stop can arrive a moment early. Wait for that release before
+// refusing; the lock still admits one run at a time.
+const LOCK_RETRY_INTERVAL_MS = 500;
+const LOCK_RETRIES = 4;
+
 const freeRunLockKey = (userId: string) => `free_run_lock:${userId}`;
 
 export async function acquireFreeRunConcurrencyLock(
@@ -42,10 +48,16 @@ export async function acquireFreeRunConcurrencyLock(
 
   const lockKey = freeRunLockKey(userId);
   const lockToken = crypto.randomUUID();
-  const acquired = await redis.set(lockKey, lockToken, {
-    nx: true,
-    ex: Math.max(1, Math.trunc(ttlSeconds)),
-  });
+  const claim = () =>
+    redis.set(lockKey, lockToken, {
+      nx: true,
+      ex: Math.max(1, Math.trunc(ttlSeconds)),
+    });
+  let acquired = await claim();
+  for (let retry = 0; acquired !== "OK" && retry < LOCK_RETRIES; retry++) {
+    await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_INTERVAL_MS));
+    acquired = await claim();
+  }
 
   if (acquired !== "OK") {
     const capReason = "free_concurrency";

@@ -17,8 +17,14 @@ export default defineConfig({
   // Default ceiling; agent-long overrides this with its own runtime budget
   // and reserves time for cleanup before Trigger.dev stops the worker.
   maxDuration: 4 * 60 * 60,
-  // TEST ONLY, reverted. One run per process, so no memory is shared between
-  // runs; the next process loads the Agent's code while the machine waits.
+  // A machine that waits for its next run already starts a fresh process and
+  // loads the code the last run used, so the next message skips that load.
+  // Keep the limit at exactly 1: with more, runs of different people would
+  // share one process and its memory.
+  // A value copied from process.env while a module loads can be one run old,
+  // so deploy after changing a key.
+  // To switch the early load off without a deploy, set
+  // TRIGGER_PRELOAD_DISABLED=1 in Trigger.dev's environment variables.
   processKeepAlive: { enabled: true, maxExecutionsPerProcess: 1 },
   retries: {
     enabledInDev: false,
