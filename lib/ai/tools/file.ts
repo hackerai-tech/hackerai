@@ -38,6 +38,11 @@ import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls"
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
 import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
+  getE2BErrorKind,
+  getUserFacingE2BErrorMessage,
+  isE2BFileNotFoundError,
+} from "./utils/e2b-errors";
+import {
   getSandboxWithFallbackGuard,
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
@@ -1497,6 +1502,8 @@ async function runPythonScript(
   }
 }
 
+const FILE_STATE_TIMEOUT_MS = 30_000;
+
 async function getSandboxFileState(
   sandbox: AnySandbox,
   path: string,
@@ -1517,6 +1524,7 @@ async function getSandboxFileState(
     try {
       const info = await sandbox.files.getInfo(path, {
         user: "user" as const,
+        requestTimeoutMs: FILE_STATE_TIMEOUT_MS,
       });
       if (
         info.type === "file" &&
@@ -1530,8 +1538,17 @@ async function getSandboxFileState(
         return { kind: "not_file", path };
       }
     } catch (error) {
-      if (isMissingSandboxFileError(error)) {
+      if (isE2BFileNotFoundError(error)) {
         return { kind: "missing", path };
+      }
+      // A stopped or unresponsive sandbox cannot run the script either. Report
+      // it now instead of waiting through a second timeout.
+      if (getE2BErrorKind(error) === "timeout") {
+        return {
+          kind: "unknown",
+          path,
+          error: getUserFacingE2BErrorMessage(error) ?? "Sandbox timed out.",
+        };
       }
       // Fall through to FILE_STATE_SCRIPT for permission/transient edge cases.
     }
@@ -1542,7 +1559,7 @@ async function getSandboxFileState(
     sandbox,
     FILE_STATE_SCRIPT,
     { HACKERAI_FILE_STATE_PATH: pythonPath },
-    30_000,
+    FILE_STATE_TIMEOUT_MS,
   ).catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     return {
