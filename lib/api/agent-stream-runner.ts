@@ -577,6 +577,11 @@ export type AgentStreamState = {
   startupSummaryGateRecorded?: boolean;
   requestSizeRecovery?: ProviderRequestSizeRecoveryState;
   browserHandoffRecovery?: { attempted?: boolean };
+  /**
+   * Latched once the parent tries to finish while deferred background checks
+   * are still pending; survives provider retries until all results are delivered.
+   */
+  finishingDeferredSubagents?: boolean;
   providerRecoveryContext?: ProviderRecoveryContext;
   /** Set in streamText.onFinish; read by the caller's toUIMessageStream.onFinish. */
   streamFinishReason: string | undefined;
@@ -1322,7 +1327,6 @@ export async function createAgentStream(
   let pendingDeliveryClaims: SubagentDeliveryClaim[] = [];
   let stepInjectedClaims: SubagentDeliveryClaim[] = [];
   let stepHasDeferredSubagents = false;
-  let finishingDeferredSubagents = false;
   let hasObservedSubagents = false;
   const parentGateReminder =
     "A delegated subagent is still active or has an unconsumed result. Call wait_for_agents now. You cannot finish this response until every delegated result has been incorporated.";
@@ -1383,11 +1387,12 @@ export async function createAgentStream(
         { includeDeferred: true },
       );
       if (!hasAnyPending) {
-        finishingDeferredSubagents = false;
+        state.finishingDeferredSubagents = false;
         return { blocked: false, hasDeferredPending: false, completionState };
       }
       const includeDeferred =
-        Boolean(options?.includeDeferred) || finishingDeferredSubagents;
+        Boolean(options?.includeDeferred) ||
+        Boolean(state.finishingDeferredSubagents);
       const blocked = requiresSubagentParentGate(
         completionState,
         injectedClaims,
@@ -1401,7 +1406,7 @@ export async function createAgentStream(
         includeDeferred &&
         !requiresSubagentParentGate(completionState, injectedClaims)
       ) {
-        finishingDeferredSubagents = true;
+        state.finishingDeferredSubagents = true;
       }
       gate.onBlocked?.(completionState);
       return {
@@ -1448,7 +1453,7 @@ export async function createAgentStream(
         { includeDeferred: true },
       );
       if (!pending) return false;
-      finishingDeferredSubagents = true;
+      state.finishingDeferredSubagents = true;
       gate.onBlocked?.(completionState);
       return true;
     } catch {
@@ -1464,7 +1469,7 @@ export async function createAgentStream(
           request_id: ctx.chatId,
         }),
       );
-      finishingDeferredSubagents = true;
+      state.finishingDeferredSubagents = true;
       return true;
     }
   };
@@ -3350,7 +3355,7 @@ export async function createAgentStream(
         if (budgetFinishDecision && parentGate.hasDeferredPending) {
           budgetFinishDecision = undefined;
           checkpointNotice = undefined;
-          finishingDeferredSubagents = true;
+          state.finishingDeferredSubagents = true;
           stepHasDeferredSubagents = false;
           if (parentGate.completionState) {
             ctx.subagentCompletionGate?.onBlocked?.(parentGate.completionState);

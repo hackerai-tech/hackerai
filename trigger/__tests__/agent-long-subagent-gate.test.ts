@@ -852,6 +852,27 @@ describe("the parent waits for its subagent", () => {
     expect(mockRows[0].parent_result_consumed_at).toBeDefined();
   });
 
+  it("preserves deferred finish-gating across a provider retry after a progress wait", async () => {
+    mockProgressBeforeFinish = 1;
+    const run = startRun([createFinding], 3);
+    await run.stream();
+    expect(run.state.finishingDeferredSubagents).toBe(true);
+    resetAgentStreamStateForRetry(run.state);
+    expect(run.state.finishingDeferredSubagents).toBe(true);
+    await run.stream(FALLBACK_MODEL);
+    expect(run.models).toEqual([
+      MODEL,
+      MODEL,
+      MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, WAIT, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(run.state.finishingDeferredSubagents).toBe(false);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
   it("still blocks immediately for an on-demand finding check", async () => {
     const run = startRun([onDemandCheck, work(1)]);
     await run.stream();
