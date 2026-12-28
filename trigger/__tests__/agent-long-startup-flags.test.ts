@@ -7,6 +7,7 @@ import ts from "typescript";
 import { captureAgentRun } from "@/lib/api/chat-logger";
 import { AGENT_BUDGET_FINISH_FLAG } from "@/lib/chat/agent-budget-handoff";
 import * as checkpoint from "@/lib/chat/agent-runtime-checkpoint";
+import { AGENT_PRUNE_REPLAY_FLAG } from "@/lib/chat/compaction/prune-replay";
 import * as bounty from "@/lib/findings/bounty-policy";
 import * as independentCheck from "@/lib/findings/independent-check-policy";
 import * as occurrences from "@/lib/findings/project-occurrences-policy";
@@ -57,10 +58,11 @@ jest.mock("@/lib/db/actions", () => ({}));
 const NOTES = recall.NOTES_RELEVANT_RECALL_FLAG;
 const CHECKPOINT = checkpoint.AGENT_RUNTIME_CHECKPOINT_FLAG;
 const PROJECT = occurrences.FINDING_PROJECT_OCCURRENCES_FLAG;
-const FINDINGS = [
+const LATE = [
   independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
   savedLogins.SAVED_TEST_LOGINS_FLAG,
   bounty.FINDING_BOUNTY_REPORT_FLAG,
+  AGENT_PRUNE_REPLAY_FLAG,
   PROJECT,
 ];
 const BUDGET = AGENT_BUDGET_FINISH_FLAG;
@@ -83,10 +85,12 @@ const DECLARATIONS = new Set([
   "savedLoginAssignment",
   "findingBountyReportAssignment",
   "projectFindingsAssignment",
+  "pruneReplayAssignment",
   "budgetFinishDecision",
   "runtimeCheckpoint",
 ]);
 const statements: string[] = [];
+let streamState = "";
 function visit(node: ts.Node) {
   if (ts.isVariableStatement(node)) {
     const [{ name, initializer }] = node.declarationList.declarations;
@@ -96,21 +100,29 @@ function visit(node: ts.Node) {
     )
       statements.push(node.getText(source));
   }
+  if (
+    ts.isExpressionStatement(node) &&
+    node.getText(source).startsWith("state.pruneReplay =")
+  )
+    streamState = node.getText(source);
   ts.forEachChild(node, visit);
 }
 visit(source);
-if (statements.length !== DECLARATIONS.size + 1)
+if (statements.length !== DECLARATIONS.size + 1 || !streamState)
   throw new Error("Agent startup flags not found");
 const body = ts.transpileModule(
   `return (async () => {
     ${statements.join("\n")}
     await accountChecks();
+    const state = {};
+    ${streamState}
     return {
       notesRecall: await notesRecallAssignment,
       findingCheck: await findingCheckAssignment,
       savedLogins: await savedLoginAssignment,
       bountyReport: await findingBountyReportAssignment,
       projectFindings: await projectFindingsAssignment,
+      pruneReplay: state.pruneReplay.assignment,
       budgetFinish: await budgetFinishDecision,
       runtimeCheckpoint: runtimeCheckpoint.enabled,
     };
@@ -129,6 +141,7 @@ const ALL_ON = {
   savedLogins: true,
   bountyReport: true,
   projectFindings: true,
+  pruneReplay: true,
   budgetFinish: true,
   runtimeCheckpoint: true,
 };
@@ -138,6 +151,7 @@ const UNKNOWN = {
   savedLogins: false,
   bountyReport: false,
   projectFindings: false,
+  pruneReplay: null,
   budgetFinish: null,
   runtimeCheckpoint: false,
 };
@@ -173,6 +187,7 @@ async function start({
     ...server,
     ...savedLogins,
     AGENT_BUDGET_FINISH_FLAG,
+    AGENT_PRUNE_REPLAY_FLAG,
     hasSavedLoginRuntimeIsolation,
     subagentsEnabled,
     createAgentRuntimeCheckpoint: (options: object) => options,
@@ -225,7 +240,7 @@ afterEach(async () => {
   expect(unhandled).not.toHaveBeenCalled();
 });
 
-it("asks twice instead of six times, without adding a wait or an exposure", async () => {
+it("asks twice instead of once per flag, without adding a wait or an exposure", async () => {
   const startup = start();
   await jest.runAllTimersAsync();
 
@@ -233,7 +248,7 @@ it("asks twice instead of six times, without adding a wait or an exposure", asyn
   expect(await startup).toEqual({ ...ALL_ON, elapsedMs: 300 });
   expect(flagRequests).toEqual([
     { user: "user-1", keys: [NOTES, CHECKPOINT] },
-    { user: "user-1", keys: [...FINDINGS, BUDGET] },
+    { user: "user-1", keys: [...LATE, BUDGET] },
   ]);
   await mockClient.flush();
   expect(captureRequests).toEqual([]);
@@ -246,13 +261,13 @@ it("asks twice instead of six times, without adding a wait or an exposure", asyn
 });
 
 it.each([
-  ["a goal", { goal: true }, [[NOTES], FINDINGS]],
+  ["a goal", { goal: true }, [[NOTES], LATE]],
   [
     "a scheduled run",
     { scheduled: true },
     [
       [NOTES, CHECKPOINT],
-      FINDINGS.filter(
+      LATE.filter(
         (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
       ),
     ],
@@ -263,7 +278,7 @@ it.each([
     [
       [NOTES, CHECKPOINT],
       [
-        ...FINDINGS.filter(
+        ...LATE.filter(
           (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
         ),
         BUDGET,
@@ -276,21 +291,21 @@ it.each([
     [
       [NOTES, CHECKPOINT],
       [
-        ...FINDINGS.filter(
+        ...LATE.filter(
           (flag) => flag !== independentCheck.FINDING_INDEPENDENT_CHECK_FLAG,
         ),
         BUDGET,
       ],
     ],
   ],
-  ["notes off", { notes: false }, [[CHECKPOINT], [...FINDINGS, BUDGET]]],
-  ["a goal with notes off", { goal: true, notes: false }, [FINDINGS]],
+  ["notes off", { notes: false }, [[CHECKPOINT], [...LATE, BUDGET]]],
+  ["a goal with notes off", { goal: true, notes: false }, [LATE]],
   [
     "a chat outside a project",
     { project: false },
     [
       [NOTES, CHECKPOINT],
-      [...FINDINGS.filter((flag) => flag !== PROJECT), BUDGET],
+      [...LATE.filter((flag) => flag !== PROJECT), BUDGET],
     ],
   ],
   ["a blank user ID", { userId: " " }, []],
@@ -304,6 +319,9 @@ it.each([
   expect(flags.notesRecall).toBe(asked.includes(NOTES));
   expect(flags.runtimeCheckpoint).toBe(asked.includes(CHECKPOINT));
   expect(flags.projectFindings).toBe(asked.includes(PROJECT));
+  expect(flags.pruneReplay).toBe(
+    asked.includes(AGENT_PRUNE_REPLAY_FLAG) || null,
+  );
   // Undefined leaves the run out of budget-finish reporting; null is unknown.
   expect(flags.budgetFinish).toBe(
     "goal" in run || "scheduled" in run
@@ -350,7 +368,11 @@ it("reports an explicit off as false", async () => {
     Object.fromEntries(keys.map((key) => [key, { enabled: false }]));
   const startup = start();
   await jest.runAllTimersAsync();
-  expect(await startup).toMatchObject({ ...UNKNOWN, budgetFinish: false });
+  expect(await startup).toMatchObject({
+    ...UNKNOWN,
+    budgetFinish: false,
+    pruneReplay: false,
+  });
 });
 
 it.each([
