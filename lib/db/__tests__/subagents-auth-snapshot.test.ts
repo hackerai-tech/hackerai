@@ -13,7 +13,7 @@ const { getSubagentAuthSnapshot } =
   require("../subagents") as typeof import("../subagents");
 
 describe("getSubagentAuthSnapshot", () => {
-  it("queries getAuthSnapshotForBackend directly and falls back to getForBackend on deploy skew", async () => {
+  it("queries getAuthSnapshotForBackend directly and returns null when absent", async () => {
     mockQuery.mockReset();
     mockQuery.mockResolvedValueOnce({
       status: "running",
@@ -29,35 +29,19 @@ describe("getSubagentAuthSnapshot", () => {
     });
     expect(mockQuery).toHaveBeenCalledTimes(1);
 
-    // Simulate deploy skew where Convex does not yet expose getAuthSnapshotForBackend.
     mockQuery.mockReset();
-    mockQuery
-      .mockRejectedValueOnce(
-        new Error(
-          "Could not find public function for 'subagents:getAuthSnapshotForBackend'",
-        ),
-      )
-      .mockResolvedValueOnce({
-        subagent_id: "sa_1",
-        status: "running",
-        parent_trigger_run_id: "parent-1",
-        trigger_run_id: "child-1",
-        auto_review_conversation_context: "huge payload",
-      });
+    mockQuery.mockResolvedValueOnce(null);
+    await expect(getSubagentAuthSnapshot("sa_missing")).resolves.toBeNull();
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+  });
 
-    const fallback = await getSubagentAuthSnapshot("sa_1");
-    expect(fallback).toEqual({
-      status: "running",
-      parent_trigger_run_id: "parent-1",
-      trigger_run_id: "child-1",
-    });
-    expect(mockQuery).toHaveBeenCalledTimes(2);
-
-    // Non-deploy-skew errors must rethrow rather than masking failures.
+  it("propagates Convex query errors without falling back to getForBackend", async () => {
     mockQuery.mockReset();
-    mockQuery.mockRejectedValueOnce(new Error("Convex transient error"));
+    mockQuery.mockRejectedValueOnce(new Error("Server Error"));
+
     await expect(getSubagentAuthSnapshot("sa_1")).rejects.toThrow(
-      "Convex transient error",
+      "Server Error",
     );
+    expect(mockQuery).toHaveBeenCalledTimes(1);
   });
 });

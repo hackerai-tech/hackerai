@@ -21,6 +21,7 @@ const FINDING_WORKFLOW_TOOL_PARTS = new Set([
   "tool-record_finding_hunt_candidate",
   "tool-complete_finding_hunt",
   "tool-compose_bounty_report",
+  "tool-check_finding_independently",
 ]);
 
 const FINDING_WORKFLOW_TOOL_NAMES = new Set([
@@ -36,10 +37,11 @@ const FINDING_WORKFLOW_TOOL_NAMES = new Set([
   "record_finding_hunt_candidate",
   "complete_finding_hunt",
   "compose_bounty_report",
+  "check_finding_independently",
 ]);
 
 const FINDING_WORKFLOW_PROMPT_PATTERN =
-  /\b(?:re-?test(?:s|ed|ing)?|start_finding_retest|get_finding_retests|complete_finding_retest|variant\s+hunt(?:s|ing)?|sibling\s+surface(?:s)?|start_finding_hunt|get_finding_hunts|record_finding_hunt_candidate|complete_finding_hunt|hunt\s+for\s+(?:variants?|similar)|similar\s+issue(?:s)?|verify\s+(?:the\s+|this\s+)?(?:fix|patch|remediation|finding)|still\s+vulnerable|saved\s+finding(?:s)?|finding_id|get_report)\b/i;
+  /\b(?:re-?test(?:s|ed|ing)?|start_finding_retest|get_finding_retests|complete_finding_retest|variant\s+hunt(?:s|ing)?|sibling\s+surface(?:s)?|start_finding_hunt|get_finding_hunts|record_finding_hunt_candidate|complete_finding_hunt|hunt\s+for\s+(?:variants?|similar)|similar\s+issue(?:s)?|check_finding_independently|independent\s+check|verify\s+(?:the\s+|this\s+)?(?:fix|patch|remediation|finding)|still\s+vulnerable|saved\s+finding(?:s)?|finding_id|get_report)\b/i;
 
 function extractUserText(message: MessageLike): string[] {
   if (message.role !== "user") return [];

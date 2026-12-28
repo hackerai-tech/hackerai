@@ -1,14 +1,16 @@
 import "@testing-library/jest-dom";
 import userEvent from "@testing-library/user-event";
+const mockPush = jest.fn();
+const mockSetInput = jest.fn();
 jest.mock("next/navigation", () => ({
-  useRouter: () => ({ push: jest.fn() }),
+  useRouter: () => ({ push: mockPush }),
   usePathname: () => "/findings",
 }));
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({ closeSidebar: jest.fn(), setChatMode: jest.fn() }),
 }));
 jest.mock("@/app/contexts/ComposerState", () => ({
-  useComposerActions: () => ({ getInput: () => "", setInput: jest.fn() }),
+  useComposerActions: () => ({ getInput: () => "", setInput: mockSetInput }),
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: (...args: unknown[]) => mockCapture(...args),
@@ -37,6 +39,8 @@ import {
   setMockQueryResult,
 } from "convex/react";
 import { toast } from "sonner";
+import { SWRConfig } from "swr";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import type { FindingDetailRecord } from "@/types/finding";
 
 jest.mock("@/lib/utils/file-download", () => ({
@@ -45,6 +49,7 @@ jest.mock("@/lib/utils/file-download", () => ({
 const { downloadFile } =
   require("@/lib/utils/file-download") as typeof import("@/lib/utils/file-download");
 import { renderFindingMarkdown } from "@/lib/findings/markdown";
+import { getDraftContentById } from "@/lib/utils/client-storage";
 
 Object.defineProperty(global, "ResizeObserver", {
   configurable: true,
@@ -1147,5 +1152,247 @@ describe("finding occurrences display", () => {
     expect(
       screen.queryByRole("heading", { name: "Occurrences" }),
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("independent check", () => {
+  const show = async (
+    check: unknown,
+    {
+      enabled = true,
+      surface = "findings_page" as const,
+      record = finding,
+    }: {
+      enabled?: boolean;
+      surface?: "findings_page" | "computer_sidebar";
+      record?: FindingDetailRecord;
+    } = {},
+  ) => {
+    let answered = false;
+    (global as any).fetch = jest.fn(async (url: string) => ({
+      ok: true,
+      status: 200,
+      json: async () => {
+        if (url === "/api/finding-checks") answered = true;
+        return { enabled: url === "/api/finding-checks" && enabled };
+      },
+    }));
+    setMockQueryResult(check);
+    render(
+      <SWRConfig value={{ provider: () => new Map() }}>
+        <FindingDetail finding={record} surface={surface} />
+      </SWRConfig>,
+    );
+    await waitFor(() => expect(answered).toBe(true));
+  };
+  const section = () =>
+    screen.findByRole("region", { name: "Independent check" });
+  const exposures = () =>
+    mockCapture.mock.calls.filter(
+      ([event]) => event === "finding_independent_check_viewed",
+    );
+  const verdict = {
+    outdated: false,
+    origin: "automatic",
+    started_at: 1,
+    finished_at: 2,
+    summary: "Account B's invoice was read by account A.",
+    steps: ["Read own invoice", "Read the other invoice"],
+    evidence_refs: ["/tmp/check/pair.txt"],
+    limitations: ["One tenant tested"],
+    unverified_assumptions: ["Accounts are unrelated"],
+  };
+
+  beforeEach(() => {
+    localStorage.clear();
+    mockPush.mockClear();
+    mockSetInput.mockClear();
+    mockCapture.mockClear();
+    jest.mocked(useAuth).mockReturnValue({ user: { id: "user-1" } } as never);
+  });
+  afterEach(() => {
+    delete (global as any).fetch;
+    resetMockConvexQueries();
+    jest.mocked(useAuth).mockReturnValue({ user: null } as never);
+  });
+
+  it.each([
+    ["confirmed", "Confirmed by independent check"],
+    ["refuted", "Refuted by independent check"],
+    ["inconclusive", "Inconclusive"],
+  ])("shows what a %s check found and its limits", async (status, label) => {
+    await show({ ...verdict, status });
+    const region = await section();
+    expect(within(region).getByText(label)).toBeVisible();
+    for (const text of [
+      verdict.summary,
+      ...verdict.steps,
+      ...verdict.evidence_refs,
+      ...verdict.limitations,
+      ...verdict.unverified_assumptions,
+    ])
+      expect(within(region).getByText(text)).toBeVisible();
+    expect(exposures()).toEqual([
+      [
+        "finding_independent_check_viewed",
+        { surface: "findings_page", state: status },
+      ],
+    ]);
+  });
+
+  it("shows a running check without offering another", async () => {
+    await show({ status: "checking", outdated: false, origin: "automatic" });
+    const region = await section();
+    expect(within(region).getByText("Checking")).toBeVisible();
+    expect(within(region).queryByRole("button")).toBeNull();
+  });
+
+  it.each([
+    [{ status: "not_checked", outdated: false }, "Check independently"],
+    [
+      {
+        status: "not_checked",
+        outdated: false,
+        origin: "automatic",
+        reason: "spend_cap",
+      },
+      "Check again",
+    ],
+  ])("offers a check when there is no result: %j", async (check, action) => {
+    await show(check);
+    const region = await section();
+    expect(within(region).getByText("Not checked")).toBeVisible();
+    const button = within(region).getByRole("button", { name: action });
+    expect(button).toBeEnabled();
+    if ("reason" in check) expect(region).toHaveTextContent(/spending limit/);
+    // Reason codes are never shown as they are stored.
+    expect(region).not.toHaveTextContent("spend_cap");
+    fireEvent.click(button);
+    expect(getDraftContentById("chat-1")).toContain(
+      'check_finding_independently with finding_id "finding-1"',
+    );
+    expect(mockPush).toHaveBeenCalledWith("/c/chat-1");
+    expect(mockSetInput).not.toHaveBeenCalled();
+  });
+
+  it("marks an old verdict Outdated instead of repeating it as current", async () => {
+    await show({ ...verdict, status: "confirmed", outdated: true });
+    const region = await section();
+    expect(within(region).getByText("Outdated")).toBeVisible();
+    expect(
+      within(region).queryByText("Confirmed by independent check"),
+    ).toBeNull();
+    expect(
+      within(region).getByRole("button", { name: "Check again" }),
+    ).toBeEnabled();
+  });
+
+  it.each([
+    [{ ...verdict, status: "confirmed" }, /had confirmed the finding/],
+    [{ ...verdict, status: "refuted" }, /had refuted the finding/],
+    [{ ...verdict, status: "inconclusive" }, /had been inconclusive/],
+    [
+      { status: "not_checked", origin: "automatic", reason: "finding_changed" },
+      /edited after this check started\./,
+    ],
+  ])("says what an outdated check had found: %j", async (check, text) => {
+    await show({ ...check, outdated: true });
+    const region = await section();
+    expect(region).toHaveTextContent(text);
+    // Nothing below to refer to when the check had no result.
+    if (check.status === "not_checked")
+      expect(region).not.toHaveTextContent(/below/);
+  });
+
+  it("leaves a refuted finding open and lets the user close it as a false positive", async () => {
+    const mutation = useMutation({} as any) as jest.Mock;
+    mutation.mockClear();
+    await show({ ...verdict, status: "refuted" });
+    const region = await section();
+    expect(screen.queryByText(/^Closed/)).toBeNull();
+    expect(mutation).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(region).getByRole("button", {
+        name: "Close as false positive…",
+      }),
+    );
+    const dialog = screen.getByRole("dialog", { name: "Close finding" });
+    expect(mutation).not.toHaveBeenCalled();
+    expect(
+      within(dialog).getByRole("radio", { name: "False positive" }),
+    ).toBeChecked();
+    // Nothing is closed until the user explains and submits.
+    expect(
+      within(dialog).getByRole("button", { name: "Close finding" }),
+    ).toBeDisabled();
+  });
+
+  it("changes nothing with the flag off", async () => {
+    await show({ ...verdict, status: "refuted" }, { enabled: false });
+    expect(screen.queryByText(/independent check/i)).toBeNull();
+    await openMore();
+    expect(
+      screen.getByRole("menuitem", { name: "Verify with Agent" }),
+    ).toBeVisible();
+    expect(exposures()).toEqual([]);
+  });
+
+  it("shows nothing for a severity that is never checked", async () => {
+    await show(
+      { status: "not_checked", outdated: false },
+      { record: { ...finding, severity: "medium" } },
+    );
+    expect(screen.queryByText("Not checked")).toBeNull();
+    expect(exposures()).toEqual([]);
+  });
+
+  it("shows nothing for a closed finding with no prior check, but keeps a prior verdict", async () => {
+    await show(
+      { status: "not_checked", outdated: false },
+      { record: { ...finding, status: "closed" } },
+    );
+    expect(
+      screen.queryByRole("region", { name: "Independent check" }),
+    ).toBeNull();
+    expect(exposures()).toEqual([]);
+
+    await show(
+      { ...verdict, status: "confirmed" },
+      { record: { ...finding, status: "closed" } },
+    );
+    const region = await section();
+    expect(
+      within(region).getByText("Confirmed by independent check"),
+    ).toBeVisible();
+  });
+
+  it("does not offer Check again on a closed finding with an outdated check", async () => {
+    await show(
+      { ...verdict, status: "confirmed", outdated: true },
+      { record: { ...finding, status: "closed" } },
+    );
+    const region = await section();
+    expect(within(region).getByText("Outdated")).toBeVisible();
+    expect(
+      within(region).queryByRole("button", { name: "Check again" }),
+    ).toBeNull();
+  });
+
+  it("does not describe a closed refuted finding as open", async () => {
+    await show(
+      { ...verdict, status: "refuted" },
+      { record: { ...finding, status: "closed" } },
+    );
+    const closedRefuted = await section();
+    expect(
+      within(closedRefuted).getByText("Refuted by independent check"),
+    ).toBeVisible();
+    expect(closedRefuted).not.toHaveTextContent(/stays open/i);
+  });
+
+  it("keeps the finding readable when the check cannot be loaded", async () => {
+    await show(new Error("backend is older"));
+    expect(screen.getByText(finding.impact)).toBeVisible();
+    expect(screen.queryByText("Not checked")).toBeNull();
   });
 });

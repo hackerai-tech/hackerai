@@ -4,7 +4,10 @@ import type {
   BountyCheck,
   BountyReportSections,
 } from "@/lib/findings/bounty-report";
-import type { BountySecretView } from "@/lib/findings/bounty-report-service";
+import type {
+  BountyReportCheck,
+  BountySecretView,
+} from "@/lib/findings/bounty-report-service";
 
 const ROUTE = "/api/finding-bounty-reports";
 
@@ -20,6 +23,8 @@ export type BountyReportView = {
   checks: BountyCheck[];
   canExport: boolean;
   secrets: BountySecretView[];
+  /** The finding's independent check result, when this user may see it. */
+  independentCheck?: BountyReportCheck;
 };
 
 /** `report: null` when the rollout is on but no version exists. */
@@ -101,10 +106,13 @@ export async function decideBountySecret(args: {
 export async function loadBountyReportMarkdown(
   findingId: string,
   version: number,
+  /** The user chose to export a finding an independent check refuted. */
+  confirmRefuted = false,
 ): Promise<string> {
-  const response = await fetch(query(findingId, version, true), {
-    cache: "no-store",
-  });
+  const response = await fetch(
+    `${query(findingId, version, true)}${confirmRefuted ? "&confirmRefuted=1" : ""}`,
+    { cache: "no-store" },
+  );
   if (!response.ok) throw await refused(response);
   if (!response.headers.get("Content-Type")?.startsWith("text/markdown"))
     throw new Error("The report could not be exported.");

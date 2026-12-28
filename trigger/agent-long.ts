@@ -450,9 +450,11 @@ import {
   type SubagentToolsRuntimeConfig,
 } from "@/lib/ai/tools/subagent-tools";
 import {
+  currentUserRequest,
   findingCheckUserScope,
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
+import type { StartFindingCheck } from "@/lib/ai/tools/check-finding-independently";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -3653,6 +3655,42 @@ export const agentLongTask = task({
                 },
               };
             };
+            const startCheck =
+              (origin: "automatic" | "on_demand"): StartFindingCheck =>
+              async (toolContext, finding) => {
+                let handoffNotesReadable = true;
+                try {
+                  await readBrowserHandoffNotes();
+                } catch {
+                  // Fail closed if takeover exit notes cannot be read:
+                  // they may narrow the user's authorized scope.
+                  handoffNotesReadable = false;
+                }
+                const followUps = orderedUserFollowUps();
+                return startFindingCheck(toolContext, delegationConfig(), {
+                  ...finding,
+                  origin,
+                  userScope:
+                    !handoffNotesReadable || steerClaimIncomplete
+                      ? undefined
+                      : findingCheckUserScope(
+                          messagesForProcessing,
+                          followUps,
+                          {
+                            historyTruncated: fetched.historyTruncated,
+                          },
+                        ),
+                  currentRequest: currentUserRequest(
+                    messagesForProcessing,
+                    followUps,
+                    {
+                      isAutomaticContinuation: Boolean(
+                        isAutoContinue || isAutomaticContinuation,
+                      ),
+                    },
+                  ),
+                });
+              };
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3729,41 +3767,18 @@ export const agentLongTask = task({
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
                 // A run rescued by the daily free allowance has no budget left
-                // for a check on the paid model; scheduled runs and approval
-                // mode never start automatic checks.
+                // for a check on the paid model; scheduled runs never start
+                // checks, and approval mode stays on demand only. On-demand
+                // checks stay available even when a fresh chat starts without
+                // finding keywords so mid-run steers can invoke them.
                 ...((await findingCheckAssignment) &&
                   !paidDailyFreeAllowanceReservation &&
-                  !payload.scheduledRun &&
-                  (agentPermissionMode === "full_access" ||
-                    agentPermissionMode === "auto_review") && {
-                    checkCreatedFinding: async (toolContext, created) => {
-                      let handoffNotesReadable = true;
-                      try {
-                        await readBrowserHandoffNotes();
-                      } catch {
-                        // Fail closed if takeover exit notes cannot be read:
-                        // they may narrow the user's authorized scope.
-                        handoffNotesReadable = false;
-                      }
-                      return startFindingCheck(
-                        toolContext,
-                        delegationConfig(),
-                        {
-                          ...created,
-                          origin: "automatic",
-                          userScope:
-                            !handoffNotesReadable || steerClaimIncomplete
-                              ? undefined
-                              : findingCheckUserScope(
-                                  messagesForProcessing,
-                                  orderedUserFollowUps(),
-                                  {
-                                    historyTruncated: fetched.historyTruncated,
-                                  },
-                                ),
-                        },
-                      );
-                    },
+                  !payload.scheduledRun && {
+                    ...((agentPermissionMode === "full_access" ||
+                      agentPermissionMode === "auto_review") && {
+                      checkCreatedFinding: startCheck("automatic"),
+                    }),
+                    checkFindingOnDemand: startCheck("on_demand"),
                   }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {

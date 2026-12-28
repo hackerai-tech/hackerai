@@ -145,7 +145,7 @@ export const isNewPayerAutomaticCategory = (
  * worker never acts through a deployment that predates the policy, and a
  * deployment never applies for a worker that does not send it.
  */
-export const NEW_PAYER_AUTOMATIC_POLICY = "automatic-policy-v2" as const;
+export const NEW_PAYER_AUTOMATIC_POLICY = "automatic-policy-v3" as const;
 
 /**
  * Whether closed, already grounded request details name an allowed objective
