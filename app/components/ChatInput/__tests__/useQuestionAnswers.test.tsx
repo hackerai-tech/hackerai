@@ -1,6 +1,11 @@
 import { act, renderHook } from "@testing-library/react";
 import { useQuestionAnswers } from "../useQuestionAnswers";
 import type { UserInputQuestion } from "@/lib/chat/user-input-questions";
+import {
+  clearQuestionAnswers,
+  getQuestionAnswerKey,
+  questionAnswerMemory,
+} from "@/lib/utils/question-answer-storage";
 
 const questions: UserInputQuestion[] = [
   {
@@ -129,3 +134,43 @@ it("reports typed text an option replaces, but not while a claimed reply is lock
   expect(onReplaced).toHaveBeenCalledTimes(1);
   expect(result.current.text).toBe("Production too");
 });
+
+it.each([false, true])(
+  "clears one task's typed and submitted answers (storage blocked: %s)",
+  (blocked) => {
+    const setItem = jest.spyOn(Storage.prototype, "setItem");
+    if (blocked)
+      setItem.mockImplementation(() => {
+        throw new Error("Storage is blocked");
+      });
+    const open = (chatId: string) =>
+      renderHook(() =>
+        useQuestionAnswers(getQuestionAnswerKey("user", chatId, "goal:1"), [
+          questions[1],
+        ]),
+      ).result;
+    const [deleted, kept] = [open("chat-1"), open("chat-2")];
+    for (const answers of [deleted, kept]) {
+      act(() => answers.current.setCustomAnswer("Private reply"));
+      act(() => answers.current.markSubmitted());
+    }
+
+    act(() => clearQuestionAnswers("chat-1"));
+    expect(deleted.current.answer.customAnswer).toBe("");
+    expect(kept.current.answer.customAnswer).toBe("Private reply");
+    const submitted = [
+      ...Object.keys(sessionStorage),
+      ...questionAnswerMemory.keys(),
+    ].filter((key) => key.endsWith(":submitted"));
+    expect(submitted).toEqual([
+      `${getQuestionAnswerKey("user", "chat-2", "goal:1")}:submitted`,
+    ]);
+
+    act(() => clearQuestionAnswers());
+    expect(kept.current.answer.customAnswer).toBe("");
+    expect(localStorage).toHaveLength(0);
+    expect(sessionStorage).toHaveLength(0);
+    expect(questionAnswerMemory.size).toBe(0);
+    setItem.mockRestore();
+  },
+);

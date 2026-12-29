@@ -15,6 +15,7 @@ import {
   readDraftStore,
   upsertDraft,
 } from "@/lib/utils/client-storage";
+import { getQuestionAnswerKey } from "@/lib/utils/question-answer-storage";
 import { DataControlsTab } from "../DataControlsTab";
 
 jest.mock("sonner", () => ({
@@ -90,6 +91,8 @@ describe("destructive data controls", () => {
         CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
         JSON.stringify({ entries: { "chat-1": { open: true } } }),
       );
+      const answerKey = getQuestionAnswerKey("user", "chat-1", "run:call");
+      window.localStorage.setItem(answerKey, "{}");
       global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 202 });
       (useConvex().query as jest.Mock).mockResolvedValue(status);
       // jsdom reports the reload to "/" as an unimplemented navigation.
@@ -111,6 +114,9 @@ describe("destructive data controls", () => {
         window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY) ===
           null,
       ).toBe(status === "complete");
+      expect(window.localStorage.getItem(answerKey) === null).toBe(
+        status === "complete",
+      );
       consoleError.mockRestore();
     },
   );

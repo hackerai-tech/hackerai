@@ -8,6 +8,7 @@ import {
   clearSidebarTaskLastVisitedAt,
 } from "@/lib/utils/client-storage";
 import { clearAllCachedComputerWorkspaceFileTabs } from "@/lib/utils/computer-sidebar-tab-cache";
+import { clearQuestionAnswers } from "@/lib/utils/question-answer-storage";
 import { shutdownIntercomSession } from "@/lib/intercom/client";
 import {
   markSigningOut,
@@ -30,6 +31,7 @@ export const clientLogout = (redirectPath: string = "/logout"): void => {
       shutdownIntercomSession();
       clearAllDrafts();
       clearAllChatComputerSidebarStates();
+      clearQuestionAnswers();
       clearAllCachedComputerWorkspaceFileTabs();
       clearSelectedModelFromStorage();
       clearSidebarTaskLastVisitedAt();
