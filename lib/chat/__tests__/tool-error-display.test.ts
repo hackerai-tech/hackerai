@@ -1,5 +1,6 @@
 import {
   createFindingFailureContent,
+  createReportToolFailureContent,
   createToolInputErrorContent,
   extractSafeToolValidationIssues,
   getSafeToolErrorText,
@@ -101,5 +102,25 @@ describe("tool error display", () => {
     expect(content.nextStep).toContain("restore any missing captures");
     expect(content.summary).not.toContain("required format");
     expect(content.errorKind).toBe("validation");
+  });
+
+  it("says an interrupted save may exist and to check Findings before saving again", () => {
+    const content = createFindingFailureContent({
+      toolCallId: "finding-call",
+      reason: "interrupted",
+    });
+    expect(content.title).toContain("couldn’t be confirmed");
+    expect(content.summary).toContain("may already be saved");
+    expect(content.nextStep).toMatch(/^Check Findings first/);
+  });
+
+  it("says an interrupted read changed nothing", () => {
+    const content = createReportToolFailureContent({
+      toolCallId: "report-call",
+      operation: "get",
+      reason: "interrupted",
+    });
+    expect(content.title).toBe("Reading the saved report was interrupted");
+    expect(content.summary).toContain("Nothing was changed");
   });
 });
