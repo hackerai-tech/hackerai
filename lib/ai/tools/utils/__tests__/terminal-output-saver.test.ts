@@ -19,6 +19,7 @@ import {
   saveFullOutputToFile,
   saveTruncatedOutput,
 } from "../terminal-output-saver";
+import { stripAgentOnlyTerminalGuidance } from "@/app/components/tools/shell-tool-utils";
 
 const MB = 1024 * 1024;
 const CHAT_ID = "chat_123";
@@ -62,6 +63,19 @@ const createSandbox = ({
     remove: jest.fn(async () => undefined),
   },
 });
+
+/** The Computer panel explains the problem without instructing the Agent. */
+const expectNoticeForUser = (message: string, reason: string) => {
+  const saved = stripAgentOnlyTerminalGuidance(`${message}\ncommand output`);
+  expect(saved).toMatch(
+    /^\n\[Full terminal output could not be saved\. The output below is truncated\.\]\n/,
+  );
+  expect(saved).toContain(reason);
+  expect(saved).toMatch(/\]\ncommand output$/);
+  expect(saved).not.toMatch(/do not|ask the user|tell the user/i);
+  const live = stripAgentOnlyTerminalGuidance(`command output${message}`);
+  expect(`${live.slice("command output".length)}\ncommand output`).toBe(saved);
+};
 
 describe("saveFullOutputToFile", () => {
   it("delegates Windows directory setup to the file adapter", async () => {
@@ -884,6 +898,7 @@ describe("saveFullOutputToFile", () => {
           scopeId: CHAT_ID,
         });
         expect(message).toBe(FULL_OUTPUT_SAVE_FAILED_MESSAGE + guidance);
+        expectNoticeForUser(message, guidance.split(" Tell the user")[0]);
         expect(terminalWriter.mock.calls).toEqual([[message]]);
         expect(message).not.toMatch(/PRIVATE|exit status|envd|cannot create/);
         expect(sandbox.commands.run).toHaveBeenCalledTimes(1);
@@ -941,6 +956,14 @@ describe("saveFullOutputToFile", () => {
         );
       }
       expect(message).toContain("Do not rerun the original command unchanged");
+      expectNoticeForUser(
+        message,
+        commandStdin === false
+          ? "then restart and reconnect the client.]"
+          : isDesktop
+            ? "Restart or update the Desktop app and reconnect this computer.]"
+            : "Reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error.]",
+      );
       expect(terminalWriter).toHaveBeenCalledWith(message);
       expect(sandbox.commands.run).not.toHaveBeenCalled();
       expect(sandbox.files.write).not.toHaveBeenCalled();
