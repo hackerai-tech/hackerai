@@ -92,6 +92,7 @@ import {
   removeChatComputerSidebarState,
   removeDraft,
 } from "@/lib/utils/client-storage";
+import { clearQuestionAnswers } from "@/lib/utils/question-answer-storage";
 import { evictCachedComputerWorkspaceFileTabs } from "@/lib/utils/computer-sidebar-tab-cache";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { MoveChatToProjectDialog } from "./MoveChatToProjectDialog";
@@ -654,6 +655,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
 
       removeDraft(id);
       removeChatComputerSidebarState(id);
+      clearQuestionAnswers(id);
       evictCachedComputerWorkspaceFileTabs(id);
       routePresentation?.evictChatCache(id);
 

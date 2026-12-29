@@ -67,6 +67,7 @@ import {
 } from "@/lib/chat/goal-submission";
 import { CloudWorkspaceRegionChoice } from "../CloudWorkspaceRegionChoice";
 import { NULL_THREAD_DRAFT_ID } from "@/lib/utils/client-storage";
+import { getQuestionAnswerKey } from "@/lib/utils/question-answer-storage";
 import { SandboxSelector } from "../SandboxSelector";
 import { ChatInputTextarea } from "./ChatInputTextarea";
 import { ChatInputToolbar } from "./ChatInputToolbar";
@@ -508,7 +509,13 @@ const ChatInputContent = ({
   }, [questionSource]);
   const questionKey =
     isWaitingForReply && user
-      ? `hackerai-question:${user.id}:${chatId}:${pendingUserWait ? `${pendingUserWait.runId}:${pendingUserWait.toolCallId}` : `goal:${pendingGoalQuestions!.generation}`}`
+      ? getQuestionAnswerKey(
+          user.id,
+          chatId,
+          pendingUserWait
+            ? `${pendingUserWait.runId}:${pendingUserWait.toolCallId}`
+            : `goal:${pendingGoalQuestions!.generation}`,
+        )
       : undefined;
   const answerQuestions = questions.length ? questions : PLAIN_REPLY_QUESTIONS;
   const questionAnswers = useQuestionAnswers(

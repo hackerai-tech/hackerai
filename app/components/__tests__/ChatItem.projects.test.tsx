@@ -32,6 +32,7 @@ import {
   readSidebarTaskLastVisitedAt,
   upsertDraft,
 } from "@/lib/utils/client-storage";
+import { getQuestionAnswerKey } from "@/lib/utils/question-answer-storage";
 
 const mockMoveChatToProject = jest.fn<any>();
 const mockRenameChat = jest.fn<any>();
@@ -944,6 +945,9 @@ describe("ChatItem delete navigation", () => {
     finishDeleteRequest = undefined;
     clearAllDrafts();
     upsertDraft("chat-a", "Unsent fixture text");
+    ["chat-a", "chat-b"].forEach((id) =>
+      localStorage.setItem(getQuestionAnswerKey("user", id, "run:call"), "{}"),
+    );
     // The DELETE request stays in flight until the test settles it, so the
     // real deletion hook keeps awaiting while the route changes.
     global.fetch = jest.fn(
@@ -1015,6 +1019,12 @@ describe("ChatItem delete navigation", () => {
     rerenderRows([]);
     await finishDeletingTaskA();
 
+    // Unsent answers to the deleted task's questions go with its draft.
+    expect(
+      ["chat-a", "chat-b"].filter((id) =>
+        localStorage.getItem(getQuestionAnswerKey("user", id, "run:call")),
+      ),
+    ).toEqual(["chat-b"]);
     expect(mockInitializeNewChat).toHaveBeenCalledTimes(1);
     expect(mockRouterPush).toHaveBeenCalledTimes(1);
     expect(mockRouterPush).toHaveBeenCalledWith("/");

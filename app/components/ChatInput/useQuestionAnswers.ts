@@ -13,6 +13,10 @@ import {
   type UserInputAnswer,
   type UserInputQuestion,
 } from "@/lib/chat/user-input-questions";
+import {
+  QUESTION_ANSWER_CHANGE_EVENT as changeEvent,
+  questionAnswerMemory as fallback,
+} from "@/lib/utils/question-answer-storage";
 
 type Draft = {
   index: number;
@@ -20,8 +24,6 @@ type Draft = {
   submittedAnswers?: Record<string, UserInputAnswer>;
 };
 const emptyAnswer: UserInputAnswer = { selectedValues: [], customAnswer: "" };
-const fallback = new Map<string, string>();
-const changeEvent = "hackerai-question-draft";
 const serverSnapshot = () => null;
 function subscribe(notify: () => void) {
   window.addEventListener("storage", notify);

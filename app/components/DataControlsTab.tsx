@@ -20,6 +20,7 @@ import {
   clearAllChatComputerSidebarStates,
   removeSavedTaskDrafts,
 } from "@/lib/utils/client-storage";
+import { clearQuestionAnswers } from "@/lib/utils/question-answer-storage";
 import {
   AnalyticsConsentPreferences,
   useAnalyticsConsentPreferencesAvailable,
@@ -57,6 +58,7 @@ const DataControlsTab = () => {
 
       removeSavedTaskDrafts();
       clearAllChatComputerSidebarStates();
+      clearQuestionAnswers();
       setShowDeleteChats(false);
       window.location.href = "/";
     } catch (error) {
