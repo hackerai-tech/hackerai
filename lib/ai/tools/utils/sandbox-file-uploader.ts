@@ -69,12 +69,11 @@ function uploadSnapshotRootShell(sandbox: AnySandbox): string {
   if (!isCentrifugoSandbox(sandbox) || !sandbox.isWindows()) {
     return UPLOAD_SNAPSHOT_ROOT_SHELL;
   }
-  // MSYS may have already mapped the Windows path to a POSIX mount.
+  // Validate the mount path we will actually use. Git Bash accepts both
+  // native and MSYS paths here. Never fall back to a relative or UNC root.
   return [
-    'PATH="/usr/bin:$PATH"',
-    'case "${LOCALAPPDATA:-}" in [A-Za-z]:[\\\\/]*|/[^/]*) ;; *) exit 1 ;; esac',
-    'snapshot_root=$(/usr/bin/cygpath -u -- "$LOCALAPPDATA") || exit 1',
-    'case "$snapshot_root" in /*) ;; *) exit 1 ;; esac',
+    'snapshot_root=$(/usr/bin/cygpath -u -- "${LOCALAPPDATA:?}") || exit 1',
+    'case "$snapshot_root" in /[!/]*) ;; *) exit 1 ;; esac',
   ].join("\n");
 }
 
@@ -842,14 +841,20 @@ async function createUploadSnapshot(
   const directoryName = `${UPLOAD_SNAPSHOT_DIRECTORY_PREFIX}${randomBytes(16).toString("hex")}`;
   // One byte past the limit is enough for the size check to reject a file
   // that grew too large, without copying all of it.
+  const windows = isCentrifugoSandbox(sandbox) && sandbox.isWindows();
+  const source = shellQuote(fullPath);
   const command = [
     uploadSnapshotRootShell(sandbox),
+    // MSYS can open a sibling .exe if the original disappeared after stat.
+    ...(windows
+      ? [`[ -f ${source} ] && ! [ ${source} -ef ${source}.exe ] || exit 1`]
+      : []),
     `snapshot_dir="$snapshot_root"/${directoryName}`,
-    isCentrifugoSandbox(sandbox) && sandbox.isWindows()
+    windows
       ? `umask 077 && mkdir -- "$snapshot_dir" || exit 1`
       : `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
     `snapshot_path="$snapshot_dir"/${shellQuote(snapshotName)}`,
-    `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${shellQuote(fullPath)} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
+    `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${source} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
     `printf '${UPLOAD_SNAPSHOT_MARKER}%s %s\\n' "$snapshot_size" "$snapshot_dir"`,
   ].join("\n");
   let result: SandboxCommandResult | null = null;

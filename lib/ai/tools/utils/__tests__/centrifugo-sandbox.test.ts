@@ -2138,6 +2138,8 @@ describe("CentrifugoSandbox", () => {
       for (const path of [
         "relative",
         "C:log",
+        "C:/work/scan.log:stream",
+        "/c/work/scan.log:stream",
         "\\\\host\\share",
         "//host/share",
         "/\\host/share",

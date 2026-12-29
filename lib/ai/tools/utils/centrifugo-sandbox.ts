@@ -2980,9 +2980,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     if (this.shellKind !== "bash" || /^[A-Za-z]:(?![\\/])/.test(rawPath))
       return null;
     const path = this.resolveWorkingPath(rawPath);
-    return /^(?:[A-Za-z]:[\\/]|\/(?![\\/]))/.test(path)
-      ? CentrifugoSandbox.toBashPath(path)
-      : null;
+    if (!/^(?:[A-Za-z]:[\\/]|\/(?![\\/]))/.test(path)) return null;
+    const source = CentrifugoSandbox.toBashPath(path);
+    // Bash cannot read an NTFS alternate data stream.
+    return source.includes(":") ? null : source;
   }
 
   /** Resolve POSIX mount paths using the same Windows shell that created them. */

@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -361,8 +362,45 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       );
     }, 30_000);
 
+    if (windows) {
+      it("never copies an .exe sibling if the source disappears after stat", async () => {
+        const path = join(directory, "report");
+        writeFileSync(path, "first");
+        const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+        jest
+          .mocked(generateS3UploadUrl)
+          .mockImplementationOnce(async (...args) => {
+            const result = await sign(...args);
+            appendFileSync(path, " update");
+            return result;
+          });
+        const sandbox = adapter();
+        const stat = jest.mocked(sandbox.files.stat).getMockImplementation()!;
+        let previousSize: number | undefined;
+        jest.mocked(sandbox.files.stat).mockImplementation(async (...args) => {
+          const result = await stat(...args);
+          if (result.sizeBytes === previousSize)
+            renameSync(path, path + ".exe");
+          previousSize = result.sizeBytes;
+          return result;
+        });
+
+        await expect(
+          uploadSandboxFileToConvex({
+            sandbox,
+            userId: "fixture",
+            fullPath: path,
+          }),
+        ).rejects.toThrow();
+        expect(readFileSync(path + ".exe", "utf8")).toBe("first update");
+        expect(statuses).toEqual([403]);
+        expect(getConvexClient().action).not.toHaveBeenCalled();
+        expect(readdirSync(temporaryDirectory)).toEqual([]);
+      }, 30_000);
+      return;
+    }
+
     // The remaining cases exercise POSIX fallback commands and path semantics.
-    if (windows) return;
 
     it("accepts ordinary bytes and independently rejects a signed-length mismatch", async () => {
       const path = join(directory, "ordinary.txt");
