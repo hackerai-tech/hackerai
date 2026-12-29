@@ -373,7 +373,7 @@ import {
   optimizeUiStreamForWire,
   stripUiStreamProviderMetadata,
 } from "@/lib/chat/ui-stream-wire-optimizer";
-import { withAgentUiStreamEnd } from "@/lib/chat/agent-ui-stream-end";
+import { sendAgentUiStreamEnd } from "@/lib/chat/agent-ui-stream-end";
 import {
   createActiveRuntimeBudget,
   createRuntimeSettlementWatchdog,
@@ -7441,9 +7441,7 @@ export const agentLongTask = task({
         .set("status", "streaming")
         .set("model", selectedModel)
         .set("setupBeforeStreamMs", Date.now() - taskStartTime);
-      const streamPipe = agentUiStream.pipe(
-        withAgentUiStreamEnd(optimizeUiStreamForWire(uiStream)),
-      );
+      const streamPipe = agentUiStream.pipe(optimizeUiStreamForWire(uiStream));
       streamPiped = true;
       try {
         await waitForAgentUiStream(streamPipe);
@@ -7812,6 +7810,10 @@ export const agentLongTask = task({
           usageExhausted: goalUsageExhausted,
         });
       }
+      // Last: once the browser reads this it can start the next run, which
+      // cancels a run that still owns the chat.
+      if (streamPiped && !triggerSignal.aborted)
+        await sendAgentUiStreamEnd((chunk) => agentUiStream.append(chunk));
     }
 
     return { chatId, assistantMessageId };

@@ -1471,6 +1471,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc).toMatch(
       /await ptySessionManager\.closeAll\(chatId\)[\s\S]*?await finishCloudSandboxLifecycle\(\)/,
     );
+    // A new run cancels the run that still owns the chat, so the browser may
+    // learn that this one ended only after it let go.
+    expect(taskSrc).toMatch(
+      /await finishCloudSandboxLifecycle\(\)(?:(?!sendAgentUiStreamEnd)[\s\S])*?await finishGoalRun\([\s\S]*?await sendAgentUiStreamEnd\([^;]*\);\s*\}\s*return \{ chatId, assistantMessageId \};/,
+    );
+    expect(taskSrc.match(/sendAgentUiStreamEnd\(/g)).toHaveLength(1);
   });
 
   test("handled tool failures are visible in Trigger logs and metadata", () => {
@@ -1617,7 +1623,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       sanitizerIdx,
     );
     const finalPipeIdx = taskSrc.indexOf(
-      "withAgentUiStreamEnd(optimizeUiStreamForWire(uiStream))",
+      "agentUiStream.pipe(optimizeUiStreamForWire(uiStream))",
       mergeIdx,
     );
 

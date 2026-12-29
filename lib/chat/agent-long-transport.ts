@@ -734,7 +734,8 @@ const buildSSEResponseFromRun = (
           }
           if (chunkType === "finish") {
             // The task writes a few data chunks after `finish`
-            // (message-metadata, auto-continue), then the end chunk.
+            // (message-metadata, auto-continue) and, once it has cleaned up,
+            // the end chunk.
             // Drain that short tail so the browser receives them.
             clearCompletedRunDrainTimer();
             sawTerminalChunk = true;
