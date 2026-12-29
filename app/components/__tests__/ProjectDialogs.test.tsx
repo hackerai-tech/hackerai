@@ -224,4 +224,33 @@ describe("project management dialogs", () => {
       window.history.replaceState({}, "", "/");
     },
   );
+
+  it("keeps a project that was chosen while the deletion was running", async () => {
+    window.history.replaceState({}, "", "/?project=project-1");
+    mockActiveProjectId = "project-1";
+    let finishDeletion = () => {};
+    mockDeleteProject.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishDeletion = resolve;
+      }),
+    );
+    const onOpenChange = jest.fn();
+    const user = userEvent.setup();
+    render(
+      <ProjectDeleteDialog
+        project={project}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    mockActiveProjectId = "project-2";
+    window.history.replaceState({}, "", "/?project=project-2");
+    finishDeletion();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+
+    expect(mockActiveProjectId).toBe("project-2");
+    expect(window.location.search).toBe("?project=project-2");
+    window.history.replaceState({}, "", "/");
+  });
 });
