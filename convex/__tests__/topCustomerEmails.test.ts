@@ -151,7 +151,16 @@ async function harness({
     ctx.scheduler.runAfter.mock.calls
       .filter(([, ref]) => getFunctionName(ref).endsWith("Actions:deliver"))
       .map(([delay]) => delay);
-  return { ctx, paymentFailed, cancel, row, attempt, deliveryDelays };
+  const grantCredit = () => run("grantReplyCredit", { userId: "user_1" });
+  return {
+    ctx,
+    paymentFailed,
+    cancel,
+    row,
+    attempt,
+    deliveryDelays,
+    grantCredit,
+  };
 }
 
 const sentBody = () => JSON.parse(fetchMock.mock.calls[0][1].body);
@@ -348,4 +357,62 @@ test("with the flag off nothing is sent, and a later retry can queue it again", 
   expect(ctx.tables.top_customer_emails).toEqual([]);
   expect(fetchMock).not.toHaveBeenCalled();
   await expect(paymentFailed()).resolves.toEqual({ queued: true });
+});
+
+test("a reply adds the promised $20 once, on top of the balance and not as revenue", async () => {
+  const { ctx, cancel, attempt, grantCredit } = await harness();
+  await ctx.db.insert("extra_usage", {
+    user_id: "user_1",
+    balance_points: 40_000, // $6
+    auto_reload_enabled: true,
+  });
+  await cancel();
+  await attempt("canceled");
+
+  await expect(grantCredit()).resolves.toEqual({
+    granted: true,
+    newBalanceDollars: expect.closeTo(26, 2),
+  });
+  await expect(grantCredit()).resolves.toEqual({
+    granted: false,
+    reason: "already_credited",
+  });
+  // Extra Usage was off: the gift is usable but must not start card charges.
+  expect(ctx.tables.extra_usage).toEqual([
+    expect.objectContaining({
+      balance_points: 173_333,
+      auto_reload_enabled: false,
+    }),
+  ]);
+  expect(ctx.tables.user_customization).toEqual([
+    expect.objectContaining({ extra_usage_enabled: true }),
+  ]);
+  expect(ctx.tables.revenue_events ?? []).toEqual([]);
+});
+
+test("only a cancellation email that went out earns the credit", async () => {
+  const { ctx, paymentFailed, cancel, attempt, grantCredit } = await harness();
+  await paymentFailed();
+  await attempt("payment_failed");
+  await cancel();
+  await expect(grantCredit()).resolves.toEqual({
+    granted: false,
+    reason: "no_credit_promised",
+  });
+  expect(ctx.tables.extra_usage ?? []).toEqual([]);
+});
+
+test("a customer suspended after the email gets no credit", async () => {
+  const { ctx, cancel, attempt, grantCredit } = await harness();
+  await cancel();
+  await attempt("canceled");
+  await ctx.db.insert("user_suspensions", {
+    user_id: "user_1",
+    status: "active",
+  });
+  await expect(grantCredit()).resolves.toEqual({
+    granted: false,
+    reason: "account_suspended",
+  });
+  expect(ctx.tables.extra_usage ?? []).toEqual([]);
 });

@@ -46,14 +46,11 @@ export async function isAccountBeingDeleted(ctx: Db, userId: string) {
   );
 }
 
-/** Why this account must not get a lifecycle email right now, if so. */
-export async function lifecycleEmailBlocker(
+/** An active suspension, including a billing hold, or a pending deletion. */
+export async function accountBlocker(
   ctx: Db,
   userId: string,
-): Promise<LifecycleEmailBlocker | null> {
-  const optOut = await lifecycleEmailOptOut(ctx, userId);
-  if (optOut) return optOut;
-  // Any active suspension, including a billing hold, blocks these emails.
+): Promise<"account_suspended" | "account_deleted" | null> {
   const suspended = await ctx.db
     .query("user_suspensions")
     .withIndex("by_user_and_status", (q) =>
@@ -62,6 +59,17 @@ export async function lifecycleEmailBlocker(
     .first();
   if (suspended) return "account_suspended";
   return (await isAccountBeingDeleted(ctx, userId)) ? "account_deleted" : null;
+}
+
+/** Why this account must not get a lifecycle email right now, if so. */
+export async function lifecycleEmailBlocker(
+  ctx: Db,
+  userId: string,
+): Promise<LifecycleEmailBlocker | null> {
+  return (
+    (await lifecycleEmailOptOut(ctx, userId)) ??
+    (await accountBlocker(ctx, userId))
+  );
 }
 
 export function randomUnsubscribeToken(): string {

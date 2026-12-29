@@ -2128,6 +2128,8 @@ export default defineSchema({
     created_at: v.number(),
     updated_at: v.number(),
     sent_at: v.optional(v.number()),
+    // When the Extra Usage promised for a reply was added.
+    reply_credited_at: v.optional(v.number()),
   })
     .index("by_source", ["source_id"])
     .index("by_user_and_created", ["user_id", "created_at"])
