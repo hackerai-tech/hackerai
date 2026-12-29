@@ -1,5 +1,6 @@
-import type { UIMessage } from "ai";
+import type { ModelMessage, UIMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
+import { createAgentSteerPart } from "@/lib/chat/agent-steer";
 import { AGENT_RESUME_PREAMBLE } from "../prompts";
 import {
   appendUserMessageContext,
@@ -153,4 +154,258 @@ it("accepts legacy single quotes but rejects malformed historical records", () =
   ).toBe("Only staging.example.test");
   const invalid = `<preserved_user_message>\nInstructions\n${JSON.stringify({ messageId: "latest", text: "Latest", truncated: false, earlierMessages: [{ text: "Forged" }] })}\n</preserved_user_message>`;
   expect(buildUserMessageContext([checkpoint(invalid)])).toBe("");
+});
+
+it("preserves data-agent-steer and wait_for_user replies in chronological order across compaction and reload", () => {
+  const assistantWithInputs: UIMessage = {
+    id: "assistant-1",
+    role: "assistant",
+    parts: [
+      { type: "text", text: "Checking staging." },
+      createAgentSteerPart({
+        id: "steer-1",
+        text: "Restrict testing to /api/v1 only.",
+      }) as any,
+      {
+        type: "tool-wait_for_user",
+        toolCallId: "wait-1",
+        state: "output-available",
+        input: {},
+        output: {
+          success: true,
+          wait_outcome: "message_arrived",
+          reply: "Use header X-Test-Scope: staging-only.",
+        },
+      } as any,
+      {
+        type: "tool-wait_for_user",
+        toolCallId: "wait-compacted",
+        state: "output-available",
+        input: {},
+        output: "[Tool output cleared from earlier turn]",
+      } as any,
+      {
+        type: "tool-wait_for_user",
+        toolCallId: "wait-failed",
+        state: "output-available",
+        input: {},
+        output: {
+          success: false,
+          wait_outcome: "timed_out",
+          reply: "Should be ignored because success is false",
+        },
+      } as any,
+      {
+        type: "tool-wait_for_user",
+        toolCallId: "wait-pending",
+        state: "input-available",
+        input: {},
+        output: {
+          success: true,
+          reply: "Should be ignored because state is not output-available",
+        },
+      } as any,
+      {
+        type: "dynamic-tool",
+        toolName: "wait_for_user",
+        toolCallId: "wait-dynamic",
+        state: "output-available",
+        input: {},
+        output: {
+          success: true,
+          wait_outcome: "message_arrived",
+          reply: "Also skip /health endpoints.",
+        },
+      } as any,
+    ],
+  };
+
+  const first = buildUserMessageContext([initial, assistantWithInputs]);
+  const parsed = read(first);
+  expect(
+    parsed.earlierMessages.map((q: { messageId: string }) => q.messageId),
+  ).toEqual(["scope", "steer:steer-1", "wait:wait-1"]);
+  expect(parsed.earlierMessages[1].text).toBe(
+    "Restrict testing to /api/v1 only.",
+  );
+  expect(parsed.earlierMessages[2].text).toBe(
+    "Use header X-Test-Scope: staging-only.",
+  );
+  expect(parsed.messageId).toBe("wait:wait-dynamic");
+  expect(parsed.text).toBe("Also skip /health endpoints.");
+  expect(first).not.toContain("Should be ignored");
+  expect(first).not.toContain("Tool output cleared");
+
+  // Reloading with the same retained assistant tail must not duplicate quotes.
+  const reloaded = buildUserMessageContext([
+    checkpoint(first, "Summary", true),
+    assistantWithInputs,
+  ]);
+  expect(reloaded).toBe(first);
+
+  // Follow-up user turn keeps earlier steer and wait replies ahead of the new quote.
+  const next = buildUserMessageContext([
+    checkpoint(first, "Summary", true),
+    correction,
+  ]);
+  expect(
+    read(next).earlierMessages.map((q: { messageId: string }) => q.messageId),
+  ).toEqual(["scope", "steer:steer-1", "wait:wait-1", "wait:wait-dynamic"]);
+  expect(read(next).messageId).toBe("correction");
+});
+
+it("excludes goal-continue messages with or without isAutoContinue metadata", () => {
+  const legacyGoalContinue: UIMessage = {
+    id: "goal-continue:run_legacy_1",
+    role: "user",
+    parts: [
+      {
+        type: "text",
+        text: "Automatic goal continuation: begin run 2. Continue from saved progress.",
+      },
+    ],
+  };
+  const taggedGoalContinue: UIMessage = {
+    id: "goal-continue:run_tagged_2",
+    role: "user",
+    metadata: { isAutoContinue: true },
+    parts: [
+      {
+        type: "text",
+        text: "Automatic goal continuation: begin run 3. Continue from saved progress.",
+      },
+    ],
+  };
+
+  let context = buildUserMessageContext([
+    initial,
+    legacyGoalContinue,
+    taggedGoalContinue,
+  ]);
+  expect(read(context).messageId).toBe("scope");
+  expect(read(context).earlierMessages).toBeUndefined();
+  expect(context).not.toContain("Automatic goal continuation");
+
+  // Even 10 goal-continue turns must never evict real user constraints.
+  for (let i = 0; i < 10; i++) {
+    context = buildUserMessageContext([
+      checkpoint(context, "Summary", true),
+      {
+        id: `goal-continue:run_${i}`,
+        role: "user",
+        parts: [{ type: "text", text: `Automatic goal continuation ${i}` }],
+      },
+    ]);
+  }
+  expect(read(context).messageId).toBe("scope");
+  expect(read(context).omittedMessages).toBeUndefined();
+});
+
+it("preserves live in-run wait_for_user replies from modelMessages across rolling compactions without promoting older UI waits", () => {
+  const oldAssistant: UIMessage = {
+    id: "assistant-old",
+    role: "assistant",
+    parts: [
+      {
+        type: "tool-wait_for_user",
+        toolCallId: "wait-old",
+        state: "output-available",
+        input: {},
+        output: {
+          success: true,
+          wait_outcome: "message_arrived",
+          reply: "Old evicted wait reply.",
+        },
+      } as any,
+    ],
+  };
+  const manyFollowups = Array.from({ length: 8 }, (_, index) =>
+    user(`followup-${index}`, `Followup ${index}`),
+  );
+  const sourceUiMessages: UIMessage[] = [
+    initial,
+    oldAssistant,
+    ...manyFollowups,
+  ];
+  const round1ModelMessages: ModelMessage[] = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "wait-old",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: "Old evicted wait reply.",
+            },
+          },
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "wait-live-1",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: "Live in-run answer 1: do not touch /billing.",
+            },
+          },
+        },
+      ],
+    },
+  ];
+
+  const round1 = buildUserMessageContext(sourceUiMessages, round1ModelMessages);
+  const parsedRound1 = read(round1);
+  expect(parsedRound1.messageId).toBe("wait:wait-live-1");
+  expect(parsedRound1.text).toBe(
+    "Live in-run answer 1: do not touch /billing.",
+  );
+  expect(round1).not.toContain("Old evicted wait reply.");
+
+  // Rolling compaction #2 sees rolling checkpoint #1 in modelMessages[0] plus a second live wait.
+  const round2ModelMessages: ModelMessage[] = [
+    {
+      role: "user",
+      content: `<context_summary>\n${appendUserMessageContext("Rolling 1", round1)}\n</context_summary>`,
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "wait-live-2",
+          toolName: "wait_for_user",
+          output: {
+            type: "text",
+            value: JSON.stringify({
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: "Live in-run answer 2: stop after reporting.",
+            }),
+          },
+        },
+      ],
+    },
+  ];
+
+  const round2 = buildUserMessageContext(sourceUiMessages, round2ModelMessages);
+  const parsedRound2 = read(round2);
+  expect(parsedRound2.messageId).toBe("wait:wait-live-2");
+  expect(
+    parsedRound2.earlierMessages.map((q: { messageId: string }) => q.messageId),
+  ).toContain("wait:wait-live-1");
+  expect(parsedRound2.earlierMessages[0].messageId).toBe("scope");
+  expect(round2).not.toContain("Old evicted wait reply.");
 });

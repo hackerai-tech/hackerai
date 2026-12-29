@@ -8,6 +8,7 @@ import {
   estimateSummaryInputTokens,
   generateSummaryText,
 } from "../helpers";
+import { AGENT_RESUME_PREAMBLE } from "../prompts";
 
 jest.mock("@/lib/db/actions", () => ({}));
 
@@ -76,6 +77,47 @@ describe("checkpoint fidelity under summary input pressure", () => {
     expect(JSON.stringify(bounded)).toContain("Check 1 completed");
     expect(estimateSummaryInputTokens(bounded)).toBeLessThanOrEqual(64_000);
     expect(JSON.stringify(messages)).toBe(original);
+  });
+
+  it.each(["string", "text-part"] as const)(
+    "preserves a resumed Agent prior checkpoint with AGENT_RESUME_PREAMBLE (%s content) under overflow",
+    (shape) => {
+      const resumedText = `${AGENT_RESUME_PREAMBLE}${checkpoint().content as string}`;
+      const prior: ModelMessage =
+        shape === "string"
+          ? { role: "user", content: resumedText }
+          : { role: "user", content: [{ type: "text", text: resumedText }] };
+      const messages = [prior, ...recentTransaction(1)];
+      expect(estimateSummaryInputTokens(messages)).toBeGreaterThan(64_000);
+      expect(estimateSummaryInputTokens([prior])).toBeGreaterThan(1_024);
+
+      const bounded = boundModelMessagesForSummarization(messages);
+
+      expect(JSON.stringify(bounded[0])).toBe(JSON.stringify(prior));
+      expect(JSON.stringify(bounded[0])).toContain("Candidate A: REJECTED");
+      expect(JSON.stringify(bounded[0])).toContain("Candidate B: INCONCLUSIVE");
+      expect(JSON.stringify(bounded)).toContain("Check 1 completed");
+      expect(estimateSummaryInputTokens(bounded)).toBeLessThanOrEqual(64_000);
+    },
+  );
+
+  it("caps an oversized AGENT_RESUME_PREAMBLE checkpoint at checkpointBudget instead of compacting it as ordinary text", () => {
+    const resumedText =
+      `${AGENT_RESUME_PREAMBLE}<context_summary>\n` +
+      "Verified scope: staging.example.test.\n" +
+      "Evidence row ".repeat(1_500) +
+      "\nCandidate Z: CONFIRMED.\n</context_summary>";
+    const prior: ModelMessage = { role: "user", content: resumedText };
+    const messages: ModelMessage[] = [prior, ...recentTransaction(1)];
+
+    const bounded = boundModelMessagesForSummarization(messages, {
+      maxInputTokens: 4_096,
+    });
+
+    expect(estimateSummaryInputTokens(bounded)).toBeLessThanOrEqual(4_096);
+    expect(estimateSummaryInputTokens([bounded[0]])).toBeGreaterThan(512);
+    expect(JSON.stringify(bounded[0])).toContain("Candidate Z: CONFIRMED");
+    expect(JSON.stringify(bounded)).toContain("Check 1 completed");
   });
 
   it("bounds the encoded fallback, including escaped provider metadata", () => {

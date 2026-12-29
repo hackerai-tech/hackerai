@@ -3361,6 +3361,90 @@ describe("getMessagesByChatId", () => {
     expect(mockQuery).toHaveBeenCalledTimes(3);
   });
 
+  it.each(["retained_tail", "fallback_after_cutoff"] as const)(
+    "preserves data-agent-steer and internal step-start boundaries on summary reload (%s)",
+    async (reloadPath) => {
+      const { getMessagesByChatId, mockQuery } =
+        await loadSaveMessageWithMocks();
+      const { createAgentSteerPart } = await import("@/lib/chat/agent-steer");
+      const steerPart = createAgentSteerPart({
+        id: "steer-reload-1",
+        text: "Stay on staging only.",
+      });
+      const stepTool = (id: string) => ({
+        type: "tool-run_terminal_cmd",
+        toolCallId: id,
+        state: "output-available",
+        input: { command: `cmd-${id}` },
+        output: { stdout: "ok" },
+      });
+      const assistantMessage = {
+        id: "assistant-tail",
+        role: "assistant" as const,
+        parts: [
+          { type: "step-start" },
+          stepTool("step-1"),
+          { type: "step-start" },
+          steerPart,
+          stepTool("step-2"),
+        ],
+      };
+
+      mockQuery
+        .mockResolvedValueOnce({
+          id: "chat-1",
+          user_id: "user-1",
+          latest_summary_id: "summary-1",
+        })
+        .mockResolvedValueOnce({
+          summary_text: "Stored summary.",
+          summary_up_to_message_id: "cutoff-msg",
+          retained_tail: {
+            start_message_id:
+              reloadPath === "retained_tail"
+                ? "assistant-tail"
+                : "missing-start-id",
+            start_part_index: 0,
+            budget_tokens: 4_000,
+            retained_tokens: 100,
+            retained_message_count: 1,
+            retained_part_count: 3,
+            projected_part_count: 0,
+            strategy: "token_budgeted_tail_v1",
+          },
+        })
+        .mockResolvedValueOnce({
+          page: [
+            assistantMessage,
+            {
+              id: "cutoff-msg",
+              role: "user",
+              parts: [{ type: "text", text: "Earlier prompt" }],
+            },
+          ],
+          isDone: true,
+          continueCursor: null,
+        });
+
+      const result = await getMessagesByChatId({
+        chatId: "chat-1",
+        userId: "user-1",
+        subscription: "pro",
+        newMessages: [],
+        mode: "agent",
+      });
+
+      expect(result.truncatedMessages).toHaveLength(2);
+      expect(result.truncatedMessages[1].id).toBe("assistant-tail");
+      expect(result.truncatedMessages[1].parts).toEqual([
+        stepTool("step-1"),
+        { type: "step-start" },
+        steerPart,
+        stepTool("step-2"),
+      ]);
+    },
+  );
+
   it("preserves an unseen client user turn instead of replacing it with a history notice", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     const source = oversizedHistory();

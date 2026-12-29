@@ -126,6 +126,11 @@ export const AGENT_RESUME_PREAMBLE =
   "or re-attempt failed approaches unless you have a specific new technique. " +
   "Prioritize the Next Steps section. Respect all User Directives.\n\n";
 
+export const isContextSummaryText = (text: string): boolean =>
+  (text.startsWith("<context_summary>\n") ||
+    text.startsWith(`${AGENT_RESUME_PREAMBLE}<context_summary>\n`)) &&
+  text.includes("</context_summary>");
+
 export const INCREMENTAL_SUMMARIZATION_INSTRUCTIONS =
   "IMPORTANT: You are performing an INCREMENTAL summarization. The conversation contains a <context_summary> message describing earlier work. " +
   "Replace it with one updated summary that integrates the messages that follow it. " +

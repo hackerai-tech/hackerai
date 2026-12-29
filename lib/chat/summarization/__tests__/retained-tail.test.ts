@@ -5,6 +5,10 @@ import {
   selectRetainedTailForSummarization,
 } from "../retained-tail";
 import { countMessagesTokens, safeCountTokens } from "@/lib/token-utils";
+import {
+  createAgentSteerPart,
+  splitAgentSteerMessages,
+} from "@/lib/chat/agent-steer";
 
 const textMessage = (
   id: string,
@@ -501,5 +505,125 @@ describe("retained tail selection", () => {
       safeCountTokens(scopePart.text) + safeCountTokens(projectedPart.text);
     expect(retainedTotalTokens).toBeLessThanOrEqual(16);
     expect(selection.retainedTail?.retained_tokens).toBe(retainedTotalTokens);
+  });
+
+  it("preserves data-agent-steer parts while omitting status data parts and malformed steers", () => {
+    const validSteer = createAgentSteerPart({
+      id: "steer-1",
+      text: "Only test staging.example.test and skip production.",
+    });
+    const messages: UIMessage[] = [
+      {
+        id: "assistant-steer",
+        role: "assistant",
+        parts: [
+          { type: "data-status", data: { detail: "ephemeral" } } as any,
+          { type: "data-context-usage", data: { ratio: 0.9 } } as any,
+          {
+            type: "data-agent-steer",
+            id: "broken",
+            data: { id: "broken" },
+          } as any,
+          validSteer as any,
+          { type: "text", text: "Acknowledged, staying on staging." },
+        ],
+      },
+    ];
+
+    const selection = selectRetainedTailForSummarization(messages, {
+      budgetTokens: 200,
+    });
+    expect(selection.tailMessages[0].parts).toEqual([
+      validSteer,
+      { type: "text", text: "Acknowledged, staying on staging." },
+    ]);
+
+    const reloaded = projectRetainedTailFromMessages(
+      messages,
+      selection.retainedTail!,
+      { budgetTokens: 200 },
+    );
+    expect(reloaded[0].parts).toEqual([
+      validSteer,
+      { type: "text", text: "Acknowledged, staying on staging." },
+    ]);
+
+    const split = splitAgentSteerMessages(reloaded);
+    expect(split).toHaveLength(2);
+    expect(split[0]).toMatchObject({
+      role: "user",
+      parts: [
+        {
+          type: "text",
+          text: "Only test staging.example.test and skip production.",
+        },
+      ],
+    });
+  });
+
+  it("preserves internal step-start boundaries during summary tail selection and reload without leaking edge markers", async () => {
+    const stepTool = (id: string, output = "ok") =>
+      ({
+        type: "tool-run_terminal_cmd",
+        toolCallId: id,
+        state: "output-available",
+        input: { command: `cmd-${id}` },
+        output: { stdout: output },
+      }) as any;
+
+    const messages: UIMessage[] = [
+      {
+        id: "assistant-steps",
+        role: "assistant",
+        parts: [
+          { type: "step-start" } as any,
+          stepTool("old", "huge ".repeat(1_000)),
+          { type: "step-start" } as any,
+          stepTool("step-1"),
+          { type: "step-start" } as any,
+          { type: "reasoning", text: "private" } as any,
+          { type: "step-start" } as any,
+          stepTool("step-2"),
+          { type: "step-start" } as any,
+        ],
+      },
+    ];
+
+    const selection = selectRetainedTailForSummarization(messages, {
+      budgetTokens: 500,
+    });
+    expect(selection.retainedTail).toMatchObject({
+      start_message_id: "assistant-steps",
+      start_part_index: 3,
+      retained_part_count: 2,
+    });
+    expect(selection.tailMessages[0].parts).toEqual([
+      stepTool("step-1"),
+      { type: "step-start" },
+      stepTool("step-2"),
+    ]);
+
+    const reloaded = projectRetainedTailFromMessages(
+      messages,
+      selection.retainedTail!,
+      { budgetTokens: 500 },
+    );
+    expect(reloaded[0].parts).toEqual([
+      stepTool("step-1"),
+      { type: "step-start" },
+      stepTool("step-2"),
+    ]);
+
+    const { convertToModelMessages } = jest.requireActual(
+      "ai",
+    ) as typeof import("ai");
+    const { getProviderToolCallDiagnostics } =
+      await import("@/lib/chat/provider-tool-call-batches");
+    const model = await convertToModelMessages(reloaded);
+    expect(getProviderToolCallDiagnostics(model)).toMatchObject({
+      max_tool_calls_per_assistant: 1,
+      unmatched_tool_call_count: 0,
+      unmatched_tool_result_count: 0,
+    });
   });
 });

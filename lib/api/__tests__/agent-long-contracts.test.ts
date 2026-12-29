@@ -2015,6 +2015,9 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(hiddenMessage).toBeGreaterThan(continuation);
     expect(history).toBeGreaterThan(hiddenMessage);
     expect(taskSrc.slice(hiddenMessage, history)).toMatch(/role: "user"/);
+    expect(taskSrc.slice(hiddenMessage, history)).toMatch(
+      /metadata:\s*\{\s*isAutoContinue:\s*true\s*\}/,
+    );
     expect(taskSrc.slice(hiddenMessage, history)).toMatch(/isHidden: true/);
   });
 

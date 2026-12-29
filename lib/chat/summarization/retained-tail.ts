@@ -2,6 +2,7 @@ import type { UIMessage } from "ai";
 import type { Id } from "@/convex/_generated/dataModel";
 import { safeCountTokens, truncateContent } from "@/lib/token-utils";
 import { CONTEXT_USAGE_PART_TYPE } from "@/lib/chat/context-pressure";
+import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 
 export const RETAINED_TAIL_STRATEGY = "token_budgeted_tail_v1" as const;
 export const RETAINED_TAIL_MIN_TOKENS = 2_000;
@@ -87,6 +88,7 @@ const fileTokenCount = (
 
 const isUsefulTailPart = (part: UIMessage["parts"][number]): boolean => {
   if (!part || typeof part !== "object") return false;
+  if (isAgentSteerPart(part)) return true;
   const type = (part as { type?: unknown }).type;
   if (typeof type !== "string") return true;
   if (RETAINED_TAIL_OMITTED_PART_TYPES.has(type)) return false;
@@ -193,26 +195,36 @@ const projectNewestTail = (
     // Single backward pass: avoids Pass-1 JSON.stringify + BPE tokenization
     // of older dropped parts and avoids re-tokenizing kept tail parts.
     const reversedKept: UIMessage["parts"] = [];
-    const trailingStepStarts: UIMessage["parts"] = [];
-    const zeroRemainingStepStarts: UIMessage["parts"] = [];
+    // Buffer step-start markers and emit one only when an older useful part is
+    // retained before it, preserving internal step boundaries without leaking
+    // leading or trailing markers.
+    let pendingStepStart: UIMessage["parts"][number] | null = null;
     let keptUsefulCount = 0;
     let keptTokens = 0;
     let partialStartPartIndex: number | null = null;
     let isPartial = false;
 
+    const pushKeptPart = (
+      keptPart: UIMessage["parts"][number],
+      partIndex: number,
+    ) => {
+      if (pendingStepStart) {
+        reversedKept.push(pendingStepStart);
+        pendingStepStart = null;
+      }
+      reversedKept.push(keptPart);
+      keptUsefulCount++;
+      partialStartPartIndex = partIndex;
+    };
+
     for (let partIndex = parts.length - 1; partIndex >= 0; partIndex--) {
       const part = parts[partIndex];
-      // Startup projection must not combine sequential tool steps into a
-      // single parallel batch. A leading boundary is optional to the SDK,
-      // but internal boundaries between retained parts must survive.
+      // Startup and summary tail projections must not combine sequential tool
+      // steps into a single parallel batch. A leading boundary is optional to
+      // the SDK, but internal boundaries between retained parts must survive.
       if (preserveStepStarts && part?.type === "step-start") {
-        if (reversedKept.length === 0) {
-          trailingStepStarts.push(part);
-        } else if (remaining <= 0) {
-          zeroRemainingStepStarts.push(part);
-        } else {
-          reversedKept.push(part);
-          partialStartPartIndex = partIndex;
+        if (reversedKept.length > 0 && pendingStepStart === null) {
+          pendingStepStart = part;
         }
         continue;
       }
@@ -220,13 +232,7 @@ const projectNewestTail = (
 
       if (remaining <= 0) {
         if (isKnownZeroTokenPart(part, fileTokens)) {
-          if (zeroRemainingStepStarts.length > 0) {
-            reversedKept.push(...zeroRemainingStepStarts);
-            zeroRemainingStepStarts.length = 0;
-          }
-          reversedKept.push(part);
-          keptUsefulCount++;
-          partialStartPartIndex = partIndex;
+          pushKeptPart(part, partIndex);
           continue;
         }
         isPartial = true;
@@ -235,11 +241,9 @@ const projectNewestTail = (
 
       const partTokens = estimatePartTokens(part, fileTokens);
       if (partTokens <= remaining) {
-        reversedKept.push(part);
-        keptUsefulCount++;
+        pushKeptPart(part, partIndex);
         keptTokens += partTokens;
         remaining -= partTokens;
-        partialStartPartIndex = partIndex;
         continue;
       }
 
@@ -250,32 +254,23 @@ const projectNewestTail = (
         fileTokens,
       );
       if (projected) {
-        reversedKept.push(projected.part);
-        keptUsefulCount++;
+        pushKeptPart(projected.part, partIndex);
         keptTokens += projected.tokens;
         projectedPartCount++;
         remaining -= projected.tokens;
-        partialStartPartIndex = partIndex;
         continue;
       }
       break;
     }
 
     if (!isPartial) {
-      if (reversedKept.length === 0 && trailingStepStarts.length === 0) {
+      if (reversedKept.length === 0) {
         continue;
       }
-      const wholeParts =
-        trailingStepStarts.length === 0 && zeroRemainingStepStarts.length === 0
-          ? reversedKept.reverse()
-          : [
-              ...trailingStepStarts,
-              ...reversedKept,
-              ...zeroRemainingStepStarts,
-            ].reverse();
+      const wholeParts = reversedKept.reverse();
       reversedTail.push({ ...message, parts: wholeParts });
       retainedTokens += keptTokens;
-      retainedPartCount += wholeParts.length;
+      retainedPartCount += keptUsefulCount;
       startMessageIndex = messageIndex;
       startPartIndex = 0;
       continue;
@@ -361,12 +356,19 @@ export const selectRetainedTailForSummarization = (
   {
     budgetTokens,
     fileTokens = {} as FileTokens,
+    preserveStepStarts = true,
   }: {
     budgetTokens: number;
     fileTokens?: FileTokens;
+    preserveStepStarts?: boolean;
   },
 ): RetainedTailSelection => {
-  const tail = projectNewestTail(messages, budgetTokens, fileTokens);
+  const tail = projectNewestTail(
+    messages,
+    budgetTokens,
+    fileTokens,
+    preserveStepStarts,
+  );
   const retainedTail = buildMetadata(tail, budgetTokens, messages);
 
   if (tail.startMessageIndex === null || !retainedTail) {
@@ -415,9 +417,11 @@ export const projectRetainedTailFromMessages = (
   {
     budgetTokens = retainedTail.budget_tokens,
     fileTokens = {} as FileTokens,
+    preserveStepStarts = true,
   }: {
     budgetTokens?: number;
     fileTokens?: FileTokens;
+    preserveStepStarts?: boolean;
   } = {},
 ): UIMessage[] => {
   if (retainedTail.strategy !== RETAINED_TAIL_STRATEGY) return [];
@@ -446,5 +450,6 @@ export const projectRetainedTailFromMessages = (
   return projectMessagesToTokenBudget(candidates, {
     budgetTokens,
     fileTokens,
+    preserveStepStarts,
   });
 };

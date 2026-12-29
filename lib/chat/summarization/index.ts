@@ -1231,7 +1231,10 @@ const buildInRunCompactionResult = ({
   todos: Todo[];
   savedPath: string | null | undefined;
 }): InRunModelCompactionResult => {
-  const userMessageContext = buildUserMessageContext(sourceUiMessages);
+  const userMessageContext = buildUserMessageContext(
+    sourceUiMessages,
+    modelMessages,
+  );
   const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
   let finalSummaryText = appendUserMessageContext(
     summary.text,
