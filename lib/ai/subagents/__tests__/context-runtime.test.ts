@@ -585,4 +585,71 @@ describe("subagent model context at the SDK boundary", () => {
     expect(prompts).toHaveLength(0);
     expect(usageTracker.summarizationInputTokens).toBe(0);
   });
+
+  it("memoizes unchanged system prompt tokens and avoids double JSON.stringify + redundant BPE under byte budget", async () => {
+    const actualTokenUtils =
+      require("@/lib/token-utils") as typeof import("@/lib/token-utils");
+    const countedTexts: string[] = [];
+    let isolatedCreateContext!: typeof createSubagentModelContext;
+
+    jest.isolateModules(() => {
+      jest.doMock("@/lib/token-utils", () => ({
+        ...actualTokenUtils,
+        safeCountTokens: (text: string) => {
+          countedTexts.push(text);
+          return actualTokenUtils.safeCountTokens(text);
+        },
+      }));
+      const mod = require("../context") as typeof import("../context");
+      isolatedCreateContext = mod.createSubagentModelContext;
+    });
+
+    const systemPrompt = "Unique system prompt for memoization test.";
+    const objective = user("Audit target");
+    const context = isolatedCreateContext({
+      history: [objective],
+      pinnedMessages: [objective],
+      finalResultToolName: "submit_result",
+      userId: "user-1",
+      chatId: "chat-1",
+      triggerRunId: "run-1",
+      subscription: "pro",
+      baselineModel: "deepseek/deepseek-v4-flash",
+      systemPrompt,
+      writer: { write: jest.fn() } as unknown as UIMessageStreamWriter,
+      abortSignal: new AbortController().signal,
+      usageTracker: new UsageTracker(),
+    });
+
+    const rawMessages: ModelMessage[] = [objective];
+    const stringifySpy = jest.spyOn(JSON, "stringify");
+    try {
+      const dummyModel = scriptedModel(["text"]).model;
+      for (let step = 0; step < 5; step++) {
+        rawMessages.push(...toolPair(`t-${step}`, `output ${step}`));
+        await context.prepareStep({
+          rawMessages,
+          languageModel: dummyModel,
+          modelId: "deepseek/deepseek-v4-flash",
+          system: systemPrompt,
+          getHandoffNotes: async () => [],
+        });
+      }
+
+      const systemPromptCounts = countedTexts.filter(
+        (t) => t === systemPrompt,
+      ).length;
+      const fullHistoryCounts = countedTexts.filter((t) =>
+        t.startsWith("["),
+      ).length;
+      expect(systemPromptCounts).toBe(1);
+      // Under the 256k UTF-8 byte budget, full-history BPE is skipped entirely
+      // and each step serializes rolling history once rather than twice.
+      expect(fullHistoryCounts).toBe(0);
+      expect(stringifySpy.mock.calls.length).toBeLessThanOrEqual(5);
+    } finally {
+      stringifySpy.mockRestore();
+      jest.dontMock("@/lib/token-utils");
+    }
+  });
 });

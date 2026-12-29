@@ -19,7 +19,9 @@ import {
   getMaxTokensForSubscription,
   countMessagesTokens,
   truncateContent,
+  truncateContentIfExceeds,
   safeCountTokens,
+  utf8ByteLength,
 } from "@/lib/token-utils";
 import { countTokensOnce } from "@/lib/token-count-cache";
 import { attachChatSummaryTranscript, saveChatSummary } from "@/lib/db/actions";
@@ -314,17 +316,31 @@ const sanitizeMediaPayloads = (
     if (attachment) return { value: attachment, changed: true };
 
     let changed = false;
-    const sanitized: Record<string, unknown> = {};
-    for (const [key, childValue] of Object.entries(record)) {
+    let sanitized: Record<string, unknown> | undefined;
+    const keys = Object.keys(record);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
       if (key === "rawSnapshot") {
-        sanitized[key] = RAW_SNAPSHOT_PLACEHOLDER;
-        changed = true;
+        if (!changed) {
+          sanitized = {};
+          for (let j = 0; j < i; j++) sanitized[keys[j]] = record[keys[j]];
+          changed = true;
+        }
+        sanitized![key] = RAW_SNAPSHOT_PLACEHOLDER;
         continue;
       }
 
-      const result = sanitizeMediaPayloads(childValue, key, seen);
-      sanitized[key] = result.value;
-      changed ||= result.changed;
+      const result = sanitizeMediaPayloads(record[key], key, seen);
+      if (result.changed) {
+        if (!changed) {
+          sanitized = {};
+          for (let j = 0; j < i; j++) sanitized[keys[j]] = record[keys[j]];
+          changed = true;
+        }
+        sanitized![key] = result.value;
+      } else if (changed) {
+        sanitized![key] = result.value;
+      }
     }
 
     return { value: changed ? sanitized : value, changed };
@@ -352,6 +368,67 @@ const sanitizeModelContentPart = (
   return sanitized;
 };
 
+const compactSingleModelMessageForSummarization = <T extends ModelMessage>(
+  message: T,
+  maxToolOutputTokens: number = SUMMARY_TOOL_OUTPUT_MAX_TOKENS,
+): { message: T; changed: boolean } => {
+  if (!Array.isArray(message.content)) {
+    const sanitizedContent = sanitizeMediaPayloads(message.content);
+    if (!sanitizedContent.changed) return { message, changed: false };
+
+    return {
+      message: { ...message, content: sanitizedContent.value } as T,
+      changed: true,
+    };
+  }
+
+  let contentChanged = false;
+  const content = message.content.map((part) => {
+    const partAny = part as Record<string, unknown>;
+    if (
+      message.role !== "tool" ||
+      partAny.type !== "tool-result" ||
+      partAny.output == null
+    ) {
+      const sanitizedPart = sanitizeModelContentPart(part);
+      if (sanitizedPart.changed) {
+        contentChanged = true;
+        return sanitizedPart.value as typeof part;
+      }
+      return part;
+    }
+
+    const outputValue = unwrapModelToolOutput(partAny.output);
+    const sanitizedOutput = sanitizeMediaPayloads(outputValue);
+    const outputText = stringifyToolOutput(sanitizedOutput.value);
+    const truncated = truncateContentIfExceeds(
+      outputText,
+      "\n[Tool output shortened: middle omitted]\n",
+      maxToolOutputTokens,
+    );
+    if (!sanitizedOutput.changed && !truncated.truncated) {
+      return part;
+    }
+
+    contentChanged = true;
+    const toolName =
+      typeof partAny.toolName === "string" ? partAny.toolName : "tool";
+    const prefix = sanitizedOutput.changed
+      ? `[${toolName} output preview: media payloads omitted`
+      : `[${toolName} output preview: shortened from ${truncated.originalTokenCount} tokens`;
+
+    return {
+      ...partAny,
+      output: toTextModelToolOutput(
+        `${prefix}${truncated.truncated ? `; shortened from ${truncated.originalTokenCount} tokens` : ""}]\n${truncated.text}`,
+      ),
+    } as typeof part;
+  });
+
+  if (!contentChanged) return { message, changed: false };
+  return { message: { ...message, content } as T, changed: true };
+};
+
 /**
  * Build a summarization-only projection of model messages.
  *
@@ -366,64 +443,12 @@ export const compactModelMessagesForSummarization = <T extends ModelMessage>(
   let changed = false;
 
   const compacted = messages.map((message) => {
-    if (!Array.isArray(message.content)) {
-      const sanitizedContent = sanitizeMediaPayloads(message.content);
-      if (!sanitizedContent.changed) return message;
-
-      changed = true;
-      return { ...message, content: sanitizedContent.value } as T;
-    }
-
-    let contentChanged = false;
-    const content = message.content.map((part) => {
-      const partAny = part as Record<string, unknown>;
-      if (
-        message.role !== "tool" ||
-        partAny.type !== "tool-result" ||
-        partAny.output == null
-      ) {
-        const sanitizedPart = sanitizeModelContentPart(part);
-        if (sanitizedPart.changed) {
-          contentChanged = true;
-          return sanitizedPart.value as typeof part;
-        }
-        return part;
-      }
-
-      const outputValue = unwrapModelToolOutput(partAny.output);
-      const sanitizedOutput = sanitizeMediaPayloads(outputValue);
-      const outputText = stringifyToolOutput(sanitizedOutput.value);
-      const outputTokens = safeCountTokens(outputText);
-      if (!sanitizedOutput.changed && outputTokens <= maxToolOutputTokens) {
-        return part;
-      }
-
-      contentChanged = true;
-      const preview =
-        outputTokens > maxToolOutputTokens
-          ? truncateContent(
-              outputText,
-              "\n[Tool output shortened: middle omitted]\n",
-              maxToolOutputTokens,
-            )
-          : outputText;
-      const toolName =
-        typeof partAny.toolName === "string" ? partAny.toolName : "tool";
-      const prefix = sanitizedOutput.changed
-        ? `[${toolName} output preview: media payloads omitted`
-        : `[${toolName} output preview: shortened from ${outputTokens} tokens`;
-
-      return {
-        ...partAny,
-        output: toTextModelToolOutput(
-          `${prefix}${outputTokens > maxToolOutputTokens ? `; shortened from ${outputTokens} tokens` : ""}]\n${preview}`,
-        ),
-      } as typeof part;
-    });
-
-    if (!contentChanged) return message;
-    changed = true;
-    return { ...message, content } as T;
+    const result = compactSingleModelMessageForSummarization(
+      message,
+      maxToolOutputTokens,
+    );
+    if (result.changed) changed = true;
+    return result.message;
   });
 
   return changed ? compacted : messages;
@@ -476,21 +501,6 @@ const replaceToolResultMediaUrlsForSummary = (
     // Each replacement keeps the original role and part discriminants.
     return changed ? ({ ...message, content } as ModelMessage) : message;
   });
-
-const getToolPartIds = (
-  message: ModelMessage,
-  partType: "tool-call" | "tool-result",
-): string[] => {
-  if (!Array.isArray(message.content)) return [];
-
-  return message.content.flatMap((part) => {
-    const partRecord = part as Record<string, unknown>;
-    return partRecord.type === partType &&
-      typeof partRecord.toolCallId === "string"
-      ? [partRecord.toolCallId]
-      : [];
-  });
-};
 
 const stringifySummaryMessages = (messages: ModelMessage[]): string => {
   try {
@@ -550,32 +560,6 @@ const isContextSummaryModelMessage = (message: ModelMessage): boolean => {
   });
 };
 
-const hasCompleteToolPairs = (messages: ModelMessage[]): boolean => {
-  const toolCallCounts = new Map<string, number>();
-  const toolResultCounts = new Map<string, number>();
-  const increment = (counts: Map<string, number>, toolCallId: string) => {
-    counts.set(toolCallId, (counts.get(toolCallId) ?? 0) + 1);
-  };
-
-  for (const message of messages) {
-    getToolPartIds(message, "tool-call").forEach((toolCallId) =>
-      increment(toolCallCounts, toolCallId),
-    );
-    getToolPartIds(message, "tool-result").forEach((toolCallId) =>
-      increment(toolResultCounts, toolCallId),
-    );
-  }
-
-  const allToolCallIds = new Set([
-    ...toolCallCounts.keys(),
-    ...toolResultCounts.keys(),
-  ]);
-  return [...allToolCallIds].every(
-    (toolCallId) =>
-      toolCallCounts.get(toolCallId) === toolResultCounts.get(toolCallId),
-  );
-};
-
 /**
  * Preserve the newest complete model-message suffix beside an in-run summary.
  *
@@ -590,37 +574,80 @@ export const getRecentCompleteModelTail = (
 ): ModelMessage[] => {
   if (messages.length === 0 || maxTokens <= 0) return [];
 
-  const compactedMessages = compactModelMessagesForSummarization(messages);
-  let earliestEligibleIndex = 0;
-  for (let index = compactedMessages.length - 1; index >= 0; index--) {
-    if (isContextSummaryModelMessage(compactedMessages[index])) {
-      earliestEligibleIndex = index + 1;
-      break;
+  const suffixReversed: ModelMessage[] = [];
+  let canUseSerializedSuffix = true;
+  let cumulativeMessageBytes = 0;
+
+  // Track net (tool-call minus tool-result) count per toolCallId in O(1) per part.
+  const toolBalance = new Map<string, number>();
+  let unmatchedToolIds = 0;
+  const adjustBalance = (toolCallId: string, delta: number) => {
+    const prev = toolBalance.get(toolCallId) ?? 0;
+    const next = prev + delta;
+    if (prev === 0 && next !== 0) unmatchedToolIds++;
+    else if (prev !== 0 && next === 0) unmatchedToolIds--;
+    if (next === 0) toolBalance.delete(toolCallId);
+    else toolBalance.set(toolCallId, next);
+  };
+
+  let bestCount = 0;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const compacted = compactSingleModelMessageForSummarization(
+      messages[index],
+    ).message;
+    if (isContextSummaryModelMessage(compacted)) break;
+
+    suffixReversed.push(compacted);
+    if (Array.isArray(compacted.content)) {
+      for (const part of compacted.content) {
+        const partRecord = part as Record<string, unknown>;
+        if (typeof partRecord.toolCallId !== "string") continue;
+        if (partRecord.type === "tool-call") {
+          adjustBalance(partRecord.toolCallId, 1);
+        } else if (partRecord.type === "tool-result") {
+          adjustBalance(partRecord.toolCallId, -1);
+        }
+      }
     }
+
+    if (canUseSerializedSuffix) {
+      let serializedMsg: string | undefined;
+      try {
+        serializedMsg = JSON.stringify(compacted);
+      } catch {
+        serializedMsg = undefined;
+      }
+      if (typeof serializedMsg === "string") {
+        cumulativeMessageBytes += utf8ByteLength(serializedMsg);
+      } else {
+        canUseSerializedSuffix = false;
+      }
+    }
+
+    // Exact JSON array byte length is "[" + items joined by "," + "]".
+    // Because every BPE token encodes >= 1 UTF-8 byte, byteLength <= maxTokens
+    // guarantees tokenCount <= maxTokens without invoking BPE.
+    const arrayByteLength =
+      2 + cumulativeMessageBytes + (suffixReversed.length - 1);
+    const withinBudget =
+      canUseSerializedSuffix && arrayByteLength <= maxTokens
+        ? true
+        : estimateSummaryInputTokens(suffixReversed.slice().reverse()) <=
+          maxTokens;
+
+    if (!withinBudget) break;
+    if (unmatchedToolIds === 0) bestCount = suffixReversed.length;
   }
 
-  let bestTail: ModelMessage[] = [];
-  for (
-    let startIndex = compactedMessages.length - 1;
-    startIndex >= earliestEligibleIndex;
-    startIndex--
-  ) {
-    const candidate = compactedMessages.slice(startIndex);
-    if (estimateSummaryInputTokens(candidate) > maxTokens) break;
-    if (hasCompleteToolPairs(candidate)) bestTail = candidate;
-  }
-
-  return bestTail;
+  return bestCount === 0 ? [] : suffixReversed.slice(0, bestCount).reverse();
 };
 
 const truncateSummaryText = (text: string, maxTokens: number): string =>
-  safeCountTokens(text) > maxTokens
-    ? truncateContent(
-        text,
-        "\n[Summary input shortened: middle omitted]\n",
-        maxTokens,
-      )
-    : text;
+  truncateContent(
+    text,
+    "\n[Summary input shortened: middle omitted]\n",
+    maxTokens,
+  );
 
 const compactContentPartForSummaryBudget = (
   part: unknown,
