@@ -3632,6 +3632,81 @@ describe("getMessagesByChatId", () => {
     expect(pageOneTextReads).toBe(2);
   });
 
+  it("recalculates Ask-mode attachment tokens after an initial file-token lookup failure recovers on a later page", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const { countMessagesTokens } = await import("@/lib/token-utils");
+    const newAttachmentMessage: UIMessage = {
+      id: "client-attach",
+      role: "user",
+      parts: [
+        { type: "text", text: "Analyze attached file" },
+        {
+          type: "file",
+          fileId: "file-large" as any,
+          mediaType: "text/plain",
+          url: "https://example.invalid/large.txt",
+        } as any,
+      ],
+    };
+    const page1Desc = Array.from({ length: 24 }, (_, idx) => ({
+      id: `recent-${24 - idx}`,
+      role: idx % 2 === 0 ? ("assistant" as const) : ("user" as const),
+      parts: [{ type: "text" as const, text: `Short ${24 - idx}` }],
+    }));
+    const olderHugeTurn = {
+      id: "older-huge",
+      role: "assistant" as const,
+      parts: [
+        {
+          type: "file" as const,
+          fileId: "file-older" as any,
+          mediaType: "text/plain",
+          url: "https://example.invalid/older.txt",
+        },
+      ],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      // Page 1 history
+      .mockResolvedValueOnce({
+        page: page1Desc,
+        fileTokens: [],
+        isDone: false,
+        continueCursor: "p2",
+      })
+      // Page 1 getFileTokensByIds for client attachment fails transiently
+      .mockRejectedValueOnce(new Error("transient lookup failure"))
+      // Page 2 history brings in an older 180k-token file turn
+      .mockResolvedValueOnce({
+        page: [olderHugeTurn],
+        fileTokens: [{ fileId: "file-older", tokenSize: 180_000 }],
+        isDone: true,
+        continueCursor: null,
+      })
+      // Page 2 retries getFileTokensByIds for client attachment and succeeds (100k tokens)
+      .mockResolvedValueOnce([100_000]);
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [newAttachmentMessage],
+      mode: "ask",
+    });
+
+    // Total budget in Ask mode for Pro is 276,000 tokens; 180k + 100k exceeds it,
+    // so older-huge must be truncated once file-large resolves to 100k tokens.
+    expect(result.historyTruncated).toBe(true);
+    expect(result.truncatedMessages.some((m) => m.id === "older-huge")).toBe(
+      false,
+    );
+    expect(result.truncatedMessages.at(-1)?.id).toBe("client-attach");
+    expect(
+      countMessagesTokens(result.truncatedMessages, result.fileTokens),
+    ).toBeLessThanOrEqual(MAX_TOKENS_PAID);
+  });
+
   it("does not resume an oversized assistant without source user instructions", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     mockQuery

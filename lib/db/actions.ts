@@ -2042,6 +2042,7 @@ const truncateMessagesToTokenLimitCached = (
   fileTokens: Record<Id<"files">, number>,
   maxTokens: number,
   messagePartsTokenCache: WeakMap<UIMessage["parts"], number>,
+  skipFileTokens: boolean,
   onEmptyProjection?: (diagnostics: {
     budgetTokens: number;
     newestMessageTokens: number;
@@ -2054,10 +2055,20 @@ const truncateMessagesToTokenLimitCached = (
 
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
-    let messageTokens = messagePartsTokenCache.get(message.parts);
+    // In Ask mode, a transient file-token lookup failure leaves fileId absent
+    // from fileTokens until a later page retries it; only cache once every
+    // referenced file token is resolved (or when file tokens are skipped).
+    const canCache =
+      skipFileTokens ||
+      extractFileIdsFromParts(message.parts).every((id) => id in fileTokens);
+    let messageTokens = canCache
+      ? messagePartsTokenCache.get(message.parts)
+      : undefined;
     if (messageTokens === undefined) {
       messageTokens = countMessagesTokens([message], fileTokens);
-      messagePartsTokenCache.set(message.parts, messageTokens);
+      if (canCache) {
+        messagePartsTokenCache.set(message.parts, messageTokens);
+      }
     }
 
     if (totalTokens + messageTokens > maxTokens) {
@@ -2302,6 +2313,7 @@ export async function getMessagesByChatId({
             fileTokensFromLoop,
             maxTokens,
             messagePartsTokenCache,
+            skipFileTokens,
             ({ budgetTokens, newestMessageTokens }) => {
               const newest = candidate[candidate.length - 1];
               const counts = { text: 0, tool: 0, file: 0, other: 0 };
