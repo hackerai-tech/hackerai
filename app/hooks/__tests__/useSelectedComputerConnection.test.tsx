@@ -208,22 +208,28 @@ describe("selected computer hydration", () => {
     expect(result.current.selectedComputerUnavailable).toBe(true);
   });
 
-  it("does not trust a heartbeat held up by sleep before the second one", () => {
-    jest.useFakeTimers();
-    mockIsTauriEnvironment.mockReturnValue(false);
-    mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
-    mockGlobalState.localConnections = [
-      { connectionId: "old", environmentId: "machine-a", isDesktop: true },
-    ];
-    mockHeartbeats = [{ connectionId: "old", lastSeen: Date.now() }];
-    const { result, rerender } = renderHook(useSelectedComputerConnection);
-    // The other computer goes off ten minutes into an hour of sleep here.
-    const lastBeat = Date.now() + 10 * 60_000;
-    act(() => jest.advanceTimersByTime(3600_000));
-    mockHeartbeats = [{ connectionId: "old", lastSeen: lastBeat }];
-    rerender();
-    expect(result.current.selectedComputerUnavailable).toBe(true);
-  });
+  it.each([
+    ["runs", (ms: number) => jest.advanceTimersByTime(ms)],
+    ["pauses", (ms: number) => jest.setSystemTime(Date.now() + ms)],
+  ])(
+    "does not trust a heartbeat held up by sleep while the steady clock %s",
+    (_name, sleep) => {
+      jest.useFakeTimers();
+      mockIsTauriEnvironment.mockReturnValue(false);
+      mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
+      mockGlobalState.localConnections = [
+        { connectionId: "old", environmentId: "machine-a", isDesktop: true },
+      ];
+      mockHeartbeats = [{ connectionId: "old", lastSeen: Date.now() }];
+      const { result, rerender } = renderHook(useSelectedComputerConnection);
+      // The other computer goes off ten minutes into an hour of sleep here.
+      const lastBeat = Date.now() + 10 * 60_000;
+      act(() => void sleep(3600_000));
+      mockHeartbeats = [{ connectionId: "old", lastSeen: lastBeat }];
+      rerender();
+      expect(result.current.selectedComputerUnavailable).toBe(true);
+    },
+  );
 
   it("keeps a healthy CLI session available between hourly token refreshes", () => {
     jest.useFakeTimers();
