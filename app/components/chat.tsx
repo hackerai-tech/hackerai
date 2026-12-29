@@ -170,6 +170,10 @@ import { useWorkspaceFilesEnabled } from "./ComputerPanelToggle";
 import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import { useAutoResume } from "../hooks/useAutoResume";
 import { useAutoContinue } from "../hooks/useAutoContinue";
+import {
+  useServerQueueGrace,
+  type ChatRequestTurn,
+} from "../hooks/useServerQueueGrace";
 import { useBeforeDeadline } from "../hooks/useBeforeDeadline";
 import { findActiveTimelineAnchorMessageId } from "./message-timeline-rows";
 import { useCommittedRef, useLatestRef } from "../hooks/useLatestRef";
@@ -698,9 +702,6 @@ function ForkAutoSendEffect({
   return null;
 }
 
-/** How long a tab waits for the server to send a stored queued message. */
-const SERVER_QUEUE_DISPATCH_GRACE_MS = 10_000;
-
 export const Chat = ({ autoResume }: { autoResume: boolean }) => {
   const pathname = usePathname();
   return (
@@ -1221,6 +1222,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   const agentLongRequestGenerationRef = useRef(0);
   const [agentLongSubmissionGeneration, setAgentLongSubmissionGeneration] =
     useState(0);
+  const [lastRequestTurn, setLastRequestTurn] =
+    useState<ChatRequestTurn | null>(null);
+  const [agentContinuesByItself, setAgentContinuesByItself] = useState(false);
   const [terminalAgentRunUiState, setTerminalAgentRunUiState] = useState<{
     chatId: string;
     submissionGeneration: number;
@@ -1315,6 +1319,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
               .filter((message) => message.role === "assistant")
               .map((message) => message.id),
           );
+          setLastRequestTurn({ chatId: activeChatIdRef.current, mode });
+          setAgentContinuesByItself(false);
         }
         const isTauri = isTauriEnvironment();
         if (isLegacyDesktopAgentClient({ mode, isTauri })) {
@@ -1616,6 +1622,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         appendDataPart({ ...dataPart, __chatId: chatId });
       }
       switch (dataPart.type) {
+        case "data-auto-continue": {
+          setAgentContinuesByItself(true);
+          break;
+        }
         case "data-cloud-connection-error": {
           setCloudConnectionFailure((prior) => ({
             chatId,
@@ -3362,29 +3372,18 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     !!agentLongRunId ||
     status === "streaming" ||
     status === "submitted";
-  // After a run ends, the server gets the first chance to send a stored
-  // queued message (trigger/agent-queue-dispatch.ts). This tab sends it only
-  // if the server did not claim it in time, for example after a stop or for
-  // a run that needs approvals, so the two never race on one message.
-  const [agentIdleSince, setAgentIdleSince] = useState<number | null>(null);
-  const [serverGraceTick, setServerGraceTick] = useState(0);
-  useEffect(() => {
-    setAgentIdleSince(agentRunActive ? null : Date.now());
-  }, [agentRunActive]);
-  const headWaitsForServer =
-    agentSteeringEnabled &&
-    !!messageQueue[0]?.onServer &&
-    !messageQueue[0].files?.some((file) => file.storage === "local-desktop") &&
-    (agentIdleSince === null ||
-      Date.now() - agentIdleSince < SERVER_QUEUE_DISPATCH_GRACE_MS);
-  useEffect(() => {
-    if (!headWaitsForServer || agentIdleSince === null) return;
-    const timer = setTimeout(
-      () => setServerGraceTick((tick) => tick + 1),
-      Math.max(0, agentIdleSince + SERVER_QUEUE_DISPATCH_GRACE_MS - Date.now()),
-    );
-    return () => clearTimeout(timer);
-  }, [agentIdleSince, headWaitsForServer]);
+  const headWaitsForServer = useServerQueueGrace({
+    chatId,
+    enabled: agentSteeringEnabled,
+    head: messageQueue[0],
+    turnActive: agentRunActive,
+    lastRequest: lastRequestTurn,
+    activeRunId: activeTriggerRunId,
+    activeRunHasApprovalSession:
+      !!chatDataForCurrentChat?.active_agent_approval_session_id,
+    finishReason: chatDataForCurrentChat?.finish_reason,
+    continuesByItself: agentContinuesByItself,
+  });
   const { pendingSteers, recovering: recoveringUnreadSteers } =
     useUnreadSteerRequeue({
       chatId,
@@ -3595,7 +3594,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     status,
     recoveringUnreadSteers,
     headWaitsForServer,
-    serverGraceTick,
     sendNowReleaseVersion,
     hasPendingSummarySteer,
     hasPendingUserWait,

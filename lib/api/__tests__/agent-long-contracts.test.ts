@@ -537,7 +537,7 @@ describe("agent-long-transport — direct UI stream reader", () => {
       /completedRunDrainElapsed\s*=\s*true[\s\S]*enqueueSyntheticFinish\(\)[\s\S]*sawTerminalChunk\s*=\s*true[\s\S]*break;/,
     );
     expect(transportSrc).toMatch(
-      /userAborted\s*\|\|\s*timedOutAfterFinish\s*\|\|\s*completedRunDrainElapsed/,
+      /userAborted\s*\|\|\s*timedOutAfterFinish\s*\|\|\s*sawStreamEnd\s*\|\|\s*completedRunDrainElapsed/,
     );
   });
 
@@ -1617,7 +1617,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       sanitizerIdx,
     );
     const finalPipeIdx = taskSrc.indexOf(
-      "agentUiStream.pipe(optimizeUiStreamForWire(uiStream))",
+      "withAgentUiStreamEnd(optimizeUiStreamForWire(uiStream))",
       mergeIdx,
     );
 

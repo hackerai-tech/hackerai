@@ -373,6 +373,7 @@ import {
   optimizeUiStreamForWire,
   stripUiStreamProviderMetadata,
 } from "@/lib/chat/ui-stream-wire-optimizer";
+import { withAgentUiStreamEnd } from "@/lib/chat/agent-ui-stream-end";
 import {
   createActiveRuntimeBudget,
   createRuntimeSettlementWatchdog,
@@ -7440,7 +7441,9 @@ export const agentLongTask = task({
         .set("status", "streaming")
         .set("model", selectedModel)
         .set("setupBeforeStreamMs", Date.now() - taskStartTime);
-      const streamPipe = agentUiStream.pipe(optimizeUiStreamForWire(uiStream));
+      const streamPipe = agentUiStream.pipe(
+        withAgentUiStreamEnd(optimizeUiStreamForWire(uiStream)),
+      );
       streamPiped = true;
       try {
         await waitForAgentUiStream(streamPipe);

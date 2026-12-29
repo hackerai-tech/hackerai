@@ -17,6 +17,7 @@ import {
   retrieveTriggerRunStatus,
 } from "./trigger-browser-realtime";
 import { createContentSequenceGuard } from "./agent-long-content-sequence-guard";
+import { AGENT_UI_STREAM_END_PART_TYPE } from "./agent-ui-stream-end";
 
 /**
  * `fetch` adapter for Trigger-backed Agent mode used by the chat transport.
@@ -183,6 +184,8 @@ const TERMINAL_RUN_STATUSES = new Set([
 // this guarantees useChat eventually exits streaming state.
 const STREAM_TIMEOUT_MS = 5 * 60 * 1000;
 const STREAM_IDLE_TIMEOUT_SECONDS = STREAM_TIMEOUT_MS / 1000;
+// Only for a stream without its end chunk: a run on an older worker, or one
+// that lost its connection after `finish`.
 const POST_FINISH_DRAIN_TIMEOUT_MS = 2_000;
 const COMPLETED_RUN_DRAIN_TIMEOUT_MS = 5_000;
 // The task emits a hidden heartbeat every 25 seconds. Pause periodic status
@@ -425,6 +428,7 @@ const buildSSEResponseFromRun = (
         let sawTerminalChunk = false;
         let sawFinishChunk = false;
         let timedOutAfterFinish = false;
+        let sawStreamEnd = false;
         let completedRunDrainElapsed = false;
         let firstEventReceived = false;
         let lastEventReceivedAt = Date.now();
@@ -671,6 +675,13 @@ const buildSSEResponseFromRun = (
           const chunkId = (chunk as { id?: string }).id;
           const chunkDelta = (chunk as { delta?: string }).delta;
 
+          if (chunkType === AGENT_UI_STREAM_END_PART_TYPE) {
+            // Without a `finish`, the run status still decides the ending.
+            if (!sawFinishChunk) continue;
+            sawStreamEnd = true;
+            break;
+          }
+
           if (
             contentSequenceGuard.shouldDrop(
               chunk as { type?: string; id?: string },
@@ -723,7 +734,7 @@ const buildSSEResponseFromRun = (
           }
           if (chunkType === "finish") {
             // The task writes a few data chunks after `finish`
-            // (message-metadata, auto-continue).
+            // (message-metadata, auto-continue), then the end chunk.
             // Drain that short tail so the browser receives them.
             clearCompletedRunDrainTimer();
             sawTerminalChunk = true;
@@ -744,7 +755,10 @@ const buildSSEResponseFromRun = (
 
         if (
           !consumerCanceled &&
-          (userAborted || timedOutAfterFinish || completedRunDrainElapsed)
+          (userAborted ||
+            timedOutAfterFinish ||
+            sawStreamEnd ||
+            completedRunDrainElapsed)
         ) {
           // A generator can queue return() behind an outstanding next().
           // Start teardown without holding the terminal frame open on it.
