@@ -408,6 +408,58 @@ const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   ],
 ]);
 
+// The notice for output that could not be saved, written by
+// terminal-output-saver.ts, with what the sidebar shows instead of each
+// instruction to the Agent.
+const OUTPUT_NOT_SAVED_NOTICE = "\n[Full terminal output could not be saved.";
+const OUTPUT_NOT_SAVED_REPLACEMENTS = [
+  [
+    " Do not rerun the original command unchanged. If the omitted content is necessary, use a safe, read-only follow-up with narrower output, filters, or line ranges. Otherwise, explain the limitation and continue.]",
+    "]",
+  ],
+  [
+    " Tell the user. Do not change permissions or ownership to work around this.]",
+    "]",
+  ],
+  [
+    " Tell the user before attempting more writes. Do not delete files without their permission.]",
+    "]",
+  ],
+  [
+    " Do not use sudo or remove another user's files to bypass the checks.]",
+    "]",
+  ],
+  [" Ask the user to restart or update", " Restart or update"],
+  [" Do not work around the private-storage guard.]", "]"],
+  [" Ask the user to reconnect", " Reconnect"],
+  [" Do not bypass the ownership checks.]", "]"],
+] as const;
+// Longer than any notice with its reason, so long output is never searched.
+const OUTPUT_NOT_SAVED_MAX_LEN = 1_000;
+
+function showOutputNotSavedNotice(output: string): string {
+  // A saved result starts with the notice. Live output ends with it.
+  const start = output.startsWith(OUTPUT_NOT_SAVED_NOTICE)
+    ? 0
+    : output.indexOf(
+        OUTPUT_NOT_SAVED_NOTICE,
+        Math.max(0, output.length - OUTPUT_NOT_SAVED_MAX_LEN),
+      );
+  if (start < 0) return output;
+  const notice = /^\n\[[^\]]*\](?:\n\[[^\]]*\])?/.exec(
+    output.slice(start, start + OUTPUT_NOT_SAVED_MAX_LEN),
+  )?.[0];
+  if (!notice) return output;
+  const rest = output.slice(start + notice.length);
+  // Anywhere else, the same text is the command's own output.
+  if (start > 0 && rest.trim()) return output;
+  const shown = OUTPUT_NOT_SAVED_REPLACEMENTS.reduce(
+    (text, [agent, user]) => text.replace(agent, user),
+    notice,
+  );
+  return output.slice(0, start) + shown + rest;
+}
+
 const MAX_EXACT_REPLACEMENT_LEN = Math.max(
   ...Array.from(
     AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.keys(),
@@ -446,7 +498,8 @@ const endsWithAt = (value: string, end: number, suffix: string): boolean => {
  * Removes platform-authored recovery guidance before terminal output is shown
  * in the Computer sidebar. The persisted/model-facing tool result is unchanged.
  */
-export function stripAgentOnlyTerminalGuidance(output: string): string {
+export function stripAgentOnlyTerminalGuidance(rawOutput: string): string {
+  const output = showOutputNotSavedNotice(rawOutput);
   const origEnd = findTrimmedEnd(output);
   if (origEnd === 0) return output;
   if (ALL_GUIDANCE_ENDS_WITH_DOT && output.charCodeAt(origEnd - 1) !== 46) {
