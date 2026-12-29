@@ -4,6 +4,7 @@ import type { UserInputQuestion } from "@/lib/chat/user-input-questions";
 import {
   clearQuestionAnswers,
   getQuestionAnswerKey,
+  questionAnswerMemory,
 } from "@/lib/utils/question-answer-storage";
 
 const questions: UserInputQuestion[] = [
@@ -157,11 +158,19 @@ it.each([false, true])(
     act(() => clearQuestionAnswers("chat-1"));
     expect(deleted.current.answer.customAnswer).toBe("");
     expect(kept.current.answer.customAnswer).toBe("Private reply");
+    const submitted = [
+      ...Object.keys(sessionStorage),
+      ...questionAnswerMemory.keys(),
+    ].filter((key) => key.endsWith(":submitted"));
+    expect(submitted).toEqual([
+      `${getQuestionAnswerKey("user", "chat-2", "goal:1")}:submitted`,
+    ]);
 
     act(() => clearQuestionAnswers());
     expect(kept.current.answer.customAnswer).toBe("");
     expect(localStorage).toHaveLength(0);
     expect(sessionStorage).toHaveLength(0);
+    expect(questionAnswerMemory.size).toBe(0);
     setItem.mockRestore();
   },
 );
