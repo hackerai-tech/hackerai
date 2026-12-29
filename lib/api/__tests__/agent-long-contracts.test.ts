@@ -2865,6 +2865,19 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
   });
 
+  test("Approve for me passes historyTruncated into authorization context for main and delegated runs", () => {
+    const calls = [
+      ...taskSrc.matchAll(
+        /extractAgentAutoReviewAuthorizationContext\(([\s\S]*?)\)/g,
+      ),
+    ];
+    expect(calls).toHaveLength(2);
+    for (const match of calls) {
+      expect(match[1]).toContain("messagesForProcessing");
+      expect(match[1]).toMatch(/historyTruncated:\s*fetched\.historyTruncated/);
+    }
+  });
+
   test("agent-long groups provider transport alerts by failure category", () => {
     expect(taskSrc).toMatch(
       /GROUPED_PROVIDER_ALERT_CATEGORIES[\s\S]*provider_timeout[\s\S]*provider_stream_terminated/,

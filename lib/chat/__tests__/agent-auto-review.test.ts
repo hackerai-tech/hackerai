@@ -950,6 +950,28 @@ describe("Agent Auto review", () => {
     expect(runModel).not.toHaveBeenCalled();
   });
 
+  it("requires human approval when earlier chat history was truncated before review", async () => {
+    const context = extractAgentAutoReviewAuthorizationContext(
+      [userMessage("user-401", "Run git status now")],
+      { historyTruncated: true },
+    );
+    const runModel = jest.fn();
+
+    expect(context.complete).toBe(false);
+    await expect(
+      reviewAgentToolAction({
+        request: terminalRequest("git status"),
+        authorizationContext: context,
+        runModel,
+      }),
+    ).resolves.toMatchObject({
+      verdict: "ask_user",
+      failureClass: "context_truncated",
+      source: "failure",
+    });
+    expect(runModel).not.toHaveBeenCalled();
+  });
+
   it("requires human approval when a user instruction was omitted", async () => {
     const context = extractAgentAutoReviewAuthorizationContext([
       userMessage("user-1", `root scope ${"a".repeat(4_500)}`),
