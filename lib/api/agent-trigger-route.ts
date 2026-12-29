@@ -196,7 +196,7 @@ export const getAgentTriggerPayloadSizeBytes = (payload: unknown): number =>
 export const isAgentTriggerPayloadSizeTooLarge = (sizeBytes: number): boolean =>
   sizeBytes > AGENT_TRIGGER_PAYLOAD_MAX_BYTES;
 
-// Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.7.7)
+// Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.9.10)
 // caps its JSON body at 32 KiB, and the SDK posts the whole envelope inline.
 export const AGENT_SESSION_START_MAX_BODY_BYTES = 32 * 1024;
 
