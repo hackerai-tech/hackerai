@@ -305,6 +305,7 @@ export interface SidebarTerminal {
   executionPhase?:
     | "reviewing"
     | "awaiting_approval"
+    | "approval_expired"
     | "executing"
     | "completed"
     | "failed"

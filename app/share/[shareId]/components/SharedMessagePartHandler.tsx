@@ -43,7 +43,10 @@ import {
   type ShellToolOutput,
 } from "@/app/components/tools/shell-tool-utils";
 import { PROXY_COMPLETED_LABELS } from "@/app/components/tools/ProxyToolHandler";
-import { isUserStoppedToolError } from "@/lib/chat/tool-abort-utils";
+import {
+  isApprovalExpiredToolError,
+  isUserStoppedToolError,
+} from "@/lib/chat/tool-abort-utils";
 import { extractFileReadContent } from "@/lib/utils/file-read-content";
 import { FindingCard } from "@/app/components/findings/FindingCard";
 import { ToolErrorBlock } from "@/app/components/tools/ToolErrorHandler";
@@ -613,7 +616,9 @@ function renderFileTool(
 
   const isError = part.state === "output-error" || !!fileOutput?.error;
   if (isError) {
-    if (isStoppedToolPart(part)) {
+    if (isApprovalExpiredToolError(part.errorText)) {
+      action = "Approval expired";
+    } else if (isStoppedToolPart(part)) {
       if (fileAction === "read") action = "Stopped reading";
       if (fileAction === "write") action = "Stopped writing";
       if (fileAction === "append") action = "Stopped appending to";
