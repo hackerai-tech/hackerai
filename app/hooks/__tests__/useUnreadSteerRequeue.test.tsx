@@ -81,7 +81,9 @@ describe("useUnreadSteerRequeue", () => {
     const pending = steer("Tuesday");
     mockPending = [{ ...pending, editId: "editing" }];
     withdrawAll();
-    const { result, rerender } = render();
+    const { result, rerender } = render({ runActive: true });
+    expect(result.current.recovering).toBe(false);
+    rerender({ runActive: false, chatId: "chat-1" });
     await settle();
     expect(mockWithdraw).not.toHaveBeenCalled();
     expect(result.current.recovering).toBe(true);

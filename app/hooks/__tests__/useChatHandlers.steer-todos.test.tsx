@@ -1209,6 +1209,31 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for an edit that outlasts compaction and sends only the saved revision", async () => {
+    const { result, rerender } = renderSummarySteer();
+    await act(async () => result.current.handleSendNow("queued-1"));
+    const queued = mockMessageQueue.find((item) => item.id === "queued-1")!;
+    mockMessageQueue = [{ ...queued, editId: "editing", held: true }];
+    const completed = {
+      isSummarizing: false,
+      chatId: "chat-1",
+      currentMessages: messages,
+    };
+    await act(async () => rerender(completed));
+    expect(mockStop).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(result.current.hasPendingSummarySteer).toBe(true);
+
+    mockMessageQueue = [{ ...queued, text: "Use Wednesday" }];
+    await act(async () => rerender(completed));
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Use Wednesday" }),
+      expect.any(Object),
+    );
+    expect(result.current.hasPendingSummarySteer).toBe(false);
+  });
+
   it("keeps a deferred Send now until the server's queued message has a run", async () => {
     const { result, rerender } = renderSummarySteer();
     await act(async () => result.current.handleSendNow("queued-1"));

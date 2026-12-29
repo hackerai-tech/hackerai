@@ -55,6 +55,12 @@ const errorMessage = (error: unknown, fallback: string) =>
 
 type Busy = "begin" | "save" | "cancel" | "remove" | "send" | null;
 
+// Only position the caret when the editor mounts. Refocusing must preserve a selection.
+function placeCaretAtEnd(editor: HTMLTextAreaElement | null) {
+  if (editor)
+    editor.setSelectionRange(editor.value.length, editor.value.length);
+}
+
 /**
  * A follow-up the Agent has not read yet: an unread steer or a stored queued
  * message, shown in the conversation as a dashed bubble with direct actions.
@@ -256,6 +262,7 @@ export function PendingFollowUp({
         <div className="flex w-full flex-col items-end gap-1.5 md:max-w-[80%]">
           <div className="w-full rounded-[18px] rounded-se-lg border border-ring bg-input-chat px-4 py-2 ring-[3px] ring-ring/35">
             <TextareaAutosize
+              ref={placeCaretAtEnd}
               autoFocus
               value={draft}
               readOnly={!!busy}

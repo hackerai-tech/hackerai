@@ -61,7 +61,7 @@ function setup(
             ),
           ),
       });
-      return { ...delivery, queue, remove: () => setQueue([]) };
+      return { ...delivery, queue, setQueue };
     },
     {
       initialProps: { chatId: "chat-1", blocked: undefined } as {
@@ -280,7 +280,16 @@ it("ignores a late completion after navigation", async () => {
   expect(toast.error).not.toHaveBeenCalled();
 });
 
-it("does not resurrect a deleted item or dispatch after deletion during reconciliation", async () => {
+it.each([
+  { change: "removed", row: null, sends: 0 },
+  { change: "being edited", row: { ...message, editId: "editing" }, sends: 0 },
+  {
+    change: "revised",
+    row: { ...message, text: "Revised instruction" },
+    sends: 0,
+  },
+  { change: "unchanged", row: message, sends: 1 },
+])("rechecks a $change queue item after reconnect", async ({ row, sends }) => {
   let finish!: (response: { status: number }) => void;
   fetchMock.mockImplementationOnce(
     () =>
@@ -300,13 +309,15 @@ it("does not resurrect a deleted item or dispatch after deletion during reconcil
     sending = result.current.send(message.id, {});
   });
   await waitFor(() => expect(fetchMock).toHaveBeenCalled());
-  act(() => result.current.remove());
+  act(() => result.current.setQueue(row ? [row] : []));
   await act(async () => {
     finish({ status: 204 });
     await sending;
   });
-  expect(sendMessage).not.toHaveBeenCalled();
-  expect(result.current.queue).toHaveLength(0);
+  expect(sendMessage).toHaveBeenCalledTimes(sends);
+  expect(result.current.queue).toEqual(
+    row ? [expect.objectContaining(row)] : [],
+  );
 });
 
 it("blocks duplicate clicks and honors a disconnected selected computer", async () => {

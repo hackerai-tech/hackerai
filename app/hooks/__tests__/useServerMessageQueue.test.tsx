@@ -439,6 +439,7 @@ describe("useServerMessageQueue", () => {
     mockRows = [{ ...row, text: "Wednesday" }];
     rerender();
     expect(result.current.messageQueue[0].held).toBeUndefined();
+    expect(result.current.messageQueue[0].editId).toBeUndefined();
     expect(result.current.messageQueue[0].text).toBe("Wednesday");
   });
 

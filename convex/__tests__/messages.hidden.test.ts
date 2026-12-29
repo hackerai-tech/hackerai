@@ -122,6 +122,7 @@ describe("saveMessage — is_hidden handling", () => {
       canceled_at: undefined,
     },
     access: Record<string, any> | null = null,
+    queued: Record<string, unknown> | null = null,
   ): void {
     mockCtx.db.query.mockImplementation((table: string) => {
       if (table === "chat_history_access") {
@@ -152,11 +153,54 @@ describe("saveMessage — is_hidden handling", () => {
 
       return {
         withIndex: jest.fn().mockReturnValue({
-          first: jest.fn<any>().mockResolvedValue(null),
+          first: jest
+            .fn<any>()
+            .mockResolvedValue(table === "queued_messages" ? queued : null),
         }),
       };
     });
   }
+
+  it.each(["insert", "retry"])(
+    "rejects a stale queued %s and retires only the current instruction",
+    async (path) => {
+      const { saveMessage } = await import("../messages");
+      const queued = {
+        _id: "queued-doc",
+        id: "msg-1",
+        chat_id: CHAT_ID,
+        user_id: USER_ID,
+        text: "Tuesday",
+        edit_id: "editing" as string | undefined,
+      };
+      setupExistingMessage(
+        path === "retry" ? makeMessage() : null,
+        undefined,
+        undefined,
+        queued,
+      );
+      const save = (text: string) =>
+        saveMessage.handler(mockCtx, {
+          serviceKey: SERVICE_KEY,
+          id: queued.id,
+          chatId: CHAT_ID,
+          userId: USER_ID,
+          role: "user",
+          parts: [{ type: "text", text }],
+        });
+      // Throwing from the mutation rolls back even an insert already staged by Convex.
+      const changed = {
+        data: { causeData: { code: "QUEUED_MESSAGE_CHANGED" } },
+      };
+      await expect(save("Tuesday")).rejects.toMatchObject(changed);
+      queued.edit_id = undefined;
+      queued.text = "Wednesday";
+      await expect(save("Tuesday")).rejects.toMatchObject(changed);
+      expect(mockCtx.db.delete).not.toHaveBeenCalled();
+      await expect(save("Wednesday")).resolves.toBeNull();
+      expect(mockCtx.db.delete).toHaveBeenCalledWith(queued._id);
+    },
+  );
 
   it.each(["run-new", undefined])(
     "rejects a crash save when active run is %s",
