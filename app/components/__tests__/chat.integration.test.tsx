@@ -177,7 +177,7 @@ jest.mock("convex/react", () => {
         mockChatQueryResult &&
         getFunctionName(query) === "chats:getChatByIdFromClient"
       )
-        return mockChatQueryResult.value;
+        return args[0] === "skip" ? undefined : mockChatQueryResult.value;
       return getFunctionName(query) === "chats:getChatByIdFromClient" &&
         mockRestoredChat
         ? mockRestoredChat
@@ -481,6 +481,9 @@ const { TestWrapper } =
 const { useGlobalState } = jest.requireActual<
   typeof import("@/app/contexts/GlobalState")
 >("@/app/contexts/GlobalState");
+const { AgentApprovalPrompt } = jest.requireActual<
+  typeof import("../ChatInput/AgentApprovalPrompt")
+>("../ChatInput/AgentApprovalPrompt");
 
 const { useComposerActions, useComposerInput } = jest.requireActual<
   typeof import("@/app/contexts/ComposerState")
@@ -3765,6 +3768,109 @@ describe("Chat Component Integration", () => {
       expect(screen.getByTestId("pending-queue")).toHaveTextContent("0");
       await act(async () => {
         finish();
+      });
+    });
+
+    describe("approval buttons while the saved chat lags behind its run", () => {
+      const chatId = "queued-message-id";
+      const savedChat = (runId?: string) => ({
+        value: {
+          id: chatId,
+          default_model_slug: "agent",
+          ...(runId && { active_trigger_run_id: runId }),
+        },
+      });
+      const view = () => (
+        <TestWrapper>
+          <Chat autoResume={false} />
+          <AgentApprovalPrompt
+            request={{
+              approvalId: "approval-1",
+              toolCallId: "tool-1",
+              title: "Allow this command?",
+              target: "id",
+              kind: "terminal",
+              operation: "terminal_execute",
+            }}
+            onStop={async () => true}
+          />
+        </TestWrapper>
+      );
+      // The run and its approval session reach the page in one update: the
+      // session is among the first parts of the stream the start returns.
+      const startRun = async (runId: string) => {
+        const options = () =>
+          mockUseChat.mock.calls.at(-1)![0] as {
+            onData: (part: unknown) => void;
+            transport: {
+              fetch: (url: string, init: RequestInit) => Promise<Response>;
+            };
+          };
+        let closeStream!: () => void;
+        mockFetchAgentLongStream.mockImplementationOnce(
+          async (_init, onRunStarted, onRunClosed) => {
+            onRunStarted?.({ chatId, runId });
+            closeStream = () => onRunClosed?.(runId);
+            return {} as Response;
+          },
+        );
+        await act(async () => {
+          await options().transport.fetch("/api/chat", {
+            method: "POST",
+            body: JSON.stringify({ chatId, messages: [{ id: "message-1" }] }),
+          });
+          options().onData({
+            type: "data-agent-approval-session",
+            data: {
+              chatId,
+              sessionId: `session-${runId}`,
+              publicAccessToken: "synthetic-token",
+            },
+          });
+        });
+        return () => act(async () => closeStream());
+      };
+      const allowButton = () =>
+        screen.queryByRole("button", { name: "Allow once" });
+
+      beforeEach(() => {
+        mockDesktopState = { chatMode: "agent", subscription: "pro" };
+      });
+
+      it("keeps them in a new chat until its first run ends", async () => {
+        // The composer already follows this chat, so its record is loaded as
+        // soon as the chat is saved, before it names the run.
+        mockChatQueryResult = savedChat();
+        const { rerender } = render(view());
+        const showSavedChat = async (runId?: string) => {
+          mockChatQueryResult = savedChat(runId);
+          await act(async () => rerender(view()));
+        };
+
+        const closeStream = await startRun("run-1");
+        expect(allowButton()).toBeEnabled();
+        await showSavedChat();
+        expect(allowButton()).toBeEnabled();
+        await showSavedChat("run-1");
+        expect(allowButton()).toBeEnabled();
+
+        await showSavedChat();
+        await closeStream();
+        expect(allowButton()).not.toBeInTheDocument();
+      });
+
+      it("keeps a follow-up's when the previous run's end arrives late", async () => {
+        mockChatQueryResult = savedChat();
+        const { rerender } = render(view());
+        const closeFirst = await startRun("run-1");
+        mockChatQueryResult = savedChat("run-1");
+        await act(async () => rerender(view()));
+        await closeFirst();
+
+        await startRun("run-2");
+        mockChatQueryResult = savedChat();
+        await act(async () => rerender(view()));
+        expect(allowButton()).toBeEnabled();
       });
     });
 
