@@ -5,6 +5,7 @@ import type { ChatStatus, SidebarWebSearch, WebSearchResult } from "@/types";
 import { isSidebarWebSearch } from "@/types/chat";
 import { useToolSidebar } from "../../hooks/useToolSidebar";
 import { isUserStoppedToolError } from "@/lib/chat/tool-abort-utils";
+import { getWebToolFailure } from "@/lib/chat/web-tool-failure";
 
 interface WebSearchInput {
   queries?: string[];
@@ -31,7 +32,7 @@ interface WebToolHandlerProps {
     type?: string;
     state: string;
     input?: WebSearchInput | OpenUrlInput | LegacyWebInput;
-    output?: WebSearchResult[] | { result?: WebSearchResult[] };
+    output?: WebSearchResult[] | { result?: WebSearchResult[] } | string;
     errorText?: string;
   };
   status: ChatStatus;
@@ -56,7 +57,9 @@ export const WebToolHandler = memo(function WebToolHandler({
   status,
 }: WebToolHandlerProps) {
   const { toolCallId, toolName, type, state, input, output, errorText } = part;
-  const isStoppedByUser = isUserStoppedToolError(errorText);
+  const failure = getWebToolFailure(output);
+  const isStoppedByUser =
+    failure === "stopped" || isUserStoppedToolError(errorText);
 
   // Determine if this is an open_url action
   const isOpenUrl =
@@ -136,9 +139,10 @@ export const WebToolHandler = memo(function WebToolHandler({
       query,
       results: parsedResults,
       isSearching: state === "input-available" || state === "input-streaming",
+      failure,
       toolCallId,
     };
-  }, [isOpenUrl, query, parsedResults, state, toolCallId]);
+  }, [isOpenUrl, query, parsedResults, state, failure, toolCallId]);
 
   const { handleOpenInSidebar, handleKeyDown } = useToolSidebar({
     toolCallId,
@@ -160,7 +164,7 @@ export const WebToolHandler = memo(function WebToolHandler({
   const briefTarget = (fallback: string | undefined) =>
     useBriefOnly ? undefined : fallback;
 
-  switch (state) {
+  switch (failure ? "output-error" : state) {
     case "input-streaming":
       return status === "streaming" ? (
         <ToolBlock

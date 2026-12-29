@@ -40,6 +40,8 @@ describe("optional tool relevance", () => {
     "Please verify the fix on /api/invoices",
     "Can we hunt for similar issues on sibling surfaces?",
     "Hunt for variants of this IDOR",
+    "Call check_finding_independently",
+    "Run an independent check of the IDOR",
   ])("exposes finding workflow tools for prompt: %s", (text) => {
     expect(
       shouldExposeFindingWorkflowTools([

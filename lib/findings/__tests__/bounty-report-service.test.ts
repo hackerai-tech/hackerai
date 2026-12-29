@@ -108,6 +108,7 @@ const OTHER_BUILD_VALUE = "Hc3Wq8Ln5Rv2Kx7Tb4Ym9Pd6Js1Fg0Za5Ue8Mo3";
 let tables: Tables;
 let ctx: any;
 let finding: Record<string, any>;
+let check: Record<string, unknown> | null;
 const mockClient = {
   query: async (ref: any, args: any) => {
     const name = getFunctionName(ref);
@@ -117,6 +118,10 @@ const mockClient = {
         args.findingId === finding.finding_id
         ? { success: true, report: finding }
         : { success: false, error: "not_found", message: "Not found." };
+    if (name === "findingIndependentChecks:getLatestCheckForBackend") {
+      if (check === null) throw new Error("the check must not be read");
+      return check;
+    }
     return dispatch(name, args);
   },
   mutation: async (ref: any, args: any) => dispatch(getFunctionName(ref), args),
@@ -231,6 +236,7 @@ const compose = (
 const read = { userId: "user-1", findingId: "finding-1" };
 
 beforeEach(() => {
+  check = null;
   finding = {
     finding_id: "finding-1",
     user_id: "user-1",
@@ -1266,5 +1272,486 @@ describe("per-step capture provenance", () => {
       "reconstructed",
       "reconstructed",
     ]);
+  });
+});
+
+describe("the independent check in a bug bounty report", () => {
+  const FINDING_PASSWORD = "Winter-2026-staging";
+  const on = { ...read, independentCheck: true };
+  beforeEach(async () => {
+    finding.poc_description = `password=${FINDING_PASSWORD}`;
+    await compose();
+    await setBountySecretDecision({
+      ...read,
+      version: 1,
+      secretId: "high_entropy-1",
+      decision: "redact",
+    });
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Read the draft with ${FINDING_PASSWORD} and ${BUILD_VALUE}.`,
+      steps: ["Read the other draft"],
+      evidence_refs: ["/tmp/check/pair.txt"],
+      limitations: ["One tenant tested"],
+    };
+  });
+
+  it("leaves the report as it was, and reads no check, unless asked for", async () => {
+    check = null;
+    const view = await getBountyReportView(read);
+    expect(view).not.toHaveProperty("independentCheck");
+    await expect(renderBountyReportDownload(read)).resolves.toMatchObject({
+      markdown: freshRender({ "high_entropy-1": "redact" }),
+    });
+  });
+
+  it("adds the result shown on the page to the download, redacted", async () => {
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    expect(view.independentCheck.refuted).toBe(false);
+    expect(download.markdown).toContain(view.independentCheck.markdown);
+    expect(download.markdown.startsWith(view.markdown.trimEnd())).toBe(true);
+    for (const text of [
+      "Confirmed by independent check",
+      "Read the other draft",
+      "One tenant tested",
+    ])
+      expect(download.markdown).toContain(text);
+    // Neither secrets nor private sandbox paths leave with the report.
+    for (const value of [FINDING_PASSWORD, BUILD_VALUE, "/tmp/check"])
+      expect(JSON.stringify([view, download])).not.toContain(value);
+  });
+
+  it("redacts raw credentials inside independent check bullet items and echoed values", async () => {
+    const basicCred = "dXNlcjpwYXNz";
+    const cookieVal = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+    const apiKey = "devkey_98765";
+    const bearer = "raw_bearer_token_98765";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Confirmed with Authorization: Bearer ${bearer}.\nEchoed ${bearer} and ${apiKey}.`,
+      steps: [
+        `Sent Authorization: Basic ${basicCred} to /api/admin`,
+        `Replayed Cookie: sid=${cookieVal} with X-Api-Key: ${apiKey}`,
+      ],
+      evidence_refs: ["/tmp/check/pair.txt"],
+      limitations: [`Follow-up echoed ${cookieVal}`],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [basicCred, cookieVal, apiKey, bearer, "/tmp/check"]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("redacts quoted and backtick-wrapped inline credentials and their echoes", async () => {
+    const quotedBearer = "devkey_98765";
+    const backtickKey = "tok_wrap_442211";
+    const singleKey = "single_quote_key_99";
+    const quotedCookie = "cookie_quoted_98765";
+    const secondCookie = "cookie_second_44221";
+    const backtickCookie = "cookie_bt_778899";
+    const afterEmptyFirstCookie = "cookie_empty_778899";
+    const afterEmptyMiddleCookie = "cookie_mid_empty_8899";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Bearer "${quotedBearer}". Sent Cookie: sid="${quotedCookie}". Sent Cookie: theme=; sid="${afterEmptyFirstCookie}". Echoed ${quotedBearer}, ${quotedCookie}, and ${afterEmptyFirstCookie}.`,
+      steps: [
+        `Sent X-Api-Key: \`${backtickKey}\` and echoed ${backtickKey}`,
+        `Also used X-Api-Key: '${singleKey}' then saw ${singleKey}`,
+        `Replayed Cookie: theme=dark; auth='${secondCookie}'; bt=\`${backtickCookie}\`. Echoed ${secondCookie} and ${backtickCookie}.`,
+        `Replayed Cookie: a=1; empty=; sid="${afterEmptyMiddleCookie}". Echoed ${afterEmptyMiddleCookie}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [
+      quotedBearer,
+      backtickKey,
+      singleKey,
+      quotedCookie,
+      secondCookie,
+      backtickCookie,
+      afterEmptyFirstCookie,
+      afterEmptyMiddleCookie,
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("redacts inline Digest, Negotiate, and NTLM Authorization headers and their echoes", async () => {
+    const digestNonce = "dcd98b7102dd2f0e8b11d0f600bfb0c093";
+    const digestCnonce = "0a4f113b8899aabb";
+    const digestResponse = "6629fae49393a05397450978507c4ef1";
+    const bareNonce = "99887766554433221100aabbccddeeff";
+    const bareResponse = "11223344556677889900aabbccddeeff";
+    const spacedSingleNonce = "nonce with spaces 778899";
+    const spacedSingleResponse = "abc def 445566";
+    const negotiateTok = "YIIG_negotiate_secret_blob_99";
+    const ntlmTok = "TlRMTVNTUAADAAAAGAAYAHgAAAAYABgA";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Digest username="Mufasa", realm="test", nonce="${digestNonce}", uri="/dir/index.html", response="${digestResponse}", cnonce="${digestCnonce}". Echoed ${digestResponse}.`,
+      steps: [
+        `Replayed Proxy-Authorization: Digest nonce=${bareNonce}, response=${bareResponse}. Echoed ${bareResponse}.`,
+        `Sent Authorization: Digest username='bob', nonce='${spacedSingleNonce}', response='${spacedSingleResponse}'. Echoed ${spacedSingleNonce} and ${spacedSingleResponse}.`,
+        `Sent Authorization: Negotiate ${negotiateTok} and Authorization: NTLM ${ntlmTok}`,
+      ],
+      limitations: [
+        `Observed ${digestNonce}, ${digestCnonce}, ${negotiateTok}, and ${ntlmTok}`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    const serialized = JSON.stringify([view, download]);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const secret of [
+      digestNonce,
+      digestCnonce,
+      digestResponse,
+      bareNonce,
+      bareResponse,
+      spacedSingleNonce,
+      spacedSingleResponse,
+      negotiateTok,
+      ntlmTok,
+    ]) {
+      expect(serialized).not.toContain(secret);
+    }
+  });
+
+  it("redacts late inline Cookie pairs past 33 pairs and Digest values containing double quotes", async () => {
+    const prefix = Array.from({ length: 34 }, (_, i) => `c${i}=x`).join("; ");
+    const lateCookie = "cookie_late_778899";
+    const quotedInnerNonce = 'nonce "with quotes" 778899';
+    const quotedInnerResp = 'resp "inner" 554433';
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Cookie: ${prefix}; sid="${lateCookie}". Echoed ${lateCookie}.`,
+      steps: [
+        `Sent Authorization: Digest nonce='${quotedInnerNonce}', response=\`${quotedInnerResp}\`. Echoed ${quotedInnerNonce} and ${quotedInnerResp}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      for (const secret of [lateCookie, quotedInnerNonce, quotedInnerResp]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("handles escaped quotes, long quoted Cookie values, RFC token names, and scheme-less Authorization headers", async () => {
+    const escapedDigestNonce = "nonce_escaped_778899";
+    const longCookieTail = "cookie_tail_778899";
+    const plusNameTail = "cookie_plus_778899";
+    const escapedCookieTail = "cookie_esc_778899";
+    const schemelessToken = "7f3a9c2e1b8d4f6a0e5c";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Digest realm="scope\\" a", nonce="${escapedDigestNonce}". Echoed ${escapedDigestNonce}. Sent Authorization: ${schemelessToken} to the API. Echoed ${schemelessToken}.`,
+      steps: [
+        `Sent Cookie: a="${"a".repeat(1025)}"; sid="${longCookieTail}". Echoed ${longCookieTail}.`,
+        `Sent Cookie: a+b=1; sid="${plusNameTail}". Echoed ${plusNameTail}.`,
+        `Sent Cookie: a="x\\"y"; sid="${escapedCookieTail}". Echoed ${escapedCookieTail}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    expect(download.markdown).toContain("Confirmed by independent check");
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      for (const secret of [
+        escapedDigestNonce,
+        longCookieTail,
+        plusNameTail,
+        escapedCookieTail,
+        schemelessToken,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("withholds check prose when an inline quoted Cookie or Digest header is unclosed", async () => {
+    const unclosedSecret = "unclosed_secret_value_9988";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: Digest nonce="${unclosedSecret}`,
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Withheld");
+      expect(output).not.toContain(unclosedSecret);
+    }
+  });
+
+  it("handles quoted escaped scheme-less Authorization, bare apostrophe cookies, FORM_FIELD trailing punctuation, and preserves explanatory Authorization prose", async () => {
+    const quotedSchemelessRaw = 'scheme_less \\"tok\\" 9988';
+    const quotedSchemelessEscapedMd = quotedSchemelessRaw.replaceAll(
+      "\\",
+      "\\\\",
+    );
+    const quotedSchemelessUnescaped = 'scheme_less "tok" 9988';
+    const apostropheCookieTail = "cookie_tail_apostrophe_7788";
+    const apostropheCookieVal = "ab'cd_secret_998877";
+    const awsSig = "9f8e7d6c5b4a32109f8e7d6c5b4a3210";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent Authorization: "${quotedSchemelessRaw}". Echoed ${quotedSchemelessUnescaped}. Returns 401. Authorization: required for this endpoint.`,
+      steps: [
+        `Sent Cookie: a=x'y; sid="${apostropheCookieTail}". Echoed ${apostropheCookieTail}.`,
+        `Sent Cookie: sid=${apostropheCookieVal}. Echoed ${apostropheCookieVal}.`,
+        `Sent Authorization: AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/20261228/us-east-1/s3/aws4_request, Signature=${awsSig}, Echoed ${awsSig}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Authorization: required for this endpoint.");
+      for (const secret of [
+        quotedSchemelessRaw,
+        quotedSchemelessEscapedMd,
+        quotedSchemelessUnescaped,
+        apostropheCookieTail,
+        apostropheCookieVal,
+        awsSig,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("redacts backtick-wrapped inline headers, escaped wrappers, escaped scheme-prefixed Authorization, and colon-free punctuated credential assignments", async () => {
+    const wrappedCookie = "cookie_wrap_778899";
+    const escapedWrapCookie = "cookie_esc_wrap_8899";
+    const wrappedDigestNonce = "nonce_wrap_556677";
+    const wrappedAuth = "auth_wrap_334455";
+    const escapedBearerRaw = 'devkey\\"part_98765';
+    const escapedBearerUnescaped = 'devkey"part_98765';
+    const colonFreeSig = "deadbeef99aabbcc";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent \`Cookie: sid=${wrappedCookie}\`. Echoed ${wrappedCookie}.`,
+      steps: [
+        `Sent Signature=${colonFreeSig}, Echoed ${colonFreeSig}.`,
+        `Sent \`Authorization: Digest nonce=${wrappedDigestNonce}\`. Echoed ${wrappedDigestNonce}.`,
+        `Sent \`Authorization: ${wrappedAuth}\`. Echoed ${wrappedAuth}.`,
+        `Sent Authorization: Bearer "${escapedBearerRaw}". Echoed ${escapedBearerUnescaped}.`,
+        `Sent \\\`Cookie: sid=${escapedWrapCookie}\\\`. Echoed ${escapedWrapCookie}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Confirmed by independent check");
+      expect(output).toContain("Sent ");
+      expect(output).not.toContain("Withheld");
+      for (const secret of [
+        wrappedCookie,
+        escapedWrapCookie,
+        wrappedDigestNonce,
+        wrappedAuth,
+        escapedBearerRaw,
+        escapedBearerRaw.replaceAll("\\", "\\\\"),
+        escapedBearerUnescaped,
+        colonFreeSig,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("redacts JSON Authorization headers, quoted JSON Cookie headers, Unicode escapes, and balanced bracket wrappers", async () => {
+    const jsonBearerRaw = 'json_devkey\\"part_98765';
+    const jsonBearerUnescaped = 'json_devkey"part_98765';
+    const jsonCookieVal = "marmalade_json_cookie";
+    const jsonSpacedCookieVal = "marmalade_spaced_cookie";
+    const jsonSpacedSetCookieVal = "marmalade_spaced_setcookie";
+    const balancedCookieVal = "marma(lade)";
+    const innerQuotedAuthVal = "marmalade_inner_auth";
+    const unicodeEscapedAuth = "marma\\u006cade_u";
+    const unicodeDecodedAuth = "marmalade_u";
+    const parenTail = "marmalade_paren_99";
+    const bracketTail = "marmalade_bracket_88";
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: `Sent {"Authorization":"Bearer ${jsonBearerRaw}"}. Echoed ${jsonBearerUnescaped}. Sent {"Cookie":"sid=${jsonCookieVal}"}. Echoed ${jsonCookieVal}.`,
+      steps: [
+        `Sent {"Cookie":" sid=${jsonSpacedCookieVal}"}. Echoed ${jsonSpacedCookieVal}.`,
+        `Sent {"Set-Cookie":"\\tsid=${jsonSpacedSetCookieVal}; Path=/"}. Echoed ${jsonSpacedSetCookieVal}.`,
+        `Sent (Cookie: sid=${balancedCookieVal}). Echoed ${balancedCookieVal}.`,
+        `Sent {"Authorization":"Bearer \\"${innerQuotedAuthVal}\\""}. Echoed ${innerQuotedAuthVal}.`,
+        `Sent {"Authorization":"Bearer ${unicodeEscapedAuth}"}. Echoed ${unicodeDecodedAuth}.`,
+        `Sent Cookie: a=x)y; sid="${parenTail}". Echoed ${parenTail}.`,
+        `Sent Cookie: a=x]y; sid="${bracketTail}". Echoed ${bracketTail}.`,
+      ],
+    };
+    const view: any = await getBountyReportView(on);
+    const download: any = await renderBountyReportDownload(on);
+    for (const output of [view.independentCheck.markdown, download.markdown]) {
+      expect(output).toContain("Confirmed by independent check");
+      expect(output).not.toContain("Withheld");
+      for (const secret of [
+        jsonBearerRaw,
+        jsonBearerRaw.replaceAll("\\", "\\\\"),
+        jsonBearerUnescaped,
+        jsonCookieVal,
+        jsonSpacedCookieVal,
+        jsonSpacedSetCookieVal,
+        balancedCookieVal,
+        innerQuotedAuthVal,
+        unicodeDecodedAuth,
+        parenTail,
+        bracketTail,
+      ]) {
+        expect(output).not.toContain(secret);
+      }
+    }
+  });
+
+  it("downloads a refuted finding only with the user's confirmation", async () => {
+    check = { ...check, status: "refuted" };
+    await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
+      success: false,
+      error: "refuted",
+    });
+    await expect(
+      renderBountyReportDownload({ ...on, confirmRefuted: true }),
+    ).resolves.toMatchObject({
+      success: true,
+      markdown: expect.stringContaining("Refuted by independent check"),
+    });
+  });
+
+  it.each(["not_checked", "checking"])(
+    "adds nothing for %s",
+    async (status) => {
+      check = { status, outdated: false };
+      expect(await getBountyReportView(on)).not.toHaveProperty(
+        "independentCheck",
+      );
+      await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
+        markdown: freshRender({ "high_entropy-1": "redact" }),
+      });
+    },
+  );
+
+  it("fails closed when the check query returns null", async () => {
+    const query = mockClient.query;
+    mockClient.query = async (ref: any, args: any) => {
+      if (
+        getFunctionName(ref) ===
+        "findingIndependentChecks:getLatestCheckForBackend"
+      )
+        return null;
+      return query(ref, args);
+    };
+    try {
+      await expect(getBountyReportView(on)).rejects.toThrow(/unavailable/);
+      await expect(renderBountyReportDownload(on)).rejects.toThrow(
+        /unavailable/,
+      );
+    } finally {
+      mockClient.query = query;
+    }
+  });
+
+  it("withholds outdated check prose so removed finding credentials cannot leak while keeping refuted confirmation", async () => {
+    // Password was removed from the finding after the check ran; report was
+    // composed against the edited finding while the check remained outdated.
+    finding.poc_description = "Password removed.";
+    finding.updated_at = 200;
+    await compose();
+    await setBountySecretDecision({
+      ...read,
+      version: 2,
+      secretId: "high_entropy-1",
+      decision: "redact",
+    });
+    check = {
+      status: "refuted",
+      outdated: true,
+      summary: `Old check echoed ${FINDING_PASSWORD} verbatim.`,
+      steps: [`Reused ${FINDING_PASSWORD}`],
+      limitations: [`Observed ${FINDING_PASSWORD}`],
+    };
+
+    const view: any = await getBountyReportView(on);
+    expect(view.independentCheck.refuted).toBe(true);
+    expect(view.independentCheck.markdown).toContain("withheld");
+    expect(JSON.stringify(view)).not.toContain(FINDING_PASSWORD);
+
+    await expect(renderBountyReportDownload(on)).resolves.toMatchObject({
+      success: false,
+      error: "refuted",
+    });
+    const download: any = await renderBountyReportDownload({
+      ...on,
+      confirmRefuted: true,
+    });
+    expect(download.success).toBe(true);
+    expect(download.markdown).toContain("Refuted by independent check");
+    expect(download.markdown).toContain("withheld");
+    expect(download.markdown).not.toContain(FINDING_PASSWORD);
+  });
+
+  it("omits the check when the report was composed for an older finding revision", async () => {
+    // Version 1 was composed at finding.updated_at = 100; the finding later changed.
+    finding.updated_at = 200;
+    check = {
+      status: "confirmed",
+      outdated: false,
+      summary: "Confirmed the newer claim B.",
+    };
+    const view = await getBountyReportView({ ...on, version: 1 });
+    expect(view).not.toHaveProperty("independentCheck");
+    const download: any = await renderBountyReportDownload({
+      ...on,
+      version: 1,
+    });
+    expect(download.success).toBe(true);
+    expect(download.markdown).not.toContain("Independent check");
+    expect(download.markdown).not.toContain("claim B");
+  });
+
+  it("still requires refutation confirmation without attaching check text when a refuted finding updated_at changed", async () => {
+    // Closing a refuted finding updates updated_at without changing the claim.
+    finding.updated_at = 200;
+    check = {
+      status: "refuted",
+      outdated: false,
+      summary: "Refuted on the control account.",
+    };
+    const view: any = await getBountyReportView({ ...on, version: 1 });
+    expect(view.independentCheck).toEqual({ refuted: true, markdown: "" });
+
+    await expect(
+      renderBountyReportDownload({ ...on, version: 1 }),
+    ).resolves.toMatchObject({ success: false, error: "refuted" });
+
+    const confirmed: any = await renderBountyReportDownload({
+      ...on,
+      version: 1,
+      confirmRefuted: true,
+    });
+    expect(confirmed.success).toBe(true);
+    expect(confirmed.markdown).not.toContain("## Independent check");
+    expect(confirmed.markdown).not.toContain("Refuted on the control account.");
   });
 });

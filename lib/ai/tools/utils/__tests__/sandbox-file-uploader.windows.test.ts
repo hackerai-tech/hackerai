@@ -2,16 +2,22 @@ jest.mock("server-only", () => ({}), { virtual: true });
 jest.mock("@/convex/s3Utils", () => ({ generateS3UploadUrl: jest.fn() }));
 jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
 
-import { spawnSync } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
+  copyFileSync,
+  mkdirSync,
   mkdtempSync,
   writeFileSync,
   readFileSync,
   rmSync,
   existsSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { hostname, tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { promisify } from "node:util";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
 import {
@@ -194,17 +200,6 @@ windowsDescribe("Windows generated-file metadata command", () => {
     },
   );
 
-  test("reproduces the old inline SETLOCAL failure with an existing file", () => {
-    const path = join(directory, "existing.txt");
-    writeFileSync(path, "fixture");
-    const result = runCommand(
-      'setlocal EnableDelayedExpansion && for %I in ("!HACKERAI_FILE_SIZE_PATH!") do @echo %~zI',
-      { HACKERAI_FILE_SIZE_PATH: path },
-    );
-    expect(result.exitCode).toBe(0);
-    expect(Number.parseInt(result.stdout.trim(), 10)).toBeNaN();
-  });
-
   test.each([false, true])(
     "uploads owned file metadata when the parent delayed expansion is %s",
     async (parentDelayedExpansion) => {
@@ -287,4 +282,130 @@ windowsDescribe("Windows generated-file metadata command", () => {
     expect(uploadUrl).not.toHaveBeenCalled();
     expect(existsSync(join(directory, "sentinel.txt"))).toBe(false);
   });
+});
+
+// The setup questions run side by side. Simulated replies cannot show whether
+// real Windows shells answer them correctly while the others are running.
+windowsDescribe("Windows attachment copy", () => {
+  const run = promisify(execFile);
+
+  test.each(["cmd", "git-bash", "cmd without curl"] as const)(
+    "copies exact bytes through real %s commands",
+    async (kind) => {
+      const shell =
+        kind === "git-bash"
+          ? findGitBash()
+          : windowsSystemExecutable("cmd.exe");
+      if (!shell) throw new Error("Git Bash required for Windows acceptance");
+      const directory = mkdtempSync(join(tmpdir(), "hackerai-attachment-"));
+      const attachments = [1_000_000, 70_000, 257].map((size) =>
+        randomBytes(size),
+      );
+      const server = createServer((request, response) =>
+        response.end(attachments[Number(request.url?.slice(1))]),
+      );
+      try {
+        await new Promise<void>((ready) => server.listen(0, ready));
+        // Loopback addresses are refused as download URLs.
+        const origin = `http://${hostname()}:${(server.address() as AddressInfo).port}`;
+
+        // curl.exe is in System32, so a computer without it needs its own PATH.
+        const tools = join(directory, "tools");
+        mkdirSync(tools);
+        for (const tool of ["where.exe", "certutil.exe"])
+          copyFileSync(windowsSystemExecutable(tool), join(tools, tool));
+        const env = {
+          ...Object.fromEntries(
+            Object.entries(process.env).filter(
+              ([key]) => key.toLowerCase() !== "path",
+            ),
+          ),
+          Path: kind === "cmd without curl" ? tools : process.env.PATH,
+        } as NodeJS.ProcessEnv;
+
+        const adapter = new CentrifugoSandbox(
+          "fixture-user",
+          {
+            connectionId: "fixture-connection",
+            name: "fixture",
+            osInfo: {
+              platform: "win32",
+              arch: "x64",
+              release: "test",
+              hostname: "fixture",
+            },
+            capabilities: { commands: true },
+          },
+          { wsUrl: "ws://fixture.invalid", tokenSecret: "fixture-secret" },
+        );
+        const commands: string[] = [];
+        let running = 0;
+        let mostAtOnce = 0;
+        jest
+          .spyOn(adapter.commands, "run")
+          .mockImplementation(async (command) => {
+            commands.push(command);
+            mostAtOnce = Math.max(mostAtOnce, ++running);
+            const spec = buildShellSpawn(
+              shell,
+              kind === "git-bash" ? "-c" : "/C",
+              command,
+            );
+            try {
+              const result = await run(shell, spec.args, {
+                ...spec.options,
+                cwd: directory,
+                env,
+                timeout: 30_000,
+              });
+              return { ...result, exitCode: 0 };
+            } catch (error) {
+              const { code, stdout, stderr } = error as {
+                code?: unknown;
+                stdout?: string;
+                stderr?: string;
+              };
+              if (typeof code !== "number") throw error;
+              return {
+                stdout: stdout ?? "",
+                stderr: stderr ?? "",
+                exitCode: code,
+              };
+            } finally {
+              running--;
+            }
+          });
+
+        // Git Bash /tmp needs a path question of its own; cmd does not have it.
+        const root =
+          kind === "git-bash" ? `/tmp/${basename(directory)}` : directory;
+        const name = (index: number) => `Research & Dev (${index}).bin`;
+        const copy = (index: number) =>
+          adapter.files.downloadFromUrl(
+            `${origin}/${index}`,
+            kind === "git-bash"
+              ? `${root}/new folder/${name(index)}`
+              : join(root, "new folder", name(index)),
+          );
+        await copy(0);
+        expect(mostAtOnce).toBeGreaterThan(1);
+        await Promise.all([copy(1), copy(2)]);
+
+        for (const [index, bytes] of attachments.entries())
+          expect(
+            readFileSync(join(directory, "new folder", name(index))).equals(
+              bytes,
+            ),
+          ).toBe(true);
+        expect(
+          commands.filter((command) => /curl .*-o /.test(command)),
+        ).toHaveLength(kind === "cmd without curl" ? 0 : 3);
+      } finally {
+        server.closeAllConnections();
+        await new Promise((closed) => server.close(closed));
+        rmSync(directory, { recursive: true, force: true, maxRetries: 5 });
+      }
+    },
+    120_000,
+  );
 });

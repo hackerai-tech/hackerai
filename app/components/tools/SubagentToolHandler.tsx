@@ -86,39 +86,144 @@ const SUBAGENT_VISUALS: readonly SubagentVisual[] = [
   },
 ] as const;
 
-const nameForAgentId = (
-  message: UIMessage,
-  agentId: string | undefined,
-): string | undefined => {
-  if (!agentId) return undefined;
-  for (const candidate of message.parts as any[]) {
-    if (
-      candidate?.type === "data-subagent-lifecycle" &&
-      candidate?.data?.subagent_id === agentId &&
-      candidate?.data?.agent_name
-    ) {
-      return candidate.data.agent_name;
+type SubagentMessageIndex = {
+  length: number;
+  lastPart: unknown;
+  lifecycleByParentToolCallId: Map<string, LifecyclePart>;
+  nameByAgentId: Map<string, string>;
+  creationToolCallIdByAgentId: Map<string, string>;
+  uniqueCreationToolCallIdByName: Map<string, string | null>;
+  partIndexByPart: Map<unknown, number>;
+};
+
+const subagentMessageIndexCache = new WeakMap<
+  UIMessage["parts"],
+  SubagentMessageIndex
+>();
+
+const getSubagentMessageIndex = (
+  parts: UIMessage["parts"],
+): SubagentMessageIndex => {
+  const len = parts.length;
+  const lastPart = len > 0 ? parts[len - 1] : undefined;
+  const cached = subagentMessageIndexCache.get(parts);
+  if (cached && cached.length === len && cached.lastPart === lastPart) {
+    return cached;
+  }
+
+  const lifecycleByParentToolCallId = new Map<string, LifecyclePart>();
+  const nameByAgentId = new Map<string, string>();
+  const creationToolCallIdByAgentId = new Map<string, string>();
+  const uniqueCreationToolCallIdByName = new Map<string, string | null>();
+  const partIndexByPart = new Map<unknown, number>();
+  const creationParts: AgentCreationIdentity[] = [];
+  const lifecycleAgentIdsByToolCallId = new Map<string, Set<string>>();
+
+  for (let i = 0; i < len; i++) {
+    const candidate = (parts as any[])[i];
+    if (!candidate) continue;
+    if (!partIndexByPart.has(candidate)) {
+      partIndexByPart.set(candidate, i);
     }
+
+    if (candidate.type === "data-subagent-lifecycle") {
+      const parentToolCallId = candidate.data?.parent_tool_call_id;
+      if (
+        typeof parentToolCallId === "string" &&
+        !lifecycleByParentToolCallId.has(parentToolCallId)
+      ) {
+        lifecycleByParentToolCallId.set(
+          parentToolCallId,
+          candidate as LifecyclePart,
+        );
+      }
+      const subagentId = candidate.data?.subagent_id;
+      const agentName = candidate.data?.agent_name;
+      if (
+        typeof subagentId === "string" &&
+        agentName &&
+        !nameByAgentId.has(subagentId)
+      ) {
+        nameByAgentId.set(subagentId, agentName);
+      }
+      if (
+        typeof subagentId === "string" &&
+        typeof parentToolCallId === "string"
+      ) {
+        let linked = lifecycleAgentIdsByToolCallId.get(parentToolCallId);
+        if (!linked) {
+          linked = new Set<string>();
+          lifecycleAgentIdsByToolCallId.set(parentToolCallId, linked);
+        }
+        linked.add(subagentId);
+      }
+      continue;
+    }
+
     if (
-      (candidate?.type === "tool-create_agent" ||
-        candidate?.type === "tool-delegate_task") &&
-      candidate?.output?.agent_id === agentId &&
-      candidate?.output?.name
+      candidate.type === "tool-create_agent" ||
+      candidate.type === "tool-delegate_task"
     ) {
-      return candidate.output.name;
+      if (
+        typeof candidate.output?.agent_id === "string" &&
+        candidate.output?.name &&
+        !nameByAgentId.has(candidate.output.agent_id)
+      ) {
+        nameByAgentId.set(candidate.output.agent_id, candidate.output.name);
+      }
+      const identity = creationIdentityForPart(candidate);
+      if (identity) {
+        creationParts.push(identity);
+        if (identity.agentName !== undefined) {
+          if (uniqueCreationToolCallIdByName.has(identity.agentName)) {
+            uniqueCreationToolCallIdByName.set(identity.agentName, null);
+          } else {
+            uniqueCreationToolCallIdByName.set(
+              identity.agentName,
+              identity.toolCallId,
+            );
+          }
+        }
+      }
     }
   }
-  return undefined;
+
+  // Resolve agentId -> creation toolCallId preserving the exact priority order
+  // of scanning `creationParts` sequentially (direct output.agent_id or lifecycle link).
+  for (let i = 0; i < creationParts.length; i++) {
+    const candidate = creationParts[i];
+    if (
+      candidate.agentId &&
+      !creationToolCallIdByAgentId.has(candidate.agentId)
+    ) {
+      creationToolCallIdByAgentId.set(candidate.agentId, candidate.toolCallId);
+    }
+    const linked = lifecycleAgentIdsByToolCallId.get(candidate.toolCallId);
+    if (linked) {
+      for (const linkedAgentId of linked) {
+        if (!creationToolCallIdByAgentId.has(linkedAgentId)) {
+          creationToolCallIdByAgentId.set(linkedAgentId, candidate.toolCallId);
+        }
+      }
+    }
+  }
+
+  const index: SubagentMessageIndex = {
+    length: len,
+    lastPart,
+    lifecycleByParentToolCallId,
+    nameByAgentId,
+    creationToolCallIdByAgentId,
+    uniqueCreationToolCallIdByName,
+    partIndexByPart,
+  };
+  subagentMessageIndexCache.set(parts, index);
+  return index;
 };
 
 type AgentCreationIdentity = {
   agentId?: string;
   agentName?: string;
-  toolCallId: string;
-};
-
-type AgentLifecycleLink = {
-  agentId: string;
   toolCallId: string;
 };
 
@@ -159,63 +264,17 @@ const creationIdentityForPart = (
   return { agentId, agentName, toolCallId: candidate.toolCallId };
 };
 
-const lifecycleLinkForPart = (
-  candidate: unknown,
-): AgentLifecycleLink | undefined => {
-  if (!isRecord(candidate) || candidate.type !== "data-subagent-lifecycle") {
-    return undefined;
-  }
-  if (!isRecord(candidate.data)) return undefined;
-  if (
-    typeof candidate.data.subagent_id !== "string" ||
-    typeof candidate.data.parent_tool_call_id !== "string"
-  ) {
-    return undefined;
-  }
-  return {
-    agentId: candidate.data.subagent_id,
-    toolCallId: candidate.data.parent_tool_call_id,
-  };
-};
-
 const creationToolCallIdForAgent = (
-  message: UIMessage,
+  index: SubagentMessageIndex,
   agentId: string | undefined,
   agentName: string,
 ): string | undefined => {
-  const creationParts = (message.parts as unknown[])
-    .map(creationIdentityForPart)
-    .filter((candidate): candidate is AgentCreationIdentity =>
-      Boolean(candidate),
-    );
-  const lifecycleLinks = (message.parts as unknown[])
-    .map(lifecycleLinkForPart)
-    .filter((candidate): candidate is AgentLifecycleLink => Boolean(candidate));
-
-  for (const candidate of creationParts) {
-    if (agentId && candidate.agentId === agentId) {
-      return candidate.toolCallId;
-    }
-    if (
-      agentId &&
-      lifecycleLinks.some(
-        (lifecycle) =>
-          lifecycle.toolCallId === candidate.toolCallId &&
-          lifecycle.agentId === agentId,
-      )
-    ) {
-      return candidate.toolCallId;
-    }
+  if (agentId) {
+    const byId = index.creationToolCallIdByAgentId.get(agentId);
+    if (byId) return byId;
   }
-
-  const matchingNames = creationParts.filter(
-    (candidate) => candidate.agentName === agentName,
-  );
-  if (matchingNames.length === 1) {
-    return matchingNames[0].toolCallId;
-  }
-
-  return undefined;
+  const byName = index.uniqueCreationToolCallIdByName.get(agentName);
+  return byName ?? undefined;
 };
 
 const hashString = (value: string) => {
@@ -259,6 +318,7 @@ const presentationForPart = (
   message: UIMessage,
   part: any,
   status: ChatStatus,
+  index: SubagentMessageIndex = getSubagentMessageIndex(message.parts),
 ): SubagentPresentation => {
   const { toolCallId, state, input, output, errorText, type } = part;
   const targetAgentIds = Array.isArray(input?.target_agent_ids)
@@ -269,11 +329,10 @@ const presentationForPart = (
     : [];
   const singleTargetAgentId =
     targetAgentIds.length === 1 ? targetAgentIds[0] : undefined;
-  const lifecycle = (message.parts as any[]).find(
-    (candidate: any) =>
-      candidate?.type === "data-subagent-lifecycle" &&
-      candidate?.data?.parent_tool_call_id === toolCallId,
-  ) as LifecyclePart | undefined;
+  const lifecycle =
+    typeof toolCallId === "string"
+      ? index.lifecycleByParentToolCallId.get(toolCallId)
+      : undefined;
   const agentId =
     lifecycle?.data?.subagent_id ??
     output?.agent_id ??
@@ -290,7 +349,7 @@ const presentationForPart = (
     output?.target_agent_name ??
     output?.agent_name ??
     input?.name ??
-    nameForAgentId(message, agentId) ??
+    (agentId ? index.nameByAgentId.get(agentId) : undefined) ??
     (type === "tool-cancel_agent" ? agentId : undefined) ??
     (type === "tool-delegate_task"
       ? legacyTitle
@@ -310,7 +369,7 @@ const presentationForPart = (
   const isCancel = type === "tool-cancel_agent";
   const visualSeed = isCreate
     ? toolCallId
-    : (creationToolCallIdForAgent(message, agentId, agentName) ??
+    : (creationToolCallIdForAgent(index, agentId, agentName) ??
       agentId ??
       toolCallId);
   const hasChildLifecycle = Boolean(lifecycle?.data?.subagent_id);
@@ -359,10 +418,9 @@ const presentationForPart = (
   } else if (isWait) {
     const terminalStatus = output?.result?.status ?? lifecycle?.data?.status;
     if (waiting) {
-      const singleTargetAgentName = nameForAgentId(
-        message,
-        singleTargetAgentId,
-      );
+      const singleTargetAgentName = singleTargetAgentId
+        ? index.nameByAgentId.get(singleTargetAgentId)
+        : undefined;
       action = singleTargetAgentName
         ? `Waiting for ${singleTargetAgentName}`
         : singleTargetAgentId
@@ -566,7 +624,10 @@ export const SubagentToolGroup = memo(function SubagentToolGroup({
           </summary>
           <div className="mt-2 space-y-2 border-l border-border pl-3">
             {reasoningParts.map((part) => {
-              const partIndex = message.parts.indexOf(part);
+              const partIndex =
+                getSubagentMessageIndex(message.parts).partIndexByPart.get(
+                  part,
+                ) ?? -1;
               return partIndex < 0 ? null : (
                 <ReasoningHandler
                   key={partIndex}
@@ -582,8 +643,9 @@ export const SubagentToolGroup = memo(function SubagentToolGroup({
       );
     }
   }
+  const messageIndex = getSubagentMessageIndex(message.parts);
   const presentations = parts.map((part) =>
-    presentationForPart(message, part, status),
+    presentationForPart(message, part, status, messageIndex),
   );
   const sharedSuffix = presentations[0]?.suffix;
   const canShareRow =
@@ -609,6 +671,21 @@ export const SubagentToolGroup = memo(function SubagentToolGroup({
     );
   }
 
+  return (
+    <SubagentChipRow
+      presentations={presentations}
+      sharedSuffix={sharedSuffix!}
+    />
+  );
+});
+
+const SubagentChipRow = ({
+  presentations,
+  sharedSuffix,
+}: {
+  presentations: SubagentPresentation[];
+  sharedSuffix: string;
+}) => {
   const visualIndexes = assignVisualIndexes(presentations);
   return (
     <div
@@ -626,7 +703,7 @@ export const SubagentToolGroup = memo(function SubagentToolGroup({
       <span className="text-[13px] text-muted-foreground">{sharedSuffix}</span>
     </div>
   );
-});
+};
 
 export const SubagentToolHandler = memo(function SubagentToolHandler({
   message,
@@ -640,7 +717,10 @@ export const SubagentToolHandler = memo(function SubagentToolHandler({
   const presentation = presentationForPart(message, part, status);
   if (presentation.showAsChip && presentation.suffix) {
     return (
-      <SubagentToolGroup message={message} parts={[part]} status={status} />
+      <SubagentChipRow
+        presentations={[presentation]}
+        sharedSuffix={presentation.suffix}
+      />
     );
   }
   return <SubagentFallback presentation={presentation} />;

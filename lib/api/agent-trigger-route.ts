@@ -57,7 +57,11 @@ import {
   unavailableAgentChat,
   type AgentStartGuardBoundary,
 } from "@/lib/api/agent-route-errors";
-import { getRegionalExecutionContextForVercelRequest } from "@/lib/api/trigger-region";
+import {
+  getRegionalExecutionContextForVercelRequest,
+  type TriggerRunRegion,
+} from "@/lib/api/trigger-region";
+import { isFeatureEnabled } from "@/lib/auth/feature-flags";
 import {
   coerceAgentPermissionMode,
   coerceSelectedModel,
@@ -144,6 +148,27 @@ import {
 // for an in-flight setup command's bounded Stop and the response.
 const DESKTOP_LOCAL_COPY_SETUP_BUDGET_MS = 45_000;
 
+/** Share of people whose own-computer runs leave us-west-2. 0 undoes it. */
+const OWN_COMPUTER_US_EAST_PERCENTAGE = 50;
+
+/**
+ * A run on the person's own computer has nothing in the worker's region, but
+ * calls the database, Redis and the relay near us-east-1 on every step. A
+ * Cloud run stays in its workspace's region.
+ */
+const ownComputerRunRegion = (
+  userId: string,
+  requestRegion: TriggerRunRegion,
+): TriggerRunRegion =>
+  requestRegion === "us-west-2" &&
+  isFeatureEnabled(
+    userId,
+    "own-computer-us-east",
+    OWN_COMPUTER_US_EAST_PERCENTAGE,
+  )
+    ? "us-east-1"
+    : requestRegion;
+
 /** agentGoals.control uses this refusal for both active and achieved goals. */
 const GOAL_RESUME_UNSETTLED =
   "Wait for the current run to settle before resuming";
@@ -171,7 +196,7 @@ export const getAgentTriggerPayloadSizeBytes = (payload: unknown): number =>
 export const isAgentTriggerPayloadSizeTooLarge = (sizeBytes: number): boolean =>
   sizeBytes > AGENT_TRIGGER_PAYLOAD_MAX_BYTES;
 
-// Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.7.7)
+// Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.9.10)
 // caps its JSON body at 32 KiB, and the SDK posts the whole envelope inline.
 export const AGENT_SESSION_START_MAX_BODY_BYTES = 32 * 1024;
 
@@ -378,6 +403,20 @@ const parseAgentTriggerRequestBody = async (
     return {
       ok: false,
       response: new NextResponse("Each message must include a parts array", {
+        status: 400,
+      }),
+    };
+  }
+  if (
+    body.messages.some(
+      (message) =>
+        typeof (message as { id?: unknown }).id !== "string" ||
+        (message as { id: string }).id.length === 0,
+    )
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse("Each message must include an id", {
         status: 400,
       }),
     };
@@ -772,7 +811,7 @@ export const createAgentTriggerPost = ({
               preferredRegion: requestTriggerRegion,
               signal: req.signal,
             })
-          : requestTriggerRegion;
+          : ownComputerRunRegion(userId, requestTriggerRegion);
 
       // Serialize cloud Agent admission with recovery before a run is queued.
       // The same activity/fence CAS protects acquisition and cached clients.
@@ -1334,6 +1373,7 @@ export const createAgentTriggerPost = ({
         autoReviewAssignment,
         userLocation,
         triggerRegion,
+        requestRegion: requestTriggerRegion,
         requestRegionClass,
         isAutoContinue,
         isAutomaticContinuation,

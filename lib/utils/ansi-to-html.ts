@@ -397,7 +397,8 @@ export const renderAnsiToHtml = (input: string): string => {
       continue;
     }
 
-    // OSC sequence: ESC ] ... (BEL | ESC \)
+    // OSC sequence: ESC ] ... (BEL | ESC \). A line break or another escape
+    // ends an unfinished one, so the output after it stays visible.
     if (next === 0x5d /* ']' */) {
       let cursor = esc + 2;
       while (cursor < len) {
@@ -406,13 +407,13 @@ export const renderAnsiToHtml = (input: string): string => {
           cursor++;
           break;
         }
-        if (
-          ch === 0x1b &&
-          normalized.charCodeAt(cursor + 1) === 0x5c /* '\' */
-        ) {
-          cursor += 2;
+        if (ch === 0x1b) {
+          if (normalized.charCodeAt(cursor + 1) === 0x5c /* '\' */) {
+            cursor += 2;
+          }
           break;
         }
+        if (ch === 0x0a /* LF */) break;
         cursor++;
       }
       pos = cursor;

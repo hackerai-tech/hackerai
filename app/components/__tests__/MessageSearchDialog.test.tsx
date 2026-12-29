@@ -357,7 +357,7 @@ describe("MessageSearchDialog", () => {
     await waitFor(() => {
       expect(query).toHaveBeenLastCalledWith("messages.searchMessages", {
         searchQuery: "billing",
-        paginationOpts: { numItems: 10, cursor: "next-page" },
+        paginationOpts: { numItems: 50, cursor: "next-page" },
       });
       expect(
         screen.getByText("Couldn't load more results. Try searching again."),
@@ -365,6 +365,61 @@ describe("MessageSearchDialog", () => {
     });
     expect(screen.getByText("first result")).toBeVisible();
     consoleError.mockRestore();
+  });
+
+  it("loads subsequent search result pages in batches of 50 while keeping initial page at 20", async () => {
+    let intersectionCallback: IntersectionObserverCallback | undefined;
+    global.IntersectionObserver = jest.fn(
+      (callback: IntersectionObserverCallback) => {
+        intersectionCallback = callback;
+        return {
+          disconnect: jest.fn(),
+          observe: jest.fn(),
+          unobserve: jest.fn(),
+        } as unknown as IntersectionObserver;
+      },
+    ) as unknown as typeof IntersectionObserver;
+
+    const query = useConvex().query as jest.Mock;
+    query
+      .mockResolvedValueOnce({
+        page: [makeSearchResult("page-1", "first batch result")],
+        isDone: false,
+        continueCursor: "20",
+      })
+      .mockResolvedValueOnce({
+        page: [makeSearchResult("page-2", "second batch result")],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    render(<MessageSearchDialog isOpen={true} onClose={jest.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText("Search messages..."), {
+      target: { value: "billing" },
+    });
+    await runDebounce();
+    await waitFor(() =>
+      expect(screen.getByText("first batch result")).toBeVisible(),
+    );
+    expect(query).toHaveBeenNthCalledWith(1, "messages.searchMessages", {
+      searchQuery: "billing",
+      paginationOpts: { numItems: 20, cursor: null },
+    });
+
+    await act(async () => {
+      intersectionCallback?.(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText("second batch result")).toBeVisible(),
+    );
+    expect(query).toHaveBeenNthCalledWith(2, "messages.searchMessages", {
+      searchQuery: "billing",
+      paginationOpts: { numItems: 50, cursor: "20" },
+    });
   });
 
   it("reuses layout chat list data without opening a duplicate useChats subscription", () => {

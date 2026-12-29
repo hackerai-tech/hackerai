@@ -202,6 +202,57 @@ describe("getModerationResult", () => {
       (await getModerationResult(request, true)).shouldUncensorResponse,
     ).toBe(false);
   });
+  describe("wait timing", () => {
+    beforeEach(() => jest.useFakeTimers());
+    afterEach(() => jest.useRealTimers());
+
+    const emptyResult = {
+      shouldUncensorResponse: false,
+      allowsFreeAbliteration: false,
+      moderationText: "",
+    };
+    const moderateAfter = async (ms: number, settle: () => unknown) => {
+      mockModerationsCreate.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => setTimeout(resolve, ms)).then(
+            settle,
+          ) as never,
+      );
+      const result = getModerationResult(request, false);
+      await jest.advanceTimersByTimeAsync(ms);
+      return result;
+    };
+
+    it("records a slow failure beside the same empty result", async () => {
+      expect(
+        await moderateAfter(2_500, () => {
+          throw new Error("offline");
+        }),
+      ).toStrictEqual({
+        ...emptyResult,
+        timing: { waitMs: 2_500, failed: true },
+      });
+    });
+
+    it("counts an answer without results as failed", async () => {
+      expect(await moderateAfter(120, () => ({ results: [] }))).toMatchObject({
+        shouldUncensorResponse: false,
+        timing: { waitMs: 120, failed: true },
+      });
+    });
+
+    it("omits the wait when no call is made", async () => {
+      const noText = [{ role: "user", parts: [{ type: "text", text: "hi" }] }];
+      expect(await getModerationResult(noText, false)).toStrictEqual(
+        emptyResult,
+      );
+      delete process.env.OPENAI_API_KEY;
+      expect(await getModerationResult(request, false)).toStrictEqual(
+        emptyResult,
+      );
+      expect(mockModerationsCreate).not.toHaveBeenCalled();
+    });
+  });
   it.each(["illicit", "illicit/violent"])(
     "excludes flagged %s intent from Free treatment without changing paid routing",
     async (category) => {

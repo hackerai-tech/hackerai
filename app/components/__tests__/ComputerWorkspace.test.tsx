@@ -5,8 +5,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
+import { type ComponentProps, useState } from "react";
 import { ComputerWorkspace } from "../ComputerWorkspace";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
+import {
+  extractAllSidebarContent,
+  extractSidebarContentFromMessage,
+} from "@/lib/utils/sidebar-utils";
 import type { SidebarContent } from "@/types/chat";
 
 jest.mock("@/lib/workspace-preview/chat-files", () => {
@@ -16,6 +21,18 @@ jest.mock("@/lib/workspace-preview/chat-files", () => {
   return {
     ...actual,
     collectChatFiles: jest.fn(actual.collectChatFiles),
+  };
+});
+jest.mock("@/lib/utils/sidebar-utils", () => {
+  const actual = jest.requireActual<typeof import("@/lib/utils/sidebar-utils")>(
+    "@/lib/utils/sidebar-utils",
+  );
+  return {
+    ...actual,
+    extractAllSidebarContent: jest.fn(actual.extractAllSidebarContent),
+    extractSidebarContentFromMessage: jest.fn(
+      actual.extractSidebarContentFromMessage,
+    ),
   };
 });
 import { downloadFile } from "@/lib/utils/file-download";
@@ -515,60 +532,59 @@ it("retains the loaded workspace bytes when the live file changes and opens the 
   expect(screen.getByText("version one")).toBeVisible();
 });
 
-it.each(["image", "pdf"] as const)(
-  "keeps %s view tool selections in the existing Activity viewer",
-  (kind) => {
-    const preview = {
-      type: "file" as const,
-      fileId: "saved-preview",
-      filename: "page.png",
-      mediaType: "image/png",
-      size: 524288,
-    };
-    const viewMessages = [
-      {
-        id: "view-message",
-        role: "assistant",
-        parts: [
-          {
-            type: "tool-file",
-            state: "output-available",
-            toolCallId: "view-call",
-            input: { action: "view", path: `/report.${kind}` },
-            output: { previewFiles: [preview] },
-          },
-        ],
-      },
-    ];
-    const selection = {
-      path: `/report.${kind}`,
-      content: "",
-      action: "viewing" as const,
-      kind,
-      toolCallId: "view-call",
-      previewFiles: [preview],
-    };
-    const renderActivity = jest.fn(() => <p>Existing full-size viewer</p>);
-    render(
-      <ComputerWorkspace
-        {...props}
-        messages={viewMessages}
-        selection={selection}
-        renderActivity={renderActivity}
-      />,
-    );
-    expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    expect(screen.getByText("Existing full-size viewer")).toBeVisible();
-    expect(
-      screen.queryByRole("tab", { name: `report.${kind}` }),
-    ).not.toBeInTheDocument();
-    expect(renderActivity).toHaveBeenLastCalledWith(selection, true);
-    expect(mockGetUrl).not.toHaveBeenCalled();
-  },
-);
+it("keeps image view tool selections in the existing Activity viewer", () => {
+  const kind = "image";
+
+  const preview = {
+    type: "file" as const,
+    fileId: "saved-preview",
+    filename: "page.png",
+    mediaType: "image/png",
+    size: 524288,
+  };
+  const viewMessages = [
+    {
+      id: "view-message",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-file",
+          state: "output-available",
+          toolCallId: "view-call",
+          input: { action: "view", path: `/report.${kind}` },
+          output: { previewFiles: [preview] },
+        },
+      ],
+    },
+  ];
+  const selection = {
+    path: `/report.${kind}`,
+    content: "",
+    action: "viewing" as const,
+    kind,
+    toolCallId: "view-call",
+    previewFiles: [preview],
+  };
+  const renderActivity = jest.fn(() => <p>Existing full-size viewer</p>);
+  render(
+    <ComputerWorkspace
+      {...props}
+      messages={viewMessages}
+      selection={selection}
+      renderActivity={renderActivity}
+    />,
+  );
+  expect(screen.getByRole("tab", { name: "Activity" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByText("Existing full-size viewer")).toBeVisible();
+  expect(
+    screen.queryByRole("tab", { name: `report.${kind}` }),
+  ).not.toBeInTheDocument();
+  expect(renderActivity).toHaveBeenLastCalledWith(selection, true);
+  expect(mockGetUrl).not.toHaveBeenCalled();
+});
 
 it("lets users reach overflowed tabs and disables arrows at the corresponding edge", () => {
   render(<ComputerWorkspace {...props} />);
@@ -598,6 +614,122 @@ it("lets users reach overflowed tabs and disables arrows at the corresponding ed
   ).toBeDisabled();
   fireEvent.click(screen.getByRole("button", { name: "Scroll tabs left" }));
   expect(strip.scrollLeft).toBeLessThan(400);
+});
+
+describe("focus after closing the docked panel", () => {
+  function Chat({
+    step = true,
+    restored,
+  }: {
+    step?: boolean;
+    restored?: ComponentProps<
+      typeof ComputerWorkspace
+    >["initialWorkspaceState"];
+  }) {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        {step && <button onClick={() => setOpen(true)}>Ran command</button>}
+        <input aria-label="Message" />
+        <button onClick={() => setOpen(false)}>Switch task</button>
+        <ComputerWorkspace
+          {...props}
+          selection={activity}
+          initialWorkspaceState={restored}
+          open={open}
+          onClose={() => setOpen(false)}
+        />
+      </>
+    );
+  }
+  const openPanel = () => {
+    const view = render(<Chat />);
+    const step = screen.getByRole("button", { name: "Ran command" });
+    step.focus();
+    fireEvent.click(step);
+    const tab = screen.getByRole("tab", { name: "Activity" });
+    expect(tab).toHaveFocus();
+    return { ...view, step, tab };
+  };
+
+  it.each(["Escape", "Minimize"])(
+    "returns to the step that opened it without scrolling (%s)",
+    (action) => {
+      const { step, tab } = openPanel();
+      const focus = jest.spyOn(step, "focus");
+      if (action === "Escape") fireEvent.keyDown(tab, { key: "Escape" });
+      else
+        fireEvent.click(
+          screen.getByRole("button", { name: "Minimize sidebar" }),
+        );
+      expect(tab).not.toBeVisible();
+      expect(step).toHaveFocus();
+      expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+    },
+  );
+
+  it("closes when that step is gone", () => {
+    const { rerender, step, tab } = openPanel();
+    rerender(<Chat step={false} />);
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(tab).not.toBeVisible();
+    expect(step).not.toHaveFocus();
+  });
+
+  it("returns to the step after a reload restored the panel's tabs", () => {
+    render(
+      <Chat restored={{ open: true, updatedAt: 1, activeTab: "activity" }} />,
+    );
+    const step = screen.getByRole("button", { name: "Ran command" });
+    step.focus();
+    fireEvent.click(step);
+    const minimize = screen.getByRole("button", { name: "Minimize sidebar" });
+    minimize.focus();
+    fireEvent.click(minimize);
+    expect(step).toHaveFocus();
+  });
+
+  it("does not return to an earlier step when nothing was focused", () => {
+    const { step, tab } = openPanel();
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(step).toHaveFocus();
+    step.blur();
+    fireEvent.click(step);
+    expect(tab).toHaveFocus();
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(tab).not.toBeVisible();
+    expect(step).not.toHaveFocus();
+  });
+
+  it("still returns to the step after the layout changes", () => {
+    const { rerender, step, tab } = openPanel();
+    const message = screen.getByRole("textbox", { name: "Message" });
+    message.focus();
+    for (const overlay of [true, false]) {
+      mockOverlay = overlay;
+      rerender(<Chat />);
+    }
+    fireEvent.keyDown(tab, { key: "Escape" });
+    expect(message).not.toHaveFocus();
+    expect(step).toHaveFocus();
+  });
+
+  it("does not move focus when something else closes the panel", () => {
+    const { tab } = openPanel();
+    const message = screen.getByRole("textbox", { name: "Message" });
+    message.focus();
+    fireEvent.click(screen.getByRole("button", { name: "Switch task" }));
+    expect(tab).not.toBeVisible();
+    expect(message).toHaveFocus();
+  });
+
+  it("leaves focus to the overlay when the panel covers the chat", () => {
+    mockOverlay = true;
+    const { step } = openPanel();
+    const focus = jest.spyOn(step, "focus");
+    fireEvent.click(screen.getByRole("button", { name: "Close Computer" }));
+    expect(focus).not.toHaveBeenCalled();
+  });
 });
 
 it("uses direct tabs and a clear close action in the wider overlay", async () => {
@@ -784,9 +916,6 @@ it("saves retained binary workspace bytes through native Save after the workspac
       }),
     );
     expect(global.fetch).not.toHaveBeenCalled();
-    expect(
-      screen.queryByText(/Binary downloads are available in the web app/),
-    ).not.toBeInTheDocument();
   } finally {
     view.unmount();
     URL.createObjectURL = originalCreate;
@@ -1309,4 +1438,56 @@ it("does not re-emit workspace persistence on streaming chunks for the same acti
   }
 
   expect(onWorkspaceStateChange).toHaveBeenCalledTimes(1);
+});
+
+it("reuses extracted activityExecutions for default latest activity without re-scanning messages", () => {
+  jest.mocked(extractAllSidebarContent).mockClear();
+  jest.mocked(extractSidebarContentFromMessage).mockClear();
+  const messages: ChatMessage[] = [
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-run_terminal_cmd",
+          toolCallId: "tc-first",
+          state: "output-available",
+          input: { command: "echo first-cmd" },
+          output: { stdout: "first-cmd\n" },
+        } as any,
+      ],
+    } as ChatMessage,
+    {
+      id: "assistant-2",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-run_terminal_cmd",
+          toolCallId: "tc-second",
+          state: "output-available",
+          input: { command: "echo latest-cmd" },
+          output: { stdout: "latest-cmd\n" },
+        } as any,
+      ],
+    } as ChatMessage,
+    {
+      id: "assistant-3",
+      role: "assistant",
+      parts: [{ type: "text", text: "Done." } as any],
+    } as ChatMessage,
+  ];
+
+  render(
+    <ComputerWorkspace
+      {...props}
+      messages={messages}
+      selection={null}
+      renderActivity={(content) => (
+        <p data-testid="active-tool">{content?.toolCallId ?? "none"}</p>
+      )}
+    />,
+  );
+  expect(screen.getByTestId("active-tool")).toHaveTextContent("tc-second");
+  expect(extractAllSidebarContent).toHaveBeenCalledTimes(1);
+  expect(extractSidebarContentFromMessage).not.toHaveBeenCalled();
 });

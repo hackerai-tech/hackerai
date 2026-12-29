@@ -8,6 +8,10 @@ import {
   type ForwardedRef,
   type ReactNode,
 } from "react";
+import type {
+  AlwaysRenderConfig,
+  AnchoredEndSpaceConfig,
+} from "@legendapp/list/react";
 
 type OptionalComponent = ReactNode | ComponentType;
 
@@ -64,6 +68,9 @@ export const LegendList = forwardRef(function MockLegendList<
     keyExtractor,
     ListHeaderComponent,
     ListFooterComponent,
+    anchoredEndSpace,
+    alwaysRender,
+    drawDistance,
     contentInsetEndAdjustment,
     className,
     style,
@@ -81,6 +88,9 @@ export const LegendList = forwardRef(function MockLegendList<
     keyExtractor?: (item: Item, index: number) => string;
     ListHeaderComponent?: OptionalComponent;
     ListFooterComponent?: OptionalComponent;
+    anchoredEndSpace?: AnchoredEndSpaceConfig;
+    alwaysRender?: AlwaysRenderConfig;
+    drawDistance?: number;
     contentInsetEndAdjustment?: number;
     className?: string;
     style?: React.CSSProperties;
@@ -92,7 +102,13 @@ export const LegendList = forwardRef(function MockLegendList<
   }>,
 ) {
   const scrollElementRef = useRef<HTMLDivElement>(null);
-  mockLegendListRender({ dataKey, keyExtractor });
+  mockLegendListRender({
+    dataKey,
+    keyExtractor,
+    anchoredEndSpace,
+    alwaysRender,
+    drawDistance,
+  });
 
   useImperativeHandle(
     forwardedRef,

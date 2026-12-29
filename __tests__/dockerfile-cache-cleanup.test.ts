@@ -3,7 +3,10 @@ import { resolve } from "node:path";
 import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "@/lib/ai/tools/utils/agent-browser-runtime";
 
 const dockerfilePath = resolve(process.cwd(), "docker/Dockerfile");
-const dockerfile = readFileSync(dockerfilePath, "utf8");
+const dockerfile = readFileSync(dockerfilePath, "utf8").replaceAll(
+  "\r\n",
+  "\n",
+);
 
 function parseInstructions(source: string): string[] {
   const instructions: string[] = [];

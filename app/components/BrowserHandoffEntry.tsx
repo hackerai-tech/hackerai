@@ -5,7 +5,10 @@ import { useConvexAuth, useQuery } from "convex/react";
 import { MousePointerClick, X } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import { effectiveBrowserHandoffState } from "@/convex/lib/browserHandoffState";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import {
+  useSidebarActionsCompat,
+  useSidebarVisibilityCompat,
+} from "@/app/contexts/sidebar-selectors";
 import {
   extractSidebarContentFromMessage,
   type Message,
@@ -89,7 +92,9 @@ export function BrowserHandoffEntry({
   }, [chatId, storageKey]);
 
   const { isAuthenticated } = useConvexAuth();
-  const { sidebarOpen, sidebarContent, openSidebar } = useGlobalState();
+  const { sidebarOpen, isGoalSidebar: showingGoalEditor } =
+    useSidebarVisibilityCompat();
+  const { openSidebar } = useSidebarActionsCompat();
   const session = useQuery(
     api.browserHandoffs.getForUser,
     isAuthenticated && chatId ? { chatId, agentId: "parent" } : "skip",
@@ -138,10 +143,6 @@ export function BrowserHandoffEntry({
         now,
       )
     : null;
-  const showingGoalEditor =
-    sidebarContent &&
-    "kind" in sidebarContent &&
-    sidebarContent.kind === "goal";
   const hasActiveSession = Boolean(
     session &&
     !(session.expiresAt <= now) &&

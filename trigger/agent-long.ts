@@ -8,14 +8,17 @@ import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
-import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   getLatestUserTaskText,
-  isNotesRelevantRecallEnabled,
+  NOTES_RELEVANT_RECALL_FLAG,
+  preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
-import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
-import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
+import { FINDING_INDEPENDENT_CHECK_FLAG } from "@/lib/findings/independent-check-policy";
+import { FINDING_BOUNTY_REPORT_FLAG } from "@/lib/findings/bounty-policy";
+import { FINDING_PROJECT_OCCURRENCES_FLAG } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -271,12 +274,11 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   phLogger,
-  getPostHogBooleanFlagDecisionForUser,
+  getPostHogBooleanFlagDecisionsForUser,
 } from "@/lib/posthog/server";
 import {
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
-  resolveAgentRuntimeCheckpointEnabled,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
 import {
@@ -445,7 +447,14 @@ import {
   createListAgentsTool,
   createSendMessageToAgentTool,
   createWaitForAgentsTool,
+  type SubagentToolsRuntimeConfig,
 } from "@/lib/ai/tools/subagent-tools";
+import {
+  currentUserRequest,
+  findingCheckUserScope,
+  startFindingCheck,
+} from "@/lib/ai/tools/finding-check";
+import type { StartFindingCheck } from "@/lib/ai/tools/check-finding-independently";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -1647,6 +1656,8 @@ export type AgentLongPayload = {
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
   triggerRegion?: TriggerRunRegion;
+  /** The region geography chose, for analytics only. Absent in old payloads. */
+  requestRegion?: TriggerRunRegion;
   /** Request geography kept separate from Trigger's execution placement. */
   requestRegionClass?: RequestRegionClass;
   isAutoContinue?: boolean;
@@ -1880,6 +1891,9 @@ export const agentLongTask = task({
       genericDelegationEnabled = false,
     } = payload;
     const subagentsEnabled = genericDelegationEnabled;
+    // Only this run can create its subagents. Set before the first reservation,
+    // so a lost reply still counts, and never cleared.
+    let subagentMayExist = false;
 
     // Goal continuations and runs queued before a tier rename can still carry
     // a legacy id; the routes coerce, but those payloads never pass back
@@ -2149,6 +2163,10 @@ export const agentLongTask = task({
       subscription,
       endpoint,
       isAutoContinue: !!isAutoContinue,
+      regions: {
+        workerRegion: triggerRegion,
+        requestRegion: payload.requestRegion,
+      },
       resumeFromFinishReason,
       resumeTrigger,
       getFailureSignalContext: (error) =>
@@ -2518,6 +2536,34 @@ export const agentLongTask = task({
 
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
+      const notesEnabled = userCustomization?.include_notes ?? true;
+      // Evaluated once per task run, in two requests: these flags overlap
+      // message preparation, and the rest wait for a run that gets past it.
+      const earlyRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(notesEnabled ? [NOTES_RELEVANT_RECALL_FLAG] : []),
+              ...(activeGoal ? [] : [AGENT_RUNTIME_CHECKPOINT_FLAG]),
+            ],
+            userId,
+          ),
+      });
+      // Shared by the tools and recall.
+      const notesRecallAssignment = earlyRunFlags.then(
+        (flags) => flags?.[NOTES_RELEVANT_RECALL_FLAG] === true,
+      );
+      const notesRecallScope = {
+        taskText: getLatestUserTaskText(truncatedMessages),
+        projectId: projectContext.projectId,
+      };
+      // Overlaps message preparation instead of delaying the first model call.
+      const preloadedRecall = preloadRelevantNotesSection(
+        notesRecallAssignment,
+        { userId, scope: notesRecallScope },
+      );
+
       let {
         processedMessages,
         selectedModel,
@@ -2526,6 +2572,7 @@ export const agentLongTask = task({
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: messagesForProcessing,
         mode,
@@ -2674,17 +2721,44 @@ export const agentLongTask = task({
       const findingHuntAssignment = findingWorkflowToolsRelevant
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
-      const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
-      const findingBountyReportAssignment =
-        isFindingBountyReportEnabled(userId);
-      const projectFindingsAssignment =
-        isFindingProjectOccurrencesEnabled(userId);
+      const budgetFinishEligible = !activeGoal && !payload.scheduledRun;
+      const lateRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(subagentsEnabled &&
+              subscription !== "free" &&
+              !payload.scheduledRun
+                ? [FINDING_INDEPENDENT_CHECK_FLAG]
+                : []),
+              ...(hasSavedLoginRuntimeIsolation()
+                ? [SAVED_TEST_LOGINS_FLAG]
+                : []),
+              FINDING_BOUNTY_REPORT_FLAG,
+              // Outside a project the wider scope reaches nothing, and its tool
+              // wording would point the Agent at reports it cannot open.
+              ...(projectContext.projectId
+                ? [FINDING_PROJECT_OCCURRENCES_FLAG]
+                : []),
+              ...(budgetFinishEligible ? [AGENT_BUDGET_FINISH_FLAG] : []),
+            ],
+            userId,
+          ),
+      });
+      const findingCheckAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_INDEPENDENT_CHECK_FLAG] === true,
+      );
+      const savedLoginAssignment = lateRunFlags.then(
+        (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
+      );
+      const findingBountyReportAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_BOUNTY_REPORT_FLAG] === true,
+      );
+      const projectFindingsAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_PROJECT_OCCURRENCES_FLAG] === true,
+      );
       const scheduleToolsEnabled = canUseSchedules(subscription);
-      const notesEnabled = userCustomization?.include_notes ?? true;
-      // Evaluated once per task run and shared by the tools and recall.
-      const notesRecallAssignment = notesEnabled
-        ? isNotesRelevantRecallEnabled(userId)
-        : Promise.resolve(false);
 
       const estimatedInputTokens = await estimatePreflightInputTokens({
         mode,
@@ -2769,34 +2843,17 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
-      // Start alongside the independent runtime check. A missing flag or slow
-      // decision must preserve the old loop and remain distinct from control.
-      const budgetFinishDecision =
-        activeGoal || payload.scheduledRun
-          ? undefined
-          : resolveAgentRunFlag({
-              signal: userStopSignal.signal,
-              loadDecision: () =>
-                getPostHogBooleanFlagDecisionForUser(
-                  AGENT_BUDGET_FINISH_FLAG,
-                  userId,
-                  undefined,
-                  { sendFeatureFlagEvents: false },
-                ),
-            });
+      // A missing flag or slow decision must preserve the old loop and remain
+      // distinct from control.
+      const budgetFinishDecision = budgetFinishEligible
+        ? lateRunFlags.then(
+            (flags) => flags?.[AGENT_BUDGET_FINISH_FLAG] ?? null,
+          )
+        : undefined;
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
         enabled:
           !activeGoal &&
-          (await resolveAgentRuntimeCheckpointEnabled({
-            signal: userStopSignal.signal,
-            loadDecision: () =>
-              getPostHogBooleanFlagDecisionForUser(
-                AGENT_RUNTIME_CHECKPOINT_FLAG,
-                userId,
-                undefined,
-                { sendFeatureFlagEvents: false },
-              ),
-          })),
+          (await earlyRunFlags)?.[AGENT_RUNTIME_CHECKPOINT_FLAG] === true,
         maxDurationMs: agentLongMaxDurationMs,
         getElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
         onExposed: (timing) =>
@@ -3525,6 +3582,121 @@ export const agentLongTask = task({
             const requestHostCommandApproval = keepFreeRunLock(
               approvalRequesters.requestHostCommandApproval,
             );
+            // What the user adds during this run can narrow a check's scope.
+            const runScopeUpdates: Array<{
+              text: string;
+              orderTime: number;
+              seq: number;
+            }> = [];
+            let runScopeUpdateSeq = 0;
+            const seenHandoffNoteIds = new Set<string>();
+            let steerClaimIncomplete = false;
+            const recordRunScopeUpdate = (text: string, createdAt?: number) => {
+              const orderTime =
+                typeof createdAt === "number" && Number.isFinite(createdAt)
+                  ? createdAt
+                  : Date.now();
+              runScopeUpdates.push({
+                text,
+                orderTime,
+                seq: runScopeUpdateSeq++,
+              });
+            };
+            const recordBrowserHandoffNotes = (
+              notes: ReadonlyArray<{
+                id: string;
+                text: string;
+                createdAt?: number;
+              }>,
+            ) => {
+              for (const note of notes) {
+                if (seenHandoffNoteIds.has(note.id)) continue;
+                seenHandoffNoteIds.add(note.id);
+                recordRunScopeUpdate(note.text, note.createdAt);
+              }
+            };
+            const orderedUserFollowUps = (): string[] =>
+              [...runScopeUpdates]
+                .sort((a, b) => a.orderTime - b.orderTime || a.seq - b.seq)
+                .map((update) => update.text);
+            const delegationConfig = (): SubagentToolsRuntimeConfig & {
+              /** Runs before a child can exist, even if the reservation reply is lost. */
+              onBeforeReserve: () => void;
+            } => {
+              const parentSubagentModel = activeAbliteratedExperiment
+                ? activeAbliteratedExperiment.baselineModel
+                : selectedModel;
+              const parentSubagentSelectedModel: SelectedModel | undefined =
+                subscription === "free" || paidDailyFreeAllowanceReservation
+                  ? undefined
+                  : (selectedModelOverride ?? "auto");
+              return {
+                organizationId,
+                sandboxPreference,
+                localConnectionPin,
+                localConnectionWorkerVersion: localConnectionPin
+                  ? ctx.deployment?.version
+                  : undefined,
+                permissionMode: agentPermissionMode,
+                subscription,
+                parentModel: parentSubagentModel,
+                parentSelectedModel: parentSubagentSelectedModel,
+                billingPolicy:
+                  subagentBillingPolicyFromParent(extraUsageConfig),
+                freeQuotaSubject,
+                freeAllowance,
+                triggerRegion,
+                approvalSessionId,
+                autoReviewAssignment,
+                autoReviewAuthorizationContext:
+                  extractAgentAutoReviewAuthorizationContext(
+                    messagesForProcessing,
+                  ),
+                autoReviewConversationContext:
+                  extractAgentAutoReviewConversationContext(
+                    messagesForProcessing,
+                  ),
+                onBeforeReserve: () => {
+                  subagentMayExist = true;
+                },
+              };
+            };
+            const startCheck =
+              (origin: "automatic" | "on_demand"): StartFindingCheck =>
+              async (toolContext, finding) => {
+                let handoffNotesReadable = true;
+                try {
+                  await readBrowserHandoffNotes();
+                } catch {
+                  // Fail closed if takeover exit notes cannot be read:
+                  // they may narrow the user's authorized scope.
+                  handoffNotesReadable = false;
+                }
+                const followUps = orderedUserFollowUps();
+                return startFindingCheck(toolContext, delegationConfig(), {
+                  ...finding,
+                  origin,
+                  userScope:
+                    !handoffNotesReadable || steerClaimIncomplete
+                      ? undefined
+                      : findingCheckUserScope(
+                          messagesForProcessing,
+                          followUps,
+                          {
+                            historyTruncated: fetched.historyTruncated,
+                          },
+                        ),
+                  currentRequest: currentUserRequest(
+                    messagesForProcessing,
+                    followUps,
+                    {
+                      isAutomaticContinuation: Boolean(
+                        isAutoContinue || isAutomaticContinuation,
+                      ),
+                    },
+                  ),
+                });
+              };
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3600,6 +3772,20 @@ export const agentLongTask = task({
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
+                // A run rescued by the daily free allowance has no budget left
+                // for a check on the paid model; scheduled runs never start
+                // checks, and approval mode stays on demand only. On-demand
+                // checks stay available even when a fresh chat starts without
+                // finding keywords so mid-run steers can invoke them.
+                ...((await findingCheckAssignment) &&
+                  !paidDailyFreeAllowanceReservation &&
+                  !payload.scheduledRun && {
+                    ...((agentPermissionMode === "full_access" ||
+                      agentPermissionMode === "auto_review") && {
+                      checkCreatedFinding: startCheck("automatic"),
+                    }),
+                    checkFindingOnDemand: startCheck("on_demand"),
+                  }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
@@ -3654,46 +3840,17 @@ export const agentLongTask = task({
                           : "wait_for_user",
                       ),
                     revalidateAfterSuspend: revalidateAfterUserWait,
+                    onReply: (text, submittedAt) =>
+                      recordRunScopeUpdate(text, submittedAt),
                   }),
                   ...(subagentsEnabled
                     ? (() => {
-                        const parentSubagentModel = activeAbliteratedExperiment
-                          ? activeAbliteratedExperiment.baselineModel
-                          : selectedModel;
-                        const parentSubagentSelectedModel:
-                          SelectedModel | undefined =
-                          subscription === "free" ||
-                          paidDailyFreeAllowanceReservation
-                            ? undefined
-                            : (selectedModelOverride ?? "auto");
+                        const config = delegationConfig();
                         return {
-                          delegate_task: createDelegateTaskTool(toolContext, {
-                            organizationId,
-                            sandboxPreference,
-                            localConnectionPin,
-                            localConnectionWorkerVersion: localConnectionPin
-                              ? ctx.deployment?.version
-                              : undefined,
-                            permissionMode: agentPermissionMode,
-                            subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
-                            billingPolicy:
-                              subagentBillingPolicyFromParent(extraUsageConfig),
-                            freeQuotaSubject,
-                            freeAllowance,
-                            triggerRegion,
-                            approvalSessionId,
-                            autoReviewAssignment,
-                            autoReviewAuthorizationContext:
-                              extractAgentAutoReviewAuthorizationContext(
-                                messagesForProcessing,
-                              ),
-                            autoReviewConversationContext:
-                              extractAgentAutoReviewConversationContext(
-                                messagesForProcessing,
-                              ),
-                          }),
+                          delegate_task: createDelegateTaskTool(
+                            toolContext,
+                            config,
+                          ),
                           continue_agent: createContinueAgentTool(toolContext, {
                             organizationId,
                             sandboxPreference,
@@ -3703,8 +3860,8 @@ export const agentLongTask = task({
                               : undefined,
                             permissionMode: agentPermissionMode,
                             subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
+                            parentModel: config.parentModel,
+                            parentSelectedModel: config.parentSelectedModel,
                             billingPolicy:
                               subagentBillingPolicyFromParent(extraUsageConfig),
                             freeQuotaSubject,
@@ -3726,6 +3883,11 @@ export const agentLongTask = task({
             );
             const tools = baseTools;
             const getToolsForModel = getBaseToolsForModel;
+            const readBrowserHandoffNotes = async () => {
+              const notes = await getBrowserHandoffNotes();
+              recordBrowserHandoffNotes(notes);
+              return notes;
+            };
             // Auxiliary vision fetches the same user image URLs the provider
             // would; give it the same copy-on-write renewal.
             const withRenewedUserImageUrls = async (
@@ -3967,10 +4129,7 @@ export const agentLongTask = task({
               subscription,
               shouldIncludeNotes: userCustomization?.include_notes ?? true,
               relevantRecall: (await notesRecallAssignment)
-                ? {
-                    taskText: getLatestUserTaskText(truncatedMessages),
-                    projectId: projectContext.projectId,
-                  }
+                ? notesRecallScope
                 : undefined,
             };
             const trackedProvider = createTrackedProvider();
@@ -3987,7 +4146,10 @@ export const agentLongTask = task({
                 cloudSandboxProvider,
                 selectedModelOverride,
               ),
-              injectNotesIntoMessages(finalMessages, noteInjectionOpts),
+              injectNotesIntoMessages(finalMessages, {
+                ...noteInjectionOpts,
+                preloadedRecall,
+              }),
             ]);
             // Keep system prompt immutable across goal continuation runs so
             // cross-run KV prompt caching and cache_stable_history_v1 stay
@@ -4238,6 +4400,7 @@ export const agentLongTask = task({
                 }
                 runReporting.captureCost(captureUsageCost, {
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  moderationTiming,
                   usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
                   usageLog: settled.usageLog,
@@ -4360,22 +4523,40 @@ export const agentLongTask = task({
               subagentsEnabled
                 ? {
                     getState: async () => {
+                      if (!subagentMayExist)
+                        return {
+                          activeCount: 0,
+                          unconsumedSubagentIds: [],
+                          deferredActiveCount: 0,
+                          deferredUnconsumedSubagentIds: [],
+                        };
                       const rows = await listSubagentsForParent({
                         userId,
                         chatId,
                         parentTriggerRunId: ctx.run.id,
                       });
+                      const isAutomaticFindingCheck = (
+                        row: (typeof rows)[number],
+                      ) => Boolean(row.finding_check?.key);
+                      const activeRows = rows.filter((row) =>
+                        SUBAGENT_ACTIVE_STATUSES.has(row.status),
+                      );
+                      const unconsumedRows = rows.filter(
+                        (row) =>
+                          !SUBAGENT_ACTIVE_STATUSES.has(row.status) &&
+                          !row.parent_result_consumed_at &&
+                          !row.parent_notified_at,
+                      );
                       return {
-                        activeCount: rows.filter((row) =>
-                          SUBAGENT_ACTIVE_STATUSES.has(row.status),
+                        activeCount: activeRows.length,
+                        unconsumedSubagentIds: unconsumedRows.map(
+                          (row) => row.subagent_id,
+                        ),
+                        deferredActiveCount: activeRows.filter(
+                          isAutomaticFindingCheck,
                         ).length,
-                        unconsumedSubagentIds: rows
-                          .filter(
-                            (row) =>
-                              !SUBAGENT_ACTIVE_STATUSES.has(row.status) &&
-                              !row.parent_result_consumed_at &&
-                              !row.parent_notified_at,
-                          )
+                        deferredUnconsumedSubagentIds: unconsumedRows
+                          .filter(isAutomaticFindingCheck)
                           .map((row) => row.subagent_id),
                       };
                     },
@@ -4505,15 +4686,19 @@ export const agentLongTask = task({
               userId,
               chatId,
               runId: ctx.run.id,
-              onError: (error) =>
+              onError: (error) => {
+                steerClaimIncomplete = true;
                 triggerLogger.warn("[agent-long] steer claim failed", {
                   event: "agent_steer_claim_failed",
                   chatId,
                   runId: ctx.run.id,
                   error_name:
                     error instanceof Error ? error.name : "UnknownError",
-                }),
-              onClaimed: (steers) =>
+                });
+              },
+              onClaimed: (steers) => {
+                for (const steer of steers)
+                  recordRunScopeUpdate(steer.text, steer.createdAt);
                 void captureAgentFollowUp("steer_read", {
                   userId,
                   chatId,
@@ -4522,7 +4707,11 @@ export const agentLongTask = task({
                   steerCount: steers.length,
                   dedupeKey: steers.map((steer) => steer.id).join(","),
                   followUpIds: steers.map((steer) => steer.id),
-                }),
+                });
+              },
+              onClaimSuccess: () => {
+                steerClaimIncomplete = false;
+              },
             });
             const budgetFinishAssignment = await budgetFinishDecision;
             let budgetExposed = false;
@@ -4600,7 +4789,7 @@ export const agentLongTask = task({
               budgetFinish,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
-              getBrowserHandoffNotes,
+              getBrowserHandoffNotes: readBrowserHandoffNotes,
               waitForBrowserHandoff,
               steerInbox,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,

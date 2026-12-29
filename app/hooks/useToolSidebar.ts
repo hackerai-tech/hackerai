@@ -1,5 +1,8 @@
 import { useEffect, useCallback } from "react";
-import { useSidebarContent } from "../contexts/GlobalState";
+import {
+  useIsSidebarToolActiveCompat,
+  useSidebarActionsCompat,
+} from "../contexts/sidebar-selectors";
 import type { SidebarContent } from "@/types/chat";
 import { useToolSidebarOrigin } from "@/app/contexts/ToolSidebarOriginContext";
 
@@ -39,21 +42,13 @@ export function useToolSidebar({
   disabled = false,
 }: UseToolSidebarOptions): UseToolSidebarResult {
   const origin = useToolSidebarOrigin();
-  const {
-    openSidebar,
-    closeSidebar,
-    sidebarOpen,
-    sidebarContent,
-    updateSidebarContent,
-  } = useSidebarContent();
-
-  const isSidebarActive =
-    !disabled &&
-    sidebarOpen &&
-    sidebarContent != null &&
-    typeGuard(sidebarContent) &&
-    "toolCallId" in sidebarContent &&
-    (sidebarContent as { toolCallId?: string }).toolCallId === toolCallId;
+  const { openSidebar, closeSidebar, updateSidebarContent } =
+    useSidebarActionsCompat();
+  const isSidebarActive = useIsSidebarToolActiveCompat(
+    toolCallId,
+    typeGuard,
+    disabled,
+  );
 
   const handleOpenInSidebar = useCallback(() => {
     if (disabled || !content) return;

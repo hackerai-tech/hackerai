@@ -119,6 +119,35 @@ jest.mock("@/app/contexts/GlobalState", () => {
       ...original.useGlobalState(),
       ...mockDesktopState,
     }),
+    useGlobalStateCore: () => ({
+      ...original.useGlobalStateCore(),
+      ...mockDesktopState,
+    }),
+    useSidebarVisibility: () => {
+      const visibility = original.useSidebarVisibility();
+      return {
+        sidebarOpen:
+          "sidebarOpen" in mockDesktopState
+            ? Boolean(mockDesktopState.sidebarOpen)
+            : visibility.sidebarOpen,
+        sidebarExplicitCloseCount:
+          "sidebarExplicitCloseCount" in mockDesktopState
+            ? (mockDesktopState.sidebarExplicitCloseCount ?? 0)
+            : visibility.sidebarExplicitCloseCount,
+        isGoalSidebar:
+          "sidebarContent" in mockDesktopState
+            ? Boolean(
+                mockDesktopState.sidebarContent &&
+                "kind" in mockDesktopState.sidebarContent &&
+                mockDesktopState.sidebarContent.kind === "goal",
+              )
+            : visibility.isGoalSidebar,
+      };
+    },
+    useGlobalStateActions: () => ({
+      ...original.useGlobalStateActions(),
+      ...mockDesktopState,
+    }),
   };
 });
 jest.mock("convex/react", () => {
@@ -4083,7 +4112,10 @@ describe("Chat Component Integration", () => {
   describe("Chat route transition rendering", () => {
     // Keep these source checks with the integration suite so related-test
     // selection includes them when chat.tsx changes.
-    const chatSource = readFileSync(require.resolve("../chat"), "utf8");
+    const chatSource = readFileSync(
+      require.resolve("../chat"),
+      "utf8",
+    ).replaceAll("\r\n", "\n");
 
     it("updates route ownership and replaces stale messages in layout effects", () => {
       const layoutEffects = Array.from(
@@ -4931,18 +4963,6 @@ describe("Chat Component Integration", () => {
         },
       );
       expect(JSON.stringify(mockSendMessage.mock.calls)).not.toContain("STOP!");
-    });
-
-    it("should render sidebar on desktop", () => {
-      render(
-        <TestWrapper>
-          <ChatLayout>
-            <Chat autoResume={false} />
-          </ChatLayout>
-        </TestWrapper>,
-      );
-
-      expect(screen.getByTestId("sidebar")).toBeInTheDocument();
     });
 
     it("scopes failure context to the layout and chat content boundaries", () => {

@@ -86,6 +86,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     });
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve: jest.fn(),
       organizationId: "org_1",
       sandboxPreference: "e2b",
       permissionMode: "auto_review",
@@ -154,6 +155,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     });
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve: jest.fn(),
       sandboxPreference: "e2b",
       permissionMode: "auto_review",
       subscription: "ultra",
@@ -208,6 +210,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     });
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve: jest.fn(),
       sandboxPreference: "e2b",
       permissionMode: "full_access",
       subscription: "pro",
@@ -277,6 +280,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       ]);
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve: jest.fn(),
       sandboxPreference: "e2b",
       permissionMode: "auto_review",
       subscription: "pro",
@@ -334,6 +338,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       .mockResolvedValueOnce([{ subagent_id: dependencyId, status: "failed" }]);
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve: jest.fn(),
       sandboxPreference: "e2b",
       permissionMode: "auto_review",
       subscription: "pro",
@@ -406,6 +411,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     });
 
     const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve: jest.fn(),
       sandboxPreference: "e2b",
       permissionMode: "auto_review",
       subscription: "pro",

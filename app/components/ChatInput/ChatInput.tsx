@@ -20,7 +20,10 @@ import { useNextActions } from "@/app/hooks/useNextActions";
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarVisibilityCompat,
+} from "@/app/contexts/sidebar-selectors";
 import {
   useComposerActions,
   useComposerInput,
@@ -315,7 +318,7 @@ const uploadedFileToDraftAttachment = (
 
 export const ChatInput = (props: ChatInputProps) => {
   const { activeToolApprovalRequest } = useAgentApproval();
-  const { editingQueuedMessageId } = useGlobalState();
+  const { editingQueuedMessageId } = useGlobalStateCoreCompat();
   return (
     <RegionalSubscriptionGate
       fallbackHeader={
@@ -405,11 +408,11 @@ const ChatInputContent = ({
     retryDesktopBridge,
     defaultLocalSandboxPreference,
     todos,
-    sidebarOpen,
     freeAgentActivationStatus,
     freeAgentGateActive = false,
     agentPermissionMode,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { sidebarOpen } = useSidebarVisibilityCompat();
   const { user } = useAuth();
   const input = useComposerInput();
   const { setInput, getInput } = useComposerActions();

@@ -910,7 +910,7 @@ describe("typed Agent start forbidden receipts", () => {
 });
 
 describe("Agent start on a closed Trigger session", () => {
-  // Pinned @trigger.dev/core 4.7.7 ApiError.generate(409, { error }) yields a
+  // Pinned @trigger.dev/core 4.9.10 ApiError.generate(409, { error }) yields a
   // ConflictError whose own name, status and message are exactly these; the
   // SDK is ESM-only under Jest, so this mirrors that observed shape.
   const CLOSED =

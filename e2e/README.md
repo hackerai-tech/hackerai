@@ -197,7 +197,7 @@ Run in debug mode:
 pnpm test:e2e:debug
 ```
 
-Run specific browser:
+The default suite uses Chromium. The optional Firefox, WebKit and mobile commands use the same setup project. Install the corresponding Playwright browser binaries before running them.
 
 ```bash
 pnpm test:e2e:chromium
@@ -205,7 +205,7 @@ pnpm test:e2e:firefox
 pnpm test:e2e:webkit
 ```
 
-Run mobile tests:
+Run the Pixel 7 and iPhone 13 emulations:
 
 ```bash
 pnpm test:e2e:mobile

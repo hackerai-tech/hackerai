@@ -63,7 +63,14 @@ const identityArgs = {
 };
 const runArgs = { ...identityArgs, runId: v.string() };
 /** Absent from workers that predate the automatic policy; they never apply. */
-const policyArg = v.optional(v.literal(NEW_PAYER_AUTOMATIC_POLICY));
+// Accept the previous marker to record a visible hold for pinned workers.
+// Only the current marker passes either enforcement gate.
+const policyArg = v.optional(
+  v.union(
+    v.literal("automatic-policy-v2"),
+    v.literal(NEW_PAYER_AUTOMATIC_POLICY),
+  ),
+);
 
 const configuredTarget = () =>
   parseNewPayerEnforcementTarget(process.env.NEW_PAYER_ENFORCEMENT_TARGET);

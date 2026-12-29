@@ -724,7 +724,13 @@ export class PtySessionManager {
   ): Promise<void> {
     const session = this.chats.get(chatId)?.get(sessionId);
     if (!session) return;
-    if (!options?.skipCheckpoint) await this.checkpoint(session);
+    if (!options?.skipCheckpoint) {
+      // create() records an exit one microtask after the handle reports it.
+      // Snapshot after that, or a finished command is saved as "running" and
+      // the wait below also covers the write that corrects it.
+      await Promise.resolve();
+      await this.checkpoint(session);
+    }
     this.removeSession(session);
   }
 
@@ -796,7 +802,8 @@ export class PtySessionManager {
   }
 
   private enforceRing(session: InternalSession): void {
-    let total = session.buffer.reduce((n, c) => n + c.byteLength, 0);
+    // Reading advances the cursor. Only eviction removes bytes from the ring.
+    let total = session.receivedBytes - session.droppedBytes;
     while (total > MAX_BUFFER_BYTES && session.buffer.length > 0) {
       const first = session.buffer[0];
       const dropCount = Math.min(first.byteLength, total - MAX_BUFFER_BYTES);

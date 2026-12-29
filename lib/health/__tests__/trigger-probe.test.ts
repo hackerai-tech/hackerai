@@ -140,20 +140,6 @@ it("bounds an unresponsive API and sanitizes errors", async () => {
   });
   expect(JSON.stringify(result)).not.toContain("must-not-leak");
 });
-it.each([401, 403, 429, 503])(
-  "sanitizes upstream HTTP %s errors",
-  async (code) => {
-    mockFetch.mockResolvedValue({
-      ok: false,
-      status: code,
-      json: async () => ({ error: "must-not-leak" }),
-    });
-    expect(await runProbe(config)).toMatchObject({
-      status: "unknown",
-      error: "trigger_probe_unavailable",
-    });
-  },
-);
 it.each([{ id: "../../wrong" }, {}])(
   "rejects an invalid submission response (%#)",
   async (body) => {

@@ -150,6 +150,24 @@ jest.mock("@/lib/saved-logins/shared/policy", () => ({
   isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 
+// The real hash at a pinned share, so changing the rollout percentage, or
+// setting it to 0 to undo it, needs no test change.
+let mockOwnComputerUsEastPercentage = 50;
+jest.mock("@/lib/auth/feature-flags", () => {
+  const actual = jest.requireActual<typeof import("@/lib/auth/feature-flags")>(
+    "@/lib/auth/feature-flags",
+  );
+  return {
+    ...actual,
+    isFeatureEnabled: (userId: string, featureKey: string) =>
+      actual.isFeatureEnabled(
+        userId,
+        featureKey,
+        mockOwnComputerUsEastPercentage,
+      ),
+  };
+});
+
 // Unconfigured by default, as in every other suite here. Tests that exercise
 // the Continue guard install a fake client for their own duration.
 let mockSharedRedis: unknown = null;
@@ -289,11 +307,13 @@ describe("web request correlation at Agent dispatch", () => {
     agentPermissionMode: string,
     header?: string,
     body: Record<string, unknown> = {},
+    geoHeaders: Record<string, string> = {},
   ) =>
     createAgentTriggerPost({ endpoint })({
-      headers: new Headers(
-        header === undefined ? {} : { "x-vercel-id": header },
-      ),
+      headers: new Headers({
+        ...(header === undefined ? {} : { "x-vercel-id": header }),
+        ...geoHeaders,
+      }),
       json: async () => ({
         chatId: "chat-1",
         agentPermissionMode,
@@ -406,6 +426,36 @@ describe("web request correlation at Agent dispatch", () => {
     async (endpoint, parts) => {
       const response = await start(endpoint, "full_access", requestId, {
         messages: [{ id: "message-1", role: "user", parts }],
+      });
+
+      expect(response.status).toBe(400);
+      expect(mockGetUserIDAndPro).not.toHaveBeenCalled();
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(sessions.start).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["/api/agent", undefined],
+    ["/api/agent", null],
+    ["/api/agent", ""],
+    ["/api/agent", 42],
+    ["/api/agent-long", undefined],
+    ["/api/agent-long", null],
+    ["/api/agent-long", ""],
+    ["/api/agent-long", 42],
+  ] as const)(
+    "rejects a client message without a non-empty string id at %s before persistence or dispatch (%j)",
+    async (endpoint, id) => {
+      const response = await start(endpoint, "full_access", requestId, {
+        messages: [
+          {
+            ...(id === undefined ? {} : { id }),
+            role: "user",
+            parts: [{ type: "text", text: "Valid request" }],
+          },
+        ],
       });
 
       expect(response.status).toBe(400);
@@ -762,7 +812,7 @@ describe("web request correlation at Agent dispatch", () => {
   );
 
   describe("Trigger sessions.start on a closed session", () => {
-    // Shape of the pinned Trigger 4.7.7 ConflictError for this JSON error;
+    // Shape of the pinned Trigger 4.9.10 ConflictError for this JSON error;
     // Trigger rejects it before creating or reusing a run.
     const closedSession = () =>
       Object.assign(
@@ -809,10 +859,10 @@ describe("web request correlation at Agent dispatch", () => {
   });
 
   describe("Trigger sessions.start body limit", () => {
-    // Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.7.7,
-    // unchanged in v4.8.4) caps the JSON body at 32 KiB and returns this 413
-    // before creating a session or run. The SDK posts JSON.stringify(body)
-    // unchanged, so this fake measures that exact serialized envelope.
+    // Trigger's sessions.start route (api.v1.sessions.ts in the pinned v4.9.10)
+    // caps the JSON body at 32 KiB and returns this 413 before creating a
+    // session or run. The SDK posts JSON.stringify(body) unchanged, so this
+    // fake measures that exact serialized envelope.
     const TRIGGER_SESSIONS_START_MAX_BYTES = 32 * 1024;
     const serializedBytes = (body: unknown) =>
       Buffer.byteLength(JSON.stringify(body), "utf8");
@@ -1597,6 +1647,156 @@ describe("web request correlation at Agent dispatch", () => {
       ).status,
     ).toBe(200);
     expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
+  });
+
+  describe("worker region", () => {
+    // One person on each side of the real hash at 50%.
+    const MOVED = "user-10";
+    const STAYS = "user-1";
+    const from = (country: string, latitude: string, longitude: string) => ({
+      "x-vercel-ip-country": country,
+      "x-vercel-ip-latitude": latitude,
+      "x-vercel-ip-longitude": longitude,
+    });
+    const US_WEST = from("US", "47.6", "-122.3");
+
+    beforeEach(() => {
+      mockOwnComputerUsEastPercentage = 50;
+    });
+
+    /** Starts one run and returns where its payload and its worker were sent. */
+    const place = async (
+      userId: string,
+      body: Record<string, unknown>,
+      geoHeaders: Record<string, string> = US_WEST,
+      mode = "full_access",
+    ) => {
+      mockGetUserIDAndPro.mockResolvedValue({ userId, subscription: "pro" });
+      sessions.start.mockClear();
+      mockTriggerTask.mockClear();
+      const response = await start(
+        "/api/agent",
+        mode,
+        undefined,
+        { chatId: `chat-${userId}`, ...body },
+        geoHeaders,
+      );
+      expect(response.status).toBe(200);
+      const config = sessions.start.mock.calls[0]?.[0].triggerConfig;
+      const [, taskPayload, taskOptions] = mockTriggerTask.mock.calls[0] ?? [];
+      const payload = config?.basePayload ?? taskPayload;
+      return {
+        method: config ? "sessions.start" : "tasks.trigger",
+        payloadRegion: payload.triggerRegion,
+        workerRegion: (config ?? taskOptions).region,
+        requestRegion: payload.requestRegion,
+      };
+    };
+
+    // The worker stops a run whose payload and actual region differ.
+    it.each(
+      ["desktop", "desktop-environment:computer-1", "connection-1"].flatMap(
+        (sandboxPreference) => [
+          [sandboxPreference, MOVED, "us-east-1"],
+          [sandboxPreference, STAYS, "us-west-2"],
+        ],
+      ),
+    )(
+      "sends an Oregon run on %s for %s to %s in both payload and worker option",
+      async (sandboxPreference, userId, region) => {
+        expect(await place(userId, { sandboxPreference })).toEqual({
+          method: "sessions.start",
+          payloadRegion: region,
+          workerRegion: region,
+          requestRegion: "us-west-2",
+        });
+        expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      [MOVED, "us-east-1"],
+      [STAYS, "us-west-2"],
+    ])(
+      "keeps %s in %s for every chat and way of starting",
+      async (userId, region) => {
+        const sandboxPreference = "desktop";
+        const regions: string[] = [];
+        for (const body of [
+          { chatId: `first-${userId}` },
+          { chatId: `second-${userId}` },
+          { chatId: `second-${userId}`, regenerate: true },
+          { chatId: `second-${userId}`, isAutoContinue: true, messages: [] },
+        ])
+          regions.push(
+            (await place(userId, { sandboxPreference, ...body })).workerRegion,
+          );
+        expect(regions).toEqual(Array(4).fill(region));
+      },
+    );
+
+    it.each([
+      ["Virginia", from("US", "40.7", "-74.0"), "us-east-1"],
+      ["Frankfurt", from("DE", "52.5", "13.4"), "eu-central-1"],
+      ["the default region", {}, "us-east-1"],
+    ])(
+      "leaves own-computer runs from %s where they were",
+      async (_name, geoHeaders, region) => {
+        for (const userId of [MOVED, STAYS])
+          expect(
+            await place(userId, { sandboxPreference: "desktop" }, geoHeaders),
+          ).toMatchObject({
+            payloadRegion: region,
+            workerRegion: region,
+            requestRegion: region,
+          });
+      },
+    );
+
+    it.each(
+      ([undefined, null, "e2b"] as const).flatMap((sandboxPreference) => [
+        [sandboxPreference, "full_access", "tasks.trigger"] as const,
+        [sandboxPreference, "ask_approval", "sessions.start"] as const,
+      ]),
+    )(
+      "keeps a Cloud run (choice %s, %s) in the workspace region through %s",
+      async (sandboxPreference, mode, method) => {
+        expect(
+          await place(MOVED, { sandboxPreference }, US_WEST, mode),
+        ).toEqual({
+          method,
+          payloadRegion: "us-west-2",
+          workerRegion: "us-west-2",
+          requestRegion: "us-west-2",
+        });
+        // A first workspace is still placed by the request's own region.
+        expect(mockResolveWorkspaceRegion).toHaveBeenCalledWith(
+          expect.objectContaining({ preferredRegion: "us-west-2" }),
+        );
+      },
+    );
+
+    it("places each run of one chat by its own computer choice", async () => {
+      mockResolveWorkspaceRegion.mockResolvedValue("eu-central-1");
+      const placed: string[] = [];
+      for (const sandboxPreference of ["desktop", "e2b", "desktop"]) {
+        const run = await place(MOVED, { sandboxPreference });
+        expect(run.payloadRegion).toBe(run.workerRegion);
+        placed.push(run.workerRegion);
+      }
+      expect(placed).toEqual(["us-east-1", "eu-central-1", "us-east-1"]);
+    });
+
+    it.each([
+      [0, "us-west-2"],
+      [100, "us-east-1"],
+    ])("sends everyone to one region at %s%%", async (percentage, region) => {
+      mockOwnComputerUsEastPercentage = percentage;
+      for (const userId of [MOVED, STAYS])
+        expect(
+          (await place(userId, { sandboxPreference: "desktop" })).workerRegion,
+        ).toBe(region);
+    });
   });
 
   describe("saved logins chosen before the first message", () => {

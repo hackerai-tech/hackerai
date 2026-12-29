@@ -101,6 +101,7 @@ describe("Agent wait_for_user reply", () => {
         runId: "run-1",
         toolCallId: "tool-1",
         text: "Proceed with option A",
+        submittedAt: expect.any(Number),
       }),
     );
     expect(claimReply).toHaveBeenCalledTimes(1);
