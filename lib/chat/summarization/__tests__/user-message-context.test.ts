@@ -420,3 +420,51 @@ it("parses and strips repeated unclosed preserved_user_message tags in linear ti
     `${repeatedOpeners}\n\nkept`,
   );
 });
+
+it("preserves first-round rolling-checkpoint omissions across repeated compactions with a long live wait_for_user reply", () => {
+  const sourceUiMessages: UIMessage[] = [
+    initial,
+    user("old", "Old middle turn that must stay evicted once dropped."),
+    user("new", "Newer middle turn that must stay evicted once dropped."),
+  ];
+  const longWaitReply = `START ${"constraint detail ".repeat(800)} END`;
+  const round1ModelMessages: ModelMessage[] = [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "wait-long-1",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: longWaitReply,
+            },
+          },
+        },
+      ],
+    },
+  ];
+
+  const round1 = buildUserMessageContext(sourceUiMessages, round1ModelMessages);
+  const parsedRound1 = read(round1);
+  expect(parsedRound1.omittedMessages).toBe(true);
+  expect(parsedRound1.messageId).toBe("wait:wait-long-1");
+  expect(parsedRound1.truncated).toBe(true);
+  expect(round1).not.toContain("Old middle turn");
+  expect(round1).not.toContain("Newer middle turn");
+
+  // Round 2 passes the rolling checkpoint with unchanged start-of-run UI history.
+  const round2 = buildUserMessageContext(sourceUiMessages, [
+    {
+      role: "user",
+      content: `<context_summary>\n${appendUserMessageContext("Rolling 1", round1)}\n</context_summary>`,
+    },
+  ]);
+  expect(round2).toBe(round1);
+  expect(round2).not.toContain("Old middle turn");
+  expect(round2).not.toContain("Newer middle turn");
+});

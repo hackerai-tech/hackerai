@@ -257,19 +257,31 @@ export const buildUserMessageContext = (
   messages: UIMessage[],
   modelMessages: ModelMessage[] = [],
 ): string => {
-  const previous = readPreservedMessage(messages);
   const summary = getSummaryMessage(messages);
-  const quotes: PreservedUserMessage[] = previous
+  const modelFirstText =
+    modelMessages.length > 0 ? modelMessageText(modelMessages[0]) : "";
+  const modelPrevious = modelFirstText
+    ? readPreservedMessageFromText(modelFirstText)
+    : undefined;
+  // A rolling in-run checkpoint in modelMessages[0] is newer than the static
+  // start-of-run UI history and already incorporates its quotes and omissions.
+  const useModelCheckpointBaseline =
+    modelPrevious !== undefined &&
+    (!summary || modelFirstText !== messageText(summary));
+  const baseline = useModelCheckpointBaseline
+    ? modelPrevious
+    : readPreservedMessage(messages);
+  const quotes: PreservedUserMessage[] = baseline
     ? [
-        ...(previous.earlierMessages ?? []),
+        ...(baseline.earlierMessages ?? []),
         {
-          messageId: previous.messageId,
-          text: previous.text,
-          truncated: previous.truncated,
+          messageId: baseline.messageId,
+          text: baseline.text,
+          truncated: baseline.truncated,
         },
       ]
     : [];
-  let omittedMessages = previous?.omittedMessages === true;
+  let omittedMessages = baseline?.omittedMessages === true;
   const pushBounded = (quote: PreservedUserMessage) => {
     quotes.push(quote);
     if (quotes.length > MAX_USER_QUOTES) {
@@ -279,49 +291,28 @@ export const buildUserMessageContext = (
   };
   const entries = collectUiAuthoredEntries(messages, summary);
   const seenUiEntryIds = new Set(entries.map((entry) => entry.id));
-  const previousLatestIndex = previous
-    ? entries.findIndex((entry) => entry.id === previous.messageId)
-    : -1;
-  for (const [entryIndex, entry] of entries.entries()) {
-    const index = quotes.findIndex((quote) => quote.messageId === entry.id);
-    // A projected tail cannot replace a fuller source quote, including an older one.
-    if (index >= 0 && entry.isProjectedTail) continue;
-    // Older tail messages may have been deliberately omitted from the checkpoint.
-    if (index < 0 && entryIndex < previousLatestIndex) continue;
-    if (!entry.text.trim()) {
-      // An edited file-only message removes its old text, but a new attachment
-      // must not erase the scope established by preceding user messages.
-      if (entry.fromUserMessage && index >= 0) quotes.splice(index, 1);
-      continue;
+  if (!useModelCheckpointBaseline) {
+    const previousLatestIndex = baseline
+      ? entries.findIndex((entry) => entry.id === baseline.messageId)
+      : -1;
+    for (const [entryIndex, entry] of entries.entries()) {
+      const index = quotes.findIndex((quote) => quote.messageId === entry.id);
+      // A projected tail cannot replace a fuller source quote, including an older one.
+      if (index >= 0 && entry.isProjectedTail) continue;
+      // Older tail messages may have been deliberately omitted from the checkpoint.
+      if (index < 0 && entryIndex < previousLatestIndex) continue;
+      if (!entry.text.trim()) {
+        // An edited file-only message removes its old text, but a new attachment
+        // must not erase the scope established by preceding user messages.
+        if (entry.fromUserMessage && index >= 0) quotes.splice(index, 1);
+        continue;
+      }
+      const quote = { messageId: entry.id, text: entry.text, truncated: false };
+      if (index >= 0) quotes[index] = quote;
+      else pushBounded(quote);
     }
-    const quote = { messageId: entry.id, text: entry.text, truncated: false };
-    if (index >= 0) quotes[index] = quote;
-    else pushBounded(quote);
   }
   if (modelMessages.length > 0) {
-    const modelPrevious = readPreservedMessageFromText(
-      modelMessageText(modelMessages[0]),
-    );
-    if (modelPrevious) {
-      const priorModelQuotes = [
-        ...(modelPrevious.earlierMessages ?? []),
-        {
-          messageId: modelPrevious.messageId,
-          text: modelPrevious.text,
-          truncated: modelPrevious.truncated,
-        },
-      ];
-      for (const quote of priorModelQuotes) {
-        if (
-          seenUiEntryIds.has(quote.messageId) ||
-          quotes.some((existing) => existing.messageId === quote.messageId)
-        ) {
-          continue;
-        }
-        pushBounded(quote);
-      }
-      if (modelPrevious.omittedMessages === true) omittedMessages = true;
-    }
     const modelWaitEntries: Array<{ id: string; text: string }> = [];
     for (const message of modelMessages) {
       if (message.role !== "tool" || !Array.isArray(message.content)) continue;
