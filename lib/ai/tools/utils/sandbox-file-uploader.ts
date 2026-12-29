@@ -63,6 +63,19 @@ const UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS = 30_000;
 // and its removal resolve the root this way so removal never needs the output.
 const UPLOAD_SNAPSHOT_ROOT_SHELL = `case "\${TMPDIR:-}" in /*) snapshot_root=$TMPDIR ;; *) snapshot_root=/tmp ;; esac`;
 
+// Git Bash can reject chmod even on a new directory. Inherit the current
+// user's local application data ACL instead of using an arbitrary temp mount.
+function uploadSnapshotRootShell(sandbox: AnySandbox): string {
+  if (!isCentrifugoSandbox(sandbox) || !sandbox.isWindows()) {
+    return UPLOAD_SNAPSHOT_ROOT_SHELL;
+  }
+  return [
+    'case "${LOCALAPPDATA:-}" in [A-Za-z]:[\\\\/]*) ;; *) exit 1 ;; esac',
+    'snapshot_root=$(/usr/bin/cygpath -u -- "$LOCALAPPDATA") || exit 1',
+    'case "$snapshot_root" in /*) ;; *) exit 1 ;; esac',
+  ].join("\n");
+}
+
 export type UploadedFileInfo = {
   url: string;
   fileId: Id<"files">;
@@ -828,9 +841,11 @@ async function createUploadSnapshot(
   // One byte past the limit is enough for the size check to reject a file
   // that grew too large, without copying all of it.
   const command = [
-    UPLOAD_SNAPSHOT_ROOT_SHELL,
+    uploadSnapshotRootShell(sandbox),
     `snapshot_dir="$snapshot_root"/${directoryName}`,
-    `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
+    isCentrifugoSandbox(sandbox) && sandbox.isWindows()
+      ? `umask 077 && mkdir -- "$snapshot_dir" || exit 1`
+      : `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
     `snapshot_path="$snapshot_dir"/${shellQuote(snapshotName)}`,
     `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${shellQuote(fullPath)} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
     `printf '${UPLOAD_SNAPSHOT_MARKER}%s %s\\n' "$snapshot_size" "$snapshot_dir"`,
@@ -883,7 +898,7 @@ async function removeUploadSnapshot(
   try {
     // Only the directory this upload named; never anything else.
     const result = await sandbox.commands.run(
-      `${UPLOAD_SNAPSHOT_ROOT_SHELL}\nrm -rf -- "$snapshot_root"/${directoryName}`,
+      `${uploadSnapshotRootShell(sandbox)}\nrm -rf -- "$snapshot_root"/${directoryName}`,
       {
         ...buildSandboxCommandOptions(sandbox),
         timeoutMs: UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS,

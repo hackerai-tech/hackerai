@@ -120,8 +120,6 @@ describe.each(
     let endpoint: string;
     let accepted: Buffer[];
     let statuses: number[];
-    let copyResult:
-      { exitCode: number; stdout: string; stderr: string } | undefined;
     let contentTypes: unknown[];
     let server: ReturnType<typeof createServer>;
     let warnings: jest.SpyInstance;
@@ -132,12 +130,11 @@ describe.each(
 
     beforeEach(async () => {
       directory = mkdtempSync(join(tmpdir(), "delivery-sigv4-"));
-      // The shell's own TMPDIR, so leftovers from a transfer are observable.
+      // Isolate both the POSIX temp root and the Windows per-user root.
       temporaryDirectory = join(directory, "tmp");
       mkdirSync(temporaryDirectory);
       accepted = [];
       statuses = [];
-      copyResult = undefined;
       contentTypes = [];
       warnings = jest
         .spyOn(console, "warn")
@@ -261,7 +258,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       }));
       jest.spyOn(sandbox.commands, "run").mockImplementation((command) => {
         const program = windows
-          ? `export TMPDIR="$(/usr/bin/cygpath -u "$FIXTURE_TMP")"\n` +
+          ? `export TMPDIR="$(/usr/bin/cygpath -u "$LOCALAPPDATA")"\n` +
             `curl() { "${curl}" "$@"; }\n${command}`
           : command;
         const spec = buildShellSpawn(shell, "-c", program);
@@ -277,23 +274,17 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
                 PATH: path,
                 TMPDIR: temporaryDirectory,
                 ...(windows && {
-                  FIXTURE_TMP: temporaryDirectory,
+                  LOCALAPPDATA: temporaryDirectory,
                   MSYS2_ARG_CONV_EXCL: "*",
                 }),
               },
             },
-            (error, stdout, stderr) => {
-              const result = {
+            (error, stdout, stderr) =>
+              resolve({
                 stdout,
                 stderr,
                 exitCode: error ? Number(error.code) || 1 : 0,
-              };
-              // Capture only the isolated fixture's copy command. Its output
-              // distinguishes a failed copy from an unreadable shell receipt.
-              if (command.includes("__HACKERAI_UPLOAD_SNAPSHOT__:"))
-                copyResult = result;
-              resolve(result);
-            },
+              }),
           ),
         );
       });
@@ -320,7 +311,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           refreshes.push(refresh);
         },
       }).catch((error) => {
-        throw new Error(JSON.stringify({ statuses, refreshes, copyResult }), {
+        throw new Error(JSON.stringify({ statuses, refreshes }), {
           cause: error,
         });
       });
