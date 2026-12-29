@@ -306,6 +306,32 @@ describe("operation channels", () => {
     expect(handle).toHaveBeenCalledTimes(2);
   });
 
+  it("lets sequenced command output overlap but keeps unsequenced output one at a time", async () => {
+    const sent = async (id: string, fields: Record<string, unknown>) => {
+      const publish = subs[subs.length - 1].publish;
+      publish.mockClear();
+      publish.mockReturnValue(new Promise(() => {}));
+      for (const sequence of [0, 1])
+        void router.publish({
+          type: "stdout",
+          commandId: id,
+          data: `${sequence}`,
+          ...fields,
+          sequence,
+        });
+      await jest.advanceTimersByTimeAsync(0);
+      return publish.mock.calls.map(([frame]) => frame.data);
+    };
+    await router.dispatch(request("sequenced"), jest.fn());
+    router.retainCommandOutput("sequenced");
+    expect(await sent("sequenced", { outputProtocol: "ack-v1" })).toEqual([
+      "0",
+      "1",
+    ]);
+    await router.dispatch(request("legacy"), jest.fn());
+    expect(await sent("legacy", {})).toEqual(["0"]);
+  });
+
   it.each([true, false])(
     "fails only the overflowing operation, stops its producer and suppresses success (isolated=%s)",
     async (isolated) => {

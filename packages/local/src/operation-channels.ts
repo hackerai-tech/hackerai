@@ -1,5 +1,6 @@
 import {
   CentrifugoPublishQueue,
+  fragmentCentrifugoMessage,
   isCentrifugoPublishTimeout,
   RelayOutputOverflowError,
 } from "./centrifugo-transport";
@@ -232,6 +233,7 @@ interface ChannelSubscription {
 
 type Route<S extends ChannelSubscription> = {
   subscription: S;
+  publishFragment: (fragment: unknown) => Promise<void>;
   queue: CentrifugoPublishQueue;
   timer: ReturnType<typeof setTimeout>;
   retainCommandOutput?: boolean;
@@ -352,39 +354,41 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
     // The queue replaces a non-Error rejection, dropping its code, so the
     // category of the last rejected readiness publish is recorded beforehand.
     let publishRejection: OperationReadinessRejectionCode = "unavailable";
-    const route: Route<S> = {
-      subscription,
-      queue: new CentrifugoPublishQueue(async (fragment) => {
-        // An exit can close this route while a cancellation ACK is queued
-        // behind it. Treat queued late replies like publish() treats replies
-        // arriving after close: discard them, never fall back to a shared
-        // channel. Actual subscription.publish failures still propagate.
+    const publishFragment = async (fragment: unknown) => {
+      // An exit can close this route while a cancellation ACK is queued
+      // behind it. Treat queued late replies like publish() treats replies
+      // arriving after close: discard them, never fall back to a shared
+      // channel. Actual subscription.publish failures still propagate.
+      if (this.stopped || this.routes.get(key) !== route) return;
+      try {
+        await subscription.publish(fragment);
+      } catch (error) {
+        const type = (fragment as Message).type;
+        if (type === "operation_ready" && this.onReadinessFailure)
+          publishRejection = readinessRejectionCode(error);
+        // Readiness and terminal controls are idempotent by operation ID. Never replay output
+        // chunks, fragments, or execution requests after uncertain delivery.
+        if (
+          !isCentrifugoPublishTimeout(error) ||
+          (type !== "exit" &&
+            type !== "command_cancel_result" &&
+            type !== "operation_ready")
+        )
+          throw error;
         if (this.stopped || this.routes.get(key) !== route) return;
         try {
           await subscription.publish(fragment);
-        } catch (error) {
-          const type = (fragment as Message).type;
+        } catch (retryError) {
           if (type === "operation_ready" && this.onReadinessFailure)
-            publishRejection = readinessRejectionCode(error);
-          // Readiness and terminal controls are idempotent by operation ID. Never replay output
-          // chunks, fragments, or execution requests after uncertain delivery.
-          if (
-            !isCentrifugoPublishTimeout(error) ||
-            (type !== "exit" &&
-              type !== "command_cancel_result" &&
-              type !== "operation_ready")
-          )
-            throw error;
-          if (this.stopped || this.routes.get(key) !== route) return;
-          try {
-            await subscription.publish(fragment);
-          } catch (retryError) {
-            if (type === "operation_ready" && this.onReadinessFailure)
-              publishRejection = readinessRejectionCode(retryError);
-            throw retryError;
-          }
+            publishRejection = readinessRejectionCode(retryError);
+          throw retryError;
         }
-      }),
+      }
+    };
+    const route: Route<S> = {
+      subscription,
+      publishFragment,
+      queue: new CentrifugoPublishQueue(publishFragment),
       timer: setTimeout(() => this.close(key), this.deadline(message, op)),
       retainFileResponse:
         op.kind === "file" && message.fileResponseAck === true,
@@ -547,7 +551,13 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       return;
     }
     try {
-      if (route) {
+      if (route?.retainCommandOutput && message.outputProtocol === "ack-v1") {
+        // The sender bounds how many of these are in flight, and the receiver
+        // checks their sequence, so they need not wait for each other here.
+        await Promise.all(
+          fragmentCentrifugoMessage(message).map(route.publishFragment),
+        );
+      } else if (route) {
         await route.queue.publish(message);
         if (END_TYPES.has(String(message.type)) && !route.retainCommandOutput)
           this.close(key);
