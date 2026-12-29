@@ -15,6 +15,11 @@ import {
 } from "./server-api";
 
 const CONTROL_OPERATION_TIMEOUT_MS = 5000;
+/**
+ * A connection slower than this to open repeats its early checks: an unsent
+ * permission expires after 90 s, and the online answer only gets older.
+ */
+const EARLY_CHECKS_MAX_AGE_MS = 5000;
 
 /** Publication completed, but the client's readiness reply was not observed. */
 export class RelayOperationReadinessTimeout extends Error {
@@ -31,6 +36,51 @@ export type IsolatedOperationPhase =
   | "operation_ready"
   | "ready_received";
 
+/** A Desktop operation's checks, started while its connection was opening. */
+export type EarlyDispatchChecks = Readonly<{
+  startedAt: number;
+  /** False once the host's readiness lapsed, even if it has returned since. */
+  hostStayedReady: () => boolean;
+  presence: ReturnType<typeof presenceViaCentrifugoServerApi>;
+  authorization: Promise<string>;
+}>;
+
+/**
+ * Start the online check and the one-time permission before the operation's
+ * relay connection is open. Neither needs it when both go over HTTP. Returns
+ * nothing when they must wait: without the HTTP API, or for a host that is not
+ * ready now. `request` must be exactly the one dispatched later.
+ */
+export function startEarlyDispatchChecks(
+  userId: string,
+  connectionId: string,
+  request: Record<string, unknown>,
+  { gate, signal }: { gate?: DesktopDispatchGate; signal?: AbortSignal },
+): EarlyDispatchChecks | undefined {
+  if (!isCentrifugoServerApiConfigured()) return;
+  if (gate && !gate.isReady()) return;
+  const epoch = gate?.readinessEpoch();
+  const presence = presenceViaCentrifugoServerApi(
+    sandboxConnectionChannel(userId, connectionId),
+    { timeoutMs: CONTROL_OPERATION_TIMEOUT_MS, signal },
+  );
+  const authorization = authorizeDesktopOperation(
+    userId,
+    connectionId,
+    request,
+  );
+  // Nothing awaits these when the connection fails or Stop comes first.
+  presence.catch(() => {});
+  authorization.catch(() => {});
+  return {
+    startedAt: Date.now(),
+    hostStayedReady: () =>
+      !gate || (gate.isReady() && gate.readinessEpoch() === epoch),
+    presence,
+    authorization,
+  };
+}
+
 /** Use the connection channel only while dispatching, then stop receiving its fanout. */
 export async function dispatchIsolatedOperation(
   client: Centrifuge,
@@ -43,7 +93,12 @@ export async function dispatchIsolatedOperation(
   onPhase?: (phase: IsolatedOperationPhase) => void,
   desktop = false,
   /** The run's live host readiness; a wait it imposes ends on this signal. */
-  readiness?: { gate?: DesktopDispatchGate; signal?: AbortSignal },
+  readiness?: {
+    gate?: DesktopDispatchGate;
+    signal?: AbortSignal;
+    /** From startEarlyDispatchChecks, for this same request. */
+    early?: EarlyDispatchChecks;
+  },
 ): Promise<void> {
   const observe = (phase: IsolatedOperationPhase) => {
     try {
@@ -82,23 +137,44 @@ export async function dispatchIsolatedOperation(
   }
   try {
     observe("control_ready");
-    await awaitDispatchReadiness(readiness?.gate, readiness?.signal);
-    if (control) {
-      await control.ready(CONTROL_OPERATION_TIMEOUT_MS);
+    const early = readiness?.early;
+    let authorizationId: string | undefined;
+    let checked = false;
+    if (
+      early?.hostStayedReady() &&
+      Date.now() - early.startedAt <= EARLY_CHECKS_MAX_AGE_MS
+    ) {
+      try {
+        observe("presence");
+        if (!presenceHasConnectionId(await early.presence, connectionId))
+          throw new LocalCommandRelayUnsubscribedError(connectionId);
+        observe("publish");
+        authorizationId = await early.authorization;
+        checked = early.hostStayedReady();
+      } catch (error) {
+        // Neither answer counts, not even a failure, once readiness lapsed.
+        if (early.hostStayedReady()) throw error;
+      }
     }
-    observe("presence");
-    const presence = useServerApi
-      ? await presenceViaCentrifugoServerApi(channel, {
-          timeoutMs: CONTROL_OPERATION_TIMEOUT_MS,
-          signal: readiness?.signal,
-        })
-      : await control!.presence();
-    if (!presenceHasConnectionId(presence, connectionId))
-      throw new LocalCommandRelayUnsubscribedError(connectionId);
-    observe("publish");
-    const authorizationId = desktop
-      ? await authorizeDesktopOperation(userId, connectionId, request)
-      : undefined;
+    if (!checked) {
+      await awaitDispatchReadiness(readiness?.gate, readiness?.signal);
+      if (control) {
+        await control.ready(CONTROL_OPERATION_TIMEOUT_MS);
+      }
+      observe("presence");
+      const presence = useServerApi
+        ? await presenceViaCentrifugoServerApi(channel, {
+            timeoutMs: CONTROL_OPERATION_TIMEOUT_MS,
+            signal: readiness?.signal,
+          })
+        : await control!.presence();
+      if (!presenceHasConnectionId(presence, connectionId))
+        throw new LocalCommandRelayUnsubscribedError(connectionId);
+      observe("publish");
+      authorizationId = desktop
+        ? await authorizeDesktopOperation(userId, connectionId, request)
+        : undefined;
+    }
     const fragments = fragmentCentrifugoMessage({
       ...request,
       ...(authorizationId ? { authorizationId } : {}),

@@ -65,6 +65,35 @@ jest.mock("@/app/contexts/GlobalState", () => {
       ...original.useGlobalState(),
       ...mockSandboxState,
     }),
+    useGlobalStateCore: () => ({
+      ...original.useGlobalStateCore(),
+      ...mockSandboxState,
+    }),
+    useSidebarVisibility: () => {
+      const visibility = original.useSidebarVisibility();
+      return {
+        sidebarOpen:
+          "sidebarOpen" in mockSandboxState
+            ? Boolean(mockSandboxState.sidebarOpen)
+            : visibility.sidebarOpen,
+        sidebarExplicitCloseCount:
+          "sidebarExplicitCloseCount" in mockSandboxState
+            ? (mockSandboxState.sidebarExplicitCloseCount ?? 0)
+            : visibility.sidebarExplicitCloseCount,
+        isGoalSidebar:
+          "sidebarContent" in mockSandboxState
+            ? Boolean(
+                mockSandboxState.sidebarContent &&
+                "kind" in mockSandboxState.sidebarContent &&
+                mockSandboxState.sidebarContent.kind === "goal",
+              )
+            : visibility.isGoalSidebar,
+      };
+    },
+    useGlobalStateActions: () => ({
+      ...original.useGlobalStateActions(),
+      ...mockSandboxState,
+    }),
   };
 });
 

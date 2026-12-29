@@ -36,6 +36,7 @@ const logLeaseFailure = (
 };
 
 const lastLeaseRefreshedAt = new WeakMap<Sandbox, number>();
+const inFlightCacheRefreshes = new WeakMap<Sandbox, Promise<boolean>>();
 const activeRunHeartbeats = new Set<() => Sandbox | null>();
 
 export const markE2BSandboxLeaseFresh = (sandbox: Sandbox): void => {
@@ -55,10 +56,13 @@ const hasActiveRunLeaseHeartbeat = (sandbox: Sandbox): boolean => {
 
 export const refreshE2BSandboxLease = async (
   sandbox: Sandbox,
+  options?: { skipWorkspaceFenceCheck?: boolean },
 ): Promise<number> => {
   // Renew the shared activity fence before extending the provider lease. A
   // worker with a stale SDK object must not revive a source after cutover.
-  await refreshE2BWorkspaceLease(sandbox);
+  if (!options?.skipWorkspaceFenceCheck) {
+    await refreshE2BWorkspaceLease(sandbox);
+  }
   await sandbox.setTimeout(BASH_SANDBOX_AUTOPAUSE_TIMEOUT, {
     requestTimeoutMs: E2B_SANDBOX_LEASE_REQUEST_TIMEOUT_MS,
   });
@@ -71,29 +75,56 @@ export const refreshE2BSandboxLeaseBestEffort = async (
   options: {
     source: E2BSandboxLeaseRefreshSource;
     logFailure?: boolean;
+    skipWorkspaceFenceCheck?: boolean;
   },
 ): Promise<boolean> => {
-  if (
-    (options.source === "default_manager_cache" ||
-      options.source === "hybrid_manager_cache") &&
-    Date.now() - (lastLeaseRefreshedAt.get(sandbox) ?? -Infinity) <
-      E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS
-  ) {
-    return true;
-  }
-  try {
-    await refreshE2BSandboxLease(sandbox);
-    return true;
-  } catch (error) {
-    if (options.logFailure !== false) {
-      logLeaseFailure(
-        "e2b_sandbox_lease_refresh_failed",
-        sandbox,
-        error,
-        options.source,
-      );
+  const isCacheSource =
+    options.source === "default_manager_cache" ||
+    options.source === "hybrid_manager_cache";
+  if (isCacheSource) {
+    const lastRefreshed = lastLeaseRefreshedAt.get(sandbox);
+    if (lastRefreshed !== undefined) {
+      const elapsed = Date.now() - lastRefreshed;
+      if (elapsed >= 0 && elapsed < E2B_SANDBOX_LEASE_HEARTBEAT_INTERVAL_MS) {
+        return true;
+      }
     }
-    return false;
+    const existing = inFlightCacheRefreshes.get(sandbox);
+    if (existing) {
+      return existing;
+    }
+  }
+
+  const run = (async () => {
+    try {
+      await refreshE2BSandboxLease(sandbox, {
+        skipWorkspaceFenceCheck: options.skipWorkspaceFenceCheck,
+      });
+      return true;
+    } catch (error) {
+      if (options.logFailure !== false) {
+        logLeaseFailure(
+          "e2b_sandbox_lease_refresh_failed",
+          sandbox,
+          error,
+          options.source,
+        );
+      }
+      return false;
+    }
+  })();
+
+  if (!isCacheSource) {
+    return run;
+  }
+
+  inFlightCacheRefreshes.set(sandbox, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightCacheRefreshes.get(sandbox) === run) {
+      inFlightCacheRefreshes.delete(sandbox);
+    }
   }
 };
 

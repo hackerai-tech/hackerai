@@ -13,13 +13,6 @@ export function abuseIntakeEnabled(): boolean {
   }
 }
 
-export function abuseFingerprint(purpose: string, value: string): string {
-  const config = abuseEvidenceKeyring();
-  return createHmac("sha256", Buffer.from(config.keys[config.active], "hex"))
-    .update(`${purpose}\0${value}`)
-    .digest("hex");
-}
-
 /** Retained keys preserve retry identity and limiter continuity during rotation. */
 export function abuseFingerprints(purpose: string, value: string): string[] {
   const config = abuseEvidenceKeyring();

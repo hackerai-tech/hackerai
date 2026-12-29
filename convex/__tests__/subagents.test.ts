@@ -52,6 +52,7 @@ const {
   consumePendingMessagesForBackend,
   failUnattachedForBackend,
   finishForBackend,
+  getAuthSnapshotForBackend,
   getForBackend,
   getForParentBackend,
   getMessagesOwned,
@@ -2136,5 +2137,81 @@ describe("subagent wire-byte projections", () => {
         subagentId: ownedRow.subagent_id,
       }),
     ).resolves.toBeNull();
+  });
+
+  it("returns only minimal auth fields from getAuthSnapshotForBackend (>99% byte cut vs getForBackend)", async () => {
+    const bulkyRow = makeSubagentRow();
+    const makeCtx = (row: unknown) => ({
+      db: {
+        query: jest.fn(() => ({
+          withIndex: jest.fn(() => ({
+            first: jest.fn<any>().mockResolvedValue(row),
+          })),
+        })),
+      },
+    });
+
+    const full = await getForBackend.handler(makeCtx(bulkyRow) as any, {
+      serviceKey: "service-key",
+      subagentId: bulkyRow.subagent_id,
+    });
+    const snapshot = await getAuthSnapshotForBackend.handler(
+      makeCtx(bulkyRow) as any,
+      {
+        serviceKey: "service-key",
+        subagentId: bulkyRow.subagent_id,
+      },
+    );
+
+    expect(snapshot).toEqual({
+      status: bulkyRow.status,
+      parent_trigger_run_id: bulkyRow.parent_trigger_run_id,
+      trigger_run_id: bulkyRow.trigger_run_id,
+    });
+    expect(Object.keys(snapshot!).sort()).toEqual([
+      "parent_trigger_run_id",
+      "status",
+      "trigger_run_id",
+    ]);
+    const fullBytes = Buffer.byteLength(JSON.stringify(full), "utf8");
+    const snapBytes = Buffer.byteLength(JSON.stringify(snapshot), "utf8");
+    expect(snapBytes).toBeLessThan(fullBytes * 0.01);
+
+    expect(
+      await getAuthSnapshotForBackend.handler(makeCtx(null) as any, {
+        serviceKey: "service-key",
+        subagentId: "missing",
+      }),
+    ).toBeNull();
+  });
+
+  it("skips reading subagent_runs in consumePendingMessagesForBackend when no pending messages exist", async () => {
+    const queriedTables: string[] = [];
+    const ctx = {
+      db: {
+        query: jest.fn((table: string) => {
+          queriedTables.push(table);
+          return {
+            withIndex: jest.fn(() => ({
+              first: jest.fn<any>().mockResolvedValue(makeSubagentRow()),
+              order: jest.fn(() => ({
+                take: jest.fn<any>().mockResolvedValue([]),
+              })),
+            })),
+          };
+        }),
+        patch: jest.fn<any>().mockResolvedValue(undefined),
+      },
+    };
+
+    const result = await consumePendingMessagesForBackend.handler(ctx as any, {
+      serviceKey: "service-key",
+      subagentId: "sa_active_01",
+      triggerRunId: "child-run-1",
+    });
+
+    expect(result).toEqual([]);
+    expect(queriedTables).toEqual(["subagent_messages"]);
+    expect(ctx.db.patch).not.toHaveBeenCalled();
   });
 });

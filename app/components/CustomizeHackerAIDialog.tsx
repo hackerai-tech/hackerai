@@ -67,10 +67,13 @@ export const CustomizeHackerAIDialog = ({
     try {
       setIsSaving(true);
 
+      // An omitted field keeps its saved value, so an emptied one is sent as "".
+      // Until the saved values have loaded, an empty field was not emptied.
+      const cleared = userCustomization ? "" : undefined;
       await saveCustomization({
-        nickname: nickname || undefined,
-        occupation: occupation || undefined,
-        additional_info: additionalInfo || undefined,
+        nickname: nickname || cleared,
+        occupation: occupation || cleared,
+        additional_info: additionalInfo || cleared,
       });
       onOpenChange(false);
     } catch (error) {

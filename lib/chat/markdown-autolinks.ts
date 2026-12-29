@@ -107,6 +107,7 @@ const MASKED = new RegExp(
 );
 
 const URL_START = /https?:\/\/|www\./iy;
+const BARE_URL_CANDIDATE = /https?:\/\/|www\./i;
 const WWW_PREVIOUS = /[\s(*_[\]~]/;
 const ASCII_LETTER = /[A-Za-z]/;
 const TRAILING_PUNCTUATION = /[!"'*,.:?\]_~]/;
@@ -136,9 +137,12 @@ function bareUrlEnd(text: string, start: number): number {
 
 /** Drop the trailing punctuation GFM leaves outside the link. */
 function linkedEnd(text: string, start: number, end: number): number {
-  let unbalanced =
-    text.slice(start, end).split(")").length -
-    text.slice(start, end).split("(").length;
+  let unbalanced = 0;
+  for (let i = start; i < end; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 41 /* ')' */) unbalanced++;
+    else if (code === 40 /* '(' */) unbalanced--;
+  }
   while (end > start) {
     const character = text[end - 1];
     if (character === ")" && unbalanced > 0) {
@@ -174,7 +178,17 @@ function runEnd(text: string, start: number): number {
  * formatting instead of ending the URL.
  */
 function maskRepairDelimiters(text: string, repairEmphasis: boolean): string {
-  if (text.search(MASKED) !== -1) return text;
+  const hasUrlDelimiters = text.includes("_") || text.includes("~");
+  const hasAsteriskRun = repairEmphasis && text.includes("****");
+  if (!hasUrlDelimiters && !hasAsteriskRun) return text;
+  if (!hasAsteriskRun && !BARE_URL_CANDIDATE.test(text)) return text;
+  if (
+    text.includes(UNDERSCORE_MASK) ||
+    text.includes(TILDE_MASK) ||
+    text.includes(ASTERISK_MASK)
+  ) {
+    return text;
+  }
   const open: Record<string, boolean> = { _: false, "~": false };
   const unclosedCodeRuns = new Set<number>();
   let output = "";
@@ -220,34 +234,50 @@ function maskRepairDelimiters(text: string, repairEmphasis: boolean): string {
       }
       index = end;
     } else {
-      const end = /[hw]/i.test(character) ? bareUrlEnd(text, index) : -1;
+      const end =
+        character === "h" ||
+        character === "H" ||
+        character === "w" ||
+        character === "W"
+          ? bareUrlEnd(text, index)
+          : -1;
       if (end === -1) {
         index++;
         continue;
       }
       const linked = linkedEnd(text, index, end);
-      output +=
-        text.slice(copied, index) +
-        text.slice(index, linked).replace(/[_~]/g, (found) => MASKS[found]);
-      const hasPath = hasPathAfterHost(text.slice(index, linked));
-      index = linked;
+      const urlText = text.slice(index, linked);
+      const maskedUrl =
+        urlText.includes("_") || urlText.includes("~")
+          ? urlText.replace(/[_~]/g, (found) => MASKS[found])
+          : urlText;
+      const hasPath = hasPathAfterHost(urlText);
+      const urlModified = maskedUrl !== urlText;
+      let suffixEnd = linked;
+      let suffixOut = "";
+      let suffixModified = false;
       // The suffix run: `_` and `~` sub-runs right after the linked path.
-      while (hasPath && (text[index] === "_" || text[index] === "~")) {
-        const delimiter = text[index];
-        const subRunEnd = runEnd(text, index);
-        const subRun = text.slice(index, subRunEnd);
+      while (hasPath && (text[suffixEnd] === "_" || text[suffixEnd] === "~")) {
+        const delimiter = text[suffixEnd];
+        const subRunEnd = runEnd(text, suffixEnd);
+        const subRun = text.slice(suffixEnd, subRunEnd);
         if (repairEmphasis && open[delimiter]) {
           open[delimiter] = false;
-          output += subRun;
+          suffixOut += subRun;
         } else {
-          output += MASKS[delimiter].repeat(subRun.length);
+          suffixOut += MASKS[delimiter].repeat(subRun.length);
+          suffixModified = true;
         }
-        index = subRunEnd;
+        suffixEnd = subRunEnd;
       }
-      copied = index;
+      if (urlModified || suffixModified) {
+        output += text.slice(copied, index) + maskedUrl + suffixOut;
+        copied = suffixEnd;
+      }
+      index = suffixEnd;
     }
   }
-  return output + text.slice(copied);
+  return copied === 0 ? text : output + text.slice(copied);
 }
 
 function restoreRepairDelimiters(text: string): string {

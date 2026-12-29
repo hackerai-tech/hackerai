@@ -38,7 +38,7 @@ import {
   type SubscriptionTier,
 } from "@/types/chat";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
@@ -431,7 +431,7 @@ const ModelOptionList = ({
 export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
   const [open, setOpen] = useState(false);
   const [maxAccessDialogOpen, setMaxAccessDialogOpen] = useState(false);
-  const { subscription } = useGlobalState();
+  const { subscription } = useGlobalStateCoreCompat();
   const billingEnabled = useBillingEnabled();
   const isMobile = Boolean(useIsMobile());
 

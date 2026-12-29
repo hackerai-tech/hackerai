@@ -1325,6 +1325,19 @@ export const createFindingForBackend = mutation({
   },
 });
 
+async function resolveFindingChatTitle(
+  ctx: QueryCtx,
+  userId: string,
+  chatId: string,
+): Promise<string> {
+  // Prefer compact, write-quiet finding_sources rows so live finding queries
+  // avoid subscribing to frequently mutated chats documents.
+  const source = await getFindingSource(ctx, userId, chatId);
+  if (source) return source.chat_title;
+  const chat = await getChat(ctx, chatId);
+  return chat?.title ?? "Deleted chat";
+}
+
 export const getFinding = query({
   args: { findingId: v.string() },
   handler: async (ctx, args) => {
@@ -1335,8 +1348,12 @@ export const getFinding = query({
     const finding = await getFindingByPublicId(ctx, args.findingId);
     if (!finding || finding.user_id !== identity.subject) return null;
 
-    const chat = await getChat(ctx, finding.chat_id);
-    return toFindingDetail(finding, chat?.title ?? "Deleted chat");
+    const chatTitle = await resolveFindingChatTitle(
+      ctx,
+      identity.subject,
+      finding.chat_id,
+    );
+    return toFindingDetail(finding, chatTitle);
   },
 });
 
@@ -1743,6 +1760,11 @@ export const deleteFinding = mutation({
     });
     await ctx.scheduler.runAfter(
       0,
+      internal.findingIndependentChecks.deleteForFinding,
+      { findingId: finding.finding_id, userId: identity.subject },
+    );
+    await ctx.scheduler.runAfter(
+      0,
       internal.findingBountyReports.deleteForFinding,
       { findingId: finding.finding_id, userId: identity.subject },
     );
@@ -1827,6 +1849,7 @@ const REATTACHED_CHILD_TABLES = [
   "finding_bounty_reports",
   "finding_variant_hunts",
   "finding_agent_retest_runs",
+  "finding_independent_checks",
 ] as const;
 
 /** Reattach finding child records after a surviving canonical finding changes owning chat. */
@@ -1870,7 +1893,10 @@ export const reattachFindingChildChats = internalMutation({
     });
     for (const row of batch.page) {
       if (row.user_id === args.userId && row.chat_id !== finding.chat_id) {
-        if (table === "finding_bounty_reports") {
+        if (
+          table === "finding_bounty_reports" ||
+          table === "finding_independent_checks"
+        ) {
           await ctx.db.patch(row._id, { chat_id: finding.chat_id });
         } else {
           const sourceRow = row as
@@ -2025,18 +2051,37 @@ export const getFindingSummaries = query({
         message: `Request at most ${MAX_SUMMARY_FINDING_IDS} findings`,
       });
     const findingIds = [...new Set(args.findingIds)];
-    const summaries = await Promise.all(
-      findingIds.map(async (findingId) => {
-        const finding = await getFindingByPublicId(ctx, findingId);
-        if (!finding || finding.user_id !== identity.subject) return null;
-        const chat = await getChat(ctx, finding.chat_id);
-        return {
-          ...toFindingSummary(finding, chat?.title ?? "Deleted chat"),
-          updated_at: finding.updated_at,
-        };
-      }),
+    const ownedFindings = (
+      await Promise.all(
+        findingIds.map(async (findingId) => {
+          const finding = await getFindingByPublicId(ctx, findingId);
+          return finding && finding.user_id === identity.subject
+            ? finding
+            : null;
+        }),
+      )
+    ).filter((finding) => finding !== null);
+    const uniqueChatIds = [
+      ...new Set(ownedFindings.map((finding) => finding.chat_id)),
+    ];
+    const chatTitles = new Map(
+      await Promise.all(
+        uniqueChatIds.map(
+          async (chatId) =>
+            [
+              chatId,
+              await resolveFindingChatTitle(ctx, identity.subject, chatId),
+            ] as const,
+        ),
+      ),
     );
-    return summaries.filter((summary) => summary !== null);
+    return ownedFindings.map((finding) => ({
+      ...toFindingSummary(
+        finding,
+        chatTitles.get(finding.chat_id) ?? "Deleted chat",
+      ),
+      updated_at: finding.updated_at,
+    }));
   },
 });
 const reportDetailValidator = v.object({
