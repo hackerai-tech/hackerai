@@ -298,10 +298,11 @@ export class PtySessionManager {
 
   /**
    * Let saves that were left open behind their results settle. Call it before
-   * anything new is sent to the computer. If the network drops while such a
-   * save is subscribing there, that computer drops its whole connection 5 s
-   * later, and with it a request sent in the meantime: it never runs, and its
-   * outcome is unknown. A settled save shows that the computer answers again.
+   * anything new is sent to the computer. If the network drops while that
+   * computer is still unsubscribing from the finished command, it drops its
+   * whole connection 5 s later, and with it a request sent in the meantime:
+   * it never runs, and its outcome is unknown. A settled save shows that the
+   * computer answers again.
    *
    * Throws StoppedBeforeRequestError after Stop, so that no caller can send
    * its request by forgetting to check.
@@ -669,7 +670,17 @@ export class PtySessionManager {
     await this.killAndRemove(session, "close");
   }
 
-  async closeAll(chatId: string): Promise<void> {
+  /**
+   * Close every terminal and wait for its record writes.
+   *
+   * `waitForLateSaves: false` leaves saves behind an already returned result
+   * open. They stay owned here, so only a caller that has a later closeAll
+   * before its process can stop may pass it.
+   */
+  async closeAll(
+    chatId: string,
+    options?: { waitForLateSaves?: boolean },
+  ): Promise<void> {
     const sessions = Array.from(this.chats.get(chatId)?.values() ?? []);
     const pending = [...(this.pendingCreates.get(chatId) ?? [])];
     const groups = new Set([
@@ -694,10 +705,33 @@ export class PtySessionManager {
     const results = await Promise.allSettled(
       sessions.map((s) => this.killAndRemove(s, "closeAll")),
     );
-    // The short checkpoint wait bounds a tool call, not receiver lifetime.
-    // Await actual transports, including coalesced final writes, under their
-    // existing deadlines. Already dispatched native work is never replayed.
-    // Only a computer that is gone ends the wait early, even midway.
+    await this.drainRecordWork(
+      options?.waitForLateSaves === false
+        ? [...groups].filter((work) => !work.finished)
+        : groups,
+    );
+    const failure = results.find((result) => result.status === "rejected");
+    if (failure?.status === "rejected") throw failure.reason;
+  }
+
+  /**
+   * Resolves once the saves left open behind their results have landed or the
+   * computer is gone. Undefined if none is open.
+   */
+  lateSaves(chatId: string): Promise<void> | undefined {
+    const late = [...(this.recordWork.get(chatId) ?? [])].filter(
+      (work) => work.finished,
+    );
+    return late.length ? this.drainRecordWork(late) : undefined;
+  }
+
+  /**
+   * The short checkpoint wait bounds a tool call, not receiver lifetime.
+   * Await actual transports, including coalesced final writes, under their
+   * existing deadlines. Already dispatched native work is never replayed.
+   * Only a computer that is gone ends the wait early, even midway.
+   */
+  private async drainRecordWork(groups: Iterable<RecordWork>): Promise<void> {
     for (const work of groups) {
       const { signal } = work.computerGone;
       const gone = new Promise<void>((resolve) =>
@@ -706,8 +740,6 @@ export class PtySessionManager {
       while (work.pending.size && !signal.aborted)
         await Promise.race([Promise.allSettled([...work.pending]), gone]);
     }
-    const failure = results.find((result) => result.status === "rejected");
-    if (failure?.status === "rejected") throw failure.reason;
   }
 
   /** At most three observations per session; a wait deadline is not a failed write. */

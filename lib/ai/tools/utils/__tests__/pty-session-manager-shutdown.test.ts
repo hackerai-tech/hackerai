@@ -308,4 +308,55 @@ describe("terminal record work before the run suspends", () => {
       expect(saved).toEqual(["other:completed"]);
     },
   );
+
+  it("can close without the late save only: a running command is still ended and recorded first, and the next close finds the late save", async () => {
+    const manager = new PtySessionManager();
+    const saved: string[] = [];
+    await finishCommand(manager, 9_000, saved);
+    const handle = createCommandSessionHandle({
+      kill: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        handle.resolveExit(130);
+        return true;
+      },
+    });
+    await manager.create("chat", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "sleep 60",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save: async (record) => {
+          // Longer than ending the command waits for it.
+          await new Promise((resolve) => setTimeout(resolve, 6_000));
+          saved.push(`running command:${record.status}`);
+          return "/qa/record.json";
+        },
+        prune: async () => {},
+        checkpointOnStart: false,
+      },
+    });
+
+    const startedAt = Date.now();
+    const closed: Array<{ afterMs: number; saved: string[] }> = [];
+    const close = (options?: { waitForLateSaves: boolean }) =>
+      manager.closeAll("chat", options).then(() => {
+        closed.push({ afterMs: Date.now() - startedAt, saved: [...saved] });
+      });
+    void close({ waitForLateSaves: false }).then(() => close());
+    await jest.advanceTimersByTimeAsync(9_000);
+
+    expect(manager.list("chat")).toEqual([]);
+    expect(closed).toEqual([
+      { afterMs: 6_200, saved: ["running command:stopped"] },
+      {
+        afterMs: 9_000,
+        saved: ["running command:stopped", "chat:completed"],
+      },
+    ]);
+  });
 });

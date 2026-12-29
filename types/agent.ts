@@ -40,11 +40,23 @@ export type SandboxHealthCheckToken = {
   readonly generation: number;
 };
 
+/** Record saves still open on the user's computer when a run's outcome is set. */
+export type LateLocalSaves = {
+  settled: Promise<void>;
+  /** The computer was lost meanwhile. This no longer changes the outcome. */
+  onLost: () => void;
+};
+
 export interface SandboxManager {
-  /** End this run when its local connection is lost; a successor requires a new run. */
+  /**
+   * End this run when its local connection is lost; a successor requires a new
+   * run. Call the returned function once the run's outcome is set: a loss no
+   * longer changes it, and nothing more is sent to the computer once the
+   * `lateSaves`, if any, have settled.
+   */
   stopOnLocalDisconnect?(
     onLost: (error: LocalConnectionLostError) => void,
-  ): () => void;
+  ): (lateSaves?: LateLocalSaves) => void;
   /**
    * Before a run completes, freshly verify its watched local connection.
    * Resolves when no connection is watched; rejects with the run's

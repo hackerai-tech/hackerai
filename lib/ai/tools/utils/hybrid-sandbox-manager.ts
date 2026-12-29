@@ -22,6 +22,7 @@ import type {
   AnySandbox,
   SandboxBootInfo,
   SandboxInfo,
+  LateLocalSaves,
   SandboxManager,
   SandboxType,
   SubscriptionTier,
@@ -438,7 +439,7 @@ export class HybridSandboxManager implements SandboxManager {
 
   stopOnLocalDisconnect(
     onLost: (error: LocalConnectionLostError) => void,
-  ): () => void {
+  ): (lateSaves?: LateLocalSaves) => void {
     this.onLocalConnectionLost = onLost;
     if (this.currentConnectionId) {
       const sandbox =
@@ -455,16 +456,22 @@ export class HybridSandboxManager implements SandboxManager {
         capabilities: info?.capabilities,
       });
     }
-    return () => {
-      // The stopped watch stays attached: a run-owned sandbox captured by
-      // queued or later work can never publish after the run ends.
-      this.localConnectionWatch?.stop();
-      this.gatedSandboxes.clear();
-      this.onLocalConnectionLost = undefined;
+    return (lateSaves) => {
       // A local acquisition still pending must not publish its sandbox, and
       // none may start: a new run owns a new manager.
       this.localMonitoringEnded = true;
       this.localAcquisitionGeneration++;
+      const stop = () => {
+        // The stopped watch stays attached: a run-owned sandbox captured by
+        // queued or later work can never publish after the run ends.
+        this.localConnectionWatch?.stop();
+        this.gatedSandboxes.clear();
+        this.onLocalConnectionLost = undefined;
+      };
+      if (!lateSaves) return stop();
+      // One save is several requests, and a stopped watch refuses the rest.
+      this.onLocalConnectionLost = lateSaves.onLost;
+      void lateSaves.settled.then(stop, stop);
     };
   }
 
