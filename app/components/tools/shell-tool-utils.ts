@@ -409,31 +409,35 @@ const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
 ]);
 
 // The notice for output that could not be saved, exactly as written by
-// terminal-output-saver.ts, and what the sidebar shows instead. A second line
-// can give the reason, with more instructions to the Agent.
+// terminal-output-saver.ts, and what the sidebar shows instead.
 const OUTPUT_NOT_SAVED_NOTICE =
   "\n[Full terminal output could not be saved. The output below is truncated. Do not rerun the original command unchanged. If the omitted content is necessary, use a safe, read-only follow-up with narrower output, filters, or line ranges. Otherwise, explain the limitation and continue.]";
 const OUTPUT_NOT_SAVED_SHOWN =
   "\n[Full terminal output could not be saved. The output below is truncated.]";
-const OUTPUT_NOT_SAVED_REASON_REPLACEMENTS = [
+// One of these lines can follow, also word for word.
+const OUTPUT_NOT_SAVED_REASONS = [
   [
-    " Tell the user. Do not change permissions or ownership to work around this.]",
-    "]",
+    "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+    "\n[Cloud workspace permissions blocked creation of the output folder.]",
   ],
   [
-    " Tell the user before attempting more writes. Do not delete files without their permission.]",
-    "]",
+    "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+    "\n[The Cloud workspace is out of storage space.]",
   ],
   [
-    " Do not use sudo or remove another user's files to bypass the checks.]",
-    "]",
+    "\n[Private artifact storage preparation failed. Check the local client's startup storage diagnostics, resolve the reported ownership or filesystem problem, then restart and reconnect the client. Do not use sudo or remove another user's files to bypass the checks.]",
+    "\n[Private artifact storage preparation failed. Check the local client's startup storage diagnostics, resolve the reported ownership or filesystem problem, then restart and reconnect the client.]",
   ],
-  [" Ask the user to restart or update", " Restart or update"],
-  [" Do not work around the private-storage guard.]", "]"],
-  [" Ask the user to reconnect", " Reconnect"],
-  [" Do not bypass the ownership checks.]", "]"],
+  [
+    "\n[Desktop file access is unavailable. Ask the user to restart or update the Desktop app and reconnect this computer. Do not work around the private-storage guard.]",
+    "\n[Desktop file access is unavailable. Restart or update the Desktop app and reconnect this computer.]",
+  ],
+  [
+    "\n[The local client has not enabled private artifact storage. Ask the user to reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error. Do not bypass the ownership checks.]",
+    "\n[The local client has not enabled private artifact storage. Reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error.]",
+  ],
 ] as const;
-// Longer than any notice with its reason, so long output is never searched.
+// Longer than the notice with any reason, so long output is never searched.
 const OUTPUT_NOT_SAVED_MAX_LEN = 1_000;
 
 function showOutputNotSavedNotice(output: string): string {
@@ -446,17 +450,12 @@ function showOutputNotSavedNotice(output: string): string {
       );
   if (start < 0) return output;
   const end = start + OUTPUT_NOT_SAVED_NOTICE.length;
-  const reason =
-    /^\n\[[^\]]*\]/.exec(
-      output.slice(end, end + OUTPUT_NOT_SAVED_MAX_LEN),
-    )?.[0] ?? "";
+  const [reason, shownReason] = OUTPUT_NOT_SAVED_REASONS.find(([line]) =>
+    output.startsWith(line, end),
+  ) ?? ["", ""];
   const rest = output.slice(end + reason.length);
   // Anywhere else, the same text is the command's own output.
   if (start > 0 && rest.trim()) return output;
-  const shownReason = OUTPUT_NOT_SAVED_REASON_REPLACEMENTS.reduce(
-    (text, [agent, user]) => text.replace(agent, user),
-    reason,
-  );
   return output.slice(0, start) + OUTPUT_NOT_SAVED_SHOWN + shownReason + rest;
 }
 

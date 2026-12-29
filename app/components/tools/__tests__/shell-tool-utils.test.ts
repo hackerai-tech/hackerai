@@ -13,6 +13,7 @@ import {
   CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE,
   describeCloudUnavailability,
 } from "@/lib/ai/tools/utils/cloud-unavailability-message";
+import { FULL_OUTPUT_SAVE_FAILED_MESSAGE as OUTPUT_NOT_SAVED } from "@/lib/ai/tools/utils/terminal-output-saver";
 import type { SidebarTerminal } from "@/types";
 
 describe("terminal shell tool display helpers", () => {
@@ -292,12 +293,24 @@ describe("terminal shell tool display helpers", () => {
     "grep result:\n[Full terminal output could not be saved. Do not bypass the ownership checks.]\nThis line came from the command.",
     "grep result:\n[Full terminal output could not be saved. Do not bypass the ownership checks.]",
     "\n[Full terminal output could not be saved. Do not bypass the ownership checks.]\nThis line came from the command.",
+    `cat log${OUTPUT_NOT_SAVED}\nThis line came from the command.`,
   ])(
     "does not remove similar prose that the command printed",
     (commandOutput) => {
       expect(stripAgentOnlyTerminalGuidance(commandOutput)).toBe(commandOutput);
     },
   );
+
+  it("keeps bracketed command output right after the notice for unsaved output", () => {
+    const commandOutput =
+      '\n[\n  "Ask the user to reconnect. Do not bypass the ownership checks."\n]';
+
+    expect(
+      stripAgentOnlyTerminalGuidance(OUTPUT_NOT_SAVED + commandOutput),
+    ).toBe(
+      `\n[Full terminal output could not be saved. The output below is truncated.]${commandOutput}`,
+    );
+  });
 });
 
 describe("terminal display text source", () => {
