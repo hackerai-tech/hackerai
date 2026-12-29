@@ -4853,6 +4853,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 signedContentLength,
                 reportDesktopHttp:
                   !windows && this.connectionInfo.isDesktop === true,
+                desktopWindowsBash:
+                  windows && this.connectionInfo.isDesktop === true,
               });
         if (!windows && this.connectionInfo.isDesktop === true) {
           command = wrapDesktopPosixUpload(command);
