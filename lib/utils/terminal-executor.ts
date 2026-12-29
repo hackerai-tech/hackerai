@@ -1,6 +1,5 @@
 import {
-  STREAM_MAX_TOKENS,
-  TOOL_DEFAULT_MAX_TOKENS,
+  TERMINAL_OUTPUT_MAX_TOKENS,
   TRUNCATION_MESSAGE,
   TIMEOUT_MESSAGE,
   safeCountTokens,
@@ -50,23 +49,14 @@ export const sliceTail = (text: string, chars: number): string => {
 export const createTerminalHandler = (
   onOutput: (output: string) => void | Promise<void>,
   options: {
-    maxTokens?: number;
     timeoutSeconds?: number;
     onTimeout?: () => void;
-    /** Called once when the output passes the default limit. */
-    onLargeOutput?: () => void;
   } = {},
 ) => {
-  const {
-    maxTokens = STREAM_MAX_TOKENS,
-    timeoutSeconds,
-    onTimeout,
-    onLargeOutput,
-  } = options;
+  const { timeoutSeconds, onTimeout } = options;
 
   let totalTokens = 0;
   let truncated = false;
-  let largeOutputReported = false;
   let timedOut = false;
   // Use chunks array instead of string concatenation to avoid
   // creating increasingly large intermediate strings on each append
@@ -82,12 +72,6 @@ export const createTerminalHandler = (
       onTimeout();
     }, timeoutSeconds * 1000);
   }
-
-  const reportLargeOutput = () => {
-    if (largeOutputReported) return;
-    largeOutputReported = true;
-    onLargeOutput?.();
-  };
 
   const handleOutput = async (output: string) => {
     // Once the caller has timed out, ignore late output. Some sandbox command
@@ -114,14 +98,12 @@ export const createTerminalHandler = (
     const tokens = safeCountTokens(preview);
     if (
       preview.length < output.length ||
-      totalTokens + tokens > STREAM_MAX_TOKENS
-    )
-      reportLargeOutput();
-    if (preview.length < output.length || totalTokens + tokens > maxTokens) {
+      totalTokens + tokens > TERMINAL_OUTPUT_MAX_TOKENS
+    ) {
       truncated = true;
 
       // Calculate how much content we can still fit
-      const remainingTokens = maxTokens - totalTokens;
+      const remainingTokens = TERMINAL_OUTPUT_MAX_TOKENS - totalTokens;
       const truncationTokens = safeCountTokens(TRUNCATION_MESSAGE);
 
       if (remainingTokens > truncationTokens) {
@@ -162,7 +144,7 @@ export const createTerminalHandler = (
       }
 
       const truncatedResult = truncateTerminalOutput(finalOutput, {
-        maxTokens: opts?.maxTokens ?? maxTokens,
+        maxTokens: opts?.maxTokens,
         collapseRepeatedLines: opts?.collapseRepeatedLines,
       });
       return {
@@ -232,7 +214,7 @@ export function truncateTerminalOutput(
   output: string,
   options?: { maxTokens?: number; collapseRepeatedLines?: boolean },
 ): TerminalResult {
-  const maxTokens = options?.maxTokens ?? TOOL_DEFAULT_MAX_TOKENS;
+  const maxTokens = options?.maxTokens ?? TERMINAL_OUTPUT_MAX_TOKENS;
   // Preserve the same 25% head / 75% tail policy before expensive BPE work.
   // The marker makes this character bound explicit even for highly compressible output.
   let preview = output;

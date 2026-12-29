@@ -6,15 +6,14 @@ import type {
   ToolContext,
 } from "@/types";
 import {
+  FILE_READ_PAGE_MAX_TOKENS,
   FILE_READ_TRUNCATION_MESSAGE,
-  TOOL_DEFAULT_MAX_TOKENS,
   safeCountTokens,
   sliceByTokens,
   truncateContent,
   truncateOutput,
 } from "@/lib/token-utils";
 import { sliceHead } from "@/lib/utils/terminal-executor";
-import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import { supportsMultimodalToolResults } from "@/lib/ai/providers";
 import { buildSandboxCommandOptions } from "./utils/sandbox-command-options";
 import {
@@ -1628,13 +1627,8 @@ function buildNumberedFileContent(args: {
   filename: string;
   payload: SandboxTextReadPayload & { content: string };
   requestedEndLine?: number;
-  maxTokens: number;
-}): {
-  output: { content: string; originalContent?: string };
-  /** The full result is over the default limit, so the page size matters. */
-  isLarge: boolean;
-} {
-  const { filename, payload, requestedEndLine, maxTokens } = args;
+}): { content: string; originalContent?: string } {
+  const { filename, payload, requestedEndLine } = args;
   const { content, totalLines, startLine = 1 } = payload;
   const header = `Text file: ${filename}\nLatest content with line numbers:\n`;
   const lines = content.split("\n");
@@ -1651,15 +1645,11 @@ function buildNumberedFileContent(args: {
       break;
     }
   }
-  const tokenCount = safeCountTokens(numbered);
-  if (fitsPageChars && tokenCount <= maxTokens) {
-    return {
-      output: { content: `${header}${numbered}` },
-      isLarge: tokenCount > TOOL_DEFAULT_MAX_TOKENS,
-    };
+  if (fitsPageChars && safeCountTokens(numbered) <= FILE_READ_PAGE_MAX_TOKENS) {
+    return { content: `${header}${numbered}` };
   }
 
-  let page = sliceByTokens(numbered, maxTokens);
+  let page = sliceByTokens(numbered, FILE_READ_PAGE_MAX_TOKENS);
   // A cut inside a multi-token character decodes to replacement characters.
   while (!numbered.startsWith(page)) page = page.slice(0, -1);
   const endsOnWholeLine = numbered[page.length] === "\n";
@@ -1691,14 +1681,11 @@ function buildNumberedFileContent(args: {
   // whose raw source fits the read budget over the page limit.
   const preserveCompleteRaw =
     content.length <= MAX_FILE_READ_PAGE_CHARS &&
-    safeCountTokens(content) <= maxTokens;
+    safeCountTokens(content) <= FILE_READ_PAGE_MAX_TOKENS;
 
   return {
-    output: {
-      content: `${header}${page}${notice}`,
-      ...(preserveCompleteRaw ? { originalContent: content } : {}),
-    },
-    isLarge: true,
+    content: `${header}${page}${notice}`,
+    ...(preserveCompleteRaw ? { originalContent: content } : {}),
   };
 }
 
@@ -2901,17 +2888,11 @@ export const createFile = (
               }
 
               // Return numbered content once; UI readers strip line prefixes on demand.
-              const limits =
-                (await context.outputLimits?.resolve()) ??
-                CURRENT_TOOL_OUTPUT_LIMITS;
-              const { output, isLarge } = buildNumberedFileContent({
+              return buildNumberedFileContent({
                 filename,
                 payload: { ...readPayload, content: readPayload.content },
                 requestedEndLine: range?.[1],
-                maxTokens: limits.fileReadTokens,
               });
-              if (isLarge) context.outputLimits?.recordLargeOutput("file_read");
-              return output;
             }
 
             case "write": {

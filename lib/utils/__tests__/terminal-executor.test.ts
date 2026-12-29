@@ -6,7 +6,7 @@ import {
 import {
   safeCountTokens,
   SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
-  TOOL_DEFAULT_MAX_TOKENS,
+  TERMINAL_OUTPUT_MAX_TOKENS,
 } from "@/lib/token-utils";
 import * as tokenUtils from "@/lib/token-utils";
 
@@ -103,7 +103,7 @@ describe("createTerminalHandler", () => {
       expect(result.output).toContain("start");
       expect(result.output).toContain("end");
       expect(safeCountTokens(result.output!)).toBeLessThanOrEqual(
-        TOOL_DEFAULT_MAX_TOKENS,
+        TERMINAL_OUTPUT_MAX_TOKENS,
       );
       for (const spy of [count, slice, truncate]) {
         expect(spy).toHaveBeenCalled();
@@ -169,7 +169,7 @@ describe("createTerminalHandler", () => {
       expect(result?.output).toContain("start");
       expect(result?.output).toContain("end\npaused session");
       expect(safeCountTokens(result!.output!)).toBeLessThanOrEqual(
-        TOOL_DEFAULT_MAX_TOKENS,
+        TERMINAL_OUTPUT_MAX_TOKENS,
       );
       expect(handler.wasTruncated()).toBe(true);
       expect(handler.getFullOutput()).toBe(content);
