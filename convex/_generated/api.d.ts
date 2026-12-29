@@ -143,6 +143,8 @@ import type * as teamExtraUsage from "../teamExtraUsage.js";
 import type * as teamExtraUsageActions from "../teamExtraUsageActions.js";
 import type * as teamExtraUsageRevenue from "../teamExtraUsageRevenue.js";
 import type * as termsAcceptances from "../termsAcceptances.js";
+import type * as topCustomerEmailActions from "../topCustomerEmailActions.js";
+import type * as topCustomerEmails from "../topCustomerEmails.js";
 import type * as unitEconomics from "../unitEconomics.js";
 import type * as unitEconomicsLib from "../unitEconomicsLib.js";
 import type * as usageLogs from "../usageLogs.js";
@@ -294,6 +296,8 @@ declare const fullApi: ApiFromModules<{
   teamExtraUsageActions: typeof teamExtraUsageActions;
   teamExtraUsageRevenue: typeof teamExtraUsageRevenue;
   termsAcceptances: typeof termsAcceptances;
+  topCustomerEmailActions: typeof topCustomerEmailActions;
+  topCustomerEmails: typeof topCustomerEmails;
   unitEconomics: typeof unitEconomics;
   unitEconomicsLib: typeof unitEconomicsLib;
   usageLogs: typeof usageLogs;

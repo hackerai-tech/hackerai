@@ -826,6 +826,10 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "renewal-switch-user", user_id: userId, created_at: 1 },
       { _id: "renewal-switch-other", user_id: otherUserId, created_at: 1 },
     ],
+    top_customer_emails: [
+      { _id: "top-customer-user", user_id: userId, created_at: 1 },
+      { _id: "top-customer-other", user_id: otherUserId, created_at: 1 },
+    ],
     email_opt_outs: [
       { _id: "opt-out-user", user_id: userId, kind: "lifecycle" },
       { _id: "opt-out-other", user_id: otherUserId, kind: "lifecycle" },
@@ -1146,6 +1150,12 @@ describe("userDeletion", () => {
     ).toBeUndefined();
     expect(
       row(tables, "renewal_switch_emails", "renewal-switch-other"),
+    ).toBeTruthy();
+    expect(
+      row(tables, "top_customer_emails", "top-customer-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "top_customer_emails", "top-customer-other"),
     ).toBeTruthy();
     expect(row(tables, "email_opt_outs", "opt-out-user")).toBeUndefined();
     expect(row(tables, "email_opt_outs", "opt-out-other")).toBeTruthy();

@@ -2102,6 +2102,37 @@ export default defineSchema({
     .index("by_user_and_created", ["user_id", "created_at"])
     .index("by_unsubscribe_token", ["unsubscribe_token"]),
 
+  // Personal emails to top customers whose renewal failed or who canceled.
+  top_customer_emails: defineTable({
+    user_id: v.string(),
+    kind: v.union(v.literal("payment_failed"), v.literal("canceled")),
+    // The unpaid invoice, or the cancellation reason row: one email for each.
+    source_id: v.string(),
+    tier: v.union(v.literal("pro"), v.literal("pro-plus"), v.literal("ultra")),
+    stripe_customer_id: v.string(),
+    stripe_subscription_id: v.string(),
+    app_url: v.string(),
+    unsubscribe_token: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sending"),
+      v.literal("sent"),
+      v.literal("failed"),
+      v.literal("uncertain"),
+      v.literal("canceled"),
+    ),
+    attempts: v.number(),
+    error: v.optional(v.string()),
+    // Planned delivery. The email is stale a day later.
+    send_at: v.number(),
+    created_at: v.number(),
+    updated_at: v.number(),
+    sent_at: v.optional(v.number()),
+  })
+    .index("by_source", ["source_id"])
+    .index("by_user_and_created", ["user_id", "created_at"])
+    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+
   // Users who unsubscribed from lifecycle email such as checkout reminders.
   email_opt_outs: defineTable({
     user_id: v.string(),
