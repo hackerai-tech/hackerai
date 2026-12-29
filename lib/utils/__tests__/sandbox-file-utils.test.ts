@@ -1257,6 +1257,9 @@ describe("desktop-local sandbox file helpers", () => {
     const consoleWarnSpy = jest
       .spyOn(console, "warn")
       .mockImplementation(() => {});
+    const consoleInfoSpy = jest
+      .spyOn(console, "info")
+      .mockImplementation(() => {});
     const consoleErrorSpy = jest
       .spyOn(console, "error")
       .mockImplementation(() => {});
@@ -1299,6 +1302,153 @@ describe("desktop-local sandbox file helpers", () => {
         refresh: true,
         reason: "attachment_staging_transient_command_failure",
       });
+      expect(
+        consoleInfoSpy.mock.calls
+          .map(([line]) => JSON.parse(String(line)))
+          .find(
+            (event) =>
+              event.event === "sandbox_attachment_reconnect_retry_completed",
+          ),
+      ).toMatchObject({
+        recovery_strategy: "reconnect",
+        initial_failure_reason: "command_channel_failure",
+        initial_failure_reason_counts: { command_channel_failure: 1 },
+        retry_outcome: "succeeded",
+        retry_total_count: 1,
+        retry_failed_count: 0,
+        retry_failure_reason_counts: {},
+        retry_same_sandbox: null,
+      });
+    } finally {
+      jest.useRealTimers();
+      consoleWarnSpy.mockRestore();
+      consoleInfoSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("records when a reconnect retry completes with attachment failures", async () => {
+    jest.useFakeTimers();
+    const consoleWarnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => {});
+    const consoleInfoSpy = jest
+      .spyOn(console, "info")
+      .mockImplementation(() => {});
+    const consoleErrorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const commandFailure = new Error(
+      "2: [unknown] Request handshake timed out after 60000ms",
+    );
+    const firstRun = jest.fn().mockRejectedValue(commandFailure);
+    const retryFailure = new Error("curl: (6) Could not resolve host");
+    const refreshedRun = jest.fn().mockRejectedValue(retryFailure);
+    const ensureSandbox = jest.fn(async (options?: { refresh?: boolean }) => ({
+      commands: { run: options?.refresh ? refreshedRun : firstRun },
+    }));
+
+    try {
+      const pendingResult = uploadSandboxFiles(
+        [
+          {
+            kind: "url",
+            url: "https://example.com/screenshot.png",
+            localPath: "/home/user/upload/screenshot.png",
+          },
+        ],
+        ensureSandbox,
+        { retryAfterReconnectOnTransientFailure: true },
+      );
+      await jest.advanceTimersByTimeAsync(5_000);
+      const result = await pendingResult;
+
+      expect(result).toMatchObject({
+        failedCount: 1,
+        retriedAfterReconnect: true,
+      });
+      const retryEvent = consoleWarnSpy.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.startsWith("{"))
+        .map((line) => JSON.parse(line))
+        .find(
+          (event) =>
+            event.event === "sandbox_attachment_reconnect_retry_completed",
+        );
+      expect(retryEvent).toMatchObject({
+        recovery_strategy: "reconnect",
+        initial_failure_reason: "command_channel_failure",
+        initial_failure_reason_counts: { command_channel_failure: 1 },
+        retry_outcome: "failed",
+        retry_total_count: 1,
+        retry_failed_count: 1,
+        retry_failure_reason_counts: { attachment_dns_failure: 1 },
+        retry_same_sandbox: null,
+      });
+      expect(JSON.stringify(retryEvent)).not.toMatch(
+        /example\.com|screenshot|upload/,
+      );
+    } finally {
+      jest.useRealTimers();
+      consoleWarnSpy.mockRestore();
+      consoleInfoSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it("does not count an unattempted retry when sandbox refresh fails", async () => {
+    jest.useFakeTimers();
+    const consoleWarnSpy = jest
+      .spyOn(console, "warn")
+      .mockImplementation(() => {});
+    const consoleErrorSpy = jest
+      .spyOn(console, "error")
+      .mockImplementation(() => {});
+    const commandFailure = new Error(
+      "2: [unknown] Request handshake timed out after 60000ms",
+    );
+    const firstRun = jest.fn().mockRejectedValue(commandFailure);
+    const ensureSandbox = jest
+      .fn()
+      .mockImplementationOnce(async () => ({ commands: { run: firstRun } }))
+      .mockRejectedValueOnce(new Error("Sandbox operation timed out"));
+
+    try {
+      const pendingResult = uploadSandboxFiles(
+        [
+          {
+            kind: "url",
+            url: "https://example.com/screenshot.png",
+            localPath: "/home/user/upload/screenshot.png",
+          },
+        ],
+        ensureSandbox,
+        { retryAfterReconnectOnTransientFailure: true },
+      );
+      await jest.advanceTimersByTimeAsync(5_000);
+      const result = await pendingResult;
+
+      expect(result).toMatchObject({
+        failedCount: 1,
+        retriedAfterReconnect: true,
+      });
+      const refreshEvent = consoleWarnSpy.mock.calls
+        .map(([line]) => String(line))
+        .filter((line) => line.startsWith("{"))
+        .map((line) => JSON.parse(line))
+        .find(
+          (event) =>
+            event.event === "sandbox_attachment_reconnect_refresh_failed",
+        );
+      expect(refreshEvent).toMatchObject({
+        initial_failure_reason: "command_channel_failure",
+        initial_failure_reason_counts: { command_channel_failure: 1 },
+        retry_outcome: "refresh_failed",
+        retry_total_count: 0,
+        retry_failed_count: 0,
+        refresh_failure_reason: "operation_timeout",
+      });
+      expect(refreshEvent?.retry_failure_reason_counts).toEqual({});
     } finally {
       jest.useRealTimers();
       consoleWarnSpy.mockRestore();

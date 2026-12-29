@@ -92,6 +92,28 @@ async function isAuthenticatedUiVisible(page: Page): Promise<boolean> {
   const userMenuButton = page
     .getByTestId("user-menu-button")
     .or(page.getByTestId("user-menu-button-collapsed"));
+  if (
+    await userMenuButton
+      .isVisible({ timeout: TIMEOUTS.SHORT })
+      .catch(() => false)
+  ) {
+    return true;
+  }
+
+  // Narrow layouts unmount the sidebar, including its user menu, while the
+  // drawer is closed. Open it briefly so this session check sees the same
+  // authenticated control as desktop.
+  const openSidebar = page.getByRole("button", {
+    name: "Open sidebar",
+    exact: true,
+  });
+  for (let index = 0; index < (await openSidebar.count()); index += 1) {
+    const candidate = openSidebar.nth(index);
+    if (await candidate.isVisible().catch(() => false)) {
+      await candidate.click();
+      break;
+    }
+  }
   return await userMenuButton
     .isVisible({ timeout: TIMEOUTS.SHORT })
     .catch(() => false);

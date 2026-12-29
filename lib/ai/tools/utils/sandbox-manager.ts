@@ -133,6 +133,7 @@ export class DefaultSandboxManager implements SandboxManager {
           await assertCloudWorkspaceAvailable(this.userID, cached.sandboxId);
           await refreshE2BSandboxLeaseBestEffort(cached, {
             source: "default_manager_cache",
+            skipWorkspaceFenceCheck: true,
           });
         } catch (error) {
           if (!(error instanceof CloudWorkspaceUnavailableError)) throw error;

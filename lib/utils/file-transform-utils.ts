@@ -731,80 +731,144 @@ const applyUrlsToFileParts = async (
     );
   }
 
-  for (const [fileKey, file] of filesToProcess) {
-    if (!file.url) continue;
+  const entries = Array.from(filesToProcess.entries());
+  const REMOTE_IO_CONCURRENCY = 4;
+  type PreparedFileResolution = {
+    fileKey: string;
+    file: (typeof entries)[number][1];
+    finalUrl: string;
+    isSupportedImage: boolean;
+    effectiveImageSize:
+      | Awaited<ReturnType<typeof probeImageSize>>
+      | { readonly bytes: number; readonly source: "file_record" }
+      | null;
+    imageLimit: number;
+    shouldOmitImage: boolean;
+    shouldOmitUnverifiedImage: boolean;
+    shouldOmitInvalidImage: boolean;
+    canSkipImageValidation: boolean;
+    normalizedValidatedMediaType: string | undefined;
+    imageValidation: Awaited<ReturnType<typeof validateImageUrl>> | null;
+  };
+  const resolvedEntries = new Array<PreparedFileResolution | undefined>(
+    entries.length,
+  );
+  let nextEntryIndex = 0;
+  const workerCount = Math.min(REMOTE_IO_CONCURRENCY, entries.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextEntryIndex < entries.length) {
+        const entryIndex = nextEntryIndex++;
+        const [fileKey, file] = entries[entryIndex];
+        if (!file.url) continue;
 
-    // Ask and Agent modes both pass owner-checked signed HTTPS S3 URLs directly
-    // to OpenRouter's file-parser without re-downloading and base64-encoding the
-    // PDF on every turn. Inline base64 remains available as a fallback when a
-    // caller explicitly requests it or when a URL is not HTTPS.
-    const shouldInlineAskPdf =
-      mode === "ask" &&
-      file.mediaType === "application/pdf" &&
-      (options?.inlineAskPdfs === true || !isHttpsUrl(file.url));
-    const finalUrl = shouldInlineAskPdf
-      ? await convertUrlToBase64DataUrl(file.url, "application/pdf").catch(
-          () => file.url!,
-        )
-      : file.url;
+        // Ask and Agent modes both pass owner-checked signed HTTPS S3 URLs directly
+        // to OpenRouter's file-parser without re-downloading and base64-encoding the
+        // PDF on every turn. Inline base64 remains available as a fallback when a
+        // caller explicitly requests it or when a URL is not HTTPS.
+        const shouldInlineAskPdf =
+          mode === "ask" &&
+          file.mediaType === "application/pdf" &&
+          (options?.inlineAskPdfs === true || !isHttpsUrl(file.url));
+        const finalUrl = shouldInlineAskPdf
+          ? await convertUrlToBase64DataUrl(file.url, "application/pdf").catch(
+              () => file.url!,
+            )
+          : file.url;
 
-    const normalizedMediaType =
-      normalizeImageMediaType(file.mediaType) ?? file.mediaType;
-    const isSupportedImage = isSupportedImageMediaType(
-      normalizedMediaType ?? "",
-    );
-    const trustedImageSize =
-      typeof file.sizeBytes === "number"
-        ? ({ bytes: file.sizeBytes, source: "file_record" } as const)
-        : null;
-    // Legacy stored images can lack trusted size metadata in either mode.
-    // Probe Agent images too so oversized files stay sandbox-only.
-    const shouldProbeImageSize =
-      isSupportedImage && file.url && !trustedImageSize;
-    const probedImageSize = shouldProbeImageSize
-      ? await probeImageSize(file.url, MAX_IMAGE_SIZE)
-      : null;
-    const effectiveImageSize = trustedImageSize ?? probedImageSize;
-    const imageLimit =
-      effectiveImageSize &&
-      effectiveImageSize.bytes > MAX_PROVIDER_IMAGE_DOWNLOAD_SIZE
-        ? MAX_PROVIDER_IMAGE_DOWNLOAD_SIZE
-        : MAX_IMAGE_SIZE;
-    const shouldOmitImage =
-      isSupportedImage &&
-      effectiveImageSize != null &&
-      effectiveImageSize.bytes > imageLimit;
-    const shouldOmitUnverifiedImage =
-      isSupportedImage &&
-      mode !== "agent" &&
-      !!file.url &&
-      effectiveImageSize == null;
-    const normalizedValidatedMediaType =
-      typeof file.validatedMediaType === "string"
-        ? (normalizeImageMediaType(file.validatedMediaType) ??
-          file.validatedMediaType)
-        : undefined;
-    const validatedMediaTypeMatches =
-      normalizedValidatedMediaType !== undefined
-        ? isSupportedImageMediaType(normalizedValidatedMediaType)
-        : isSupportedImageMediaType(normalizedMediaType ?? "");
-    // Only skip re-downloading immutable S3 objects whose Convex record is
-    // already marked image_validated === true with trusted size & media type.
-    const canSkipImageValidation =
-      Boolean(file.fileId) &&
-      file.imageValidated === true &&
-      trustedImageSize !== null &&
-      validatedMediaTypeMatches;
-    const shouldValidateImage =
-      isSupportedImage &&
-      !!file.url &&
-      !shouldOmitImage &&
-      !shouldOmitUnverifiedImage &&
-      !canSkipImageValidation;
-    const imageValidation = shouldValidateImage
-      ? await validateImageUrl(file.url, normalizedMediaType, imageLimit)
-      : null;
-    const shouldOmitInvalidImage = imageValidation?.valid === false;
+        const normalizedMediaType =
+          normalizeImageMediaType(file.mediaType) ?? file.mediaType;
+        const isSupportedImage = isSupportedImageMediaType(
+          normalizedMediaType ?? "",
+        );
+        const trustedImageSize =
+          typeof file.sizeBytes === "number"
+            ? ({ bytes: file.sizeBytes, source: "file_record" } as const)
+            : null;
+        // Legacy stored images can lack trusted size metadata in either mode.
+        // Probe Agent images too so oversized files stay sandbox-only.
+        const shouldProbeImageSize =
+          isSupportedImage && file.url && !trustedImageSize;
+        const probedImageSize = shouldProbeImageSize
+          ? await probeImageSize(file.url, MAX_IMAGE_SIZE)
+          : null;
+        const effectiveImageSize = trustedImageSize ?? probedImageSize;
+        const imageLimit =
+          effectiveImageSize &&
+          effectiveImageSize.bytes > MAX_PROVIDER_IMAGE_DOWNLOAD_SIZE
+            ? MAX_PROVIDER_IMAGE_DOWNLOAD_SIZE
+            : MAX_IMAGE_SIZE;
+        const shouldOmitImage =
+          isSupportedImage &&
+          effectiveImageSize != null &&
+          effectiveImageSize.bytes > imageLimit;
+        const shouldOmitUnverifiedImage =
+          isSupportedImage &&
+          mode !== "agent" &&
+          !!file.url &&
+          effectiveImageSize == null;
+        const normalizedValidatedMediaType =
+          typeof file.validatedMediaType === "string"
+            ? (normalizeImageMediaType(file.validatedMediaType) ??
+              file.validatedMediaType)
+            : undefined;
+        const validatedMediaTypeMatches =
+          normalizedValidatedMediaType !== undefined
+            ? isSupportedImageMediaType(normalizedValidatedMediaType)
+            : isSupportedImageMediaType(normalizedMediaType ?? "");
+        // Only skip re-downloading immutable S3 objects whose Convex record is
+        // already marked image_validated === true with trusted size & media type.
+        const canSkipImageValidation =
+          Boolean(file.fileId) &&
+          file.imageValidated === true &&
+          trustedImageSize !== null &&
+          validatedMediaTypeMatches;
+        const shouldValidateImage =
+          isSupportedImage &&
+          !!file.url &&
+          !shouldOmitImage &&
+          !shouldOmitUnverifiedImage &&
+          !canSkipImageValidation;
+        const imageValidation = shouldValidateImage
+          ? await validateImageUrl(file.url, normalizedMediaType, imageLimit)
+          : null;
+        const shouldOmitInvalidImage = imageValidation?.valid === false;
+
+        resolvedEntries[entryIndex] = {
+          fileKey,
+          file,
+          finalUrl,
+          isSupportedImage,
+          effectiveImageSize,
+          imageLimit,
+          shouldOmitImage,
+          shouldOmitUnverifiedImage,
+          shouldOmitInvalidImage,
+          canSkipImageValidation,
+          normalizedValidatedMediaType,
+          imageValidation,
+        };
+      }
+    }),
+  );
+
+  for (let i = 0; i < resolvedEntries.length; i++) {
+    const resolved = resolvedEntries[i];
+    if (!resolved) continue;
+    const {
+      fileKey,
+      file,
+      finalUrl,
+      isSupportedImage,
+      effectiveImageSize,
+      imageLimit,
+      shouldOmitImage,
+      shouldOmitUnverifiedImage,
+      shouldOmitInvalidImage,
+      canSkipImageValidation,
+      normalizedValidatedMediaType,
+      imageValidation,
+    } = resolved;
 
     if (canSkipImageValidation && normalizedValidatedMediaType) {
       file.mediaType = normalizedValidatedMediaType;
@@ -1127,7 +1191,40 @@ export const processMessageFiles = async (
     };
   }
 
-  const updatedMessages = JSON.parse(JSON.stringify(messages)) as UIMessage[];
+  let hasAnyFilePart = false;
+  for (let i = 0; i < messages.length; i++) {
+    const parts = messages[i].parts as Array<{ type?: unknown }> | undefined;
+    if (!parts) continue;
+    for (let j = 0; j < parts.length; j++) {
+      if (parts[j]?.type === "file") {
+        hasAnyFilePart = true;
+        break;
+      }
+    }
+    if (hasAnyFilePart) break;
+  }
+  if (!hasAnyFilePart) {
+    return {
+      messages,
+      hasMediaFiles: false,
+      sandboxFiles: [],
+      containsPdfFiles: false,
+      ownerCheckedUserImageUrls: [],
+    };
+  }
+
+  // Only messages containing file parts are mutated downstream; keep all other
+  // messages (including large assistant tool outputs) by reference.
+  const updatedMessages = messages.map((msg) => {
+    const parts = msg.parts as Array<Record<string, unknown>> | undefined;
+    if (!parts || !parts.some((part) => part?.type === "file")) {
+      return msg;
+    }
+    return {
+      ...msg,
+      parts: parts.map((part) => (part?.type === "file" ? { ...part } : part)),
+    } as UIMessage;
+  });
   const sandboxFiles: SandboxFile[] = [];
 
   if (mode !== "agent") {

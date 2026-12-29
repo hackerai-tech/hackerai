@@ -67,6 +67,10 @@ describe("SharedMessages", () => {
       );
       expect(screen.getByText("First message")).toBeInTheDocument();
       expect(screen.getByText("Second message")).toBeInTheDocument();
+      // A hidden overflow here would stop code headers sticking to the page.
+      expect(
+        screen.getByText("Second message").closest(".overflow-hidden"),
+      ).toBeNull();
     });
   });
 

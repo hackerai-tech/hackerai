@@ -29,14 +29,6 @@ export async function hasActiveSuspensionForUser(userId: string) {
   return suspension?.status === "active";
 }
 
-/** A supplied signal cancels only this read, without altering the shared client. */
-export async function getActiveChatAccessBlockForUser(
-  userId: string,
-  signal?: AbortSignal,
-) {
-  return await readChatAccessBlock(userId, signal);
-}
-
 /** The SDK reports gateway failures as plain Errors. Observe the raw status. */
 type HistoryReadHttpMark = {
   retryBadGateway?: boolean;

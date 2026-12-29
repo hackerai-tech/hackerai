@@ -298,4 +298,208 @@ describe("retained tail selection", () => {
       { type: "text", text: "retained part" },
     ]);
   });
+
+  it("budgets oversized messages in a single backward pass without serializing dropped older parts", () => {
+    let droppedReads = 0;
+    let keptReads = 0;
+
+    const droppedParts = Array.from({ length: 120 }, (_, i) => {
+      const part: Record<string, unknown> = {
+        type: "tool-run_terminal_cmd",
+        toolCallId: `old-${i}`,
+        state: "output-available",
+      };
+      Object.defineProperty(part, "output", {
+        enumerable: true,
+        get() {
+          droppedReads++;
+          return { result: `old output ${i} `.repeat(40) };
+        },
+      });
+      return part;
+    });
+
+    const keptPart: Record<string, unknown> = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "newest",
+      state: "output-available",
+    };
+    Object.defineProperty(keptPart, "output", {
+      enumerable: true,
+      get() {
+        keptReads++;
+        return { result: "recent finding" };
+      },
+    });
+
+    const latestPart: Record<string, unknown> = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "latest",
+      state: "output-available",
+    };
+    Object.defineProperty(latestPart, "output", {
+      enumerable: true,
+      get() {
+        keptReads++;
+        return { result: "latest output" };
+      },
+    });
+
+    const messages: UIMessage[] = [
+      {
+        id: "assistant-big",
+        role: "assistant",
+        parts: [...droppedParts, keptPart, latestPart] as any,
+      },
+    ];
+
+    const budgetForLastTwo =
+      safeCountTokens(JSON.stringify(keptPart)) +
+      safeCountTokens(JSON.stringify(latestPart));
+    keptReads = 0;
+
+    const result = selectRetainedTailForSummarization(messages, {
+      budgetTokens: budgetForLastTwo,
+    });
+
+    // Only the 2 retained parts are inspected once each; dropped older parts are never serialized.
+    expect(droppedReads).toBe(0);
+    expect(keptReads).toBe(2);
+    expect(result.retainedTail).toMatchObject({
+      start_message_id: "assistant-big",
+      start_part_index: 120,
+      retained_part_count: 2,
+    });
+    expect(result.tailMessages[0].parts).toHaveLength(2);
+    expect(
+      result.tailMessages[0].parts.map(
+        (part) => (part as { toolCallId?: string }).toolCallId,
+      ),
+    ).toEqual(["newest", "latest"]);
+  });
+
+  it("retains known zero-token parts when the whole message fits at budget zero, without inspecting dropped older parts", () => {
+    const fileId = "file-zero" as any;
+    const filePart = {
+      type: "file" as const,
+      fileId,
+      mediaType: "text/plain",
+      url: "https://example.com/empty.txt",
+    };
+    const latestText = {
+      type: "text" as const,
+      text: "exact budget tail message content",
+    };
+    const exactBudget = safeCountTokens(latestText.text);
+    const fileTokens = { [fileId]: 0 } as any;
+
+    const wholeMessages: UIMessage[] = [
+      {
+        id: "msg-whole",
+        role: "user",
+        parts: [filePart as any, latestText],
+      },
+    ];
+
+    const wholeSelection = selectRetainedTailForSummarization(wholeMessages, {
+      budgetTokens: exactBudget,
+      fileTokens,
+    });
+    expect(wholeSelection.headMessages).toEqual([]);
+    expect(wholeSelection.retainedTail).toMatchObject({
+      start_message_id: "msg-whole",
+      start_part_index: 0,
+      retained_part_count: 2,
+    });
+    expect(wholeSelection.tailMessages[0].parts).toEqual([
+      filePart,
+      latestText,
+    ]);
+
+    const projected = projectMessagesToTokenBudget(wholeMessages, {
+      budgetTokens: exactBudget,
+      fileTokens,
+    });
+    expect(projected).toHaveLength(1);
+    expect(projected[0].parts).toEqual([filePart, latestText]);
+
+    // When an older non-zero part precedes the zero-token part, the message is
+    // partial: older dropped parts are still not serialized, while known
+    // zero-token parts newer than the cut stay in the tail.
+    let droppedReads = 0;
+    const droppedOld: Record<string, unknown> = {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "dropped-old",
+      state: "output-available",
+    };
+    Object.defineProperty(droppedOld, "output", {
+      enumerable: true,
+      get() {
+        droppedReads++;
+        return { result: "should never be serialized" };
+      },
+    });
+
+    const partialMessages: UIMessage[] = [
+      {
+        id: "msg-partial",
+        role: "assistant",
+        parts: [droppedOld as any, filePart as any, latestText],
+      },
+    ];
+
+    const partialSelection = selectRetainedTailForSummarization(
+      partialMessages,
+      {
+        budgetTokens: exactBudget,
+        fileTokens,
+      },
+    );
+    expect(droppedReads).toBe(0);
+    expect(partialSelection.retainedTail).toMatchObject({
+      start_message_id: "msg-partial",
+      start_part_index: 1,
+      retained_part_count: 2,
+    });
+    expect(partialSelection.tailMessages[0].parts).toEqual([
+      filePart,
+      latestText,
+    ]);
+    expect(partialSelection.headMessages).toHaveLength(1);
+    expect(partialSelection.headMessages[0].parts).toHaveLength(1);
+  });
+
+  it("continues scanning older parts when a projected overflow part leaves remaining budget", () => {
+    const scopePart = { type: "text" as const, text: "scope" };
+    const overflowPart = { type: "text" as const, text: "a\n".repeat(1000) };
+    const messages: UIMessage[] = [
+      {
+        id: "msg-projected",
+        role: "assistant",
+        parts: [scopePart, overflowPart],
+      },
+    ];
+
+    const selection = selectRetainedTailForSummarization(messages, {
+      budgetTokens: 16,
+    });
+    expect(selection.headMessages).toEqual([]);
+    expect(selection.retainedTail).toMatchObject({
+      start_message_id: "msg-projected",
+      start_part_index: 0,
+      retained_part_count: 2,
+      projected_part_count: 1,
+    });
+    expect(selection.tailMessages[0].parts[0]).toEqual(scopePart);
+    const projectedPart = selection.tailMessages[0].parts[1] as {
+      type: string;
+      text: string;
+    };
+    expect(projectedPart.type).toBe("text");
+    expect(projectedPart.text).toContain("[Earlier text shortened]");
+    const retainedTotalTokens =
+      safeCountTokens(scopePart.text) + safeCountTokens(projectedPart.text);
+    expect(retainedTotalTokens).toBeLessThanOrEqual(16);
+    expect(selection.retainedTail?.retained_tokens).toBe(retainedTotalTokens);
+  });
 });
