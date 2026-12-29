@@ -32,6 +32,8 @@ export type NoticeMessage = {
   subject: string;
   text: string;
   html: string;
+  /** Overrides `NOTIFY_FROM`. Must stay on the notify.hackerai.co domain. */
+  from?: { address: string; name: string };
   /** Allowlisted Cloudflare headers, such as List-Unsubscribe. */
   headers?: Record<string, string>;
 };

@@ -146,6 +146,9 @@ jest.mock("@/convex/_generated/api", () => ({
     renewalSwitchEmails: {
       enqueue: "renewalSwitchEmails.enqueue",
     },
+    topCustomerEmails: {
+      enqueue: "topCustomerEmails.enqueue",
+    },
     subscriptionPauses: {
       markPauseEffective: "subscriptionPauses.markPauseEffective",
       getActivePauseForUser: "subscriptionPauses.getActivePauseForUser",
@@ -4352,6 +4355,152 @@ describe("POST /api/subscription/webhook", () => {
       mockInvoicePaymentFailedAnalytics(failedRenewal);
       mockConvexMutation.mockImplementation((mutation) =>
         mutation === "renewalSwitchEmails.enqueue"
+          ? Promise.reject(new Error("down"))
+          : Promise.resolve({ alreadyProcessed: false }),
+      );
+      await deliver();
+      expect(queued()).toHaveLength(1);
+    });
+  });
+
+  describe("personal email to a top customer", () => {
+    const originalBaseUrl = process.env.NEXT_PUBLIC_BASE_URL;
+    beforeEach(() => {
+      process.env.NEXT_PUBLIC_BASE_URL = "https://hackerai.example";
+    });
+    afterEach(() => {
+      if (originalBaseUrl === undefined)
+        delete process.env.NEXT_PUBLIC_BASE_URL;
+      else process.env.NEXT_PUBLIC_BASE_URL = originalBaseUrl;
+    });
+    const deliver = async () => {
+      const { POST } = await import("../route");
+      const { after } = await import("next/server");
+      const callbacks = jest.mocked(after).mock;
+      const first = callbacks.results.length;
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      await Promise.all(callbacks.results.slice(first).map((r) => r.value));
+    };
+    const queued = () =>
+      mockConvexMutation.mock.calls
+        .filter(([name]) => name === "topCustomerEmails.enqueue")
+        .map(([, args]) => args);
+    const failedRenewal = {
+      billingReason: "subscription_cycle",
+      subscriptionStatus: "past_due",
+      lookupKey: "pro-plus-yearly-plan",
+    };
+    const mockScheduledCancellation = (completion: object) => {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_cancel_scheduled",
+        type: "customer.subscription.updated",
+        created: 1_782_000_500,
+        data: {
+          object: {
+            id: "sub_canceled",
+            customer: "cus_canceled",
+            cancel_at_period_end: true,
+            canceled_at: 1_782_000_400,
+            cancellation_details: { reason: "cancellation_requested" },
+            metadata: { hackerai_cancellation_reason_id: "reason_1" },
+            items: {
+              data: [
+                {
+                  quantity: 1,
+                  price: {
+                    id: "price_ultra",
+                    lookup_key: "ultra-monthly-plan",
+                  },
+                },
+              ],
+            },
+          },
+          previous_attributes: { cancel_at_period_end: false },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_canceled",
+        metadata: { workOSOrganizationId: "org_canceled" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_canceled" }]),
+      } as never);
+      mockConvexMutation.mockImplementation((mutation) =>
+        Promise.resolve(
+          mutation === "cancellationReasons.markCancellationCompleted"
+            ? completion
+            : { alreadyProcessed: false, queued: true },
+        ),
+      );
+    };
+
+    it("is queued for a failed renewal, timed from the first failure", async () => {
+      mockInvoicePaymentFailedAnalytics(failedRenewal);
+      mockConvexMutation.mockImplementation((mutation) =>
+        Promise.resolve(
+          mutation === "involuntaryChurn.recordEvent"
+            ? { firstFailureAt: 1_781_000_000_000 }
+            : { alreadyProcessed: false, queued: true },
+        ),
+      );
+      await deliver();
+      expect(queued()).toEqual([
+        {
+          serviceKey: "service_key",
+          kind: "payment_failed",
+          sourceId: "in_payment_failed",
+          userId: "user_payment_failed",
+          tier: "pro-plus",
+          customerId: "cus_payment_failed",
+          subscriptionId: "sub_payment_failed",
+          occurredAt: 1_781_000_000_000,
+          appUrl: "https://hackerai.example",
+        },
+      ]);
+    });
+
+    it.each([
+      ["a team plan", { lookupKey: "team-monthly-plan" }],
+      ["an upgrade charge", { billingReason: "subscription_update" }],
+      ["a renewal that has since been paid", { subscriptionStatus: "active" }],
+    ])("is not queued for %s", async (_label, overrides) => {
+      mockInvoicePaymentFailedAnalytics({ ...failedRenewal, ...overrides });
+      await deliver();
+      expect(queued()).toEqual([]);
+    });
+
+    it("is queued once for a cancellation, tied to that cancellation", async () => {
+      mockScheduledCancellation({
+        matchedCount: 1,
+        updatedCount: 1,
+        cancellationReasonId: "reason_1",
+      });
+      await deliver();
+      expect(queued()).toEqual([
+        expect.objectContaining({
+          kind: "canceled",
+          sourceId: "reason_1",
+          userId: "user_canceled",
+          tier: "ultra",
+          subscriptionId: "sub_canceled",
+          occurredAt: 1_782_000_400_000,
+        }),
+      ]);
+
+      // Stripe redelivers, or the plan later ends: already completed.
+      mockConvexMutation.mockClear();
+      mockScheduledCancellation({ matchedCount: 1, updatedCount: 0 });
+      await deliver();
+      expect(queued()).toEqual([]);
+    });
+
+    it("cannot fail the billing webhook", async () => {
+      mockInvoicePaymentFailedAnalytics(failedRenewal);
+      mockConvexMutation.mockImplementation((mutation) =>
+        mutation === "topCustomerEmails.enqueue"
           ? Promise.reject(new Error("down"))
           : Promise.resolve({ alreadyProcessed: false }),
       );

@@ -355,6 +355,12 @@ export const unsubscribe = mutation({
         .withIndex("by_unsubscribe_token", (q) =>
           q.eq("unsubscribe_token", token),
         )
+        .first()) ??
+      (await ctx.db
+        .query("top_customer_emails")
+        .withIndex("by_unsubscribe_token", (q) =>
+          q.eq("unsubscribe_token", token),
+        )
         .first());
     if (!row) return { unsubscribed: false };
     const existing = await ctx.db
