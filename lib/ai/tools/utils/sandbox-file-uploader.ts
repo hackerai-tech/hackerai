@@ -69,8 +69,10 @@ function uploadSnapshotRootShell(sandbox: AnySandbox): string {
   if (!isCentrifugoSandbox(sandbox) || !sandbox.isWindows()) {
     return UPLOAD_SNAPSHOT_ROOT_SHELL;
   }
+  // MSYS may have already mapped the Windows path to a POSIX mount.
   return [
-    'case "${LOCALAPPDATA:-}" in [A-Za-z]:[\\\\/]*) ;; *) exit 1 ;; esac',
+    'PATH="/usr/bin:$PATH"',
+    'case "${LOCALAPPDATA:-}" in [A-Za-z]:[\\\\/]*|/[^/]*) ;; *) exit 1 ;; esac',
     'snapshot_root=$(/usr/bin/cygpath -u -- "$LOCALAPPDATA") || exit 1',
     'case "$snapshot_root" in /*) ;; *) exit 1 ;; esac',
   ].join("\n");
