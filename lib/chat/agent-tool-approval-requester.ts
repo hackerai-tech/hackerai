@@ -38,6 +38,7 @@ import {
   type AgentApprovalSessionWaits,
 } from "@/lib/chat/agent-approval-session-waits";
 import { AgentApprovalAuthorizationError } from "@/lib/chat/agent-approval-authorization";
+import { APPROVAL_EXPIRED_TOOL_ERROR_TEXT } from "@/lib/chat/tool-abort-utils";
 import {
   AgentAutoReviewDenialTracker,
   reviewAgentToolAction,
@@ -97,8 +98,6 @@ const APPROVAL_SESSION_CLOSED_REASON =
   "The approval session closed before the tool could run.";
 const APPROVAL_AUTHORIZATION_DENIED_REASON =
   "Your authorization or billing access changed while this approval was pending. The operation was not run. Start a new Agent request and try again.";
-const APPROVAL_EXPIRED_REASON =
-  "This approval request expired before a response arrived. The operation was not run, and this Agent run was stopped. Start a new Agent request to try again.";
 const APPROVAL_SLOT_RELEASE_FAILED_REASON =
   "HackerAI could not finish recording the previous approval, so this operation was not run and no approval was requested. Retry the action; if it fails again, stop and start a new Agent request.";
 
@@ -304,7 +303,7 @@ export const buildAgentToolApprovalRequester = ({
    * Stops the run after an unanswered approval expires, so the model cannot
    * retry the denied operation.
    */
-  onApprovalExpired: () => void;
+  onApprovalExpired: (toolCallId: string) => void;
   onApprovalWait?: (durationMs: number, incrementCount: boolean) => void;
 }): AgentToolApprovalRequester | undefined => {
   if (
@@ -518,11 +517,18 @@ export const buildAgentToolApprovalRequester = ({
         operation: request.operation,
         slot_acquired: approvalPendingMarked,
       });
-      onApprovalExpired();
+      // Stopping the run also drops this tool's result, so the open chat needs
+      // the outcome first. Otherwise its card keeps asking for approval.
+      writer.write({
+        type: "tool-output-error",
+        toolCallId: request.toolCallId,
+        errorText: APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
+      });
+      onApprovalExpired(request.toolCallId);
       return {
         approved: false as const,
         approvalId,
-        reason: APPROVAL_EXPIRED_REASON,
+        reason: APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
       };
     };
     let waitLeaseSuspended = false;
