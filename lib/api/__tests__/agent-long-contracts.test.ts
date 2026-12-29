@@ -1420,7 +1420,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /const storedAgentApprovalRequest\s*=\s*getStoredAgentApprovalRequest\(\s*chatDataForCurrentChat,?\s*\)/,
     );
     expect(chatComponentSrc).toMatch(
-      /if\s*\(\s*!hasLoadedCurrentChat\s*\|\|\s*activeTriggerRunId\s*\|\|\s*storedAgentApprovalRequest\s*\)\s*\{\s*return;\s*\}\s*clearAgentApprovalSession\(\)/,
+      /if\s*\(\s*!hasLoadedCurrentChat\s*\|\|\s*activeDurableRunId\s*\|\|\s*storedAgentApprovalRequest\s*\)\s*\{\s*return;\s*\}\s*clearAgentApprovalSession\(\)/,
     );
   });
 
@@ -1951,12 +1951,19 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("looks up generation attribution only after failure cleanup and outside interactive chat", () => {
     const onErrorIdx = agentStreamRunnerSrc.indexOf("onError: async");
-    const refundIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageRefundTracker.refund()",
+    const onAbortIdx = agentStreamRunnerSrc.indexOf("onAbort: async");
+    // A canceled request returns earlier in onError, with its own refund and
+    // cleanup. Start after it.
+    const failureIdx = agentStreamRunnerSrc.indexOf(
+      "state.providerError = error;",
       onErrorIdx,
     );
+    const refundIdx = agentStreamRunnerSrc.indexOf(
+      "ctx.usageRefundTracker.refund()",
+      failureIdx,
+    );
     const closeIdx = agentStreamRunnerSrc.indexOf(
-      ".closeAll(ctx.chatId)",
+      ".closeAll(ctx.chatId",
       refundIdx,
     );
     const lookupGuardIdx = agentStreamRunnerSrc.indexOf(
@@ -1969,10 +1976,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
 
     expect(onErrorIdx).toBeGreaterThan(-1);
-    expect(refundIdx).toBeGreaterThan(onErrorIdx);
+    expect(failureIdx).toBeGreaterThan(onErrorIdx);
+    expect(refundIdx).toBeGreaterThan(failureIdx);
     expect(closeIdx).toBeGreaterThan(refundIdx);
     expect(lookupGuardIdx).toBeGreaterThan(closeIdx);
     expect(lookupIdx).toBeGreaterThan(lookupGuardIdx);
+    expect(onAbortIdx).toBeGreaterThan(lookupIdx);
   });
 
   test("goal continuation claims ownership before persisting a fresh hidden model turn", () => {
