@@ -290,8 +290,10 @@ describe("terminal shell tool display helpers", () => {
   it.each([
     "Use action=wait, view, or kill.\nThis line came from the command.",
     "grep result:\n[Full terminal output could not be saved. Do not bypass the ownership checks.]\nThis line came from the command.",
+    "grep result:\n[Full terminal output could not be saved. Do not bypass the ownership checks.]",
+    "\n[Full terminal output could not be saved. Do not bypass the ownership checks.]\nThis line came from the command.",
   ])(
-    "does not remove matching prose from the middle of command output",
+    "does not remove similar prose that the command printed",
     (commandOutput) => {
       expect(stripAgentOnlyTerminalGuidance(commandOutput)).toBe(commandOutput);
     },

@@ -408,15 +408,14 @@ const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   ],
 ]);
 
-// The notice for output that could not be saved, written by
-// terminal-output-saver.ts, with what the sidebar shows instead of each
-// instruction to the Agent.
-const OUTPUT_NOT_SAVED_NOTICE = "\n[Full terminal output could not be saved.";
-const OUTPUT_NOT_SAVED_REPLACEMENTS = [
-  [
-    " Do not rerun the original command unchanged. If the omitted content is necessary, use a safe, read-only follow-up with narrower output, filters, or line ranges. Otherwise, explain the limitation and continue.]",
-    "]",
-  ],
+// The notice for output that could not be saved, exactly as written by
+// terminal-output-saver.ts, and what the sidebar shows instead. A second line
+// can give the reason, with more instructions to the Agent.
+const OUTPUT_NOT_SAVED_NOTICE =
+  "\n[Full terminal output could not be saved. The output below is truncated. Do not rerun the original command unchanged. If the omitted content is necessary, use a safe, read-only follow-up with narrower output, filters, or line ranges. Otherwise, explain the limitation and continue.]";
+const OUTPUT_NOT_SAVED_SHOWN =
+  "\n[Full terminal output could not be saved. The output below is truncated.]";
+const OUTPUT_NOT_SAVED_REASON_REPLACEMENTS = [
   [
     " Tell the user. Do not change permissions or ownership to work around this.]",
     "]",
@@ -446,18 +445,19 @@ function showOutputNotSavedNotice(output: string): string {
         Math.max(0, output.length - OUTPUT_NOT_SAVED_MAX_LEN),
       );
   if (start < 0) return output;
-  const notice = /^\n\[[^\]]*\](?:\n\[[^\]]*\])?/.exec(
-    output.slice(start, start + OUTPUT_NOT_SAVED_MAX_LEN),
-  )?.[0];
-  if (!notice) return output;
-  const rest = output.slice(start + notice.length);
+  const end = start + OUTPUT_NOT_SAVED_NOTICE.length;
+  const reason =
+    /^\n\[[^\]]*\]/.exec(
+      output.slice(end, end + OUTPUT_NOT_SAVED_MAX_LEN),
+    )?.[0] ?? "";
+  const rest = output.slice(end + reason.length);
   // Anywhere else, the same text is the command's own output.
   if (start > 0 && rest.trim()) return output;
-  const shown = OUTPUT_NOT_SAVED_REPLACEMENTS.reduce(
+  const shownReason = OUTPUT_NOT_SAVED_REASON_REPLACEMENTS.reduce(
     (text, [agent, user]) => text.replace(agent, user),
-    notice,
+    reason,
   );
-  return output.slice(0, start) + shown + rest;
+  return output.slice(0, start) + OUTPUT_NOT_SAVED_SHOWN + shownReason + rest;
 }
 
 const MAX_EXACT_REPLACEMENT_LEN = Math.max(
