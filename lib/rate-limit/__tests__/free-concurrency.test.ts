@@ -1,4 +1,11 @@
-import { describe, it, expect, beforeEach, jest } from "@jest/globals";
+import {
+  describe,
+  it,
+  expect,
+  afterEach,
+  beforeEach,
+  jest,
+} from "@jest/globals";
 
 describe("acquireFreeRunConcurrencyLock", () => {
   const mockCreateRedisClient = jest.fn();
@@ -6,11 +13,28 @@ describe("acquireFreeRunConcurrencyLock", () => {
   const mockEval = jest.fn();
 
   beforeEach(() => {
+    // Refusals wait for a release first; let that wait pass at once.
+    jest.useFakeTimers();
     jest.resetModules();
     jest.clearAllMocks();
     mockSet.mockResolvedValue("OK");
     mockEval.mockResolvedValue(1);
   });
+
+  afterEach(() => {
+    jest.useRealTimers();
+  });
+
+  const expectRefusal = async (
+    attempt: Promise<unknown>,
+    expected: Record<string, unknown> = {
+      metadata: { capReason: "free_concurrency" },
+    },
+  ) => {
+    const refusal = expect(attempt).rejects.toMatchObject(expected);
+    await jest.advanceTimersByTimeAsync(5_000);
+    await refusal;
+  };
 
   const getIsolatedModule = () => {
     let isolatedModule: typeof import("../free-concurrency");
@@ -54,9 +78,7 @@ describe("acquireFreeRunConcurrencyLock", () => {
     mockSet.mockResolvedValue(null);
     const { acquireFreeRunConcurrencyLock } = getIsolatedModule();
 
-    await expect(
-      acquireFreeRunConcurrencyLock("user-123", 60),
-    ).rejects.toMatchObject({
+    await expectRefusal(acquireFreeRunConcurrencyLock("user-123", 60), {
       type: "rate_limit",
       surface: "chat",
       cause: expect.stringContaining("already have a free request running"),
@@ -72,6 +94,32 @@ describe("acquireFreeRunConcurrencyLock", () => {
         eligibleCtas: [],
       },
     });
+  });
+
+  it("starts a message sent while the stopped run is still cleaning up", async () => {
+    let holder: string | null = null;
+    mockCreateRedisClient.mockReturnValue({
+      set: async (_key: string, token: string) => {
+        if (holder) return null;
+        holder = token;
+        return "OK";
+      },
+      eval: async (_script: string, _keys: string[], [token]: string[]) => {
+        if (holder !== token) return 0;
+        holder = null;
+        return 1;
+      },
+    });
+    const { acquireFreeRunConcurrencyLock } = getIsolatedModule();
+    const stopped = await acquireFreeRunConcurrencyLock("user-123", 60);
+    setTimeout(() => void stopped.release(), 1_800);
+
+    const next = acquireFreeRunConcurrencyLock("user-123", 60);
+    await jest.advanceTimersByTimeAsync(5_000);
+
+    await expect(next).resolves.toBeDefined();
+    // The new run holds the lock, so a third one is still refused.
+    await expectRefusal(acquireFreeRunConcurrencyLock("user-123", 60));
   });
 
   it("allows release to be retried when Redis unlock fails", async () => {
@@ -117,13 +165,13 @@ describe("acquireFreeRunConcurrencyLock", () => {
       agentLeaseSeconds,
     );
     nowSeconds = 66 * 60;
-    await expect(
+    await expectRefusal(
       acquireFreeRunConcurrencyLock("user-123", agentLeaseSeconds),
-    ).rejects.toMatchObject({ metadata: { capReason: "free_concurrency" } });
+    );
     nowSeconds = 6 * 60 * 60 + 4 * 60;
-    await expect(
+    await expectRefusal(
       acquireFreeRunConcurrencyLock("user-123", agentLeaseSeconds),
-    ).rejects.toMatchObject({ metadata: { capReason: "free_concurrency" } });
+    );
 
     await first.release();
     const second = await acquireFreeRunConcurrencyLock(
@@ -136,9 +184,9 @@ describe("acquireFreeRunConcurrencyLock", () => {
       agentLeaseSeconds,
     );
     await second.release();
-    await expect(
+    await expectRefusal(
       acquireFreeRunConcurrencyLock("user-123", agentLeaseSeconds),
-    ).rejects.toMatchObject({ metadata: { capReason: "free_concurrency" } });
+    );
     await successor.release();
     await expect(
       acquireFreeRunConcurrencyLock("user-123", agentLeaseSeconds),
