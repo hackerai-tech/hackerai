@@ -126,6 +126,7 @@ it("frees the user at once, then keeps the worker and its computer connection un
       sendAgentUiStreamEnd,
       agentUiStream: {
         append: async () => {
+          order.push("telling browser");
           await nextTick();
           order.push("browser told");
         },
@@ -152,5 +153,10 @@ it("frees the user at once, then keeps the worker and its computer connection un
   // Told any earlier, the browser could start a run that cancels this one.
   expect(
     order.filter((step) => step !== "computer connection closed").slice(2),
-  ).toEqual(["chat released", "browser told", "worker finished"]);
+  ).toEqual([
+    "chat released",
+    "telling browser",
+    "browser told",
+    "worker finished",
+  ]);
 });
