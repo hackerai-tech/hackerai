@@ -1143,6 +1143,17 @@ export const useChatHandlers = ({
     // original guard for queued sends, edits, retries and every other action.
     if (sendDisabledReasonRef.current && !pendingUserWait) return false;
     let stopGeneration = stopGenerationRef.current;
+    const submitVisit = chatVisitRef.current;
+    // Steering or stopping a run can outlast this visit. The composer that
+    // still holds the message is then gone, so nothing else shows it is unsent.
+    const leftBeforeSending = () => {
+      if (chatVisitRef.current === submitVisit) return false;
+      toast.info("Your message was not sent", {
+        description:
+          "You left the task before it could be sent. Your draft is saved there.",
+      });
+      return true;
+    };
     let stoppedGoalForMessage = false;
     const wasSummarizing = isSummarizingRef.current;
 
@@ -1601,7 +1612,7 @@ export const useChatHandlers = ({
             clearSubmittedDraft();
             return true;
           }
-          if (currentChatIdRef.current !== chatId) return false;
+          if (leftBeforeSending()) return false;
           followUpBehavior = "queue";
           steerFellBackToQueue = true;
         }
@@ -1639,13 +1650,15 @@ export const useChatHandlers = ({
         return true;
       } else if (followUpBehavior === "stop-and-send") {
         try {
-          if (!(await stopActiveRunForSteer("stop_and_send"))) return false;
+          const stopped = await stopActiveRunForSteer("stop_and_send");
+          if (leftBeforeSending() || !stopped) return false;
         } catch (error) {
           console.error(
             "Failed to stop the active run before steering:",
             error,
           );
-          toast.error("Could not steer the Agent run. Please try again.");
+          if (!leftBeforeSending())
+            toast.error("Could not steer the Agent run. Please try again.");
           return false;
         }
         // Continue to send the new message immediately below (don't return)
