@@ -409,3 +409,14 @@ it("preserves live in-run wait_for_user replies from modelMessages across rollin
   expect(parsedRound2.earlierMessages[0].messageId).toBe("scope");
   expect(round2).not.toContain("Old evicted wait reply.");
 });
+
+it("parses and strips repeated unclosed preserved_user_message tags in linear time", () => {
+  const repeatedOpeners = "<preserved_user_message>".repeat(5_000);
+  const hostileSummary = `<context_summary>\n${repeatedOpeners}\nSummary body\n</context_summary>`;
+  expect(
+    buildUserMessageContext([user("summary", hostileSummary), correction]),
+  ).toContain("BLUE_NEW replaces RED_OLD");
+  expect(appendUserMessageContext(repeatedOpeners, "\n\nkept")).toBe(
+    `${repeatedOpeners}\n\nkept`,
+  );
+});

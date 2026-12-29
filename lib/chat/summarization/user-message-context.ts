@@ -7,10 +7,42 @@ import { isRetainedTailProjection } from "./retained-tail";
 
 const START = "<preserved_user_message>";
 const END = "</preserved_user_message>";
-const CONTEXT_PATTERN =
-  /<preserved_user_message>[\s\S]*?<\/preserved_user_message>/g;
 export const USER_MESSAGE_CONTEXT_MAX_TOKENS = 1_024;
 const MAX_USER_QUOTES = 8;
+
+const findLastContextBlock = (text: string): string | undefined => {
+  let lastBlock: string | undefined;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(START, pos);
+    if (start < 0) break;
+    const end = text.indexOf(END, start + START.length);
+    if (end < 0) break;
+    lastBlock = text.slice(start, end + END.length);
+    pos = end + END.length;
+  }
+  return lastBlock;
+};
+
+const stripContextBlocks = (text: string): string => {
+  let result = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(START, pos);
+    if (start < 0) {
+      result += text.slice(pos);
+      break;
+    }
+    const end = text.indexOf(END, start + START.length);
+    if (end < 0) {
+      result += text.slice(pos);
+      break;
+    }
+    result += text.slice(pos, start);
+    pos = end + END.length;
+  }
+  return result;
+};
 
 type PreservedUserMessage = {
   messageId: string;
@@ -115,8 +147,7 @@ const readPreservedMessageFromText = (
   text: string,
 ): UserContext | undefined => {
   if (!isContextSummaryText(text)) return undefined;
-  const blocks = text.match(CONTEXT_PATTERN);
-  const block = blocks?.at(-1);
+  const block = findLastContextBlock(text);
   if (!block) return undefined;
   const jsonLine = block.split("\n").at(-2);
   if (!jsonLine) return undefined;
@@ -358,4 +389,4 @@ export const buildUserMessageContext = (
 export const appendUserMessageContext = (
   summary: string,
   context: string,
-): string => summary.replace(CONTEXT_PATTERN, "").trimEnd() + context;
+): string => stripContextBlocks(summary).trimEnd() + context;
