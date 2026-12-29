@@ -1431,6 +1431,38 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockStop).not.toHaveBeenCalled();
     });
 
+    it("does not queue a follow-up after leaving the task and coming back", async () => {
+      const infoToast = jest.spyOn(toast, "info").mockReturnValue(0);
+      let endRun!: () => void;
+      mockCreateAgentSteer.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            endRun = () => resolve("no_active_run");
+          }),
+      );
+      const { result, rerender } = renderSummarySteer(false);
+      let submission!: Promise<boolean>;
+      act(() => {
+        submission = result.current.handleSubmit({
+          preventDefault: jest.fn(),
+        } as any);
+      });
+      await waitFor(() => expect(mockCreateAgentSteer).toHaveBeenCalled());
+      for (const chatId of ["chat-2", "chat-1"])
+        rerender({ isSummarizing: false, chatId, currentMessages: messages });
+      await act(async () => {
+        endRun();
+        expect(await submission).toBe(false);
+      });
+
+      expect(mockQueueMessage).not.toHaveBeenCalled();
+      expect(infoToast).toHaveBeenCalledWith(
+        "Your message was not sent",
+        expect.anything(),
+      );
+      infoToast.mockRestore();
+    });
+
     it("moves a queued message into the running Agent from its Steer button", async () => {
       mockMessageQueue = [
         { id: "queued-1", text: "Change direction", files: [], timestamp: 1 },
@@ -3656,19 +3688,23 @@ describe("useChatHandlers steer todo handoff", () => {
   );
 
   it.each([
-    ["another task", "chat-2", 1],
-    ["the same task", "chat-1", 0],
+    ["after leaving for another task", "chat-2", false, 1],
+    ["after leaving, also when the run could not stop", "chat-2", true, 1],
+    ["never in the same task", "chat-1", false, 0],
   ])(
-    "says a stop-and-send was not sent only after leaving for %s",
-    async (_name, nextChatId, notices) => {
+    "says a stop-and-send was not sent %s",
+    async (_name, nextChatId, stopFails, notices) => {
       const infoToast = jest.spyOn(toast, "info").mockReturnValue(0);
+      const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+      const consoleError = jest.spyOn(console, "error").mockImplementation();
       mockQueueBehavior = "stop-and-send";
       mockInput = "Change direction";
       let finishStop!: () => void;
       mockCancelStream.mockImplementationOnce(
         () =>
-          new Promise<null>((resolve) => {
-            finishStop = () => resolve(null);
+          new Promise<null>((resolve, reject) => {
+            finishStop = () =>
+              stopFails ? reject(new Error("offline")) : resolve(null);
           }),
       );
       const { result, rerender } = renderHook(
@@ -3708,7 +3744,10 @@ describe("useChatHandlers steer todo handoff", () => {
           description:
             "You left the task before it could be sent. Your draft is saved there.",
         });
+      expect(errorToast).not.toHaveBeenCalled();
       infoToast.mockRestore();
+      errorToast.mockRestore();
+      consoleError.mockRestore();
     },
   );
 

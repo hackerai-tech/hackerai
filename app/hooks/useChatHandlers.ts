@@ -1657,7 +1657,8 @@ export const useChatHandlers = ({
             "Failed to stop the active run before steering:",
             error,
           );
-          toast.error("Could not steer the Agent run. Please try again.");
+          if (!leftBeforeSending())
+            toast.error("Could not steer the Agent run. Please try again.");
           return false;
         }
         // Continue to send the new message immediately below (don't return)
