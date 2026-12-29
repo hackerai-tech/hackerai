@@ -18,6 +18,12 @@ import {
 const subscribeToEnvironment = () => () => {};
 const getServerEnvironment = () => false;
 
+// The wall clock can be corrected and the other one can pause during sleep, so
+// the larger difference is the time that really passed.
+const readClocks = () => ({ wall: Date.now(), steady: performance.now() });
+const elapsedSince = (then: ReturnType<typeof readClocks>) =>
+  Math.max(Date.now() - then.wall, performance.now() - then.steady);
+
 /** Share connection readiness between the composer and all Agent send paths. */
 export function useSelectedComputerConnection() {
   const {
@@ -64,45 +70,45 @@ export function useSelectedComputerConnection() {
     !selectedNativeDesktop &&
     selectedDesktopIds.length > 0 &&
     heartbeats === undefined;
-  // Heartbeats carry server time, so on a fast clock each one looks old. A new
-  // heartbeat for the same selection has just been written, which shows how far
-  // ahead this clock runs. The first one can belong to a crashed computer, so
-  // it shows nothing. One that took longer to arrive than the time between the
-  // two was held up, such as by sleep, and shows nothing either. The smallest
-  // reading wins, because a delay can only make the difference look larger.
+  // Heartbeats carry server time, so with a fast clock here each one looks old.
+  // One that arrives while this page watches is recent whatever the clock says,
+  // unless it was held up for longer than the time since the one before it,
+  // such as by sleep. The first one can belong to a computer that crashed.
   const selectionKey = selectedDesktopIds.join(",");
-  const clockRef = useRef({
+  const receivedRef = useRef({
     selectionKey,
     heartbeat: NaN,
-    receivedAt: NaN,
-    aheadMs: Infinity,
+    at: { wall: NaN, steady: NaN },
+    live: false,
   });
-  const getHeartbeatExpiry = useCallback(() => {
-    const { aheadMs } = clockRef.current;
-    const allowance = Number.isFinite(aheadMs) ? aheadMs : 0;
-    return latestHeartbeat + LOCAL_SANDBOX_PRESENCE_GRACE_MS + allowance;
+  const getRemainingMs = useCallback(() => {
+    const byClock =
+      latestHeartbeat + LOCAL_SANDBOX_PRESENCE_GRACE_MS - Date.now();
+    const { heartbeat, at, live } = receivedRef.current;
+    return live && heartbeat === latestHeartbeat
+      ? Math.max(byClock, LOCAL_SANDBOX_PRESENCE_GRACE_MS - elapsedSince(at))
+      : byClock;
   }, [latestHeartbeat]);
   const subscribeToHeartbeatExpiry = useCallback(
     (onStoreChange: () => void) => {
-      const previous = clockRef.current;
-      const receivedAt = Date.now();
-      let { aheadMs } = previous;
-      // Loading and a lost connection leave no heartbeat to compare with.
-      const heartbeat = Number.isFinite(latestHeartbeat)
-        ? latestHeartbeat
-        : NaN;
-      const sincePrevious = heartbeat - previous.heartbeat;
-      if (
-        previous.selectionKey === selectionKey &&
-        sincePrevious > 0 &&
-        receivedAt - previous.receivedAt <=
-          sincePrevious + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS
-      ) {
-        aheadMs = Math.min(aheadMs, Math.max(0, receivedAt - heartbeat));
+      const previous = receivedRef.current;
+      const sameSelection = previous.selectionKey === selectionKey;
+      if (!sameSelection || previous.heartbeat !== latestHeartbeat) {
+        const gap = latestHeartbeat - previous.heartbeat;
+        const live =
+          sameSelection &&
+          Number.isFinite(gap) &&
+          gap > 0 &&
+          elapsedSince(previous.at) <=
+            gap + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS;
+        receivedRef.current = {
+          selectionKey,
+          heartbeat: latestHeartbeat,
+          at: readClocks(),
+          live,
+        };
+        onStoreChange();
       }
-      clockRef.current = { selectionKey, heartbeat, receivedAt, aheadMs };
-      if (aheadMs !== previous.aheadMs) onStoreChange();
-
       if (selectedNativeDesktop || !Number.isFinite(latestHeartbeat)) {
         return () => {};
       }
@@ -111,28 +117,28 @@ export function useSelectedComputerConnection() {
       // CLI clients have no periodic heartbeat, so only Desktop rows expire here.
       let timer: number | undefined;
       const schedule = () => {
-        const remainingMs = getHeartbeatExpiry() - Date.now() + 1;
+        const remainingMs = getRemainingMs() + 1;
         if (remainingMs <= 0) {
           onStoreChange();
           return;
         }
         timer = window.setTimeout(schedule, remainingMs);
       };
-      const initialRemainingMs = getHeartbeatExpiry() - Date.now() + 1;
+      const initialRemainingMs = getRemainingMs() + 1;
       if (initialRemainingMs <= 0) return () => {};
       timer = window.setTimeout(schedule, initialRemainingMs);
       return () => {
         if (timer !== undefined) window.clearTimeout(timer);
       };
     },
-    [selectedNativeDesktop, latestHeartbeat, selectionKey, getHeartbeatExpiry],
+    [selectedNativeDesktop, latestHeartbeat, selectionKey, getRemainingMs],
   );
   const isSelectedHeartbeatFresh = useSyncExternalStore(
     subscribeToHeartbeatExpiry,
     () =>
       !selectedNativeDesktop &&
       Number.isFinite(latestHeartbeat) &&
-      Date.now() <= getHeartbeatExpiry(),
+      getRemainingMs() >= 0,
     () => !selectedNativeDesktop && Number.isFinite(latestHeartbeat),
   );
   const connected = selectedNativeDesktop

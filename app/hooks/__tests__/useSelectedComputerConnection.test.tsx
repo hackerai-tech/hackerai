@@ -161,7 +161,7 @@ describe("selected computer hydration", () => {
     expect(result.current.selectedComputerUnavailable).toBe(true);
   });
 
-  it("does not trust one late heartbeat after sleep once the clock was measured", () => {
+  it("does not trust one late heartbeat after sleep once others arrived on time", () => {
     jest.useFakeTimers();
     mockIsTauriEnvironment.mockReturnValue(false);
     mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
@@ -180,7 +180,35 @@ describe("selected computer hydration", () => {
     expect(result.current.selectedComputerUnavailable).toBe(true);
   });
 
-  it("does not read sleep before the second heartbeat as a fast clock", () => {
+  it("recovers on a fast clock after sleep, and expires even if the clock is then corrected", () => {
+    jest.useFakeTimers();
+    mockIsTauriEnvironment.mockReturnValue(false);
+    mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
+    mockGlobalState.localConnections = [
+      { connectionId: "old", environmentId: "machine-a", isDesktop: true },
+    ];
+    const fastBy = 10 * 60_000;
+    const { result, rerender } = renderHook(useSelectedComputerConnection);
+    const receive = (lateBy: number) => {
+      const lastSeen = Date.now() - fastBy - lateBy;
+      mockHeartbeats = [{ connectionId: "old", lastSeen }];
+      rerender();
+    };
+    receive(0);
+    act(() => jest.advanceTimersByTime(3600_000));
+    receive(50 * 60_000);
+    expect(result.current.selectedComputerUnavailable).toBe(true);
+
+    act(() => jest.advanceTimersByTime(30_000));
+    receive(0);
+    expect(result.current.selectedComputerUnavailable).toBe(false);
+
+    jest.setSystemTime(Date.now() - fastBy);
+    act(() => jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS + 2));
+    expect(result.current.selectedComputerUnavailable).toBe(true);
+  });
+
+  it("does not trust a heartbeat held up by sleep before the second one", () => {
     jest.useFakeTimers();
     mockIsTauriEnvironment.mockReturnValue(false);
     mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
