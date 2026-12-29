@@ -537,7 +537,7 @@ describe("agent-long-transport — direct UI stream reader", () => {
       /completedRunDrainElapsed\s*=\s*true[\s\S]*enqueueSyntheticFinish\(\)[\s\S]*sawTerminalChunk\s*=\s*true[\s\S]*break;/,
     );
     expect(transportSrc).toMatch(
-      /userAborted\s*\|\|\s*timedOutAfterFinish\s*\|\|\s*completedRunDrainElapsed/,
+      /userAborted\s*\|\|\s*timedOutAfterFinish\s*\|\|\s*sawStreamEnd\s*\|\|\s*completedRunDrainElapsed/,
     );
   });
 

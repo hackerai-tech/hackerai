@@ -4,6 +4,7 @@ import {
   QUIET_STREAM_STATUS_POLL_INTERVAL_MS,
   resumeAgentLongStream,
 } from "../agent-long-transport";
+import { AGENT_UI_STREAM_END_PART_TYPE } from "../agent-ui-stream-end";
 import { fetchWithErrorHandlers } from "@/lib/utils";
 import {
   readTriggerRunStream,
@@ -372,6 +373,55 @@ describe("agent-long-transport status polling consolidation", () => {
     // Liveness clears immediately when the stream closes.
     expect(hasRecentAgentLongStreamChunk("run-healthy")).toBe(false);
     expect(retrieveTriggerRunStatus).not.toHaveBeenCalled();
+  });
+
+  it("closes at the worker's end chunk, with the data written after the finish", async () => {
+    // Trigger keeps the stream open once the run is done, so the next read
+    // never settles. Timers never advance: a fixed wait would hang here.
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+    });
+    const stream = resumePending([
+      { type: "start", messageId: "answer" },
+      { type: "finish" },
+      { type: "message-metadata", messageMetadata: { mode: "agent" } },
+      { type: "data-auto-continue", data: {} },
+      { type: AGENT_UI_STREAM_END_PART_TYPE, data: {}, transient: true },
+    ]);
+    const body = await (await stream.response).text();
+
+    expect(
+      body
+        .split("\n\n")
+        .filter(Boolean)
+        .map((frame) => JSON.parse(frame.slice(6)).type),
+    ).toEqual(["start", "finish", "message-metadata", "data-auto-continue"]);
+    expect(stream.closed).toHaveBeenCalledWith("run-pending");
+    expect(stream.release).toHaveBeenCalled();
+  });
+
+  it("does not cut off an answer whose end chunk came without a finish", async () => {
+    jest.useFakeTimers({
+      doNotFake: ["nextTick", "setImmediate", "queueMicrotask"],
+    });
+    jest.mocked(retrieveTriggerRunStatus).mockResolvedValue("COMPLETED");
+    const stream = resumePending([
+      { type: "start", messageId: "answer" },
+      { type: AGENT_UI_STREAM_END_PART_TYPE, data: {}, transient: true },
+    ]);
+    const text = (await stream.response).text();
+    await stream.waiting;
+    expect(stream.closed).not.toHaveBeenCalled();
+
+    // The completed run supplies the finish; an abort would mark it stopped.
+    await jest.advanceTimersByTimeAsync(
+      QUIET_STREAM_STATUS_POLL_AFTER_MS +
+        QUIET_STREAM_STATUS_POLL_INTERVAL_MS +
+        5_500,
+    );
+    const body = await text;
+    expect(body).toContain('"type":"finish"');
+    expect(body).not.toContain('"type":"abort"');
   });
 
   it("still polls on silent stall (before first event and mid-stream >= 25s) and recovers terminal runs", async () => {

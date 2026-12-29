@@ -8,6 +8,7 @@ import path from "node:path";
 import ts from "typescript";
 import { createCommandSessionHandle } from "@/lib/ai/tools/utils/command-session-handle";
 import { PtySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
+import { sendAgentUiStreamEnd } from "@/lib/chat/agent-ui-stream-end";
 import type { LateLocalSaves } from "@/types";
 
 const source = ts.createSourceFile(
@@ -44,7 +45,6 @@ visit(source);
 
 /** Everything the cleanup touches besides the terminals and the watch. */
 const others = [
-  "triggerSignal",
   "forwardTriggerAbort",
   "stopSignal",
   "runtimeSettlementWatchdog",
@@ -55,12 +55,13 @@ const others = [
   "cleanupBrowserSessions",
   "finishE2BIdleLeaseRelease",
   "compactionReporter",
-  "finishCloudSandboxLifecycle",
   "localConnectionLost",
   "goalClaimed",
   "runCleanupMap",
   "ctx",
 ];
+
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 const build = (scope: Record<string, unknown>, body: string) =>
   new Function(
@@ -116,6 +117,20 @@ it("frees the user at once, then keeps the worker and its computer connection un
       localConnectionLost: () => false,
       ptySessionManager,
       chatId: "chat",
+      triggerSignal: new AbortController().signal,
+      streamPiped: true,
+      finishCloudSandboxLifecycle: async () => {
+        await nextTick();
+        order.push("chat released");
+      },
+      sendAgentUiStreamEnd,
+      agentUiStream: {
+        append: async () => {
+          order.push("telling browser");
+          await nextTick();
+          order.push("browser told");
+        },
+      },
       releaseFreeRunLockBestEffort: async () => {
         order.push("free slot released");
       },
@@ -128,14 +143,20 @@ it("frees the user at once, then keeps the worker and its computer connection un
     `${endWatch}\nreturn async () => {\n${cleanup}\n};`,
   );
   const done = run().then(() => order.push("worker finished"));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
   expect(order).toEqual(["free slot released"]);
 
   land();
   await done;
   expect(order[1]).toBe("record saved: completed");
-  expect(order.slice(2).sort()).toEqual([
-    "computer connection closed",
+  expect(order).toContain("computer connection closed");
+  // Told any earlier, the browser could start a run that cancels this one.
+  expect(
+    order.filter((step) => step !== "computer connection closed").slice(2),
+  ).toEqual([
+    "chat released",
+    "telling browser",
+    "browser told",
     "worker finished",
   ]);
 });

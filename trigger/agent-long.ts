@@ -373,6 +373,7 @@ import {
   optimizeUiStreamForWire,
   stripUiStreamProviderMetadata,
 } from "@/lib/chat/ui-stream-wire-optimizer";
+import { sendAgentUiStreamEnd } from "@/lib/chat/agent-ui-stream-end";
 import {
   createActiveRuntimeBudget,
   createRuntimeSettlementWatchdog,
@@ -7809,6 +7810,10 @@ export const agentLongTask = task({
           usageExhausted: goalUsageExhausted,
         });
       }
+      // Last: once the browser reads this it can start the next run, which
+      // cancels a run that still owns the chat.
+      if (streamPiped && !triggerSignal.aborted)
+        await sendAgentUiStreamEnd((chunk) => agentUiStream.append(chunk));
     }
 
     return { chatId, assistantMessageId };
