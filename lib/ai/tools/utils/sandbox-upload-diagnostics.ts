@@ -188,6 +188,51 @@ esac${options.reportDesktopHttp ? REPORT_DESKTOP_HTTP : ""}
 )`;
 }
 
+/** The dynamic linker's one complete line for a curl whose libcurl lacks a
+ * symbol. Nothing else may be present: any other text is another failure.
+ * Callers must separately hold a delivered exit 127 for the same command. */
+export function isCurlLoaderFailure(stderr: string): boolean {
+  return (
+    stderr.length <= 2048 &&
+    /^curl: symbol lookup error: (?:\/(?:[^:\r\n]*\/)?)?libcurl\.so(?:\.\d+)*: undefined symbol: [\w.@$]+(?:, version [\w.@$]+)?\r?\n?$/.test(
+      stderr,
+    )
+  );
+}
+
+/**
+ * Send the PUT once with GNU wget when it is installed; otherwise run
+ * `curlCommand` unchanged. The choice is made before any transfer, so a failed
+ * wget PUT is final and never followed by curl.
+ *
+ * The probe parses the PUT's own options, so BusyBox, Wget2 and versions
+ * without them keep curl. User/system wgetrc, .netrc and HSTS state are
+ * ignored. wget can print the signed URL and host, so its output is dropped
+ * and only a fixed line and its exit status are returned.
+ */
+export function buildGnuWgetUploadCommand(
+  path: string,
+  url: string,
+  contentType: string,
+  curlCommand: string,
+): string {
+  return `(
+wget_put() {
+  LC_ALL=C wget --no-config --no-netrc --no-hsts --max-redirect=0 --tries=1 --connect-timeout=15 --method=PUT "$@" 2>/dev/null
+}
+wget_version=$(wget_put --version) || wget_version=
+case "$wget_version" in
+  "GNU Wget 1."*)
+    wget_put -q --header=${quote(`Content-Type: ${contentType}`)} --body-file=${quote(path)} -O /dev/null ${quote(url)} >/dev/null
+    wget_exit=$?
+    if [ "$wget_exit" -ne 0 ]; then printf 'GNU wget upload failed\\n' >&2; fi
+    exit "$wget_exit"
+    ;;
+esac
+${curlCommand}
+)`;
+}
+
 /** Bounded diagnostics only: never return a URL, signing material or error text. */
 export function getUploadFailureDiagnostics(
   uploadUrl: string,

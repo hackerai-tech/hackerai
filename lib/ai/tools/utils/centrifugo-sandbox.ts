@@ -106,6 +106,7 @@ import {
 import { hostRecoversSession, type ConnectionInfo } from "./sandbox-types";
 import {
   buildPosixCurlUploadCommand,
+  isCurlLoaderFailure,
   wrapDesktopPosixUpload,
   desktopUploadConnectEvidence,
   desktopUploadEvidence,
@@ -130,6 +131,7 @@ import {
   hasUnknownExecutionOutcome,
   isDesktopStopUnconfirmed,
   isLocalCommandRelayUnsubscribedError,
+  markDesktopCurlLoaderFailure,
   markDesktopStopUnconfirmed,
   markWindowsPathConversionError,
   markWindowsProjectFolderError,
@@ -5025,6 +5027,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
           );
           if (this.isDesktopStopUnconfirmedResult(result))
             markDesktopStopUnconfirmed(uploadError);
+          if (
+            route === "posix_curl" &&
+            this.connectionInfo.isDesktop === true &&
+            this.deliveredExitCategory(result) === "exit_127" &&
+            isCurlLoaderFailure(result.stderr)
+          )
+            markDesktopCurlLoaderFailure(uploadError);
           throw uploadError;
         }
       } finally {
