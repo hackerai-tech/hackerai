@@ -88,7 +88,7 @@ beforeEach(() => {
 function setParent(isTest: boolean) {
   const run = { id: PARENT_RUN_ID, isTest };
   taskContext.setGlobalTaskContext({
-    ctx: { run },
+    ctx: { run, environment: { type: "PREVIEW" } },
     worker: { id: "worker_1", version: workerEnv.TRIGGER_VERSION },
     isWarmStart: false,
   });

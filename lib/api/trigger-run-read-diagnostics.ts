@@ -4,7 +4,7 @@ import {
   type ServiceTransportObservation,
 } from "../db/service-transport-observation";
 
-// SDK4.7.7 forwards this core callback before its default payload/output
+// SDK4.9.10 forwards this core callback before its default payload/output
 // preparation. Its public runs.retrieve options type omits the core callback;
 // the installed-SDK contract test protects that version-sensitive boundary.
 type ObservedReadOptions = NonNullable<Parameters<typeof runs.retrieve>[1]> & {
@@ -31,7 +31,7 @@ const readClock = (): number | null => {
 };
 
 /**
- * SDK4.7.7 sends runs.retrieve to `${baseURL}/api/v3/runs/${runId}`, where an
+ * SDK4.9.10 sends runs.retrieve to `${baseURL}/api/v3/runs/${runId}`, where an
  * unscoped, unconfigured client uses TRIGGER_API_URL or its public default. The
  * app has no Trigger configure()/auth.withAuth() call; adding one requires
  * passing that same base URL here, or no_request_event no longer means the
