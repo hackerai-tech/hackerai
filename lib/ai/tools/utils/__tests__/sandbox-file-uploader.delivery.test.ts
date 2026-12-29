@@ -121,7 +121,7 @@ describe.each(
     let accepted: Buffer[];
     let statuses: number[];
     let copyResult:
-      { exitCode: number; stdout: string; stderr: string } | undefined;
+      { exitCode: number; lastLine?: number; receipt: boolean } | undefined;
     let contentTypes: unknown[];
     let server: ReturnType<typeof createServer>;
     let warnings: jest.SpyInstance;
@@ -260,9 +260,15 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
         sizeBytes: statSync(path).size,
       }));
       jest.spyOn(sandbox.commands, "run").mockImplementation((command) => {
+        // Only report line numbers from the fixture's copy script. Never
+        // trace the curl command or include paths or shell output in CI.
+        const copying = command.includes("__HACKERAI_UPLOAD_SNAPSHOT__:");
+        const trace = copying
+          ? `start=$LINENO; trap 'echo copy-line=$((LINENO-start)) >&2' DEBUG\n`
+          : "";
         const program = windows
           ? `export TMPDIR="$(/usr/bin/cygpath -u "$LOCALAPPDATA")"\n` +
-            `curl() { "${curl}" "$@"; }\n${command}`
+            `curl() { "${curl}" "$@"; }\n${trace}${command}`
           : command;
         const spec = buildShellSpawn(shell, "-c", program);
         return new Promise((resolve) =>
@@ -288,10 +294,16 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
                 stderr,
                 exitCode: error ? Number(error.code) || 1 : 0,
               };
-              // Capture only the isolated fixture's copy command. Its output
-              // distinguishes a failed copy from an unreadable shell receipt.
-              if (command.includes("__HACKERAI_UPLOAD_SNAPSHOT__:"))
-                copyResult = result;
+              if (copying) {
+                const line = [...stderr.matchAll(/^copy-line=(\d+)\r?$/gm)].at(
+                  -1,
+                );
+                copyResult = {
+                  exitCode: result.exitCode,
+                  lastLine: line && Number(line[1]),
+                  receipt: stdout.includes("__HACKERAI_UPLOAD_SNAPSHOT__:"),
+                };
+              }
               resolve(result);
             },
           ),
