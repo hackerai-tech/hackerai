@@ -21,6 +21,7 @@ import { SidebarChatSections } from "./SidebarChatSections";
 import { useProjects } from "../hooks/useProjects";
 import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
 import { SidebarProjectListProvider } from "../contexts/SidebarProjectList";
+import { SidebarSelectedChatProvider } from "./SidebarSelectedChatContext";
 
 /** Chat list data lifted from parent so the subscription stays active when sidebar closes. */
 export type ChatListData = ReturnType<typeof useChats>;
@@ -72,21 +73,23 @@ const ChatListContent: FC<{
       ref={scrollContainerRef}
       data-testid="sidebar-chat-list-scroll-container"
     >
-      <SidebarProjectListProvider
-        projects={projectListData.results}
-        paginationStatus={projectListData.status}
-        loadMoreProjects={projectListData.loadMore}
-      >
-        <SidebarChatSections
-          chats={chatListData.results || []}
+      <SidebarSelectedChatProvider>
+        <SidebarProjectListProvider
           projects={projectListData.results}
-          projectPaginationStatus={projectListData.status}
+          paginationStatus={projectListData.status}
           loadMoreProjects={projectListData.loadMore}
-          paginationStatus={chatListData.status}
-          loadMore={isVisible ? chatListData.loadMore : undefined}
-          containerRef={scrollContainerRef}
-        />
-      </SidebarProjectListProvider>
+        >
+          <SidebarChatSections
+            chats={chatListData.results || []}
+            projects={projectListData.results}
+            projectPaginationStatus={projectListData.status}
+            loadMoreProjects={projectListData.loadMore}
+            paginationStatus={chatListData.status}
+            loadMore={isVisible ? chatListData.loadMore : undefined}
+            containerRef={scrollContainerRef}
+          />
+        </SidebarProjectListProvider>
+      </SidebarSelectedChatProvider>
     </div>
   );
 };

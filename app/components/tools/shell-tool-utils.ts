@@ -379,17 +379,20 @@ export function getShellOutput(
 // from the user-facing Computer sidebar. These patterns intentionally match only
 // platform-authored suffixes so command output containing similar prose is left
 // untouched.
-const AGENT_ONLY_TERMINAL_GUIDANCE_SUFFIXES = [
-  /\s+Use interact_terminal_session with this exact session ID to wait, view, or kill it\.(?=\s*$)/,
-  /\s+Do not derive a session ID from the PID or call interact_terminal_session for this command\.(?=\s*$)/,
-  /\s+Only use the exact session ID returned by run_terminal_cmd; a PID is not a session ID and must never be converted into one\.(?=\s*$)/,
-  /\s+Use action=view to read final output, or start a new session via run_terminal_cmd\.(?=\s*$)/,
-  /\s+Use action=wait, view, or kill\.(?=\s*$)/,
-  /\s+Use non-interactive terminal commands instead\.(?=\s*$)/,
-  /\s+The session was retained so cleanup can be retried\.(?=\s*$)/,
-  /\s+The bounded cleanup limit was reached, so local session tracking was removed\.(?=\s*$)/,
-  /\s+Another attempt may be made but the sandbox will be marked unavailable after repeated failures\.(?=\s*$)/,
+const AGENT_ONLY_TERMINAL_GUIDANCE_LITERAL_SUFFIXES = [
+  "Use interact_terminal_session with this exact session ID to wait, view, or kill it.",
+  "Do not derive a session ID from the PID or call interact_terminal_session for this command.",
+  "Only use the exact session ID returned by run_terminal_cmd; a PID is not a session ID and must never be converted into one.",
+  "Use action=view to read final output, or start a new session via run_terminal_cmd.",
+  "Use action=wait, view, or kill.",
+  "Use non-interactive terminal commands instead.",
+  "The session was retained so cleanup can be retried.",
+  "The bounded cleanup limit was reached, so local session tracking was removed.",
+  "Another attempt may be made but the sandbox will be marked unavailable after repeated failures.",
 ] as const;
+
+const PID_GUIDANCE_SUFFIX =
+  "; do not pass this PID to interact_terminal_session.";
 
 const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   [
@@ -402,14 +405,38 @@ const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   ],
 ]);
 
-const stripCloudUnavailableGuidance = (output: string): string => {
-  const trimmed = output.trimEnd();
-  const guidance = CLOUD_UNAVAILABLE_AGENT_GUIDANCE.find((suffix) =>
-    trimmed.endsWith(suffix),
-  );
-  return guidance
-    ? trimmed.slice(0, -guidance.length) + output.slice(trimmed.length)
-    : output;
+const MAX_EXACT_REPLACEMENT_LEN = Math.max(
+  ...Array.from(
+    AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.keys(),
+    (k) => k.length,
+  ),
+);
+
+const ACTION_SESSION_REQUIRED_RE =
+  /^action=(?:send|wait|view|kill) requires `session`\.$/;
+const INPUT_EXCEEDS_MAX_BYTES_RE =
+  /^Input exceeds MAX_INPUT_BYTES_PER_SEND=\d+ \(got \d+\)\.$/;
+
+const ALL_GUIDANCE_ENDS_WITH_DOT = CLOUD_UNAVAILABLE_AGENT_GUIDANCE.every((s) =>
+  s.endsWith("."),
+);
+
+const isJsWhitespace = (code: number): boolean =>
+  code === 32 ||
+  (code >= 9 && code <= 13) ||
+  (code >= 160 && /\s/.test(String.fromCharCode(code)));
+
+const findTrimmedEnd = (value: string): number => {
+  let end = value.length;
+  while (end > 0 && isJsWhitespace(value.charCodeAt(end - 1))) {
+    end--;
+  }
+  return end;
+};
+
+const endsWithAt = (value: string, end: number, suffix: string): boolean => {
+  const start = end - suffix.length;
+  return start >= 0 && value.startsWith(suffix, start);
 };
 
 /**
@@ -417,32 +444,83 @@ const stripCloudUnavailableGuidance = (output: string): string => {
  * in the Computer sidebar. The persisted/model-facing tool result is unchanged.
  */
 export function stripAgentOnlyTerminalGuidance(output: string): string {
-  const trimmedOutput = output.trimEnd();
-  const trailingWhitespace = output.slice(trimmedOutput.length);
-  const replacement =
-    AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.get(trimmedOutput);
-  let userFacingOutput = replacement
-    ? replacement + trailingWhitespace
-    : output
-        .replace(
-          /^action=(?:send|wait|view|kill) requires `session`\.(?=\s*$)/,
-          "Terminal session was not specified.",
-        )
-        .replace(
-          /^Input exceeds MAX_INPUT_BYTES_PER_SEND=\d+ \(got \d+\)\.(?=\s*$)/,
-          "Terminal input is too large.",
-        );
-
-  userFacingOutput = userFacingOutput.replace(
-    /; do not pass this PID to interact_terminal_session\.(?=\s*$)/,
-    ".",
-  );
-
-  for (const suffix of AGENT_ONLY_TERMINAL_GUIDANCE_SUFFIXES) {
-    userFacingOutput = userFacingOutput.replace(suffix, "");
+  const origEnd = findTrimmedEnd(output);
+  if (origEnd === 0) return output;
+  if (ALL_GUIDANCE_ENDS_WITH_DOT && output.charCodeAt(origEnd - 1) !== 46) {
+    return output;
   }
 
-  return stripCloudUnavailableGuidance(userFacingOutput);
+  let body = output;
+  let end = origEnd;
+  let modified = false;
+
+  if (end <= MAX_EXACT_REPLACEMENT_LEN) {
+    const trimmed = output.slice(0, end);
+    const replacement = AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.get(trimmed);
+    if (replacement !== undefined) {
+      body = replacement;
+      end = replacement.length;
+      modified = true;
+    } else if (
+      trimmed.startsWith("action=") &&
+      ACTION_SESSION_REQUIRED_RE.test(trimmed)
+    ) {
+      body = "Terminal session was not specified.";
+      end = body.length;
+      modified = true;
+    } else if (
+      trimmed.startsWith("Input exceeds ") &&
+      INPUT_EXCEEDS_MAX_BYTES_RE.test(trimmed)
+    ) {
+      body = "Terminal input is too large.";
+      end = body.length;
+      modified = true;
+    }
+  } else if (
+    output.startsWith("Input exceeds ") &&
+    INPUT_EXCEEDS_MAX_BYTES_RE.test(output.slice(0, end))
+  ) {
+    body = "Terminal input is too large.";
+    end = body.length;
+    modified = true;
+  }
+
+  if (endsWithAt(body, end, PID_GUIDANCE_SUFFIX)) {
+    body = body.slice(0, end - PID_GUIDANCE_SUFFIX.length) + ".";
+    end = body.length;
+    modified = true;
+  }
+
+  for (
+    let i = 0;
+    i < AGENT_ONLY_TERMINAL_GUIDANCE_LITERAL_SUFFIXES.length;
+    i++
+  ) {
+    const suffix = AGENT_ONLY_TERMINAL_GUIDANCE_LITERAL_SUFFIXES[i];
+    if (endsWithAt(body, end, suffix)) {
+      const before = end - suffix.length;
+      if (before > 0 && isJsWhitespace(body.charCodeAt(before - 1))) {
+        let nextEnd = before - 1;
+        while (nextEnd > 0 && isJsWhitespace(body.charCodeAt(nextEnd - 1))) {
+          nextEnd--;
+        }
+        end = nextEnd;
+        modified = true;
+      }
+    }
+  }
+
+  for (let i = 0; i < CLOUD_UNAVAILABLE_AGENT_GUIDANCE.length; i++) {
+    const suffix = CLOUD_UNAVAILABLE_AGENT_GUIDANCE[i];
+    if (endsWithAt(body, end, suffix)) {
+      end -= suffix.length;
+      modified = true;
+      break;
+    }
+  }
+
+  if (!modified) return output;
+  return body.slice(0, end) + output.slice(origEnd);
 }
 
 // ---------------------------------------------------------------------------

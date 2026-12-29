@@ -445,7 +445,9 @@ const TOOL_MEDIA_REQUEST_RECOVERY_INSTRUCTION =
   "Inline media from this tool result was omitted because the serialized provider request exceeded its byte limit. Use the original user attachment if it is still available; otherwise create a smaller copy and view it again.";
 
 const getUtf8ByteLength = (value: string): number =>
-  new TextEncoder().encode(value).byteLength;
+  typeof Buffer !== "undefined"
+    ? Buffer.byteLength(value, "utf8")
+    : new TextEncoder().encode(value).byteLength;
 
 type OpenRouterRequestSizeDiagnostics = {
   messageCount: number;

@@ -5,10 +5,13 @@ import { runWalletSettlement, linkWalletReload } from "./lib/settlementAction";
 import { action, type ActionCtx } from "./lib/serviceFunctions";
 import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { v } from "convex/values";
+import type { FunctionReturnType } from "convex/server";
+import { v, type Infer } from "convex/values";
 import Stripe from "stripe";
 import { WorkOS } from "@workos-inc/node";
 import { convexLogger } from "./lib/logger";
+import { validateServiceKey } from "./lib/utils";
+import type { walletActionResult } from "./lib/settlementReceiptValidators";
 import { extraUsageDollarsToPoints } from "./lib/extraUsagePricing";
 import {
   getExtraUsageBundle,
@@ -1193,6 +1196,61 @@ export const createBillingPortalSession = action({
 });
 
 /**
+ * Settle the charge in one transaction. Undefined means that nothing was
+ * written because it could need a top-up. A thrown error may follow a commit,
+ * so the caller must never fall back to another debit.
+ */
+async function settleWithoutTopUp(
+  ctx: ActionCtx,
+  args: {
+    userId: string;
+    amountPoints: number;
+    usageSettlementId?: string;
+    settlementOperationId: string;
+  },
+): Promise<Infer<typeof walletActionResult> | undefined> {
+  const startedAt = Date.now();
+  let settlement: FunctionReturnType<
+    typeof internal.extraUsage.settleWithoutTopUp
+  >;
+  try {
+    settlement = await ctx.runMutation(
+      internal.extraUsage.settleWithoutTopUp,
+      args,
+    );
+  } catch (error) {
+    convexLogger.error("extra_usage_deduct_points_failed", {
+      user_id: args.userId,
+      amount_points: args.amountPoints,
+      usage_settlement_id: args.usageSettlementId,
+      operation: "settle_without_top_up",
+      convex_function: "extraUsage.settleWithoutTopUp",
+      duration_ms: Date.now() - startedAt,
+      error: serializeErrorForLog(error),
+    });
+    throw error;
+  }
+  if (settlement.needsTopUp) return undefined;
+  const { debitAttempted, result } = settlement;
+  // Same line as the top-up path below, once per attempted debit.
+  if (debitAttempted) {
+    convexLogger.info("deduct_with_auto_reload", {
+      user_id: args.userId,
+      settlement_operation_id: args.settlementOperationId,
+      amount_points: args.amountPoints,
+      usage_settlement_id: args.usageSettlementId,
+      success: result.success,
+      new_balance_dollars: result.newBalanceDollars,
+      insufficient_funds: result.insufficientFunds,
+      monthly_cap_exceeded: result.monthlyCapExceeded,
+      auto_reload_triggered: false,
+      duration_ms: Date.now() - startedAt,
+    });
+  }
+  return result;
+}
+
+/**
  * Deduct from user's balance with auto-reload support.
  * This is called from the backend rate limit logic.
  *
@@ -1200,10 +1258,10 @@ export const createBillingPortalSession = action({
  * (1 point = $0.0001, so sub-cent amounts are preserved)
  *
  * Flow:
- * 1. Get user's settings and current balance (in points)
- * 2. Check if auto-reload is needed (balance below threshold)
- * 3. If needed, charge via Stripe and add credits
- * 4. Deduct the requested points
+ * 1. Settle in one transaction, unless the charge could need a top-up
+ * 2. Otherwise open a receipt, read the settings and deduct the points
+ * 3. If needed, charge via Stripe, add credits and retry the deduction
+ * 4. Close the receipt
  */
 export const deductWithAutoReload = action({
   args: {
@@ -1227,8 +1285,18 @@ export const deductWithAutoReload = action({
       }),
     ),
   }),
-  handler: async (ctx, args) =>
-    runWalletSettlement(ctx, args, async () => {
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    if (args.settlementOperationId) {
+      const settled = await settleWithoutTopUp(ctx, {
+        userId: args.userId,
+        amountPoints: args.amountPoints,
+        usageSettlementId: args.usageSettlementId,
+        settlementOperationId: args.settlementOperationId,
+      });
+      if (settled) return settled;
+    }
+    return runWalletSettlement(ctx, args, async () => {
       let debitSequence = 0;
       // Validate service key
       if (args.serviceKey !== process.env.CONVEX_SERVICE_ROLE_KEY) {
@@ -1848,5 +1916,6 @@ export const deductWithAutoReload = action({
         autoReloadTriggered,
         autoReloadResult,
       };
-    }),
+    });
+  },
 });

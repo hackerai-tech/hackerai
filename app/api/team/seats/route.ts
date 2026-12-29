@@ -69,14 +69,35 @@ async function getSeatOperationContext(
   }
   const { userId, organizationId } = guard;
 
-  if (await hasActiveSuspensionForUser(userId)) {
+  const [suspendedResult, orgResult, membersResult, invitationsResult] =
+    await Promise.allSettled([
+      hasActiveSuspensionForUser(userId),
+      workos.organizations.getOrganization(organizationId),
+      workos.userManagement
+        .listOrganizationMemberships({
+          organizationId,
+          statuses: ["active"],
+        })
+        .then((page) => page.autoPagination()),
+      workos.userManagement
+        .listInvitations({
+          organizationId,
+        })
+        .then((page) => page.autoPagination()),
+    ]);
+
+  if (suspendedResult.status === "rejected") {
+    throw suspendedResult.reason;
+  }
+  if (suspendedResult.value) {
     return {
       error: { message: BILLING_ERRORS.accountSuspended, status: 403 },
     };
   }
-
-  const organization =
-    await workos.organizations.getOrganization(organizationId);
+  if (orgResult.status === "rejected") {
+    throw orgResult.reason;
+  }
+  const organization = orgResult.value;
 
   if (!organization.stripeCustomerId) {
     return { error: { message: "No Stripe customer found", status: 404 } };
@@ -86,6 +107,7 @@ async function getSeatOperationContext(
     customer: organization.stripeCustomerId,
     status: "active",
     limit: 1,
+    expand: ["data.default_payment_method"],
   });
 
   if (subscriptions.data.length === 0) {
@@ -99,20 +121,14 @@ async function getSeatOperationContext(
     return { error: { message: "No subscription item found", status: 404 } };
   }
 
-  // Get current members and pending invitations across every page
-  const [allMembers, allInvitations] = await Promise.all([
-    workos.userManagement
-      .listOrganizationMemberships({
-        organizationId,
-        statuses: ["active"],
-      })
-      .then((page) => page.autoPagination()),
-    workos.userManagement
-      .listInvitations({
-        organizationId,
-      })
-      .then((page) => page.autoPagination()),
-  ]);
+  if (membersResult.status === "rejected") {
+    throw membersResult.reason;
+  }
+  if (invitationsResult.status === "rejected") {
+    throw invitationsResult.reason;
+  }
+  const allMembers = membersResult.value;
+  const allInvitations = invitationsResult.value;
 
   const currentMembers = allMembers.length;
   const pendingInvites = allInvitations.filter(
@@ -188,7 +204,6 @@ export const POST = async (req: NextRequest) => {
     const currentQuantity = subscriptionItem.quantity || 1;
     const isIncrease = quantity > currentQuantity;
 
-    // Validate decrease constraints
     if (!isIncrease && quantity < totalUsed) {
       return NextResponse.json(
         {
@@ -199,9 +214,14 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    // Get price info - this is the per-seat price for the billing period
-    const priceId = subscriptionItem.price.id;
-    const price = await stripe.prices.retrieve(priceId);
+    // Get price info: use embedded price metadata on the subscription item
+    // when available, falling back to stripe.prices.retrieve if incomplete.
+    const embeddedPrice = subscriptionItem.price;
+    const price =
+      embeddedPrice.unit_amount !== undefined &&
+      embeddedPrice.recurring?.interval !== undefined
+        ? embeddedPrice
+        : await stripe.prices.retrieve(embeddedPrice.id);
     const pricePerSeatFullPeriod = price.unit_amount
       ? price.unit_amount / 100
       : 0;
@@ -352,7 +372,6 @@ export const PATCH = async (req: NextRequest) => {
       );
     }
 
-    // Validate decrease constraints
     if (isDecrease) {
       if (totalUsed === currentQuantity) {
         return NextResponse.json(
