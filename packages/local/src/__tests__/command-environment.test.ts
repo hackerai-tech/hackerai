@@ -48,6 +48,51 @@ describe("commandProcessEnv", () => {
     );
   });
 
+  it.each([
+    [
+      "nvm",
+      "/home/user/.nvm/versions/node/v22.23.4/bin/node",
+      "/home/user/.nvm/versions/node/v22.23.4",
+    ],
+    [
+      "Homebrew",
+      "/opt/homebrew/Cellar/node/26.15.1_2/bin/node",
+      "/opt/homebrew",
+    ],
+  ])(
+    "drops the npm prefix of the %s Node that npx started the connector with",
+    (_name, execPath, prefix) => {
+      const base = {
+        PATH: "/bin",
+        npm_node_execpath: execPath,
+        npm_config_prefix: prefix,
+      };
+      const cleaned = { PATH: "/bin", npm_node_execpath: execPath };
+
+      expect(commandProcessEnv(base, undefined, undefined)).toEqual(cleaned);
+      expect(commandProcessEnv(base, { TOKEN: "a" }, undefined)).toEqual({
+        ...cleaned,
+        TOKEN: "a",
+      });
+      expect(base.npm_config_prefix).toBe(prefix);
+    },
+  );
+
+  it("keeps an npm prefix the user or the command chose", () => {
+    const base = {
+      npm_node_execpath: "/opt/node/bin/node",
+      npm_config_prefix: "/home/user/global",
+    };
+    expect(commandProcessEnv(base, undefined, undefined)).toBeUndefined();
+    expect(
+      commandProcessEnv(
+        { ...base, npm_config_prefix: "/opt/node" },
+        { npm_config_prefix: "/opt/node" },
+        undefined,
+      ),
+    ).toMatchObject({ npm_config_prefix: "/opt/node" });
+  });
+
   it("rejects a name or a NUL value without echoing the value", () => {
     expect(() =>
       commandProcessEnv({}, { "BAD NAME": "secret" }, undefined),

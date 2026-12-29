@@ -64,6 +64,34 @@ describe("ProcessRunner", () => {
     runner.dispose();
   });
 
+  it("does not pass npx's own npm prefix to a terminal", () => {
+    const saved = { ...process.env };
+    process.env.npm_node_execpath = "/opt/node/bin/node";
+    process.env.npm_config_prefix = "/opt/node";
+    try {
+      const proc = makePtyProcess();
+      mockSpawn.mockReturnValue(proc);
+      const runner = new ProcessRunner();
+      runner.run("session-1", "nvm use 22");
+      runner.run("session-2", "npm install -g example", {
+        env: { npm_config_prefix: "/opt/node" },
+      });
+
+      const [inherited, chosen] = mockSpawn.mock.calls.map(
+        ([, , options]) => options.env,
+      );
+      expect(inherited).not.toHaveProperty("npm_config_prefix");
+      expect(inherited).toMatchObject({
+        npm_node_execpath: "/opt/node/bin/node",
+      });
+      expect(chosen).toMatchObject({ npm_config_prefix: "/opt/node" });
+      proc.__exit();
+      runner.dispose();
+    } finally {
+      process.env = saved;
+    }
+  });
+
   it("has no flush timer while idle and batches from the first output chunk", () => {
     const proc = makePtyProcess();
     mockSpawn.mockReturnValue(proc);
