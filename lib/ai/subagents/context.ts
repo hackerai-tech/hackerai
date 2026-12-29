@@ -27,7 +27,7 @@ import {
   type RollingModelContextCheckpoint,
 } from "@/lib/chat/summarization/rolling-context";
 import { isExpandedAgentContextEligible } from "@/lib/experiments/agent-model-context";
-import { safeCountTokens } from "@/lib/token-utils";
+import { safeCountTokens, utf8ByteLength } from "@/lib/token-utils";
 import type { UsageTracker } from "@/lib/usage-tracker";
 import {
   writeSummarizationCleared,
@@ -149,6 +149,8 @@ export function createSubagentModelContext(
     prunedToolCallIds: new Set<string>(),
     elidedImageKeys: new Set<string>(),
   };
+  let lastSystemPrompt: string | undefined;
+  let lastSystemPromptTokens = 0;
   let checkpointCreatedThisAttempt = false;
   let summaryCount = 0;
   let lastProviderInputTokens = 0;
@@ -270,8 +272,12 @@ export function createSubagentModelContext(
       afterCompaction?: () => Promise<void>;
     }): Promise<ModelMessage[]> {
       const budget = resolveBudget(modelId);
+      if (system !== lastSystemPrompt) {
+        lastSystemPrompt = system;
+        lastSystemPromptTokens = safeCountTokens(system);
+      }
       const overheadTokens =
-        safeCountTokens(system) + (await estimateTools(tools));
+        lastSystemPromptTokens + (await estimateTools(tools));
       const continuation = continuationFor(tools);
       let rolling = withPinned(
         buildRollingModelMessages(
@@ -283,24 +289,59 @@ export function createSubagentModelContext(
         ),
       );
       let compactedPrefixLength: number | undefined;
-      const estimateImageCheckpoint: ModelPruneCheckpointState = {
-        prunedToolCallIds: new Set(modelPruneCheckpoint.prunedToolCallIds),
-        elidedImageKeys: new Set(modelPruneCheckpoint.elidedImageKeys),
+      const serializeMessages = (messages: ModelMessage[]): string => {
+        try {
+          return JSON.stringify(messages);
+        } catch {
+          return String(messages);
+        }
       };
-      const estimatedTokens =
-        estimateSummaryInputTokens(
-          limitModelImageToolResults(
+
+      const canAttemptCompaction =
+        attempts.canCompact() &&
+        rawMessages.length !== attempts.lastRawMessageCount;
+      let precomputedImageLimited:
+        | {
+            messages: ModelMessage[];
+            elidedImageKeys: Set<string>;
+            serializedBytes: number;
+            exactTokens?: number;
+          }
+        | undefined;
+      let shouldCompact = false;
+      if (canAttemptCompaction) {
+        if (lastProviderInputTokens > budget.thresholdTokens) {
+          shouldCompact = true;
+        } else {
+          const estimateImageCheckpoint: ModelPruneCheckpointState = {
+            prunedToolCallIds: new Set(modelPruneCheckpoint.prunedToolCallIds),
+            elidedImageKeys: new Set(modelPruneCheckpoint.elidedImageKeys),
+          };
+          const imageLimitedMessages = limitModelImageToolResults(
             rolling as Array<Record<string, unknown>>,
             undefined,
             estimateImageCheckpoint,
-          ).messages as ModelMessage[],
-        ) + overheadTokens;
-      if (
-        (lastProviderInputTokens > budget.thresholdTokens ||
-          estimatedTokens > budget.thresholdTokens) &&
-        attempts.canCompact() &&
-        rawMessages.length !== attempts.lastRawMessageCount
-      ) {
+          ).messages as ModelMessage[];
+          const serializedBytes = utf8ByteLength(
+            serializeMessages(imageLimitedMessages),
+          );
+          let exactTokens: number | undefined;
+          if (serializedBytes + overheadTokens > budget.thresholdTokens) {
+            exactTokens =
+              estimateSummaryInputTokens(imageLimitedMessages) + overheadTokens;
+            shouldCompact = exactTokens > budget.thresholdTokens;
+          }
+          precomputedImageLimited = {
+            messages: imageLimitedMessages,
+            elidedImageKeys: estimateImageCheckpoint.elidedImageKeys,
+            serializedBytes,
+            exactTokens,
+          };
+        }
+      }
+
+      if (shouldCompact) {
+        precomputedImageLimited = undefined;
         attempts.record(rawMessages.length);
         const result = await compactModelMessagesInRun({
           compactionPolicy,
@@ -372,21 +413,54 @@ export function createSubagentModelContext(
         notes,
         compactedPrefixLength,
       );
-      const prepared = pruneModelMessages(
-        limitModelImageToolResults(
+      const canReusePrecomputed =
+        precomputedImageLimited !== undefined &&
+        projected.length === rolling.length &&
+        projected.every((message, index) => message === rolling[index]);
+      let imageLimitedMessages: Array<Record<string, unknown>>;
+      if (canReusePrecomputed && precomputedImageLimited) {
+        for (const key of precomputedImageLimited.elidedImageKeys) {
+          modelPruneCheckpoint.elidedImageKeys.add(key);
+        }
+        imageLimitedMessages = precomputedImageLimited.messages as Array<
+          Record<string, unknown>
+        >;
+      } else {
+        imageLimitedMessages = limitModelImageToolResults(
           projected as Array<Record<string, unknown>>,
           undefined,
           modelPruneCheckpoint,
-        ).messages,
+        ).messages;
+      }
+
+      const pruneResult = pruneModelMessages(
+        imageLimitedMessages,
         undefined,
         undefined,
         modelPruneCheckpoint,
-      ).messages as ModelMessage[];
-      const preparedTokens =
-        estimateSummaryInputTokens(prepared) + overheadTokens;
-      if (attempts.pendingVerdict)
+      );
+      const prepared = pruneResult.messages as ModelMessage[];
+      const reusablePrecomputed =
+        canReusePrecomputed && pruneResult.messages === imageLimitedMessages
+          ? precomputedImageLimited
+          : undefined;
+      const preparedBytes = reusablePrecomputed
+        ? reusablePrecomputed.serializedBytes
+        : utf8ByteLength(serializeMessages(prepared));
+
+      let preparedTokens: number | undefined = reusablePrecomputed
+        ? reusablePrecomputed.exactTokens
+        : undefined;
+      if (
+        attempts.pendingVerdict ||
+        preparedBytes + overheadTokens > budget.maxTokens
+      ) {
+        preparedTokens ??=
+          estimateSummaryInputTokens(prepared) + overheadTokens;
+      }
+      if (attempts.pendingVerdict && preparedTokens !== undefined)
         attempts.pendingInputEstimate = preparedTokens;
-      if (preparedTokens > budget.maxTokens) {
+      if (preparedTokens !== undefined && preparedTokens > budget.maxTokens) {
         throw new SubagentContextBudgetError(
           "Subagent context could not be compacted to fit the model budget.",
         );

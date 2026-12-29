@@ -117,6 +117,20 @@ export const isDesktopStopUnconfirmed = (error: unknown): boolean =>
   error !== null &&
   desktopStopUnconfirmedErrors.has(error);
 
+// Set only by the relay from its own delivered exit, never from error text.
+const desktopCurlLoaderErrors = new WeakSet<object>();
+
+/** This error's own Desktop POSIX curl upload was settled by a delivered exit
+ * 127 whose entire stderr was the libcurl loader line. */
+export const markDesktopCurlLoaderFailure = (error: object): void => {
+  desktopCurlLoaderErrors.add(error);
+};
+
+export const isDesktopCurlLoaderFailure = (error: unknown): boolean =>
+  typeof error === "object" &&
+  error !== null &&
+  desktopCurlLoaderErrors.has(error);
+
 // Guidance only. Never infer this from arbitrary stderr or expose the cwd.
 const windowsProjectFolderErrors = new WeakSet<object>();
 

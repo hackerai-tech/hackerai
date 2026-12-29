@@ -31,6 +31,8 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
   let body: string;
   let server: ReturnType<typeof createServer>;
   let holdResponse: boolean;
+  /** Redirect statuses returned, in order, before the final response. */
+  let redirects: number[];
   let requestReceived: (() => void) | undefined;
   const payload = "quoted ' and literal \\ path; UTF-8 λ\n";
 
@@ -44,11 +46,18 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
     status = 200;
     body = "";
     holdResponse = false;
+    redirects = [];
     requestReceived = undefined;
     server = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       requests.push(Buffer.concat(chunks));
+      const redirect = redirects.shift();
+      if (redirect !== undefined) {
+        res.writeHead(redirect, { Location: "/PRIVATE-target?PRIVATE=1" });
+        res.end("PRIVATE redirect body");
+        return;
+      }
       res.writeHead(status, { "Content-Type": "application/xml" });
       if (holdResponse) res.write(body);
       else res.end(body);
@@ -126,7 +135,7 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
           expect(requests).toEqual([Buffer.from(payload)]);
           expect(result.code).toBe(code === 200 ? 0 : 22);
           expect(result.stdout).toBe(
-            code === 200 ? "__HACKERAI_PUT__:200:1\n" : "",
+            code === 200 ? "__HACKERAI_PUT__:200:1:0\n" : "",
           );
           expect(result.stderr).not.toContain("PRIVATE");
           if (code === 403)
@@ -139,7 +148,7 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
   );
 
   it.each([
-    [200, "200:1"],
+    [200, "200:1:0"],
     [201, "other_2xx"],
     [302, "3xx"],
   ] as const)(
@@ -172,13 +181,119 @@ posixDescribe("bounded storage rejection diagnostics through real curl", () => {
       });
       expect(result).toMatchObject({
         code: 0,
-        stdout: `__HACKERAI_PUT__:200:${bit}\n`,
+        stdout: `__HACKERAI_PUT__:200:${bit}:0\n`,
         stderr: "",
       });
       expect(requests).toEqual([Buffer.from(payload)]);
       expect(await readdir(directory)).toEqual([path.basename(source)]);
     },
   );
+
+  it.each([
+    ["one 302", [302], "", "0"],
+    ["one 307", [307], "PRIVATE body", "1"],
+    ["a two-digit chain", Array<number>(12).fill(307), "", "0"],
+  ])(
+    "reports only that a Desktop 200 followed a redirect after %s",
+    async (_case, chain, response, bit) => {
+      redirects = [...chain];
+      body = response;
+      const result = await upload(directory, source, {
+        reportDesktopHttp: true,
+      });
+      // One bit: no count, Location or body from either response.
+      expect(result).toMatchObject({
+        code: 0,
+        stdout: `__HACKERAI_PUT__:200:${bit}:1\n`,
+        stderr: "",
+      });
+      expect(requests).toHaveLength(chain.length + 1);
+      expect(requests[0]).toEqual(Buffer.from(payload));
+      expect(await readdir(directory)).toEqual([path.basename(source)]);
+    },
+  );
+
+  it.each([
+    [201, "__HACKERAI_PUT__:other_2xx\n"],
+    [302, "__HACKERAI_PUT__:3xx\n"],
+  ])(
+    "leaves a redirected Desktop %i without redirect evidence",
+    async (code, stdout) => {
+      redirects = [307];
+      status = code;
+      expect(
+        await upload(directory, source, { reportDesktopHttp: true }),
+      ).toMatchObject({ code: 0, stdout, stderr: "" });
+      expect(requests).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    [403, []],
+    [403, [307]],
+    [404, []],
+    [500, []],
+    [503, [307]],
+  ])(
+    "keeps the Desktop HTTP %i rejection unchanged after redirects %j",
+    async (code, chain) => {
+      status = code;
+      body = "<Error><Code>AccessDenied</Code>PRIVATE</Error>";
+      redirects = [...chain];
+      const plain = await upload();
+      redirects = [...chain];
+      const reported = await upload(directory, source, {
+        reportDesktopHttp: true,
+      });
+      expect(reported).toMatchObject({
+        code: 22,
+        stdout: "",
+        stderr: plain.stderr,
+      });
+      expect(plain.code).toBe(22);
+      expect(
+        getUploadFailureDiagnostics(endpoint, reported.stderr),
+      ).toMatchObject({
+        upload_reported_http_status: code,
+        upload_reported_storage_code: "AccessDenied",
+      });
+      expect(reported.stderr).not.toContain("PRIVATE");
+      expect(requests).toHaveLength(2 * (chain.length + 1));
+    },
+  );
+
+  it.each(["200", "200:", "200:-1", "200:01", "200:100", "200:x", "200:1:0"])(
+    "keeps the legacy Desktop marker for curl write-out %j",
+    async (writeOut) => {
+      const bin = path.join(directory, "bin");
+      await mkdir(bin);
+      // A curl without a usable redirect count, after a real transfer.
+      await writeFile(
+        path.join(bin, "curl"),
+        `#!/bin/sh\n/usr/bin/curl "$@" >/dev/null || exit $?\nprintf '%s' '${writeOut}'\n`,
+        { mode: 0o700 },
+      );
+      const result = await upload(directory, source, {
+        path: `${bin}:/usr/bin:/bin`,
+        reportDesktopHttp: true,
+      });
+      expect(result).toMatchObject({
+        code: 0,
+        stdout: "__HACKERAI_PUT__:200:0\n",
+        stderr: "",
+      });
+      expect(requests).toEqual([Buffer.from(payload)]);
+    },
+  );
+
+  it("keeps redirect evidence out of uploads that did not request it", async () => {
+    redirects = [307];
+    expect(await upload()).toMatchObject({ code: 0, stdout: "", stderr: "" });
+    expect(requests).toHaveLength(2);
+    expect(
+      buildPosixCurlUploadCommand(source, endpoint, "text/plain"),
+    ).not.toMatch(/num_redirects|redirect_evidence/);
+  });
 
   it("keeps a rejected Desktop PUT out of the delivered response marker", async () => {
     status = 403;

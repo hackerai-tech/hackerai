@@ -8,7 +8,7 @@ import {
   ThumbsDown,
   Split,
 } from "lucide-react";
-import { useEffect, useId, useRef, useState } from "react";
+import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import type { ChatStatus } from "@/types";
 import { WithTooltip } from "@/components/ui/with-tooltip";
@@ -124,7 +124,7 @@ function MessageTimestamp({
   );
 }
 
-export const MessageActions = ({
+const MessageActionsComponent = ({
   messageText,
   isUser,
   isLastAssistantMessage,
@@ -241,15 +241,31 @@ export const MessageActions = ({
   const isLastAssistantLoading =
     isLastAssistantMessage &&
     (status === "submitted" || status === "streaming");
-  const formattedCreatedAt = formatMessageActionTimestamp(
-    messageCreatedAt,
-    undefined,
-    recordMessageTimestampFailure,
+  const shouldComputeTimestamp =
+    typeof messageCreatedAt === "number" &&
+    !isLastAssistantLoading &&
+    !isEditing;
+  const currentDayKey = shouldComputeTimestamp
+    ? (() => {
+        const now = new Date();
+        return `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+      })()
+    : "";
+  const formattedCreatedAt = useMemo(() => {
+    if (!shouldComputeTimestamp || !currentDayKey) return null;
+    return formatMessageActionTimestamp(
+      messageCreatedAt,
+      undefined,
+      recordMessageTimestampFailure,
+    );
+  }, [shouldComputeTimestamp, messageCreatedAt, currentDayKey]);
+  const timestampDateTime = useMemo(
+    () =>
+      formattedCreatedAt !== null && typeof messageCreatedAt === "number"
+        ? new Date(messageCreatedAt).toISOString()
+        : null,
+    [formattedCreatedAt, messageCreatedAt],
   );
-  const timestampDateTime =
-    formattedCreatedAt !== null && typeof messageCreatedAt === "number"
-      ? new Date(messageCreatedAt).toISOString()
-      : null;
   const {
     shouldRenderActions,
     actionsAreVisible,
@@ -477,3 +493,5 @@ export const MessageActions = ({
     </div>
   );
 };
+
+export const MessageActions = memo(MessageActionsComponent);

@@ -1,26 +1,28 @@
-import React, { useState, useMemo, useEffect } from "react";
+import React, { memo, useState, useMemo, useEffect } from "react";
 import { Button } from "@/components/ui/button";
 import { ListTodo, CircleArrowRight, ChevronsUpDown } from "lucide-react";
 import type { TodoBlockProps } from "@/types";
-import { useTodoBlockContext } from "@/app/contexts/TodoBlockContext";
+import {
+  useTodoBlockContext,
+  useTodoBlockExpanded,
+} from "@/app/contexts/TodoBlockContext";
 import { SharedTodoItem } from "@/components/ui/shared-todo-item";
 import {
   getTodoDisplayData,
   getVisibleTodoBlockItems,
 } from "@/lib/utils/todo-utils";
 
-export const TodoBlock = ({
+const TodoBlockComponent = ({
   todos,
   inputTodos,
   blockId,
   messageId,
 }: TodoBlockProps) => {
-  const { autoOpenTodoBlock, toggleTodoBlock, isBlockExpanded } =
-    useTodoBlockContext();
+  const { autoOpenTodoBlock, toggleTodoBlock } = useTodoBlockContext();
   const [showAllTodos, setShowAllTodos] = useState(false);
 
   // Determine if this block should be expanded based on todo block state
-  const isExpanded = isBlockExpanded(messageId, blockId);
+  const isExpanded = useTodoBlockExpanded(messageId, blockId);
 
   // Auto-open this todo block when it's created (closes previous ones in same message)
   useEffect(() => {
@@ -136,3 +138,5 @@ export const TodoBlock = ({
     </div>
   );
 };
+
+export const TodoBlock = memo(TodoBlockComponent);
