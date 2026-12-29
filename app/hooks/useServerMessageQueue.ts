@@ -388,7 +388,11 @@ export function useServerMessageQueue({
           ? { dispatching: true }
           : {}),
         onServer: true,
-        ...(authReady && queuedHere.has(row.id) && !local?.removalFailed
+        ...(row.editId ? { editId: row.editId } : {}),
+        ...(!row.editId &&
+        authReady &&
+        queuedHere.has(row.id) &&
+        !local?.removalFailed
           ? {}
           : { held: true }),
       });

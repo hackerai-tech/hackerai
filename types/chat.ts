@@ -662,6 +662,8 @@ export interface ExtraUsageConfig {
 }
 
 export interface QueuedMessage {
+  /** A server-side pause until the user saves, cancels or removes the draft. */
+  editId?: string;
   deliveryStatus?: "sending" | "failed" | "active";
   /** A steer the Agent never read, returned after its run ended. */
   fromSteer?: boolean;

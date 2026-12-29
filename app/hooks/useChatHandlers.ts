@@ -528,9 +528,15 @@ export const useChatHandlers = ({
     options?: RetryOptions;
     retryAction?: ReplacementAction;
   } | null>(null);
+  // The composer can submit before the server lists the follow-up in the timeline.
+  const [submittedFollowUp, setSubmittedFollowUp] = useState<{
+    chatId: string;
+    id: string;
+  } | null>(null);
 
   useEffect(() => {
     setSummarySteer(null);
+    setSubmittedFollowUp(null);
   }, [chatId]);
 
   const isSendableUploadedFile = (
@@ -990,6 +996,7 @@ export const useChatHandlers = ({
     sentAt = Date.now(),
     /** A queued message leaving the queue with this steer. */
     queuedId?: string,
+    requireQueued = false,
   ): Promise<string | undefined> => {
     const trimmed = text.trim();
     if (
@@ -1011,6 +1018,7 @@ export const useChatHandlers = ({
         text: trimmed,
         sentAt,
         ...(queuedId ? { queuedId } : {}),
+        ...(requireQueued ? { requireQueued: true } : {}),
         // Kept with the steer in case it returns to the queue unread.
         settings: {
           agentPermissionMode: agentPermissionModeRef.current,
@@ -1610,6 +1618,7 @@ export const useChatHandlers = ({
               follow_up_id: steerId,
             });
             clearSubmittedDraft();
+            setSubmittedFollowUp({ chatId, id: steerId });
             return true;
           }
           if (leftBeforeSending()) return false;
@@ -1646,6 +1655,7 @@ export const useChatHandlers = ({
           ...(steerFellBackToQueue ? { steer_fell_back: true } : {}),
         });
         clearSubmittedDraft();
+        setSubmittedFollowUp({ chatId, id: queuedId });
 
         return true;
       } else if (followUpBehavior === "stop-and-send") {
@@ -2752,7 +2762,8 @@ export const useChatHandlers = ({
   ) => {
     if (sendDisabledReasonRef.current) return;
     const message = messageQueue.find((m) => m.id === messageId);
-    if (!message || message.deliveryStatus === "sending") return;
+    if (!message || message.editId || message.deliveryStatus === "sending")
+      return;
     // Retries of a previous send can still reconnect to an admitted run.
     if (
       !(message.deliveryStatus && sendQueuedMessage) &&
@@ -2794,6 +2805,7 @@ export const useChatHandlers = ({
           message.text,
           message.timestamp,
           messageId,
+          message.onServer,
         );
         if (steerId) {
           captureAuthenticatedEvent("agent_follow_up", {
@@ -2860,6 +2872,7 @@ export const useChatHandlers = ({
       );
       if (
         !latest ||
+        latest.editId ||
         sendDisabledReasonRef.current ||
         currentChatIdRef.current !== chatId ||
         stopGenerationRef.current !== stopGeneration
@@ -2971,6 +2984,7 @@ export const useChatHandlers = ({
     if (
       isSummarizing ||
       sendDisabledReason ||
+      message.editId ||
       editingQueuedMessageId != null ||
       hasManuallyStoppedRef.current ||
       isSendingNowRef.current ||
@@ -3010,6 +3024,8 @@ export const useChatHandlers = ({
     hasPendingSummarySteer: summarySteer?.chatId === chatId,
     /** Changes when Send Now releases the queue hold. */
     sendNowReleaseVersion,
+    /** The follow-up this tab last submitted during an active run. */
+    submittedFollowUp,
     handleSubmit,
     handleSendRetestReminder,
     handleStop,

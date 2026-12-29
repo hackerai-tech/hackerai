@@ -153,6 +153,8 @@ interface ChatInputProps {
   onStop: () => void | boolean | Promise<void | boolean>;
   onReconnect?: () => void | Promise<void>;
   onSendNow: (messageId: string) => void;
+  /** Queued messages the conversation shows; the panel lists the rest. */
+  conversationQueueIds?: ReadonlySet<string>;
   status: ChatStatus;
   isCentered?: boolean;
   landingAppearance?: boolean;
@@ -358,6 +360,7 @@ const ChatInputContent = ({
   onStop,
   onReconnect,
   onSendNow,
+  conversationQueueIds,
   status,
   isCentered = false,
   landingAppearance = false,
@@ -572,10 +575,19 @@ const ChatInputContent = ({
             !isStoppingAgent
           ? `${user.id}:${chatId}:wait:${pendingUserWait.runId}:${pendingUserWait.toolCallId}`
           : undefined;
+  const panelQueue = useMemo(
+    () =>
+      conversationQueueIds?.size
+        ? messageQueue.filter(
+            (message) => !conversationQueueIds.has(message.id),
+          )
+        : messageQueue,
+    [conversationQueueIds, messageQueue],
+  );
   const hasJoinedComposerPanels =
     !!user &&
     !showAgentApprovalPrompt &&
-    (todoPanelVisible || messageQueue.length > 0 || isWaitingForReply);
+    (todoPanelVisible || panelQueue.length > 0 || isWaitingForReply);
   const hasFilePreviews = !!uploadedFiles?.length;
   const goalPlacement =
     isMobile === true ||
@@ -1685,9 +1697,9 @@ const ChatInputContent = ({
             >
               <TodoPanel status={status} />
 
-              {messageQueue.length > 0 && !isWaitingForReply && (
+              {panelQueue.length > 0 && !isWaitingForReply && (
                 <QueuedMessagesPanel
-                  messages={messageQueue}
+                  messages={panelQueue}
                   agentSteeringEnabled={agentSteeringEnabled}
                   onSendNow={onSendNow}
                   onEdit={updateQueuedMessage}

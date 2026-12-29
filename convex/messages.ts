@@ -1084,6 +1084,7 @@ export const saveMessage = mutation({
             id: args.id,
             chatId: args.chatId,
             userId: args.userId,
+            text: extractTextFromParts(partsForSave),
           });
         return null;
       } else {
@@ -1216,6 +1217,7 @@ export const saveMessage = mutation({
           id: args.id,
           chatId: args.chatId,
           userId: args.userId,
+          text: content,
         });
 
       // Give an admitted legacy chat stable history ownership so its history

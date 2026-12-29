@@ -71,6 +71,7 @@ export function useQueuedMessageDelivery(props: Props) {
       const message = initial.queue.find((item) => item.id === id);
       if (
         !message ||
+        message.editId ||
         active.current ||
         message.deliveryStatus === "sending" ||
         initial.sendDisabledReason ||
@@ -124,6 +125,10 @@ export function useQueuedMessageDelivery(props: Props) {
         }
         if (
           !isCurrent() ||
+          current.current.queue.some(
+            (item) =>
+              item.id === id && (item.editId || item.text !== message.text),
+          ) ||
           current.current.sendDisabledReason ||
           !current.current.enabled ||
           current.current.isStopped?.() ||

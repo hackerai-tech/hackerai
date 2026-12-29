@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 type Row = {
+  editId?: string;
   id: string;
   text: string;
   sentAt: number;
@@ -419,6 +420,27 @@ describe("useServerMessageQueue", () => {
     expect(mockRemove).toHaveBeenCalledWith({ chatId: "chat-1", id });
     // The stored row arrives in a snapshot taken before the removal.
     expect(result.current.messageQueue).toEqual([]);
+  });
+
+  it("holds even this tab's message while another tab edits it", () => {
+    const row = {
+      id: "remote-edit",
+      text: "Tuesday",
+      sentAt: 1,
+      fromSteer: false,
+    };
+    markQueuedHere(row.id);
+    mockRows = [{ ...row, editId: "edit-1" }];
+    const { result, rerender } = render();
+    expect(result.current.messageQueue[0]).toMatchObject({
+      held: true,
+      editId: "edit-1",
+    });
+    mockRows = [{ ...row, text: "Wednesday" }];
+    rerender();
+    expect(result.current.messageQueue[0].held).toBeUndefined();
+    expect(result.current.messageQueue[0].editId).toBeUndefined();
+    expect(result.current.messageQueue[0].text).toBe("Wednesday");
   });
 
   it("shows a held row as sendable once this tab marks it as its own", () => {

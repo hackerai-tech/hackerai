@@ -16,6 +16,23 @@ export const isDispatchClaimed = (row: Doc<"queued_messages">, now: number) =>
   row.dispatch_claimed_at !== undefined &&
   now - row.dispatch_claimed_at < QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS;
 
+/**
+ * Why a queued row cannot change outside its owner: a server send holds it
+ * until the run is attached, or a user edit holds it until that edit ends.
+ */
+export function assertQueueMutable(row: Doc<"queued_messages">, now: number) {
+  if (isDispatchClaimed(row, now))
+    throw new ConvexError({
+      code: "QUEUED_MESSAGE_SENDING",
+      message: "This message is already being sent.",
+    });
+  if (row.edit_id !== undefined)
+    throw new ConvexError({
+      code: "QUEUED_MESSAGE_EDITING",
+      message: "This message is being edited.",
+    });
+}
+
 export const queuedMessagesForChat = (
   ctx: QueryCtx | MutationCtx,
   chatId: string,
@@ -89,16 +106,20 @@ export async function insertQueuedMessage(
  */
 export async function retireQueuedMessage(
   ctx: MutationCtx,
-  args: { id: string; chatId: string; userId: string },
+  args: { id: string; chatId: string; userId: string; text: string },
 ) {
   const row = await findQueuedMessage(ctx, args.id);
-  if (
-    row &&
-    row.chat_id === args.chatId &&
-    row.user_id === args.userId &&
-    !isDispatchClaimed(row, Date.now())
-  )
-    await ctx.db.delete(row._id);
+  if (!row || row.chat_id !== args.chatId || row.user_id !== args.userId)
+    return;
+  // A second tab may have started or finished editing since the browser's
+  // last snapshot. Reject the whole user-message write before starting a run.
+  if (row.edit_id !== undefined || row.text.trim() !== args.text.trim()) {
+    throw new ConvexError({
+      code: "QUEUED_MESSAGE_CHANGED",
+      message: "The queued message changed. Review it before sending.",
+    });
+  }
+  if (!isDispatchClaimed(row, Date.now())) await ctx.db.delete(row._id);
 }
 
 /** True when it deleted any, so the caller ends the transaction and deletes again. */

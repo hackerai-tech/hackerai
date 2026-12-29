@@ -1209,6 +1209,31 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(mockSendMessage).toHaveBeenCalledTimes(1);
   });
 
+  it("waits for an edit that outlasts compaction and sends only the saved revision", async () => {
+    const { result, rerender } = renderSummarySteer();
+    await act(async () => result.current.handleSendNow("queued-1"));
+    const queued = mockMessageQueue.find((item) => item.id === "queued-1")!;
+    mockMessageQueue = [{ ...queued, editId: "editing", held: true }];
+    const completed = {
+      isSummarizing: false,
+      chatId: "chat-1",
+      currentMessages: messages,
+    };
+    await act(async () => rerender(completed));
+    expect(mockStop).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(result.current.hasPendingSummarySteer).toBe(true);
+
+    mockMessageQueue = [{ ...queued, text: "Use Wednesday" }];
+    await act(async () => rerender(completed));
+    expect(mockSendMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Use Wednesday" }),
+      expect.any(Object),
+    );
+    expect(result.current.hasPendingSummarySteer).toBe(false);
+  });
+
   it("keeps a deferred Send now until the server's queued message has a run", async () => {
     const { result, rerender } = renderSummarySteer();
     await act(async () => result.current.handleSendNow("queued-1"));
@@ -1391,6 +1416,28 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(fetch).not.toHaveBeenCalled();
       expect(mockSendMessage).not.toHaveBeenCalled();
       expect(mockClearInput).toHaveBeenCalledTimes(1);
+    });
+
+    it("marks each accepted steer or queued follow-up for one reveal", async () => {
+      const { result } = renderSummarySteer(false);
+      expect(result.current.submittedFollowUp).toBeNull();
+
+      expect(await submit(result)).toBe(true);
+      const [{ id: steerId }] = mockCreateAgentSteer.mock.calls[0];
+      const steered = result.current.submittedFollowUp;
+      expect(steered).toEqual({ chatId: "chat-1", id: steerId });
+
+      expect(await submit(result, { metaKey: true })).toBe(true);
+      expect(result.current.submittedFollowUp).toEqual({
+        chatId: "chat-1",
+        id: "queued-1",
+      });
+
+      // A refused submission marks nothing new.
+      mockQueueMessage.mockReturnValueOnce(undefined);
+      const queued = result.current.submittedFollowUp;
+      expect(await submit(result, { metaKey: true })).toBe(false);
+      expect(result.current.submittedFollowUp).toBe(queued);
     });
 
     it("records the approval mode a steer was sent under", async () => {

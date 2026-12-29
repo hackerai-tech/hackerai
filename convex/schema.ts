@@ -3105,6 +3105,9 @@ export default defineSchema({
     /** Set with either settlement; open steers have none, so indexes find
      * them directly instead of filtering past tombstones. */
     settled_at: v.optional(v.number()),
+    /** Held by a user edit (`changePending`): no run reads it and nothing
+     * moves it until that edit saves, cancels or removes it. */
+    edit_id: v.optional(v.string()),
   })
     .index("by_steer_id", ["id"])
     .index("by_chat_id", ["chat_id"])
@@ -3210,6 +3213,8 @@ export default defineSchema({
     /** Set while the server sends it after the run that claimed it. */
     dispatch_claimed_at: v.optional(v.number()),
     dispatch_run_id: v.optional(v.string()),
+    /** Held by a user edit (`agentSteers.changePending`): never sent while set. */
+    edit_id: v.optional(v.string()),
   })
     .index("by_queued_id", ["id"])
     .index("by_chat_and_sent", ["chat_id", "sent_at"]),
