@@ -75,6 +75,7 @@ export const PREVIEW_TERMINAL_PHASE_PARAM = "preview_terminal_phase";
 const TERMINAL_PHASE_DOMAIN = {
   reviewing: true,
   awaiting_approval: true,
+  approval_expired: true,
   executing: true,
   completed: true,
   failed: true,

@@ -158,7 +158,10 @@ import {
   describeImageWithAuxiliaryVision,
   getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
-import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
+import {
+  markExpiredApprovalTools,
+  summarizeIncompleteToolParts,
+} from "@/lib/chat/tool-abort-utils";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import {
   hasVisibleAssistantContent,
@@ -2233,6 +2236,7 @@ export const agentLongTask = task({
     // Register before async setup and handle a signal already canceled while
     // the task was starting. Abort events are not replayed to late listeners.
     const userStopSignal = stopSignal.controller;
+    const expiredApprovalToolCallIds = new Set<string>();
     let stopLocalConnectionWatch: (() => void) | undefined;
     const localConnectionLost = () =>
       userStopSignal.signal.reason instanceof LocalConnectionLostError;
@@ -3555,7 +3559,10 @@ export const agentLongTask = task({
                 stopSignal.abort("auto_review_circuit_breaker"),
               onPostWaitAuthorizationDenied: () =>
                 stopSignal.abort("post_wait_authorization_denied"),
-              onApprovalExpired: () => stopSignal.abort("approval_timeout"),
+              onApprovalExpired: (toolCallId) => {
+                expiredApprovalToolCallIds.add(toolCallId);
+                stopSignal.abort("approval_timeout");
+              },
               onApprovalWait: runTimingTracker.recordApprovalWait,
             });
             // A free run releases its concurrency lock while it waits for
@@ -5492,8 +5499,11 @@ export const agentLongTask = task({
               const fallbackGenerationTimeMs = Date.now() - retryStartTime;
               for (const message of retryMessages) {
                 if (message.role !== "assistant") continue;
-                const processed = stripAgentLongHeartbeatParts(
-                  summarizationTracker.processMessageForSave(message),
+                const processed = markExpiredApprovalTools(
+                  stripAgentLongHeartbeatParts(
+                    summarizationTracker.processMessageForSave(message),
+                  ),
+                  expiredApprovalToolCallIds,
                 );
                 await saveMessage({
                   chatId,
@@ -7245,8 +7255,13 @@ export const agentLongTask = task({
                           !state.stoppedDueToAgentRunSpendCap &&
                           !state.stoppedDueToElapsedTimeout;
                         for (const message of finishedMessages) {
-                          const processed = stripAgentLongHeartbeatParts(
-                            summarizationTracker.processMessageForSave(message),
+                          const processed = markExpiredApprovalTools(
+                            stripAgentLongHeartbeatParts(
+                              summarizationTracker.processMessageForSave(
+                                message,
+                              ),
+                            ),
+                            expiredApprovalToolCallIds,
                           );
                           if (
                             (!processed.parts ||
