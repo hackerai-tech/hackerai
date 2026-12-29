@@ -296,7 +296,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private readonly expiredLogins = new Set<string>();
   private reloading?: Promise<string | void>;
   private transition?: Promise<boolean | null>;
-  private transitionNotice?: { id: string; text: string };
+  private transitionNotice?: { id: string; text: string; createdAt?: number };
   private unreportedSignInFailure?: { sessionId: string; requestedAt: number };
   private protectedSignInCounter = 0;
   private closed = false;
@@ -1758,6 +1758,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           "Browser status: Login not saved. " +
           reason +
           " Tell the user they can retry the save. No takeover occurred.",
+        createdAt: Date.now(),
       };
       return false;
     }
@@ -1988,7 +1989,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
 
   async getExitNotes(
     signal?: AbortSignal,
-  ): Promise<Array<{ id: string; text: string }>> {
+  ): Promise<Array<{ id: string; text: string; createdAt?: number }>> {
     if (!this.handoffScope || this.closed) return [];
     const scope = this.handoffScope;
     // Preview registration is optional, but saved notes are user instructions.

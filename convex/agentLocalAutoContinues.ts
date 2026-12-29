@@ -959,6 +959,13 @@ export const getForChat = query({
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
     if (!identity) return null;
+    // Before the chat: reading it re-runs this query on every chat write. Any
+    // row, however old: a running continuation can outlive its recent stop.
+    const anyStop = await ctx.db
+      .query("agent_local_auto_continues")
+      .withIndex("by_chat_and_stopped_at", (q) => q.eq("chat_id", args.chatId))
+      .first();
+    if (!anyStop) return null;
     const chat = await getOwnedChat(ctx, args.chatId, identity.subject);
     if (!chat) return null;
     // A continuation the user cancelled while it started is shown too: if

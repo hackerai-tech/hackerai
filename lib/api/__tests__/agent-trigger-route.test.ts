@@ -436,6 +436,36 @@ describe("web request correlation at Agent dispatch", () => {
     },
   );
 
+  it.each([
+    ["/api/agent", undefined],
+    ["/api/agent", null],
+    ["/api/agent", ""],
+    ["/api/agent", 42],
+    ["/api/agent-long", undefined],
+    ["/api/agent-long", null],
+    ["/api/agent-long", ""],
+    ["/api/agent-long", 42],
+  ] as const)(
+    "rejects a client message without a non-empty string id at %s before persistence or dispatch (%j)",
+    async (endpoint, id) => {
+      const response = await start(endpoint, "full_access", requestId, {
+        messages: [
+          {
+            ...(id === undefined ? {} : { id }),
+            role: "user",
+            parts: [{ type: "text", text: "Valid request" }],
+          },
+        ],
+      });
+
+      expect(response.status).toBe(400);
+      expect(mockGetUserIDAndPro).not.toHaveBeenCalled();
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(sessions.start).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([null, { id: "earlier-message", role: "assistant" }])(
     "rejects malformed earlier messages even when the last message is valid (%j)",
     async (earlierMessage) => {

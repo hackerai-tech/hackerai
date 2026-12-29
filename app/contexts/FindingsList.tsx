@@ -4,6 +4,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useMemo,
   useReducer,
   type ReactNode,
 } from "react";
@@ -32,15 +33,25 @@ const FindingsListContext = createContext<
   | null
 >(null);
 
+const EMPTY_FILTERS = {} as const;
+
 export function FindingsListProvider({ children }: { children: ReactNode }) {
   const { isAuthenticated } = useConvexAuth();
   const [requested, requestList] = useReducer(() => true, false);
   const list = useFindingQueries(
-    isAuthenticated && requested ? {} : "skip",
+    isAuthenticated && requested ? EMPTY_FILTERS : "skip",
     "newest",
   );
+  const value = useMemo(
+    () => ({
+      findingsQuery: list.findingsQuery,
+      counts: list.counts,
+      requestList,
+    }),
+    [list.findingsQuery, list.counts],
+  );
   return (
-    <FindingsListContext.Provider value={{ ...list, requestList }}>
+    <FindingsListContext.Provider value={value}>
       {children}
     </FindingsListContext.Provider>
   );

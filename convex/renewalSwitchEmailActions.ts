@@ -5,6 +5,7 @@ import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
+import { isLatestPaymentBlockedByStripe } from "../lib/billing/blocked-payment";
 import { RENEWAL_SWITCH_FLAG_KEY } from "../lib/billing/renewal-switch-flag";
 import { checkoutRecoveryAnalytics } from "../lib/experiments/checkout-recovery-email";
 import {
@@ -37,22 +38,24 @@ async function findOpenRenewal(claim: {
 }): Promise<OpenRenewal | LifecycleEmailOutcome> {
   try {
     const stripe = lifecycleEmailStripe();
-    const [customer, subscription, payments, prices] = await Promise.all([
-      stripe.customers.retrieve(claim.customerId),
-      stripe.subscriptions.retrieve(claim.subscriptionId, {
-        expand: ["latest_invoice"],
-      }),
-      stripe.invoicePayments.list({
-        invoice: claim.invoiceId,
-        limit: 100,
-        expand: ["data.payment.payment_intent"],
-      }),
-      stripe.prices.list({
-        lookup_keys: ["pro-plus-monthly-plan"],
-        active: true,
-        limit: 1,
-      }),
-    ]);
+    const [customer, subscription, payments, prices, paymentBlocked] =
+      await Promise.all([
+        stripe.customers.retrieve(claim.customerId),
+        stripe.subscriptions.retrieve(claim.subscriptionId, {
+          expand: ["latest_invoice"],
+        }),
+        stripe.invoicePayments.list({
+          invoice: claim.invoiceId,
+          limit: 100,
+          expand: ["data.payment.payment_intent"],
+        }),
+        stripe.prices.list({
+          lookup_keys: ["pro-plus-monthly-plan"],
+          active: true,
+          limit: 1,
+        }),
+        isLatestPaymentBlockedByStripe(stripe, claim.customerId),
+      ]);
     if (customer.deleted) return canceled("customer_deleted");
     if (customer.metadata?.blocked === "true")
       return canceled("customer_blocked");
@@ -75,6 +78,8 @@ async function findOpenRenewal(claim: {
     // A bank payment can take days to settle. It is not a failure yet.
     if (payments.data.some(isPaymentInProgress))
       return canceled("payment_processing");
+    // The billing notice hides the switch here too.
+    if (paymentBlocked) return canceled("payment_blocked");
     const price = prices.data[0];
     if (!price?.unit_amount || price.currency !== invoice.currency)
       return canceled("pro_plus_price_unavailable");

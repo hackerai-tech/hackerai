@@ -46,11 +46,19 @@ export const ImageViewer = ({
     setPan({ x: 0, y: 0 });
   }, [imageSrc]);
 
-  // Focus the dialog when it opens
+  // Focus the dialog when it opens and return focus to the opener when it closes
   useEffect(() => {
-    if (isOpen && dialogRef.current) {
-      dialogRef.current.focus();
-    }
+    const dialog = dialogRef.current;
+    if (!isOpen || !dialog) return;
+
+    const opener = document.activeElement;
+    dialog.focus();
+    return () => {
+      // Closing leaves focus on the body. Anything else means it moved on.
+      const focused = document.activeElement;
+      if (focused !== document.body && !dialog.contains(focused)) return;
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+    };
   }, [isOpen]);
 
   // Handle Escape key press

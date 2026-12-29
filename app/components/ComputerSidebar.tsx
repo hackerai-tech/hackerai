@@ -27,6 +27,7 @@ import { ComputerCodeBlock } from "./ComputerCodeBlock";
 import { TerminalCodeBlock } from "./TerminalCodeBlock";
 import { ExpandedTerminalButton } from "./ExpandedTerminalButton";
 import { CodeActionButtons } from "@/components/ui/code-action-buttons";
+import { useCommittedRef } from "../hooks/useLatestRef";
 import { useSidebarNavigation } from "../hooks/useSidebarNavigation";
 import {
   Tooltip,
@@ -438,6 +439,7 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
     canGoPrev,
     canGoNext,
   } = useSidebarNavigation({
+    enabled: sidebarOpen,
     // Shared views have no status, so their run state stays unknown.
     isRunActive:
       status === undefined
@@ -455,12 +457,15 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
     !!detectAgentBrowserUsage(sidebarContent.command);
   const showingLiveContent = isAtLive || missingBrowserSelection;
 
+  // Stable while output streams, so the memoized browser preview can skip
+  // updates that only change the tool list.
+  const latestToolRef = useCommittedRef(toolExecutions.at(-1));
   const handleJumpToLive = useCallback(() => {
-    const latestTool = toolExecutions.at(-1);
+    const latestTool = latestToolRef.current;
     if (!latestTool || !onNavigate) return;
     setIsFollowingLive(true);
     onNavigate(latestTool);
-  }, [onNavigate, toolExecutions]);
+  }, [latestToolRef, onNavigate]);
 
   // When showing a terminal, use live data from toolExecutions so streaming output updates in real time
   const resolvedTerminal = useMemo(() => {
@@ -494,20 +499,20 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
     return (live ?? sidebarContent) as typeof sidebarContent;
   }, [sidebarContent, toolExecutions]);
 
-  const capturedFiles = useMemo(
-    () => (capturedFilesEnabled ? collectChatFiles(messages) : []),
-    [capturedFilesEnabled, messages],
-  );
-  const capturedFile =
+  const needsCapturedFile =
+    sidebarOpen &&
     capturedFilesEnabled &&
-    resolvedFile &&
+    !!resolvedFile &&
     resolvedFile.action !== "viewing" &&
     !resolvedFile.isExecuting &&
-    !resolvedFile.error
-      ? capturedFiles.find(
-          (file) => file.toolCallId === resolvedFile.toolCallId,
-        )
-      : undefined;
+    !resolvedFile.error;
+  const capturedFiles = useMemo(
+    () => (needsCapturedFile ? collectChatFiles(messages) : []),
+    [needsCapturedFile, messages],
+  );
+  const capturedFile = needsCapturedFile
+    ? capturedFiles.find((file) => file.toolCallId === resolvedFile.toolCallId)
+    : undefined;
 
   // Initialize tool count ref on mount
   useEffect(() => {
@@ -1119,7 +1124,9 @@ export const ComputerSidebarBase: React.FC<ComputerSidebarProps> = ({
                                 ) : sidebarContent.results.length === 0 ? (
                                   <div className="flex items-center justify-center py-8">
                                     <div className="text-muted-foreground text-sm">
-                                      No results found
+                                      {sidebarContent.failure
+                                        ? `Search ${sidebarContent.failure}`
+                                        : "No results found"}
                                     </div>
                                   </div>
                                 ) : (

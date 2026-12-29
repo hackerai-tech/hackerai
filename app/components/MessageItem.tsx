@@ -68,6 +68,8 @@ const getUserMessagePreview = (text: string) => {
     .trimEnd();
 };
 
+const EMPTY_TERMINAL_OUTPUT_MAP = new Map<string, string>();
+
 interface MessageItemProps {
   message: ChatMessage;
   index: number;
@@ -340,6 +342,9 @@ export const MessageItem = memo(function MessageItem({
     workParts.length > 0 &&
     trailingTextParts.length > 0;
   const terminalOutputByToolCallId = useMemo(() => {
+    if (workProjection.terminalChunksByToolCallId.size === 0) {
+      return EMPTY_TERMINAL_OUTPUT_MAP;
+    }
     const outputByToolCallId = new Map<string, string>();
     for (const [
       toolCallId,
@@ -528,8 +533,8 @@ export const MessageItem = memo(function MessageItem({
             className={`${
               isUser
                 ? "w-full flex flex-col gap-1 items-end"
-                : "w-full text-foreground"
-            } overflow-hidden`}
+                : "flow-root w-full text-foreground"
+            } overflow-clip`}
           >
             {/* Render file parts first for user messages */}
             {isUser && fileParts.length > 0 && (
@@ -554,8 +559,8 @@ export const MessageItem = memo(function MessageItem({
                 className={`${
                   isUser
                     ? "max-w-[80%] bg-secondary rounded-[18px] px-4 py-1.5 data-[multiline]:py-3 rounded-se-lg text-primary-foreground border border-border"
-                    : "w-full prose space-y-3 max-w-none dark:prose-invert min-w-0"
-                } overflow-hidden`}
+                    : "flow-root w-full prose space-y-3 max-w-none dark:prose-invert min-w-0"
+                } overflow-clip`}
               >
                 {isUser ? (
                   <div className="whitespace-pre-wrap break-words">
@@ -693,7 +698,7 @@ export const MessageItem = memo(function MessageItem({
 
             {/* For assistant messages without the user-specific styling, render files mixed with content */}
             {showsFileParts && (
-              <div className="prose space-y-3 max-w-none dark:prose-invert min-w-0 overflow-hidden">
+              <div className="flow-root prose space-y-3 max-w-none dark:prose-invert min-w-0 overflow-clip">
                 {message.parts.map((part, partIndex) => (
                   <MessagePartHandler
                     key={`${message.id}-${partIndex}`}

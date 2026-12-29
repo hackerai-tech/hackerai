@@ -14,7 +14,7 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useAgentAutoReviewAvailability } from "@/app/contexts/AgentAutoReviewAvailabilityContext";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import type { AgentPermissionMode } from "@/types";
@@ -86,7 +86,8 @@ export function AgentPermissionSelector({
     setMenuLayout(isMobile);
     setOpen(false);
   }
-  const { agentPermissionMode, setAgentPermissionMode } = useGlobalState();
+  const { agentPermissionMode, setAgentPermissionMode } =
+    useGlobalStateCoreCompat();
   const { agentAutoReviewAvailable, resolveAgentAutoReviewAvailability } =
     useAgentAutoReviewAvailability();
   useEffect(() => {

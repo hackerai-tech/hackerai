@@ -12,7 +12,21 @@ import ts from "typescript";
 import type { PersistedSubagent } from "@/lib/db/subagents";
 
 jest.mock("server-only", () => ({}));
-jest.mock("@/lib/db/actions", () => ({}));
+jest.mock("@/lib/db/actions", () => ({
+  getReport: async () => ({
+    success: true,
+    report: {
+      finding_id: "finding-1",
+      title: "Invoice IDOR",
+      target: "https://app.example.test",
+      endpoint: "/invoices",
+      method: "GET",
+      cwe: "CWE-639",
+      cvss_breakdown: { privileges_required: "L", user_interaction: "N" },
+      updated_at: 100,
+    },
+  }),
+}));
 jest.mock("@/lib/ai/tools/utils/pty-session-manager", () => ({
   ptySessionManager: { closeAll: jest.fn(async () => undefined) },
 }));
@@ -58,25 +72,50 @@ jest.mock("@trigger.dev/sdk", () => ({
 
 // The persisted rows, with the transitions Convex makes on them.
 const mockRows: PersistedSubagent[] = [];
+const mockReservedObjectives: string[] = [];
 /** How many waits each child answers with progress before it finishes. */
 let mockProgressBeforeFinish = 0;
 let mockProgressLeft = 0;
 let mockLoseReservationReply = false;
+let mockPreferNonDeferredCompletion = false;
 const mockLookups = jest.fn();
 const mockActive = (row: PersistedSubagent) =>
   row.status === "queued" || row.status === "running";
 jest.mock("@/lib/db/subagents", () => ({
-  reserveSubagent: async (args: { subagentId: string; name: string }) => {
+  reserveSubagent: async (args: {
+    subagentId: string;
+    name: string;
+    profile?: string;
+    objective?: string;
+    findingCheck?: {
+      findingId: string;
+      origin: "automatic" | "on_demand";
+      expectedUpdatedAt: number;
+    };
+  }) => {
     mockProgressLeft = mockProgressBeforeFinish;
+    if (args.objective) mockReservedObjectives.push(args.objective);
     mockRows.push({
       subagent_id: args.subagentId,
       name: args.name,
-      profile: "general",
+      profile: args.profile ?? "general",
       status: "queued",
       parent_message_id: "run_parent",
+      ...(args.findingCheck && {
+        finding_check: {
+          finding_id: args.findingCheck.findingId,
+          ...(args.findingCheck.origin === "automatic"
+            ? { key: `${args.findingCheck.findingId}:${args.subagentId}` }
+            : {}),
+        },
+      }),
     } as PersistedSubagent);
     if (mockLoseReservationReply) throw new Error("fetch failed");
-    return { outcome: "created", subagentId: args.subagentId };
+    return {
+      outcome: "created",
+      subagentId: args.subagentId,
+      status: "queued",
+    };
   },
   resumeSubagentForParent: async () => {
     mockProgressLeft = mockProgressBeforeFinish;
@@ -95,7 +134,10 @@ jest.mock("@/lib/db/subagents", () => ({
     return mockRows;
   },
   consumeSubagentEventsForParent: async () => {
-    const row = mockRows.find(mockActive);
+    const row = mockPreferNonDeferredCompletion
+      ? (mockRows.find((r) => mockActive(r) && !r.finding_check?.key) ??
+        mockRows.find(mockActive))
+      : mockRows.find(mockActive);
     if (!row) return [];
     if (mockProgressLeft-- > 0)
       return [
@@ -108,6 +150,14 @@ jest.mock("@/lib/db/subagents", () => ({
           createdAt: 1,
         },
       ];
+    if (row.status === "queued" && !row.trigger_run_id) {
+      Object.assign(row, {
+        status: "failed",
+        failure_code: "queue_timeout",
+        summary: "Subagent could not start within the queue limit.",
+      });
+      return [];
+    }
     Object.assign(row, { status: "completed", summary: "CHILD RESULT" });
     return [];
   },
@@ -115,14 +165,22 @@ jest.mock("@/lib/db/subagents", () => ({
     deliveryClaimId: string;
   }) => {
     const pending = mockRows.filter(
-      (row) => !mockActive(row) && !row.parent_result_consumed_at,
+      (row) =>
+        !mockActive(row) &&
+        !row.parent_result_consumed_at &&
+        (!row.parent_delivery_claim_id ||
+          row.parent_delivery_claim_id === args.deliveryClaimId),
     );
+    const terminal = pending[0] ?? null;
+    if (terminal) terminal.parent_delivery_claim_id = args.deliveryClaimId;
     return {
-      terminal: pending[0] ?? null,
+      terminal,
       active: mockRows.filter(mockActive),
       unmatchedTargetAgentIds: [],
-      pendingDeliveryCount: pending.length,
-      deliveryClaimId: pending[0] && args.deliveryClaimId,
+      pendingDeliveryCount: mockRows.filter(
+        (row) => !mockActive(row) && !row.parent_result_consumed_at,
+      ).length,
+      deliveryClaimId: terminal && args.deliveryClaimId,
     };
   },
 }));
@@ -145,6 +203,14 @@ import {
   createDelegateTaskTool,
   createWaitForAgentsTool,
 } from "@/lib/ai/tools/subagent-tools";
+import { createCheckFindingIndependently } from "@/lib/ai/tools/check-finding-independently";
+import {
+  currentUserRequest,
+  findingCheckUserScope,
+  startFindingCheck,
+} from "@/lib/ai/tools/finding-check";
+import { findingFollowupPrompt } from "@/lib/findings/followup";
+import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
 import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
 import { UsageTracker } from "@/lib/usage-tracker";
 
@@ -180,6 +246,12 @@ const property = (name: string) =>
       node.name.getText(source) === name &&
       ts.isCallExpression(node.initializer),
   );
+const namedProperty = (name: string) =>
+  find(
+    name,
+    (node) =>
+      ts.isPropertyAssignment(node) && node.name.getText(source) === name,
+  );
 const settlement = (reason: string) =>
   find(
     reason,
@@ -193,8 +265,36 @@ const body = ts.transpileModule(
   `let activeModelName, terminalRequestedModelSlug;
   ${declaration("settleSubagentsForParentRun")}
   ${declaration("subagentMayExist")}
+  ${declaration("runScopeUpdates")}
+  ${declaration("runScopeUpdateSeq")}
+  ${declaration("seenHandoffNoteIds")}
+  ${declaration("steerClaimIncomplete")}
+  ${declaration("recordRunScopeUpdate")}
+  ${declaration("recordBrowserHandoffNotes")}
+  ${declaration("orderedUserFollowUps")}
+  ${declaration("readBrowserHandoffNotes")}
+  streamCtx.getBrowserHandoffNotes = readBrowserHandoffNotes;
+  streamCtx.steerInbox = createSteerInbox(
+    recordRunScopeUpdate,
+    (incomplete) => {
+      steerClaimIncomplete = incomplete;
+    },
+  );
+  ${declaration("delegationConfig")}
+  ${declaration("startCheck")}
+  const config = delegationConfig();
+  const { checkCreatedFinding, checkFindingOnDemand } = {
+    ${namedProperty("checkCreatedFinding")},
+    ${namedProperty("checkFindingOnDemand")},
+  };
   const tools = {
     ...otherTools,
+    record_follow_up: createFollowUpTool(recordRunScopeUpdate),
+    create_vulnerability_report: createFindingTool(checkCreatedFinding),
+    check_finding_independently: createCheckFindingIndependently(
+      toolContext,
+      checkFindingOnDemand,
+    ),
     ${property("delegate_task")},
     ${property("continue_agent")},
   };
@@ -223,14 +323,48 @@ const continueAgent: Call = {
   tool: "continue_agent",
   input: { target_agent_id: "sa", follow_up: "Check cookies" },
 };
+const createFinding: Call = {
+  tool: "create_vulnerability_report",
+  input: {},
+};
+const checkFindingOnDemand: Call = {
+  tool: "check_finding_independently",
+  input: { finding_id: "finding-1" },
+};
+const onDemandPrompt = findingFollowupPrompt(
+  { finding_id: "finding-1", updated_at: 100 },
+  "check",
+);
+const recordFollowUp = (text: string, createdAt?: number): Call => ({
+  tool: "record_follow_up",
+  input: { text, ...(createdAt !== undefined ? { createdAt } : {}) },
+});
 
 /**
  * One Agent run. The model makes the scripted calls, then answers, but always
  * obeys a forced tool like a provider does. `requests` is what it was asked.
  */
-function startRun(script: Call[], failRequest?: number) {
-  const requests: Array<{ forced?: string; sawResult: boolean }> = [];
+function startRun(
+  script: Call[],
+  failRequest?: number,
+  options?: {
+    historyTruncated?: boolean;
+    userText?: string;
+    isAutoContinue?: boolean;
+    isAutomaticContinuation?: boolean;
+    getBrowserHandoffNotes?: () => Promise<
+      Array<{ id: string; text: string; createdAt?: number }>
+    >;
+    claimSteers?: () => Promise<AgentSteer[]>;
+  },
+) {
+  const requests: Array<{
+    forced?: string;
+    sawResult: boolean;
+    sawFailedStart: boolean;
+  }> = [];
   const models: string[] = [];
+  const executedTools: string[] = [];
   const pending = [...script];
   const model = (modelId: string) =>
     new MockLanguageModelV3({
@@ -239,9 +373,13 @@ function startRun(script: Call[], failRequest?: number) {
         const forced =
           toolChoice?.type === "tool" ? toolChoice.toolName : undefined;
         models.push(modelId);
+        const serializedPrompt = JSON.stringify(prompt);
         requests.push({
           forced,
-          sawResult: JSON.stringify(prompt).includes("CHILD RESULT"),
+          sawResult: serializedPrompt.includes("CHILD RESULT"),
+          sawFailedStart: serializedPrompt.includes(
+            "Subagent could not start within the queue limit.",
+          ),
         });
         const failed = requests.length === failRequest;
         const next = forced ? { tool: forced, input: {} } : pending.shift();
@@ -286,7 +424,11 @@ function startRun(script: Call[], failRequest?: number) {
     });
 
   const history: UIMessage[] = [
-    { id: "user-1", role: "user", parts: [{ type: "text", text: "Go" }] },
+    {
+      id: "user-1",
+      role: "user",
+      parts: [{ type: "text", text: options?.userText ?? "Go" }],
+    },
   ];
   const state = initAgentStreamState(history, {
     usedTokens: 0,
@@ -295,6 +437,7 @@ function startRun(script: Call[], failRequest?: number) {
   const writer = { write: jest.fn() };
   const sandboxManager = {
     getSandboxType: () => undefined,
+    getEffectivePreference: () => "e2b",
     supportsInteractivePty: async () => true,
   };
   const toolContext = {
@@ -362,12 +505,93 @@ function startRun(script: Call[], failRequest?: number) {
     otherTools: {
       work: {
         inputSchema: jsonSchema({ type: "object", properties: {} }),
-        execute: async () => "done",
+        execute: async () => {
+          executedTools.push("work");
+          return "done";
+        },
       },
-      wait_for_agents: createWaitForAgentsTool(toolContext),
+      wait_for_agents: (() => {
+        const real = createWaitForAgentsTool(toolContext);
+        return {
+          ...real,
+          execute: async (input: unknown, execution: unknown) => {
+            executedTools.push("wait_for_agents");
+            return (real.execute as any)(input, execution);
+          },
+        };
+      })(),
     },
     createDelegateTaskTool,
     createContinueAgentTool,
+    createSteerInbox: (
+      recordScope: (text: string, createdAt?: number) => void,
+      setIncomplete: (incomplete: boolean) => void,
+    ) =>
+      options?.claimSteers
+        ? createAgentSteerInbox({
+            claim: options.claimSteers,
+            onError: () => setIncomplete(true),
+            onClaimed: (steers) => {
+              for (const steer of steers)
+                recordScope(steer.text, steer.createdAt);
+            },
+            onClaimSuccess: () => setIncomplete(false),
+          })
+        : undefined,
+    createFollowUpTool: (
+      recordScope: (text: string, createdAt?: number) => void,
+    ) => ({
+      inputSchema: jsonSchema({
+        type: "object",
+        properties: {
+          text: { type: "string" },
+          createdAt: { type: "number" },
+        },
+      }),
+      execute: async (input: { text: string; createdAt?: number }) => {
+        recordScope(input.text, input.createdAt);
+        return "recorded";
+      },
+    }),
+    createFindingTool: (
+      checkCreatedFinding: (
+        ctx: never,
+        created: { findingId: string; toolCallId: string },
+      ) => Promise<unknown>,
+    ) => ({
+      inputSchema: jsonSchema({ type: "object", properties: {} }),
+      execute: async (_input: unknown, execution: { toolCallId: string }) => {
+        executedTools.push("create_vulnerability_report");
+        const check = await checkCreatedFinding(toolContext, {
+          findingId: "finding-1",
+          toolCallId: execution.toolCallId,
+        }).catch(() => undefined);
+        return { success: true, finding_id: "finding-1", check };
+      },
+    }),
+    createCheckFindingIndependently: (
+      toolCtx: Parameters<typeof createCheckFindingIndependently>[0],
+      startCheck: Parameters<typeof createCheckFindingIndependently>[1],
+    ) => {
+      const real = createCheckFindingIndependently(toolCtx, startCheck);
+      return {
+        ...real,
+        execute: async (input: unknown, execution: unknown) => {
+          executedTools.push("check_finding_independently");
+          return (real.execute as any)(input, execution);
+        },
+      };
+    },
+    startFindingCheck,
+    findingCheckUserScope,
+    currentUserRequest,
+    isAutoContinue: options?.isAutoContinue ?? false,
+    isAutomaticContinuation: options?.isAutomaticContinuation ?? false,
+    getBrowserHandoffNotes: options?.getBrowserHandoffNotes ?? (async () => []),
+    fetched: { historyTruncated: options?.historyTruncated ?? false },
+    activeAbliteratedExperiment: undefined,
+    paidDailyFreeAllowanceReservation: undefined,
+    selectedModelOverride: "auto",
     createAgentStream,
     recordExplicitModelFallback,
     retryUsesDifferentModel,
@@ -426,7 +650,15 @@ function startRun(script: Call[], failRequest?: number) {
     const result = await worker.createStream(modelName);
     await result.consumeStream({ onError: () => undefined });
   };
-  return { ...worker, ...settled, stream, state, requests, models };
+  return {
+    ...worker,
+    ...settled,
+    stream,
+    state,
+    requests,
+    models,
+    executedTools,
+  };
 }
 
 const MODEL = "model-deepseek-v4.1-flash-1214-pro";
@@ -437,10 +669,12 @@ const forced = (run: ReturnType<typeof startRun>) =>
 
 beforeEach(() => {
   mockRows.length = 0;
+  mockReservedObjectives.length = 0;
   mockLookups.mockClear();
   mockMaxSteps = 500;
   mockProgressBeforeFinish = 0;
   mockLoseReservationReply = false;
+  mockPreferNonDeferredCompletion = false;
   jest.spyOn(console, "error").mockImplementation(() => {});
 });
 afterEach(() => jest.restoreAllMocks());
@@ -465,7 +699,12 @@ describe("the parent waits for its subagent", () => {
     const run = startRun([delegate]);
     await run.stream();
     expect(forced(run)).toEqual([undefined, WAIT, undefined]);
-    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
   });
 
   it("when the child is still running at the step limit", async () => {
@@ -496,6 +735,355 @@ describe("the parent waits for its subagent", () => {
     await run.stream();
     expect(forced(run)).toEqual([undefined, WAIT, undefined, WAIT, undefined]);
     expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("after an automatic finding check starts, lets the Agent keep working and waits only at finish", async () => {
+    const run = startRun([createFinding, work(1), createFinding]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      "create_vulnerability_report",
+      WAIT,
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      WAIT,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows).toHaveLength(2);
+    expect(
+      mockRows.every((row) => row.parent_result_consumed_at !== undefined),
+    ).toBe(true);
+  });
+
+  it("keeps waiting at finish when an automatic finding check reports progress before finishing", async () => {
+    mockProgressBeforeFinish = 1;
+    const run = startRun([createFinding, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      WAIT,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("does not pause work when an automatic finding check already finished mid-run, then delivers it at finish", async () => {
+    const origList =
+      jest.requireMock("@/lib/db/subagents").listSubagentsForParent;
+    let firstSawRow = false;
+    jest
+      .spyOn(jest.requireMock("@/lib/db/subagents"), "listSubagentsForParent")
+      .mockImplementation(async () => {
+        const rows = await origList();
+        if (!firstSawRow && rows.length > 0) {
+          firstSawRow = true;
+          Object.assign(rows[0], {
+            status: "completed",
+            summary: "CHILD RESULT",
+          });
+        }
+        return rows;
+      });
+    const run = startRun([createFinding, work(1)]);
+    await run.stream();
+    expect(firstSawRow).toBe(true);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("waits for an automatic finding check at the step limit within the reserve", async () => {
+    mockMaxSteps = 2;
+    mockProgressBeforeFinish = 1;
+    const run = startRun([createFinding, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, WAIT, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("when a finding check reservation was saved but its reply was lost", async () => {
+    mockLoseReservationReply = true;
+    const run = startRun([createFinding, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
+  });
+
+  it("waits for an automatic finding check at finish across a fallback model takeover", async () => {
+    const run = startRun([createFinding, work(1), work(2)], 2);
+    await run.stream();
+    resetAgentStreamStateForRetry(run.state);
+    await run.stream(FALLBACK_MODEL);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "work",
+      WAIT,
+    ]);
+    expect(run.models).toEqual([
+      MODEL,
+      MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("preserves deferred finish-gating across a provider retry after a progress wait", async () => {
+    mockProgressBeforeFinish = 1;
+    const run = startRun([createFinding], 3);
+    await run.stream();
+    expect(run.state.finishingDeferredSubagents).toBe(true);
+    resetAgentStreamStateForRetry(run.state);
+    expect(run.state.finishingDeferredSubagents).toBe(true);
+    await run.stream(FALLBACK_MODEL);
+    expect(run.models).toEqual([
+      MODEL,
+      MODEL,
+      MODEL,
+      FALLBACK_MODEL,
+      FALLBACK_MODEL,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, WAIT, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(run.state.finishingDeferredSubagents).toBe(false);
+    expect(mockRows[0].parent_result_consumed_at).toBeDefined();
+  });
+
+  it("still blocks immediately for an on-demand finding check", async () => {
+    const run = startRun([checkFindingOnDemand, work(1)], undefined, {
+      userText: onDemandPrompt,
+    });
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "check_finding_independently",
+      WAIT,
+      "work",
+    ]);
+    expect(forced(run)).toEqual([undefined, WAIT, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("gates delegated subagents immediately while letting automatic checks wait until finish", async () => {
+    mockPreferNonDeferredCompletion = true;
+    const run = startRun([createFinding, delegate, work(1)]);
+    await run.stream();
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      WAIT,
+      "work",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([
+      undefined,
+      undefined,
+      WAIT,
+      undefined,
+      undefined,
+      undefined,
+    ]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+    expect(mockRows).toHaveLength(2);
+    expect(
+      mockRows.every((row) => row.parent_result_consumed_at !== undefined),
+    ).toBe(true);
+  });
+
+  it("preserves chronological order between browser handoff notes and later user follow-ups", async () => {
+    const olderNote = "Test staging.example.test only.";
+    const newerRestriction = "Do not touch staging.example.test; test prod.";
+    const run = startRun(
+      [recordFollowUp(newerRestriction, 2_000), createFinding],
+      undefined,
+      {
+        getBrowserHandoffNotes: async () => [
+          { id: "note-1", text: olderNote, createdAt: 1_000 },
+        ],
+      },
+    );
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderNote)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerRestriction)).toBeGreaterThan(
+      objective.indexOf(olderNote),
+    );
+    expect(objective.split(olderNote)).toHaveLength(2);
+  });
+
+  it("preserves chronological order when an older steer is claimed after a newer handoff note is read", async () => {
+    const olderSteer = "Test staging.example.test only.";
+    const newerNote = "Do not touch staging.example.test; test prod.";
+    const run = startRun([createFinding], undefined, {
+      getBrowserHandoffNotes: async () => [
+        { id: "note-2", text: newerNote, createdAt: 2_000 },
+      ],
+      claimSteers: async () => [
+        { id: "steer-1", text: olderSteer, createdAt: 1_000 },
+      ],
+    });
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderSteer)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerNote)).toBeGreaterThan(
+      objective.indexOf(olderSteer),
+    );
+  });
+
+  it("preserves a wait_for_user reply's submission order relative to a newer steer sent during revalidation", async () => {
+    const olderReply = "Test staging.example.test only.";
+    const newerSteer = "Do not touch staging.example.test; test prod.";
+    let claimCount = 0;
+    const run = startRun(
+      [recordFollowUp(olderReply, 1_000), createFinding],
+      undefined,
+      {
+        claimSteers: async () =>
+          ++claimCount === 1
+            ? [{ id: "steer-2", text: newerSteer, createdAt: 2_000 }]
+            : [],
+      },
+    );
+    await run.stream();
+    expect(mockReservedObjectives).toHaveLength(1);
+    const [objective] = mockReservedObjectives;
+    expect(objective.indexOf(olderReply)).toBeGreaterThan(-1);
+    expect(objective.indexOf(newerSteer)).toBeGreaterThan(
+      objective.indexOf(olderReply),
+    );
+  });
+
+  it("skips automatic checks after a failed steer claim until a later claim succeeds", async () => {
+    const recoveredSteer = "Do not touch /admin.";
+    let claimCount = 0;
+    const run = startRun([createFinding, createFinding], undefined, {
+      claimSteers: async () => {
+        claimCount++;
+        if (claimCount === 1) throw new Error("convex transient failure");
+        if (claimCount === 2)
+          return [{ id: "steer-rec", text: recoveredSteer, createdAt: 2_000 }];
+        return [];
+      },
+    });
+    await run.stream();
+    // First finding refused (scope_unavailable); second ran after recovery.
+    expect(mockReservedObjectives).toHaveLength(1);
+    expect(mockReservedObjectives[0]).toContain(recoveredSteer);
+    expect(run.executedTools).toEqual([
+      "create_vulnerability_report",
+      "create_vulnerability_report",
+      WAIT,
+    ]);
+    expect(forced(run)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("never looks up subagents when a finding check refuses before reserving", async () => {
+    const run = startRun([createFinding], undefined, {
+      historyTruncated: true,
+    });
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, undefined]);
+    expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("after an on-demand finding check starts", async () => {
+    const run = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+    });
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(true);
+  });
+
+  it("when an on-demand finding check reservation was saved but its reply was lost", async () => {
+    mockLoseReservationReply = true;
+    const run = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+    });
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, WAIT, undefined]);
+    expect(run.requests.at(-1)?.sawResult).toBe(false);
+    expect(run.requests.at(-1)?.sawFailedStart).toBe(true);
+    expect(mockRows[0]).toMatchObject({
+      status: "failed",
+      failure_code: "queue_timeout",
+    });
+  });
+
+  it("never looks up subagents when an on-demand finding check was not requested", async () => {
+    const run = startRun([checkFindingOnDemand]);
+    await run.stream();
+    expect(forced(run)).toEqual([undefined, undefined]);
+    expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("excludes an earlier turn's on-demand request on an automatic continuation unless asked again in-run", async () => {
+    const resumed = startRun([checkFindingOnDemand], undefined, {
+      userText: onDemandPrompt,
+      isAutomaticContinuation: true,
+    });
+    await resumed.stream();
+    expect(forced(resumed)).toEqual([undefined, undefined]);
+    expect(mockLookups).not.toHaveBeenCalled();
+
+    const reasked = startRun([checkFindingOnDemand], undefined, {
+      userText: "Test app.example.test",
+      isAutomaticContinuation: true,
+      claimSteers: async () => [
+        { id: "steer-req", text: onDemandPrompt, createdAt: 1_000 },
+      ],
+    });
+    await reasked.stream();
+    expect(forced(reasked)).toEqual([undefined, WAIT, undefined]);
+    expect(reasked.requests.at(-1)?.sawResult).toBe(true);
   });
 });
 

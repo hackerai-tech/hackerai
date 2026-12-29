@@ -724,6 +724,11 @@ export const completeRun = mutation({
         "At least one user profile is required for a research report",
       );
     }
+    if (args.report.coverage.usersAnalyzed !== profiles.length) {
+      throw new ConvexError(
+        "Research profiles changed before the report could be completed",
+      );
+    }
     const existingReport = await ctx.db
       .query("research_reports")
       .withIndex("by_analysis_id", (q) => q.eq("analysis_id", args.analysisId))

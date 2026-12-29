@@ -812,14 +812,20 @@ describe("useChatHandlers steer todo handoff", () => {
   });
 
   describe("explicit Stop marker", () => {
-    const renderStop = ({
+    const renderStopHook = ({
       mode,
       runId,
       currentMessages = messages,
+      status = "streaming",
+      sendQueuedMessage,
     }: {
       mode: "ask" | "agent";
       runId?: string;
       currentMessages?: ChatMessage[];
+      status?: "streaming" | "ready";
+      sendQueuedMessage?: Parameters<
+        typeof useChatHandlers
+      >[0]["sendQueuedMessage"];
     }) => {
       mockChatMode = mode;
       return renderHook(() =>
@@ -827,17 +833,20 @@ describe("useChatHandlers steer todo handoff", () => {
           chatId: "chat-1",
           messages: currentMessages,
           sendMessage: mockSendMessage,
+          sendQueuedMessage,
           stop: mockStop,
           regenerate: jest.fn(),
           setMessages: mockSetMessages,
           isExistingChat: true,
-          status: "streaming",
+          status,
           isSendingNowRef: { current: false },
           hasManuallyStoppedRef: { current: false },
           activeTriggerRunRef: { current: runId },
         }),
-      ).result;
+      );
     };
+    const renderStop = (options: Parameters<typeof renderStopHook>[0]) =>
+      renderStopHook(options).result;
     const stop = async (
       result: { current: ReturnType<typeof useChatHandlers> },
       options?: Parameters<ReturnType<typeof useChatHandlers>["handleStop"]>[0],
@@ -883,6 +892,98 @@ describe("useChatHandlers steer todo handoff", () => {
         { ...messages[1], metadata: { userStopped: true } },
       ]);
     });
+
+    it.each([
+      {
+        label: "a new message",
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSubmit({ preventDefault: jest.fn() } as any),
+      },
+      {
+        label: "Send now",
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSendNow("queued-1"),
+      },
+      {
+        label: "Send now through the saved queue",
+        savedQueue: true,
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSendNow("queued-1"),
+      },
+    ])(
+      "holds $label until the Stop before it is saved, or for five seconds",
+      async ({ send, savedQueue }) => {
+        mockInput = "Do something else";
+        for (const saved of [true, false]) {
+          jest.useFakeTimers();
+          try {
+            mockSendMessage.mockClear();
+            const sent = savedQueue ? jest.fn(async () => {}) : mockSendMessage;
+            let finishMark!: (marked: boolean) => void;
+            mockMarkUserStopped.mockImplementationOnce(
+              () => new Promise((resolve) => (finishMark = resolve)),
+            );
+            const result = renderStop({
+              mode: "agent",
+              runId: "run-1",
+              status: "ready",
+              sendQueuedMessage: savedQueue ? sent : undefined,
+            });
+            await act(async () => {
+              void result.current.handleStop();
+              void send(result.current);
+              await jest.advanceTimersByTimeAsync(4_900);
+            });
+            expect(finishMark).toBeDefined();
+            expect(sent).not.toHaveBeenCalled();
+
+            await act(async () => {
+              if (saved) finishMark(true);
+              await jest.advanceTimersByTimeAsync(saved ? 0 : 200);
+            });
+            expect(sent).toHaveBeenCalledTimes(1);
+          } finally {
+            jest.useRealTimers();
+          }
+        }
+      },
+    );
+
+    it.each([
+      { change: "edited", text: "Edited direction" },
+      { change: "removed", text: undefined },
+    ])(
+      "honors a queued message $change while Send now waits for a Stop",
+      async ({ text }) => {
+        let finishMark!: (marked: boolean) => void;
+        mockMarkUserStopped.mockImplementationOnce(
+          () => new Promise((resolve) => (finishMark = resolve)),
+        );
+        const { result, rerender } = renderStopHook({
+          mode: "agent",
+          runId: "run-1",
+          status: "ready",
+        });
+        let sending!: Promise<unknown>;
+        act(() => {
+          void result.current.handleStop();
+          sending = result.current.handleSendNow("queued-1");
+        });
+        await waitFor(() => expect(finishMark).toBeDefined());
+        mockMessageQueue = text ? [{ ...mockMessageQueue[0], text }] : [];
+        rerender();
+        await act(async () => {
+          finishMark(true);
+          await sending;
+        });
+
+        expect(
+          (mockSendMessage.mock.calls as unknown[][]).map(
+            ([message]) => message,
+          ),
+        ).toEqual(text ? [expect.objectContaining({ text })] : []);
+      },
+    );
 
     it("anchors a Stop before any reply to the user's request", async () => {
       mockCancelStream.mockResolvedValueOnce(true);

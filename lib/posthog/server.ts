@@ -165,9 +165,9 @@ function truncate(value: string, maxLength = TELEMETRY_STRING_MAX_LENGTH) {
 function stringifyUnknown(value: unknown): string {
   if (typeof value === "string") return value;
   try {
-    return JSON.stringify(value);
+    return JSON.stringify(value) ?? "[unserializable value]";
   } catch {
-    return String(value);
+    return "[unserializable value]";
   }
 }
 

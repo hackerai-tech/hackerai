@@ -56,7 +56,6 @@ export const useTodoBlockManager = (): TodoBlockManager => {
           [messageId]: { autoId: null, manualIds: current.manualIds },
         };
       } else {
-        // Add to manual list
         const nextManual = [...current.manualIds, blockId];
         return {
           ...prev,

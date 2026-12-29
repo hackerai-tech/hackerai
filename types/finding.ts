@@ -82,6 +82,11 @@ export interface FindingDetailRecord extends FindingSummary {
   closure_context?: string;
   closed_at?: number;
   updated_at: number;
+  /** Added by an export only; the live check is a separate record. */
+  independent_check?: Omit<
+    import("@/lib/findings/independent-check").FindingCheckView,
+    "origin" | "subagent_id" | "started_at"
+  >;
 }
 
 /** One Agent retest assessment. `interrupted` runs ended without a result. */
