@@ -78,8 +78,11 @@ export const safeEncode = (
 };
 
 // Token limits for different contexts
-export const STREAM_MAX_TOKENS = 4096;
 export const TOOL_DEFAULT_MAX_TOKENS = 4096;
+/** Terminal output the model sees before the middle is cut and the rest saved. */
+export const TERMINAL_OUTPUT_MAX_TOKENS = 8_000;
+/** One page of a file read; a longer file names the range that continues it. */
+export const FILE_READ_PAGE_MAX_TOKENS = 10_000;
 /** Tighter model-context preview cap once full terminal output is saved on disk. */
 export const SAVED_TERMINAL_OUTPUT_MAX_TOKENS = 2048;
 

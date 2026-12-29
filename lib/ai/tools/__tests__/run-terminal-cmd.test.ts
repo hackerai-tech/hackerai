@@ -69,10 +69,6 @@ import { CommandExitError, InvalidArgumentError } from "@e2b/code-interpreter";
 import { convertToModelMessages, type UIMessage } from "ai";
 import { AGENT_BROWSER_IDLE_TIMEOUT_MS } from "../utils/agent-browser-runtime";
 import { createRunTerminalCmd } from "../run-terminal-cmd";
-import {
-  CURRENT_TOOL_OUTPUT_LIMITS,
-  LARGER_TOOL_OUTPUT_LIMITS,
-} from "@/lib/experiments/agent-output-limits";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 import { MAX_COMMAND_EXECUTION_TIME } from "../utils/sandbox-command-options";
 import { createFile } from "../file";
@@ -4648,12 +4644,9 @@ describe("run_terminal_cmd — E2B foreground output retention", () => {
     return { sandbox, handles, write, startOptions };
   };
 
-  const runForeground = async (
-    sandbox: unknown,
-    outputLimits?: ToolContext["outputLimits"],
-  ) => {
+  const runForeground = async (sandbox: unknown) => {
     const { context } = makeContext({ sandbox });
-    return (await runTool(createRunTerminalCmd({ ...context, outputLimits }), {
+    return (await runTool(createRunTerminalCmd(context), {
       command: "scan target",
       brief: "run scan",
       is_background: false,
@@ -4740,30 +4733,18 @@ describe("run_terminal_cmd — E2B foreground output retention", () => {
     expect(result.result).toMatchObject({ status: "completed", exitCode: 0 });
   });
 
-  test.each([
-    ["current", CURRENT_TOOL_OUTPUT_LIMITS, true],
-    ["larger", LARGER_TOOL_OUTPUT_LIMITS, false],
-  ])(
-    "applies the run's %s limit to a 6,000-token output",
-    async (_label, limits, saves) => {
-      // One number and one newline per line, so about two tokens each.
-      const output = Array.from(
-        { length: 3_000 },
-        (_, i) => `${i % 900}\n`,
-      ).join("");
-      const { sandbox, write } = makeSdkSandbox([["stdout", output]]);
-      const recordLargeOutput = jest.fn();
+  test("returns a 6,000-token output whole without saving it", async () => {
+    // One number and one newline per line, so about two tokens each.
+    const output = Array.from({ length: 3_000 }, (_, i) => `${i % 900}\n`).join(
+      "",
+    );
+    const { sandbox, write } = makeSdkSandbox([["stdout", output]]);
 
-      const { result } = await runForeground(sandbox, {
-        resolve: async () => limits,
-        recordLargeOutput,
-      });
+    const { result } = await runForeground(sandbox);
 
-      expect(write.mock.calls.some(([, data]) => data === output)).toBe(saves);
-      expect(result.output === output).toBe(!saves);
-      expect(recordLargeOutput.mock.calls).toEqual([["terminal"]]);
-    },
-  );
+    expect(write.mock.calls.some(([, data]) => data === output)).toBe(false);
+    expect(result.output).toBe(output);
+  });
 });
 
 describe("run_terminal_cmd — recovery record of a finished command", () => {
