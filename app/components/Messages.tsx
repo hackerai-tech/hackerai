@@ -64,6 +64,7 @@ import {
   deriveChatTimelineRows,
   findMessageTimelineAnchorIndex,
   getChatTimelineRowType,
+  getMessageTimelineRowId,
   stabilizeChatTimelineRows,
   type ChatTimelineRow,
   type StableChatTimelineRowsState,
@@ -757,18 +758,28 @@ export const Messages = memo(function Messages({
   );
 
   const timelineRowsDrawn = useMemo(() => {
+    // An unsent edit or feedback note lives in its row. Keep that row mounted,
+    // or scrolling it out of view would discard what was typed.
+    const keys = [editingMessageId, feedbackInputMessageId].flatMap(
+      (messageId) => (messageId ? [getMessageTimelineRowId(messageId)] : []),
+    );
+    const alwaysRender = keys.length > 0 ? { keys } : undefined;
     const anchorIndex = findMessageTimelineAnchorIndex(
       timelineRows,
       anchorMessageId,
     );
-    if (anchorIndex === undefined) return undefined;
+    if (anchorIndex === undefined) return { alwaysRender };
     if (
       filledAnchorMessageId === anchorMessageId &&
       timelineRows.length - 1 - anchorIndex > MAX_ROWS_BELOW_RESERVED_SPACE
     ) {
-      return LONG_ANSWER_ROWS;
+      return {
+        ...LONG_ANSWER_ROWS,
+        alwaysRender: { ...LONG_ANSWER_ROWS.alwaysRender, ...alwaysRender },
+      };
     }
     return {
+      alwaysRender,
       anchoredEndSpace: {
         anchorIndex,
         anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
@@ -778,6 +789,8 @@ export const Messages = memo(function Messages({
     };
   }, [
     anchorMessageId,
+    editingMessageId,
+    feedbackInputMessageId,
     filledAnchorMessageId,
     handleAnchorReady,
     handleAnchorSizeChanged,
