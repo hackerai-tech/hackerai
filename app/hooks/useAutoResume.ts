@@ -4,7 +4,7 @@ import { useEffect, useRef } from "react";
 import type { UseChatHelpers } from "@ai-sdk/react";
 import type { ChatMessage } from "@/types/chat";
 import {
-  useDataStreamState,
+  useDataStreamParts,
   useDataStreamDispatch,
   type ScopedDataUIPart,
 } from "@/app/components/DataStreamProvider";
@@ -50,7 +50,7 @@ export function useAutoResume({
   hasActiveStream,
   activeTriggerRunId,
 }: UseAutoResumeParams) {
-  const { dataStream } = useDataStreamState();
+  const { dataStream } = useDataStreamParts();
   const { setIsAutoResuming } = useDataStreamDispatch();
   const hasAutoResumedRef = useRef(false);
   const hasEvaluatedInitialResumeRef = useRef(false);

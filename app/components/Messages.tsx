@@ -786,10 +786,17 @@ export const Messages = memo(function Messages({
 
   const { enabled: desktopWorkflow } = useDesktopWorkflow();
   const [foundId, setFoundId] = useState<string | null>(null);
+  const timelineRowsRef = useRef(timelineRows);
+  useLayoutEffect(() => {
+    timelineRowsRef.current = timelineRows;
+  }, [timelineRows]);
   const revealSourceMessage = useCallback(
     (messageId: string) => {
       setFoundId(null);
-      const index = findMessageTimelineAnchorIndex(timelineRows, messageId);
+      const index = findMessageTimelineAnchorIndex(
+        timelineRowsRef.current,
+        messageId,
+      );
       if (index === undefined || !timelineInstance) return false;
       window.dispatchEvent(new Event(STICKY_BOTTOM_ESCAPE_EVENT));
       void timelineInstance.scrollToIndex({
@@ -799,7 +806,7 @@ export const Messages = memo(function Messages({
       });
       return true;
     },
-    [timelineRows, timelineInstance],
+    [timelineInstance],
   );
   const sourceMessageId = useSourceMessageNavigation({
     chatId,
@@ -1067,12 +1074,15 @@ export const Messages = memo(function Messages({
     ],
   );
 
-  const timelineHeader =
-    paginationStatus === "LoadingMore" ? (
-      <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
-        <Loading size={6} />
-      </div>
-    ) : null;
+  const timelineHeader = useMemo(
+    () =>
+      paginationStatus === "LoadingMore" ? (
+        <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
+          <Loading size={6} />
+        </div>
+      ) : null,
+    [paginationStatus],
+  );
 
   // A manual-resume stop before the turn saved an assistant message has no
   // last-message notice to attach to, so its Resume notice renders here.

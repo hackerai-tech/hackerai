@@ -77,4 +77,4 @@ const ToolBlock: React.FC<ToolBlockProps> = ({
   );
 };
 
-export default ToolBlock;
+export default React.memo(ToolBlock);
