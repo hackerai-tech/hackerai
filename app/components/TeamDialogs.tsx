@@ -290,7 +290,7 @@ export const TeamWelcomeDialog = ({
           <DialogTitle>Welcome to Team Plan! 🎉</DialogTitle>
           <DialogDescription>
             Thanks for subscribing to the Team plan! You can now add members to
-            your team through Settings → Team tab.
+            your team through Settings → Members.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
