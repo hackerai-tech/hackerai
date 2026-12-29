@@ -25,6 +25,7 @@ import { logger } from "@/lib/logger";
 import { cloudUploadCurl35Hint } from "./attachment-download-diagnostics";
 import {
   getLocalFileRequestFailure,
+  isDesktopCurlLoaderFailure,
   isDesktopStopUnconfirmed,
 } from "./local-sandbox-errors";
 import {
@@ -32,6 +33,7 @@ import {
   SandboxStorageLimitError,
 } from "./sandbox-file-errors";
 import {
+  buildGnuWgetUploadCommand,
   buildPosixCurlUploadCommand,
   wrapDesktopPosixUpload,
   isDesktopUploadHttp,
@@ -524,6 +526,7 @@ type DesktopUploadExit = {
   route: DesktopUploadExitRoute;
   http?: DesktopUploadHttp;
   responseBytesObserved?: boolean;
+  redirected?: boolean;
 };
 
 async function uploadGeneratedFileFromSandboxToUrl(args: {
@@ -586,6 +589,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
     }
   };
 
+  let curlCannotLoad = false;
   if (
     !isE2BSandbox(sandbox) &&
     "uploadToUrl" in sandbox.files &&
@@ -606,7 +610,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
       let exit: DesktopUploadExit | undefined;
       await sandbox.files.uploadToUrl(
         ...uploadArgs,
-        (route, http, responseBytesObserved) => {
+        (route, http, responseBytesObserved, redirected) => {
           if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
             exit = {
               route,
@@ -617,6 +621,9 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
                 typeof responseBytesObserved === "boolean" && {
                   responseBytesObserved,
                 }),
+              ...(route === "posix_curl" &&
+                http === "200" &&
+                typeof redirected === "boolean" && { redirected }),
             };
           }
         },
@@ -641,24 +648,34 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
       // The Windows adapter already selected its available HTTP client. The
       // fallback below requires a POSIX shell and cannot recover that failure.
       if (isCentrifugoSandbox(sandbox) && sandbox.isWindows()) throw error;
+      curlCannotLoad = isDesktopCurlLoaderFailure(error);
     }
   }
 
   let result: SandboxCommandResult;
-  const uploadCommand = buildPosixCurlUploadCommand(
+  const desktopPosix =
+    sandboxType === "desktop" &&
+    isCentrifugoSandbox(sandbox) &&
+    !sandbox.isWindows();
+  let uploadCommand = buildPosixCurlUploadCommand(
     fullPath,
     uploadUrl,
     mediaType,
     { signedContentLength },
   );
+  // The same curl would only fail to load its library again.
+  if (desktopPosix && curlCannotLoad) {
+    uploadCommand = buildGnuWgetUploadCommand(
+      fullPath,
+      uploadUrl,
+      mediaType,
+      uploadCommand,
+    );
+  }
   const program = `${uploadCommand}; status=$?; printf '\\n${SANDBOX_UPLOAD_STATUS_MARKER}%s\\n' "$status"; exit 0`;
   try {
     result = await sandbox.commands.run(
-      sandboxType === "desktop" &&
-        isCentrifugoSandbox(sandbox) &&
-        !sandbox.isWindows()
-        ? wrapDesktopPosixUpload(program)
-        : program,
+      desktopPosix ? wrapDesktopPosixUpload(program) : program,
       {
         ...buildSandboxCommandOptions(sandbox),
         timeoutMs: SANDBOX_UPLOAD_TIMEOUT_MS,
@@ -1195,6 +1212,9 @@ export async function uploadSandboxFileToConvex(args: {
             ...(desktopUploadExit.responseBytesObserved !== undefined && {
               desktop_upload_response_bytes_observed_v1:
                 desktopUploadExit.responseBytesObserved,
+            }),
+            ...(desktopUploadExit.redirected !== undefined && {
+              desktop_upload_redirected_v1: desktopUploadExit.redirected,
             }),
           }),
       },

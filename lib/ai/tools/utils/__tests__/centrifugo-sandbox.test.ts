@@ -64,6 +64,7 @@ import {
   LocalCommandRelayUnsubscribedError,
   NativePathResolutionError,
   isLocalCommandRelayUnsubscribedError,
+  isDesktopCurlLoaderFailure,
   isDesktopStopUnconfirmed,
   getLocalFileRequestFailure,
 } from "../local-sandbox-errors";
@@ -8245,6 +8246,37 @@ describe("CentrifugoSandbox", () => {
     );
 
     it.each([
+      ["1:1\n", true, true],
+      ["1:0\r\n", true, false],
+      ["0:1\n", false, true],
+      ["0:0\n", false, false],
+    ])(
+      "forwards the redirect bit only with a complete POSIX 200 marker %j",
+      async (tail, observed, redirected) => {
+        const { observer, outcome } = await uploadWithFrames(
+          { isDesktop: true },
+          [
+            { type: "stdout", data: "__HACKERAI_PUT__:200:" },
+            { type: "stdout", data: tail },
+            { type: "exit", exitCode: 0 },
+          ],
+        );
+        expect(outcome).toBe("resolved");
+        expect(observer.mock.calls).toEqual([
+          ["posix_curl", "200", observed, redirected],
+        ]);
+      },
+    );
+
+    it.each([
+      "__HACKERAI_PUT__:200:1:2\n",
+      "__HACKERAI_PUT__:200:1:12\n",
+      "__HACKERAI_PUT__:200:1:\n",
+      "__HACKERAI_PUT__:200::1\n",
+      "__HACKERAI_PUT__:200:1:1:1\n",
+      "__HACKERAI_PUT__:200:1:1\nPRIVATE",
+      "__HACKERAI_PUT__:other_2xx:1:1\n",
+      "__HACKERAI_PUT__:3xx:1\n",
       "__HACKERAI_PUT__:200:2\n",
       "__HACKERAI_PUT__:other_2xx:1\n",
       "__HACKERAI_PUT__:200:1\nPRIVATE",
@@ -8296,6 +8328,99 @@ describe("CentrifugoSandbox", () => {
         warn.mockRestore();
       }
     });
+
+    const LOADER =
+      "curl: symbol lookup error: /opt/PRIVATE dir/libcurl.so.4: undefined symbol: PRIVATE_symbol";
+    const exit127 = { type: "exit", exitCode: 127 };
+    const stderr = (data: string) => ({ type: "stderr", data });
+
+    it.each<[string, boolean, object, object[]]>([
+      ["one line", true, {}, [stderr(`${LOADER}\n`), exit127]],
+      [
+        "a line split across frames",
+        true,
+        {},
+        [stderr(LOADER.slice(0, 20)), stderr(LOADER.slice(20)), exit127],
+      ],
+      [
+        "a versioned symbol",
+        true,
+        {},
+        [stderr(`${LOADER}, version OPENSSL_3.2.0\n`), exit127],
+      ],
+      [
+        "a non-Desktop host",
+        false,
+        { isDesktop: false },
+        [stderr(LOADER), exit127],
+      ],
+      [
+        "an unknown host",
+        false,
+        { isDesktop: undefined },
+        [stderr(LOADER), exit127],
+      ],
+      ["Windows", false, { osInfo: windows }, [stderr(LOADER), exit127]],
+      [
+        "another exit",
+        false,
+        {},
+        [stderr(LOADER), { type: "exit", exitCode: 126 }],
+      ],
+      [
+        "a runner error frame",
+        false,
+        {},
+        [stderr(LOADER), { type: "error", message: LOADER }],
+      ],
+      [
+        "the line on stdout",
+        false,
+        {},
+        [{ type: "stdout", data: LOADER }, exit127],
+      ],
+      ["an earlier line", false, {}, [stderr(`x\n${LOADER}\n`), exit127]],
+      ["a later line", false, {}, [stderr(`${LOADER}\nx\n`), exit127]],
+      [
+        "an unfinished line",
+        false,
+        {},
+        [stderr(LOADER.slice(0, LOADER.lastIndexOf(" "))), exit127],
+      ],
+      [
+        "another program",
+        false,
+        {},
+        [stderr(LOADER.replace("curl:", "cat:")), exit127],
+      ],
+      [
+        "another library",
+        false,
+        {},
+        [stderr(LOADER.replace("libcurl", "libssl")), exit127],
+      ],
+      [
+        "a missing curl",
+        false,
+        {},
+        [stderr("/bin/sh: line 9: curl: command not found\n"), exit127],
+      ],
+    ])(
+      "marks a broken curl library only from its own delivered 127 (%s)",
+      async (_case, marked, connection, frames) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const { outcome } = await uploadWithFrames(
+            { isDesktop: true, ...connection },
+            frames,
+          );
+          expect(outcome).toBeInstanceOf(Error);
+          expect(isDesktopCurlLoaderFailure(outcome)).toBe(marked);
+        } finally {
+          warn.mockRestore();
+        }
+      },
+    );
 
     function createReceiptSandbox(
       osInfo: typeof linux,

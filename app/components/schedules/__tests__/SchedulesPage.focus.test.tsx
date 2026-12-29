@@ -23,7 +23,7 @@ jest.mock("next/navigation", () => ({
   useRouter: () => ({ push: jest.fn() }),
 }));
 jest.mock("@/app/contexts/GlobalState", () => ({
-  useGlobalState: () => ({ setChatSidebarOpen: jest.fn() }),
+  useGlobalStateActions: () => ({ setChatSidebarOpen: jest.fn() }),
 }));
 jest.mock("@/lib/analytics/client", () => ({
   captureQueuedAuthenticatedEvent: jest.fn(),
