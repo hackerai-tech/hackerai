@@ -73,10 +73,18 @@ describe("ProcessRunner", () => {
       mockSpawn.mockReturnValue(proc);
       const runner = new ProcessRunner();
       runner.run("session-1", "nvm use 22");
+      runner.run("session-2", "npm install -g example", {
+        env: { npm_config_prefix: "/opt/node" },
+      });
 
-      const { env } = mockSpawn.mock.calls[0][2];
-      expect(env).not.toHaveProperty("npm_config_prefix");
-      expect(env).toMatchObject({ npm_node_execpath: "/opt/node/bin/node" });
+      const [inherited, chosen] = mockSpawn.mock.calls.map(
+        ([, , options]) => options.env,
+      );
+      expect(inherited).not.toHaveProperty("npm_config_prefix");
+      expect(inherited).toMatchObject({
+        npm_node_execpath: "/opt/node/bin/node",
+      });
+      expect(chosen).toMatchObject({ npm_config_prefix: "/opt/node" });
       proc.__exit();
       runner.dispose();
     } finally {
