@@ -407,6 +407,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           );
       };
       const drainEmitQueue = () => emitQueue;
+
+      // An earlier result may have left its save open. See waitForLateSaves.
+      await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+
       // Calculate effective stream timeout (capped at MAX_TIMEOUT_SECONDS)
       // This controls how long we wait for output, not how long the command runs
       const effectiveStreamTimeout = Math.min(

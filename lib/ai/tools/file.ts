@@ -2475,13 +2475,17 @@ export const createFile = (
     context.auxiliaryVision?.isEnabled?.() === false
       ? undefined
       : context.auxiliaryVision;
-  const getSandboxForFileTool = (
+  const getSandboxForFileTool = async (
     expectedSandboxIdentity?: AgentApprovalSandboxIdentity,
-  ) =>
-    getSandboxWithFallbackGuard({
+  ) => {
+    await context.ptySessionManager.waitForLateSaves(
+      context.ptyScopeId ?? context.chatId,
+    );
+    return getSandboxWithFallbackGuard({
       sandboxManager,
       expectedSandboxIdentity,
     });
+  };
   const canViewMultimodalFiles = () =>
     supportsMultimodalToolResults(getCurrentModelName?.() ?? modelName);
   // Agent streams consume image-data as a handoff boundary: prepareStep

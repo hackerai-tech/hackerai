@@ -42,6 +42,12 @@ const RECORD_CHECKPOINT_INTERVAL_MS = 10_000;
 const RECORD_CHECKPOINT_WAIT_MS = 2_000;
 /** How long a slow save may hold back a request to the user. */
 const RECORD_SUSPEND_WAIT_MS = 4_000;
+/**
+ * How long a save left open behind its result may hold back the next request.
+ * The computer gives up on an unanswered subscription after 5 s, reconnects
+ * and proves itself again: about 6 to 7 s in all.
+ */
+const LATE_SAVE_WAIT_MS = 10_000;
 export const START_CHECKPOINT_DELAY_MS = 3_000;
 
 type RecordCheckpointIssueReason =
@@ -145,6 +151,7 @@ type RecordWork = {
   computerGone: AbortController;
   /** The removed command whose last save is still open, for a later read. */
   finished?: PtySession;
+  finishedAt?: number;
 };
 
 interface InternalSession extends PtySession {
@@ -279,6 +286,28 @@ export class PtySessionManager {
     return [...(this.recordWork.get(chatId) ?? [])].find(
       (work) => work.sessionId === sessionId && work.checkpoints.size > 0,
     )?.finished;
+  }
+
+  /**
+   * Let saves that were left open behind their results settle. Call it before
+   * anything new is sent to the computer. If the network drops while such a
+   * save is subscribing there, that computer drops its whole connection 5 s
+   * later, and with it a request sent in the meantime: it never runs, and its
+   * outcome is unknown. A settled save shows that the computer answers again.
+   */
+  async waitForLateSaves(chatId: string, signal?: AbortSignal): Promise<void> {
+    const now = Date.now();
+    const deadline = (work: RecordWork) =>
+      (work.finishedAt ?? 0) + LATE_SAVE_WAIT_MS;
+    const late = [...(this.recordWork.get(chatId) ?? [])].filter(
+      (work) => work.checkpoints.size > 0 && deadline(work) > now,
+    );
+    if (late.length)
+      await this.waitForCheckpoints(
+        late,
+        Math.max(...late.map(deadline)) - now,
+        signal,
+      );
   }
 
   /**
@@ -795,8 +824,8 @@ export class PtySessionManager {
    * run_terminal_cmd wait window.
    *
    * `waitForRecord: false` returns while the final save is still open. It stays
-   * owned here: closeAll and finishRecordsBeforeSuspend wait for it, and until
-   * it lands finishedWhileSaving answers a later read of this session.
+   * owned here: closeAll, finishRecordsBeforeSuspend and waitForLateSaves wait
+   * for it, and until it lands finishedWhileSaving answers a later read.
    */
   async forget(
     chatId: string,
@@ -812,7 +841,10 @@ export class PtySessionManager {
       await Promise.resolve();
       const saved = this.checkpoint(session);
       if (options?.waitForRecord !== false) await saved;
-      else session.recordWork.finished = session;
+      else {
+        session.recordWork.finished = session;
+        session.recordWork.finishedAt = Date.now();
+      }
     }
     this.removeSession(session);
   }

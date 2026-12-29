@@ -75,6 +75,7 @@ import {
 } from "@/lib/experiments/agent-output-limits";
 import { getAgentApprovalSandboxIdentity } from "../utils/sandbox-fallback";
 import { MAX_COMMAND_EXECUTION_TIME } from "../utils/sandbox-command-options";
+import { createFile } from "../file";
 import { createGetTerminalFiles } from "../get-terminal-files";
 import { uploadSandboxFileToConvex } from "../utils/sandbox-file-uploader";
 import { createInteractTerminalSession } from "../interact-terminal-session";
@@ -5229,6 +5230,10 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
         output: "done\n",
       });
       expect(early).not.toHaveProperty("error");
+      // Drawn on a screen, the lines of a finished command would be indented
+      // step by step.
+      expect(early).not.toHaveProperty("sessionSnapshot");
+      expect(early).not.toHaveProperty("rawSnapshot");
       expect(recordFields(early)).toEqual([]);
       await jest.advanceTimersByTimeAsync(3_000);
       expect(outcomes(records)).toEqual([["failed", 3]]);
@@ -5268,6 +5273,168 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
       await ptySessionManager.closeAll(context.chatId);
     },
   );
+
+  // If the network drops while a save is subscribing on the computer, that
+  // computer drops its connection 5 s later, and with it whatever was sent in
+  // the meantime. So nothing new is sent before the save settles.
+  describe("the next request after a result whose save is still open", () => {
+    /** Runs one quick command, whose save then takes `saveMs`. */
+    const finishOne = async (
+      saveMs: number,
+      makeSandbox: (
+        files: ReturnType<typeof makeFiles>["files"],
+        exitCode: number,
+        output: string,
+      ) => unknown = makeDesktop,
+    ) => {
+      const { files } = makeFiles(saveMs);
+      const sandbox = makeSandbox(files, 0, "done\n") as ReturnType<
+        typeof makeDesktop
+      >;
+      const first = start(sandbox);
+      await jest.advanceTimersByTimeAsync(0);
+      await first.running;
+      return { ...first, files, sandbox };
+    };
+    /** Commands of the agent, without those that store a record. */
+    const agentCommands = (sandbox: ReturnType<typeof makeDesktop>) =>
+      sandbox.commands.run.mock.calls.filter(
+        ([, opts]) => (opts as { displayName?: string })?.displayName !== "",
+      ).length;
+    const execute = (
+      tool: unknown,
+      input: unknown,
+      abortSignal?: AbortSignal,
+    ) =>
+      (
+        tool as { execute: (i: unknown, o: unknown) => Promise<unknown> }
+      ).execute(input, { toolCallId: "call-2", messages: [], abortSignal });
+    const NEXT_COMMAND = {
+      command: "next command",
+      is_background: false,
+      interactive: false,
+      timeout: 60,
+    };
+
+    test.each(
+      LOCAL_HOSTS.flatMap(([host, makeSandbox]) =>
+        [
+          [5_000, 5_000],
+          // A save that never settles must not hold up the agent for long.
+          [60_000, 10_000],
+        ].map(
+          ([saveMs, sentAtMs]) =>
+            [host, saveMs, sentAtMs, makeSandbox] as const,
+        ),
+      ),
+    )(
+      "a %s command after a %d ms save is sent at %d ms",
+      async (_host, saveMs, sentAtMs, makeSandbox) => {
+        const { context, sandbox } = await finishOne(saveMs, makeSandbox);
+
+        const next = execute(createRunTerminalCmd(context), NEXT_COMMAND);
+        await jest.advanceTimersByTimeAsync(sentAtMs - 1);
+        expect(agentCommands(sandbox)).toBe(1);
+        await jest.advanceTimersByTimeAsync(1);
+
+        expect(agentCommands(sandbox)).toBe(2);
+        expect(await next).toMatchObject({ result: { exitCode: 0 } });
+      },
+    );
+
+    test("Stop ends the wait and the command is not sent", async () => {
+      const { context, sandbox } = await finishOne(5_000);
+      const stop = new AbortController();
+
+      const next = execute(
+        createRunTerminalCmd(context),
+        NEXT_COMMAND,
+        stop.signal,
+      );
+      let ended = false;
+      void next.then(
+        () => (ended = true),
+        () => (ended = true),
+      );
+      await jest.advanceTimersByTimeAsync(1_000);
+      expect(ended).toBe(false);
+      stop.abort();
+      await jest.advanceTimersByTimeAsync(0);
+
+      expect(ended).toBe(true);
+      expect(agentCommands(sandbox)).toBe(1);
+    });
+
+    test("a file change waits for the save", async () => {
+      const { context, files } = await finishOne(5_000);
+      const written = () =>
+        files.write.mock.calls.filter(([path]) => path.endsWith("notes.txt"))
+          .length;
+
+      void execute(createFile(context), {
+        action: "write",
+        path: "/home/user/project/notes.txt",
+        text: "hello",
+      });
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(written()).toBe(0);
+      await jest.advanceTimersByTimeAsync(1);
+      expect(written()).toBe(1);
+    });
+
+    test("input for another session waits for the save", async () => {
+      const { context, ptySessionManager, sandbox } = await finishOne(5_000);
+      const handle = makeFakeHandle();
+      const { sessionId } = await ptySessionManager.create(context.chatId, {
+        createHandle: async () => handle,
+        cols: 80,
+        rows: 24,
+        sandboxIdentity: getAgentApprovalSandboxIdentity(sandbox as never),
+        originalCommand: "sh",
+      });
+
+      void execute(createInteractTerminalSession(context), {
+        action: "send",
+        session: sessionId,
+        input: "id\n",
+      });
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(handle.sendInput).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(handle.sendInput).toHaveBeenCalled();
+    });
+
+    test("reading the record of an earlier command waits for the save", async () => {
+      const { context, files, running } = await finishOne(5_000);
+      await jest.advanceTimersByTimeAsync(5_000);
+      void execute(createRunTerminalCmd(context), NEXT_COMMAND);
+      await jest.advanceTimersByTimeAsync(0);
+
+      void execute(createInteractTerminalSession(context), {
+        action: "view",
+        session: (await running).session,
+      });
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(files.read).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(files.read).toHaveBeenCalled();
+    });
+
+    test("a file delivery waits for the save", async () => {
+      const { context, sandbox } = await finishOne(5_000);
+      const getSandbox = context.sandboxManager.getSandbox as jest.Mock;
+      getSandbox.mockResolvedValue({ sandbox });
+      jest.mocked(uploadSandboxFileToConvex).mockClear();
+
+      void execute(createGetTerminalFiles(context), {
+        files: ["/home/user/project/report.txt"],
+      });
+      await jest.advanceTimersByTimeAsync(4_999);
+      expect(uploadSandboxFileToConvex).not.toHaveBeenCalled();
+      await jest.advanceTimersByTimeAsync(1);
+      expect(uploadSandboxFileToConvex).toHaveBeenCalledTimes(1);
+    });
+  });
 
   test("the end of the run waits for a save that is still open", async () => {
     const { records, files } = makeFiles(5_000);

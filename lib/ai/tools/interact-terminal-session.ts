@@ -667,14 +667,17 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         return {
           result: {
             ...terminalOutputFields(redactedRaw, context.redactSavedLoginText),
-            sessionSnapshot: await cleanPtyForUI(
-              rawText,
-              buildPtyParserLogContext(session.sessionId),
-              context.redactSavedLoginText,
-            ),
-            ...(persistedRaw !== undefined
-              ? { rawSnapshot: persistedRaw }
-              : {}),
+            // A finished command's lines end without a carriage return, which
+            // a drawn screen indents step by step. Like its saved record, it
+            // is shown as plain output.
+            ...(!justFinished && {
+              sessionSnapshot: await cleanPtyForUI(
+                rawText,
+                buildPtyParserLogContext(session.sessionId),
+                context.redactSavedLoginText,
+              ),
+              ...(persistedRaw !== undefined && { rawSnapshot: persistedRaw }),
+            }),
             ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
             ...terminalExitFields(
               (await peekExited(session)) ?? peekSessionExit(session),
@@ -776,6 +779,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           };
         }
         try {
+          await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
           const { sandbox } = await getSandboxWithFallbackGuard({
             sandboxManager: context.sandboxManager,
           });
@@ -830,6 +834,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       if (handler) {
         const session =
           ptySessionManager.get(ptyScopeId, sessionId) ?? justFinished;
+        if (action === "send" || action === "kill")
+          await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
         const result = await handler();
         if (session) {
           // The save of a command that just finished is already on its way.
