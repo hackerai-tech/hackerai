@@ -606,6 +606,7 @@ describe("Messages virtualized row invalidation", () => {
     expect(pinnedMessages()).toEqual(["user-1", "assistant-1"]);
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(pinnedMessages()).toEqual(["user-1"]);
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
     });
