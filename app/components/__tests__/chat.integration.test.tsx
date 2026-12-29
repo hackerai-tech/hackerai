@@ -3859,19 +3859,23 @@ describe("Chat Component Integration", () => {
         expect(allowButton()).not.toBeInTheDocument();
       });
 
-      it("keeps a follow-up's when the previous run's end arrives late", async () => {
-        mockChatQueryResult = savedChat();
-        const { rerender } = render(view());
-        const closeFirst = await startRun("run-1");
-        mockChatQueryResult = savedChat("run-1");
-        await act(async () => rerender(view()));
-        await closeFirst();
+      it.each(["before", "after"])(
+        "keeps a follow-up's when the previous run closes %s its start",
+        async (closes) => {
+          mockChatQueryResult = savedChat();
+          const { rerender } = render(view());
+          const closeFirst = await startRun("run-1");
+          mockChatQueryResult = savedChat("run-1");
+          await act(async () => rerender(view()));
 
-        await startRun("run-2");
-        mockChatQueryResult = savedChat();
-        await act(async () => rerender(view()));
-        expect(allowButton()).toBeEnabled();
-      });
+          if (closes === "before") await closeFirst();
+          await startRun("run-2");
+          if (closes === "after") await closeFirst();
+          mockChatQueryResult = savedChat();
+          await act(async () => rerender(view()));
+          expect(allowButton()).toBeEnabled();
+        },
+      );
     });
 
     it("preserves automatic and manual paid Ask queue dispatch", async () => {
