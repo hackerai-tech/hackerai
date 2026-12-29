@@ -388,8 +388,11 @@ describe("credentials in quotes, encodings and other syntaxes", () => {
 });
 
 describe("secret detection bounds", () => {
-  // Generous budgets: the quadratic versions take minutes on these inputs.
   // CPU time, because other Jest workers can stall the wall clock past a budget.
+  // It includes garbage collection, which can add hundreds of milliseconds when
+  // earlier test files have filled the worker's heap, so the budgets need room.
+  // The slow matcher takes about 2 seconds or more on the shared-prefix inputs,
+  // so 1,000 ms still catches it.
   const within = (budgetMs: number, run: () => void) => {
     const started = process.cpuUsage();
     run();
@@ -427,7 +430,7 @@ describe("secret detection bounds", () => {
       { length: 100 },
       (_, index) => `${"a".repeat(1_000)}${index}`,
     );
-    within(200, () => {
+    within(1_000, () => {
       expect(findSecrets("a".repeat(20_000), values)).toEqual([]);
     });
   });
@@ -435,7 +438,7 @@ describe("secret detection bounds", () => {
   it("matches 2,000 values with one JWT prefix over a 512 KiB text", () => {
     const values = Array.from({ length: 2_000 }, () => `eyJhbG${mixed(24)}`);
     const text = "eyJhbG!".repeat(Math.ceil((512 * 1024) / 7));
-    within(200, () => {
+    within(1_000, () => {
       expect(findSecrets(text, values)).toEqual([]);
     });
   });
@@ -494,7 +497,7 @@ describe("secret detection bounds", () => {
     const values = Array.from({ length: 100 }, (_, index) =>
       "a".repeat(1_000 + index),
     );
-    within(200, () => {
+    within(1_000, () => {
       expect(() => findSecrets("a".repeat(20_000), values)).toThrow(
         SecretScanLimitError,
       );
@@ -535,7 +538,7 @@ describe("secret detection bounds", () => {
       [2, "eyJ12345678-eyJ87654321.eyJ12345678.sig"],
     ]);
 
-    within(200, () => {
+    within(1_000, () => {
       expect(findSecrets(".eyJ".repeat(130_000))).toEqual([]);
     });
   });

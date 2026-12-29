@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useUpgrade } from "@/app/hooks/useUpgrade";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
@@ -210,7 +210,7 @@ export function RegionalSubscriptionGate({
     subscription,
     isCheckingProPlan,
     regionalSubscriptionFirstPossible = true,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
   const routePresentation = useOptionalChatRoutePresentation();
   const userId = user?.id;
   const eligible =

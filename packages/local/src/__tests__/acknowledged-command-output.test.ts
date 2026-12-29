@@ -793,3 +793,86 @@ describe("receipt settlement evidence", () => {
     await expect(failed.delivered).rejects.toThrow("completion is unknown");
   });
 });
+
+describe("saturated window append fast path", () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  it("avoids redundant timer churn while the 32-frame window is saturated in backoff, then resumes on ACK", async () => {
+    const publish = jest.fn().mockResolvedValue(undefined);
+    const sender = new AcknowledgedCommandOutput(
+      "saturated-window",
+      Date.now() + 60_000,
+      publish,
+      () => true,
+    );
+
+    // Fill the 32-frame window with alternating stdout/stderr so frames cannot combine.
+    for (let i = 0; i < 32; i++) {
+      sender.append({
+        type: i % 2 === 0 ? "stdout" : "stderr",
+        data: `frame-${i}`,
+      });
+    }
+    await jest.advanceTimersByTimeAsync(0);
+    expect(publish).toHaveBeenCalledTimes(32);
+
+    const setTimeoutSpy = jest.spyOn(global, "setTimeout");
+    const clearTimeoutSpy = jest.spyOn(global, "clearTimeout");
+    try {
+      setTimeoutSpy.mockClear();
+      clearTimeoutSpy.mockClear();
+
+      // Append 200 more chunks (both combinable and alternating) while all 32
+      // in-flight frames are in backoff: zero timer resets should occur.
+      for (let i = 32; i < 232; i++) {
+        sender.append({
+          type: i % 3 === 0 ? "stderr" : "stdout",
+          data: `queued-${i}`,
+        });
+      }
+
+      expect(setTimeoutSpy).not.toHaveBeenCalled();
+      expect(clearTimeoutSpy).not.toHaveBeenCalled();
+      expect(publish).toHaveBeenCalledTimes(32);
+    } finally {
+      setTimeoutSpy.mockRestore();
+      clearTimeoutSpy.mockRestore();
+    }
+
+    // Acknowledging frame 0 immediately unblocks the window and publishes frame 32.
+    sender.acknowledge(0);
+    await jest.advanceTimersByTimeAsync(0);
+    expect(publish).toHaveBeenCalledTimes(33);
+    expect(publish.mock.calls[32][0]).toMatchObject({ sequence: 32 });
+
+    sender.cancel();
+    await expect(sender.delivered).rejects.toThrow("canceled");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("still stops immediately on ownership loss during a saturated-window append", async () => {
+    let active = true;
+    const publish = jest.fn().mockResolvedValue(undefined);
+    const sender = new AcknowledgedCommandOutput(
+      "saturated-ownership-loss",
+      Date.now() + 60_000,
+      publish,
+      () => active,
+    );
+
+    for (let i = 0; i < 32; i++) {
+      sender.append({
+        type: i % 2 === 0 ? "stdout" : "stderr",
+        data: `frame-${i}`,
+      });
+    }
+    await jest.advanceTimersByTimeAsync(0);
+    expect(publish).toHaveBeenCalledTimes(32);
+
+    active = false;
+    sender.append({ type: "stdout", data: "after-loss" });
+    await expect(sender.delivered).rejects.toThrow("deadline exceeded");
+    expect(jest.getTimerCount()).toBe(0);
+  });
+});

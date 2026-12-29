@@ -282,7 +282,7 @@ describe("manage_schedules", () => {
         prompt: agentTask.prompt,
         state: "paused",
       },
-      note: expect.stringContaining("/schedules"),
+      note: expect.stringContaining("press Activate"),
     });
     expect(agentRuns).toHaveBeenCalledWith("user-1", "pro");
     expect(mutation.mock.calls[0][1]).not.toHaveProperty("userConfirmed");

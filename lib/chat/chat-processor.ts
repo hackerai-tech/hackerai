@@ -688,6 +688,39 @@ export async function processChatMessages({
     mode,
   );
 
+  // Moderation only inspects text parts of the last 3 retained user messages.
+  // Overlap moderation with processMessageFiles only when every one of the
+  // last 3 user messages has non-empty text and no file parts, guaranteeing
+  // that file processing and empty-message cleanup cannot drop or alter any
+  // turn in the moderation window.
+  let canOverlapModeration = true;
+  let userSeen = 0;
+  for (
+    let i = messagesWithLimitedFiles.length - 1;
+    i >= 0 && userSeen < 3;
+    i--
+  ) {
+    const msg = messagesWithLimitedFiles[i];
+    if (msg?.role !== "user") continue;
+    userSeen++;
+    const parts = Array.isArray(msg.parts) ? msg.parts : [];
+    const hasFilePart = parts.some((part: any) => part?.type === "file");
+    const hasNonEmptyText = parts.some(
+      (part: any) =>
+        part?.type === "text" &&
+        typeof part.text === "string" &&
+        part.text.trim().length > 0,
+    );
+    if (hasFilePart || !hasNonEmptyText) {
+      canOverlapModeration = false;
+      break;
+    }
+  }
+
+  const earlyModerationPromise = canOverlapModeration
+    ? getModerationResult(messagesWithLimitedFiles, subscription !== "free")
+    : null;
+
   // Process all file attachments: transform URLs, detect media/PDFs, and add document content
   const {
     messages: messagesWithUrls,
@@ -774,10 +807,8 @@ export async function processChatMessages({
   // Strip originalContent from file edit outputs (large data not needed by model)
   const cleanedMessages = stripOriginalContentFromMessages(sanitizedMessages);
 
-  const moderationResult = await getModerationResult(
-    cleanedMessages,
-    subscription !== "free",
-  );
+  const moderationResult = await (earlyModerationPromise ??
+    getModerationResult(cleanedMessages, subscription !== "free"));
 
   return {
     processedMessages: cleanedMessages,

@@ -2171,3 +2171,25 @@ it.each([
   }
   expect(screen.getByText("Result excerpt")).toBeInTheDocument();
 });
+
+it.each([
+  ["failed", "Search failed"],
+  ["stopped", "Search stopped"],
+  [undefined, "No results found"],
+] as const)("explains an empty search panel (%s)", (failure, text) => {
+  render(
+    <ComputerSidebarBase
+      sidebarOpen
+      sidebarContent={{
+        query: "test",
+        results: [],
+        isSearching: false,
+        failure,
+        toolCallId: "search",
+      }}
+      closeSidebar={mockCloseSidebar}
+      status="ready"
+    />,
+  );
+  expect(screen.getByText(text)).toBeVisible();
+});

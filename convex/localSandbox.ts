@@ -131,11 +131,17 @@ export const purgeStaleDisconnectedConnections = internalMutation({
       .order("asc")
       .take(limit);
 
-    for (const row of rows) {
-      const heartbeat = await findHeartbeat(ctx.db, row.connection_id);
-      if (heartbeat) await ctx.db.delete(heartbeat._id);
-      await ctx.db.delete(row._id);
-    }
+    const heartbeats = await Promise.all(
+      rows.map((row) => findHeartbeat(ctx.db, row.connection_id)),
+    );
+    await Promise.all(
+      rows.flatMap((row, index) => {
+        const heartbeat = heartbeats[index];
+        return heartbeat
+          ? [ctx.db.delete(heartbeat._id), ctx.db.delete(row._id)]
+          : [ctx.db.delete(row._id)];
+      }),
+    );
     return { deletedCount: rows.length };
   },
 });
@@ -331,13 +337,15 @@ export const regenerateToken = mutation({
     const connections = await collectConnectedLocalConnections(ctx.db, userId);
 
     const now = Date.now();
-    for (const connection of connections) {
-      await ctx.db.patch(connection._id, {
-        status: "disconnected",
-        disconnected_at: now,
-        disconnect_reason: "token_regenerated",
-      });
-    }
+    await Promise.all(
+      connections.map((connection) =>
+        ctx.db.patch(connection._id, {
+          status: "disconnected",
+          disconnected_at: now,
+          disconnect_reason: "token_regenerated",
+        }),
+      ),
+    );
 
     return { token };
   },
@@ -672,18 +680,21 @@ export const connectDesktop = mutation({
       )
       .collect();
     const now = Date.now();
-    for (const conn of existingDesktop) {
-      if (
-        conn.registration_origin === "desktop" &&
-        conn.environment_id === args.environmentId
-      ) {
-        await ctx.db.patch(conn._id, {
-          status: "disconnected",
-          disconnected_at: now,
-          disconnect_reason: "desktop_kicked_by_new_session",
-        });
-      }
-    }
+    await Promise.all(
+      existingDesktop
+        .filter(
+          (conn) =>
+            conn.registration_origin === "desktop" &&
+            conn.environment_id === args.environmentId,
+        )
+        .map((conn) =>
+          ctx.db.patch(conn._id, {
+            status: "disconnected",
+            disconnected_at: now,
+            disconnect_reason: "desktop_kicked_by_new_session",
+          }),
+        ),
+    );
 
     const connectionId = crypto.randomUUID();
 

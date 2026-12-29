@@ -136,10 +136,12 @@ const agentPartialSaveRouteSrc = fs.readFileSync(
   "utf8",
 );
 
-const chatComponentSrc = fs.readFileSync(
-  path.resolve(__dirname, "../../../app/components/chat.tsx"),
-  "utf8",
-);
+const chatComponentSrc = fs
+  .readFileSync(
+    path.resolve(__dirname, "../../../app/components/chat.tsx"),
+    "utf8",
+  )
+  .replaceAll("\r\n", "\n");
 
 const chatItemSrc = fs.readFileSync(
   path.resolve(__dirname, "../../../app/components/ChatItem.tsx"),
@@ -161,10 +163,12 @@ const providerTerminalErrorSrc = fs.readFileSync(
   "utf8",
 );
 
-const taskSrc = fs.readFileSync(
-  path.resolve(__dirname, "../../../trigger/agent-long.ts"),
-  "utf8",
-);
+const taskSrc = fs
+  .readFileSync(
+    path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+    "utf8",
+  )
+  .replaceAll("\r\n", "\n");
 
 const subagentSrc = fs.readFileSync(
   path.resolve(__dirname, "../../../trigger/subagent.ts"),
@@ -182,10 +186,9 @@ const dbActionsSrc = fs.readFileSync(
   "utf8",
 );
 
-const chatHandlerSrc = fs.readFileSync(
-  path.resolve(__dirname, "../chat-handler.ts"),
-  "utf8",
-);
+const chatHandlerSrc = fs
+  .readFileSync(path.resolve(__dirname, "../chat-handler.ts"), "utf8")
+  .replaceAll("\r\n", "\n");
 
 const agentStreamRunnerSrc = fs.readFileSync(
   path.resolve(__dirname, "../agent-stream-runner.ts"),

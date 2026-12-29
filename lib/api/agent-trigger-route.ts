@@ -382,6 +382,20 @@ const parseAgentTriggerRequestBody = async (
       }),
     };
   }
+  if (
+    body.messages.some(
+      (message) =>
+        typeof (message as { id?: unknown }).id !== "string" ||
+        (message as { id: string }).id.length === 0,
+    )
+  ) {
+    return {
+      ok: false,
+      response: new NextResponse("Each message must include an id", {
+        status: 400,
+      }),
+    };
+  }
   // Clients may send only user and assistant messages, as in
   // requireChatMessagesArray. System and tool messages are built by the
   // server; a client-sent one would reach the model with that authority.

@@ -20,7 +20,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { HackerAISVG } from "@/components/icons/hackerai-svg";
-import { useGlobalState } from "../contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarActionsCompat,
+} from "../contexts/sidebar-selectors";
 import { useStartNewChat } from "../hooks/useStartNewChat";
 import { NEW_CHAT_OPTIMISTIC_ID } from "./chat-route";
 import { MessageSearchDialog } from "./MessageSearchDialog";
@@ -91,8 +94,9 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
 }) => {
   const startNewChat = useStartNewChat();
   const pathname = usePathname();
-  const { closeSidebar, setOptimisticChatId, subscription, isCheckingProPlan } =
-    useGlobalState();
+  const { setOptimisticChatId, subscription, isCheckingProPlan } =
+    useGlobalStateCoreCompat();
+  const { closeSidebar } = useSidebarActionsCompat();
 
   const { data: reportSchedules } = useFindingReports();
   const showSchedules = reportSchedules?.visible === true;

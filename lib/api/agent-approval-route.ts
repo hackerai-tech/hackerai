@@ -176,20 +176,33 @@ export const createAgentApprovalPost =
           status: 403,
         });
       }
-      if (
-        authContext.organizationId &&
-        !(await hasActiveOrganizationMembership({
-          userId,
-          organizationId: authContext.organizationId,
-        }))
-      ) {
-        return new NextResponse("Active organization membership required", {
-          status: 403,
-        });
-      }
 
-      stage = "authorize_chat";
-      const chat = await getChatStatusForBackend({ id: chatId });
+      let chat: Awaited<ReturnType<typeof getChatStatusForBackend>>;
+      if (authContext.organizationId) {
+        const [membershipResult, chatResult] = await Promise.allSettled([
+          hasActiveOrganizationMembership({
+            userId,
+            organizationId: authContext.organizationId,
+          }),
+          getChatStatusForBackend({ id: chatId }),
+        ]);
+        if (membershipResult.status === "rejected") {
+          throw membershipResult.reason;
+        }
+        if (!membershipResult.value) {
+          return new NextResponse("Active organization membership required", {
+            status: 403,
+          });
+        }
+        stage = "authorize_chat";
+        if (chatResult.status === "rejected") {
+          throw chatResult.reason;
+        }
+        chat = chatResult.value;
+      } else {
+        stage = "authorize_chat";
+        chat = await getChatStatusForBackend({ id: chatId });
+      }
       if (!chat || chat.user_id !== userId) {
         return new NextResponse("Forbidden", { status: 403 });
       }

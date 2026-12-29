@@ -24,6 +24,7 @@ import {
 } from "./lib/suspensionNotices";
 import type { Doc, Id } from "./_generated/dataModel";
 import { resolvedHoldFields } from "./lib/evidenceHolds";
+import { settleFindingCheck } from "./findingIndependentChecks";
 import { MAX_SUBAGENTS_PER_PARENT_RUN } from "../lib/ai/subagents/contracts";
 
 const operatorArgs = { serviceKey: v.string(), actor: v.string() };
@@ -330,13 +331,16 @@ export const beginContainment = mutation({
       });
     }
     for (const child of children) {
-      if (["queued", "running", "finalizing"].includes(child.status))
-        await ctx.db.patch(child._id, {
-          status: "canceled",
+      if (["queued", "running", "finalizing"].includes(child.status)) {
+        const end = {
+          status: "canceled" as const,
           cancel_reason: "reviewed_security_abuse",
           completed_at: now,
           updated_at: now,
-        });
+        };
+        await ctx.db.patch(child._id, end);
+        await settleFindingCheck(ctx, child, end);
+      }
     }
     await event(ctx, row, args.actor, "containment_started", args.decision);
     await ctx.db.patch(row._id, {

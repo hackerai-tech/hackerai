@@ -4,10 +4,20 @@ import { TIMEOUTS } from "../constants";
 export class SidebarComponent {
   private readonly subscriptionBadge: Locator;
   private readonly sidebarToggle: Locator;
+  private readonly openSidebarButton: Locator;
+  private readonly closeSidebarButton: Locator;
 
   constructor(private page: Page) {
     this.subscriptionBadge = page.getByTestId("subscription-badge");
     this.sidebarToggle = page.getByTestId("sidebar-toggle");
+    this.openSidebarButton = page.getByRole("button", {
+      name: "Open sidebar",
+      exact: true,
+    });
+    this.closeSidebarButton = page.getByRole("button", {
+      name: "Close sidebar",
+      exact: true,
+    });
   }
 
   async expandIfCollapsed(): Promise<void> {
@@ -16,7 +26,20 @@ export class SidebarComponent {
       .catch(() => false);
 
     if (!badgeVisible) {
-      await this.sidebarToggle.click();
+      let opened = false;
+      for (
+        let index = 0;
+        index < (await this.openSidebarButton.count());
+        index += 1
+      ) {
+        const candidate = this.openSidebarButton.nth(index);
+        if (await candidate.isVisible().catch(() => false)) {
+          await candidate.click();
+          opened = true;
+          break;
+        }
+      }
+      if (!opened) await this.sidebarToggle.click();
       await expect(this.subscriptionBadge).toBeVisible();
     }
   }
@@ -26,6 +49,11 @@ export class SidebarComponent {
    * Use for tests that need to close then reopen the sidebar.
    */
   async collapse(): Promise<void> {
+    const closeButton = this.closeSidebarButton.first();
+    if (await closeButton.isVisible().catch(() => false)) {
+      await closeButton.click();
+      return;
+    }
     await expect(this.sidebarToggle).toBeVisible({ timeout: TIMEOUTS.MEDIUM });
     await this.sidebarToggle.click();
   }

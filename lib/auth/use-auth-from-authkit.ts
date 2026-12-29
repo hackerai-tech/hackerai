@@ -37,6 +37,11 @@ const refreshMutex = new CrossTabMutex({
 });
 
 const REFRESH_COOLDOWN_MS = 10_000;
+// Once the deployment has dropped this document's Server Action, only a reload
+// or a rollback can bring it back, so a visible window then asks less often.
+// Any other failure can clear by itself and keeps the prompt cadence.
+const PROMPT_STALE_ACTION_ATTEMPTS = 6;
+const STALE_ACTION_RETRY_MS = 60_000;
 const DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS = [
   10_000, 20_000, 40_000, 60_000,
 ] as const;
@@ -306,6 +311,7 @@ export function useAuthFromAuthKit(
     let clearPendingStep: (() => void) | undefined;
     let refreshMismatchedToken = false;
     let hiddenDesktopFailureCount = 0;
+    let staleActionCount = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
 
@@ -360,6 +366,7 @@ export function useAuthFromAuthKit(
           () => setStale(true),
           tokenDecisions.staleServerActionContext === requestContext,
         );
+        staleActionCount = 0;
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
           return;
@@ -385,7 +392,10 @@ export function useAuthFromAuthKit(
           return;
         }
         settle("null");
-      } catch {
+      } catch (error) {
+        staleActionCount = isStaleServerActionRejection(error)
+          ? staleActionCount + 1
+          : 0;
         // A transport/provider failure is not evidence of sign-out.
         settle(
           cancelled || authContextRef.current !== recovery?.context
@@ -419,30 +429,47 @@ export function useAuthFromAuthKit(
               )
             ];
           hiddenDesktopFailureCount += 1;
+          staleActionCount = 0;
         } else {
           hiddenDesktopFailureCount = 0;
+          if (staleActionCount >= PROMPT_STALE_ACTION_ATTEMPTS)
+            delayMs = STALE_ACTION_RETRY_MS;
         }
         nextAttemptAt = now + delayMs;
         timer = setTimeout(retry, delayMs);
       }
     };
 
+    // Leave the slow cadence, but keep the cooldown since the last failure and
+    // the hidden Desktop steps.
+    const retryPromptly = () => {
+      if (staleActionCount >= PROMPT_STALE_ACTION_ATTEMPTS)
+        nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
+      // Keep -1: the extra first attempt may still be pending.
+      staleActionCount = Math.min(staleActionCount, 0);
+      void retry();
+    };
+
     // The SDK may have already recovered in the background during cooldown.
-    if (accessToken && accessToken !== recovery?.failedToken) nextAttemptAt = 0;
+    if (accessToken && accessToken !== recovery?.failedToken) {
+      nextAttemptAt = 0;
+      // This attempt is extra: the prompt ones still cover the first minute.
+      staleActionCount = -1;
+    }
     void retry();
-    window.addEventListener("online", retry);
-    window.addEventListener("focus", retry);
-    window.addEventListener("pageshow", retry);
-    document.addEventListener("visibilitychange", retry);
+    window.addEventListener("online", retryPromptly);
+    window.addEventListener("focus", retryPromptly);
+    window.addEventListener("pageshow", retryPromptly);
+    document.addEventListener("visibilitychange", retryPromptly);
     return () => {
       cancelled = true;
       // The SDK call may outlive this effect without a newer token attempt.
       clearPendingStep?.();
       clearTimeout(timer);
-      window.removeEventListener("online", retry);
-      window.removeEventListener("focus", retry);
-      window.removeEventListener("pageshow", retry);
-      document.removeEventListener("visibilitychange", retry);
+      window.removeEventListener("online", retryPromptly);
+      window.removeEventListener("focus", retryPromptly);
+      window.removeEventListener("pageshow", retryPromptly);
+      document.removeEventListener("visibilitychange", retryPromptly);
     };
   }, [
     isRecovering,

@@ -397,6 +397,26 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         started_at: 1,
       },
     ],
+    finding_independent_checks: [
+      {
+        _id: "independent-check-user",
+        user_id: userId,
+        chat_id: "chat-1",
+        finding_id: "finding-1",
+        subagent_id: "sa_user",
+        status: "checking",
+        started_at: 1,
+      },
+      {
+        _id: "independent-check-other",
+        user_id: otherUserId,
+        chat_id: "chat-other-id",
+        finding_id: "finding-other",
+        subagent_id: "sa_other",
+        status: "checking",
+        started_at: 1,
+      },
+    ],
     finding_variant_hunts: [
       {
         _id: "variant-hunt-user",
@@ -1130,6 +1150,12 @@ describe("userDeletion", () => {
     expect(row(tables, "email_opt_outs", "opt-out-user")).toBeUndefined();
     expect(row(tables, "email_opt_outs", "opt-out-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
+    expect(
+      row(tables, "finding_independent_checks", "independent-check-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "finding_independent_checks", "independent-check-other"),
+    ).toMatchObject({ user_id: "user_other" });
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),
     ).toBeUndefined();

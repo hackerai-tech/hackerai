@@ -1,5 +1,8 @@
 import { describe, expect, it } from "@jest/globals";
-import { SECURITY_TASK_RESULT_MAX_BYTES } from "../contracts";
+import {
+  SECURITY_TASK_RESULT_MAX_BYTES,
+  SECURITY_VALIDATION_RESULT_MAX_BYTES,
+} from "../contracts";
 import {
   addPartialResultLimitations,
   buildPartialSubagentResult,
@@ -27,6 +30,24 @@ describe("partial subagent result", () => {
       task_status: "partial",
       summary: "Partial result: Newest finding.",
     });
+  });
+
+  it("keeps a validation's unverified assumptions within the byte limit", async () => {
+    const recover = (unverified_assumptions: string[]) =>
+      buildPartialSubagentResult({
+        profile: "security_validation",
+        answers: [
+          { verdict: "confirmed", summary: "Finding.", unverified_assumptions },
+        ],
+        maxBytes: SECURITY_VALIDATION_RESULT_MAX_BYTES,
+      });
+    expect(await recover(["The account is a normal user."])).toMatchObject({
+      verdict: "inconclusive",
+      unverified_assumptions: ["The account is a normal user."],
+    });
+    expect(
+      bytes(await recover(Array(8).fill("\u20ac".repeat(500)))),
+    ).toBeLessThanOrEqual(SECURITY_VALIDATION_RESULT_MAX_BYTES);
   });
 
   it("returns nothing without a readable conclusion", async () => {
