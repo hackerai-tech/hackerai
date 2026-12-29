@@ -572,6 +572,19 @@ describe("simple goal sidebar editor", () => {
       }
     },
   );
+  it("keeps the edit and explains a dropped connection while saving", async () => {
+    jest.mocked(fetch).mockRejectedValue(new TypeError("Failed to fetch"));
+    render(<AgentGoalEditor chatId="chat" onClose={jest.fn()} />);
+    fireEvent.change(await screen.findByRole("textbox"), {
+      target: { value: "Revised request" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Could not save the goal. Your edit is kept. Check your connection and try again.",
+    );
+    expect(screen.getByRole("textbox")).toHaveValue("Revised request");
+  });
+
   it("never continues if saving the changed objective fails", async () => {
     const resume = jest.fn();
     const close = jest.fn();

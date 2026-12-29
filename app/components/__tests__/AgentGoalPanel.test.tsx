@@ -8,6 +8,7 @@ import {
 import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
 import { AgentGoalPanel } from "../AgentGoalPanel";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
+import { toast } from "sonner";
 jest.mock("@/lib/analytics/client", () => ({
   captureAuthenticatedEvent: jest.fn(),
 }));
@@ -36,6 +37,7 @@ const goal = {
 };
 describe("goal controls", () => {
   beforeEach(() => {
+    jest.mocked(toast.error).mockClear();
     mockIsMobile = false;
     setMockQueryResult(undefined);
     global.fetch = jest
@@ -193,6 +195,47 @@ describe("goal controls", () => {
       await act(async () => {});
     },
   );
+  const plainError =
+    "Could not pause the goal. Check your connection and try again.";
+  it.each([
+    [
+      "a dropped connection",
+      () => Promise.reject(new TypeError("Failed to fetch")),
+      plainError,
+    ],
+    [
+      "an error page that is not JSON",
+      async () => ({
+        ok: false,
+        json: async () => JSON.parse("<html>Bad gateway</html>"),
+      }),
+      plainError,
+    ],
+    [
+      "a server refusal",
+      async () => ({
+        ok: false,
+        json: async () => ({ message: "Goal changed" }),
+      }),
+      "Goal changed",
+    ],
+  ])("explains %s when pausing", async (_name, respond, message) => {
+    setMockQueryResult({ ...goal, state: "running" });
+    jest.mocked(fetch).mockImplementation(respond as () => Promise<Response>);
+    render(
+      <AgentGoalPanel
+        chatId="chat"
+        exists
+        eligible
+        idle
+        send={jest.fn()}
+        settings={settings}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Pause goal" }));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(message));
+  });
+
   it("keeps a paused goal visible and enables Resume after the canceled run settles", async () => {
     const paused = { ...goal, state: "paused", maxRuns: 3, activeRunId: "r1" };
     setMockQueryResult(paused);

@@ -11,6 +11,7 @@ import { X } from "lucide-react";
 import { goalEditText } from "@/lib/goals/commands";
 import { defaultGoalCriterion, validGoalStart } from "@/lib/goals/contracts";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { goalRequestErrorMessage } from "@/lib/goals/request-error";
 import { toast } from "sonner";
 import { GoalSubmissionUnconfirmedError } from "@/lib/chat/goal-submission";
 
@@ -247,7 +248,7 @@ export function AgentGoalEditor({
             if (mounted.current) {
               onClose();
               toast.error(
-                `Goal saved. Could not continue: ${cause instanceof Error ? cause.message : "Resume when ready."}`,
+                `Goal saved. Could not continue: ${goalRequestErrorMessage(cause, "Resume when ready.")}`,
               );
             }
             return;
@@ -274,7 +275,7 @@ export function AgentGoalEditor({
                 return;
               }
               toast.error(
-                `Goal saved. Could not continue: ${cause instanceof Error ? cause.message : "Check the chat and Resume when ready."}`,
+                `Goal saved. Could not continue: ${goalRequestErrorMessage(cause, "Check the chat and Resume when ready.")}`,
               );
             });
           }
@@ -284,7 +285,12 @@ export function AgentGoalEditor({
       }
     } catch (e) {
       if (mounted.current)
-        setError(e instanceof Error ? e.message : "Could not save the goal.");
+        setError(
+          goalRequestErrorMessage(
+            e,
+            "Could not save the goal. Your edit is kept. Check your connection and try again.",
+          ),
+        );
     } finally {
       if (mounted.current) {
         setSaving(false);
