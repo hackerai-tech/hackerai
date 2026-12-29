@@ -16,8 +16,8 @@ const PLAN_NAMES: Record<TopCustomerTier, string> = {
   ultra: "Ultra",
 };
 
-/** Added by the team after a reply. Nothing grants it automatically. */
-const REPLY_CREDIT_DOLLARS = 20;
+/** Added by `topCustomerEmails.grantReplyCredit` once someone reads the reply. */
+export const REPLY_CREDIT_DOLLARS = 20;
 
 const FROM = {
   address: "ross@notify.hackerai.co",

@@ -2,6 +2,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
 import {
+  accountBlocker,
   isAccountBeingDeleted,
   lifecycleEmailBlocker,
   randomUnsubscribeToken,
@@ -12,8 +13,11 @@ import {
   mutation,
   type QueryCtx,
 } from "./lib/serviceFunctions";
+import { convexLogger } from "./lib/logger";
+import { addPersonalCredits } from "./lib/personalCredits";
 import { validateServiceKey } from "./lib/utils";
 import { noticeReplyTo, notifyMailConfigured } from "../lib/notify-mail";
+import { REPLY_CREDIT_DOLLARS } from "../lib/top-customer-mail";
 
 /**
  * A personal email that asks a top customer what happened after a renewal
@@ -71,8 +75,8 @@ async function emailBlocker(
   row: Doc<"top_customer_emails">,
   now: number,
 ): Promise<string | null> {
-  const accountBlocker = await lifecycleEmailBlocker(ctx, row.user_id);
-  if (accountBlocker) return accountBlocker;
+  const lifecycleBlocker = await lifecycleEmailBlocker(ctx, row.user_id);
+  if (lifecycleBlocker) return lifecycleBlocker;
 
   // An email that may have been sent counts, so nobody is asked twice. It is
   // timed from the send, which can be a day or two after it was queued.
@@ -285,5 +289,52 @@ export const expireClaim = internalMutation({
         updated_at: Date.now(),
       });
     return null;
+  },
+});
+
+/**
+ * Adds the Extra Usage that the cancellation email promises for a reply. An
+ * operator runs it after reading the reply. Each email is credited once, and
+ * the gift is not recorded as revenue.
+ */
+export const grantReplyCredit = internalMutation({
+  args: { userId: v.string() },
+  returns: v.object({
+    granted: v.boolean(),
+    reason: v.optional(v.string()),
+    newBalanceDollars: v.optional(v.number()),
+  }),
+  handler: async (ctx, { userId }) => {
+    const emails = await ctx.db
+      .query("top_customer_emails")
+      .withIndex("by_user_and_created", (q) => q.eq("user_id", userId))
+      .order("desc")
+      .collect();
+    // A reply proves that an email with an uncertain delivery arrived.
+    const email = emails.find(
+      ({ kind, status }) =>
+        kind === "canceled" && (status === "sent" || status === "uncertain"),
+    );
+    if (!email) return { granted: false, reason: "no_credit_promised" };
+    if (email.reply_credited_at !== undefined)
+      return { granted: false, reason: "already_credited" };
+    // Unsubscribing from these emails does not cancel the promise.
+    const blocker = await accountBlocker(ctx, userId);
+    if (blocker) return { granted: false, reason: blocker };
+
+    const now = Date.now();
+    const newBalanceDollars = await addPersonalCredits(
+      ctx,
+      userId,
+      REPLY_CREDIT_DOLLARS,
+      now,
+      { activateForPaidUse: true },
+    );
+    await ctx.db.patch(email._id, { reply_credited_at: now });
+    convexLogger.info("top_customer_reply_credited", {
+      user_id: userId,
+      amount_dollars: REPLY_CREDIT_DOLLARS,
+    });
+    return { granted: true, newBalanceDollars };
   },
 });

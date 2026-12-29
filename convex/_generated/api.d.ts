@@ -84,6 +84,7 @@ import type * as lib_newPayerReportAuth from "../lib/newPayerReportAuth.js";
 import type * as lib_nextActionsState from "../lib/nextActionsState.js";
 import type * as lib_ownedChat from "../lib/ownedChat.js";
 import type * as lib_paymentRiskShadowValidators from "../lib/paymentRiskShadowValidators.js";
+import type * as lib_personalCredits from "../lib/personalCredits.js";
 import type * as lib_queuedMessageSettings from "../lib/queuedMessageSettings.js";
 import type * as lib_queuedMessages from "../lib/queuedMessages.js";
 import type * as lib_retainedTail from "../lib/retainedTail.js";
@@ -237,6 +238,7 @@ declare const fullApi: ApiFromModules<{
   "lib/nextActionsState": typeof lib_nextActionsState;
   "lib/ownedChat": typeof lib_ownedChat;
   "lib/paymentRiskShadowValidators": typeof lib_paymentRiskShadowValidators;
+  "lib/personalCredits": typeof lib_personalCredits;
   "lib/queuedMessageSettings": typeof lib_queuedMessageSettings;
   "lib/queuedMessages": typeof lib_queuedMessages;
   "lib/retainedTail": typeof lib_retainedTail;
