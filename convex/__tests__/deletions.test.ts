@@ -73,6 +73,17 @@ describe("deletion confirmation", () => {
       status(context({ file: { user_id: "user-1" } }), { fileId: "file-1" }),
     ).resolves.toBe("pending");
   });
+  it("does not wait for a file that a sent message keeps", async () => {
+    const file = { user_id: "user-1", is_attached: true };
+    await expect(status(context({ file }), { fileId: "file-1" })).resolves.toBe(
+      "complete",
+    );
+    await expect(
+      status(context({ file: { ...file, user_id: "other" } }), {
+        fileId: "file-1",
+      }),
+    ).rejects.toThrow("Forbidden");
+  });
   it("requires authentication", async () => {
     await expect(status(context({ user: null }))).rejects.toThrow(
       "Not authenticated",

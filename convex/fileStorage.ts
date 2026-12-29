@@ -147,6 +147,10 @@ export const deleteFile = mutation({
       });
     }
 
+    // Another tab can still show an attachment that was already sent. Removing
+    // it there must not take the file out of the sent message.
+    if (file.is_attached) return null;
+
     if (!file.s3_key)
       console.warn(
         `File ${args.fileId} has no s3_key, skipping storage deletion`,
