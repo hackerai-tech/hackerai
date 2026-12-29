@@ -4,6 +4,7 @@ import { useEffect, useState } from "react";
 import { useConvexAuth } from "convex/react";
 import { FolderOpen, X } from "lucide-react";
 import { toast } from "sonner";
+import { FolderPathText } from "@/app/components/FolderPathText";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -160,12 +161,7 @@ export function ProjectCreateDialog({
                     aria-describedby="project-folder-help"
                   >
                     <FolderOpen className="size-4 shrink-0 text-muted-foreground" />
-                    <span
-                      className="min-w-0 flex-1 truncate font-mono text-xs"
-                      title={folderPath}
-                    >
-                      {folderPath}
-                    </span>
+                    <FolderPathText path={folderPath} />
                     <Button
                       type="button"
                       variant="ghost"

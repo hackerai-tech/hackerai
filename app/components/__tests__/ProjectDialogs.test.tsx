@@ -90,6 +90,11 @@ describe("project management dialogs", () => {
     expect(
       screen.getByText("/Users/hackerai/targets/acme"),
     ).toBeInTheDocument();
+    // The folder's own name stays outside the part that is cut off.
+    expect(screen.getByText("acme")).toHaveClass("shrink-0");
+    expect(screen.getByText("/Users/hackerai/targets/")).toHaveClass(
+      "truncate",
+    );
     expect(
       screen.getByText(
         "Open HackerAI Desktop to change or remove this folder.",
