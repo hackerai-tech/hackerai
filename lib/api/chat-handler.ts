@@ -204,11 +204,6 @@ import { phLogger } from "@/lib/posthog/server";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
-import {
-  evaluateFlashRouting,
-  getActiveFlashRoutingAssignment,
-  createFlashRoutingExposureRecorder,
-} from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import {
   attemptPaidDailyFreeAllowanceRescue,
@@ -781,18 +776,6 @@ export const createChatHandler = () => {
       let requestHasImages =
         countFileAttachments(fetched.truncatedMessages).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const flashRoutingAssignment = await evaluateFlashRouting({
-        posthog,
-        userId,
-        mode,
-        subscription,
-        selectedModel,
-        hasImages: requestHasImages,
-        limitRescue: Boolean(limitRescue),
-        modelPolicyActive: Boolean(abliteratedExperiment),
-      });
-      if (flashRoutingAssignment)
-        selectedModel = flashRoutingAssignment.modelKey;
       const findingWorkflowToolsRelevant =
         isAgentMode(mode) &&
         shouldExposeFindingWorkflowTools(processedMessages);
@@ -884,24 +867,11 @@ export const createChatHandler = () => {
         rateLimitInfo = rescue.rateLimitInfo;
       }
 
-      const activeFlashRoutingAssignment = getActiveFlashRoutingAssignment(
-        flashRoutingAssignment,
-        selectedModel,
-        !!paidDailyFreeAllowanceReservation,
-      );
       const activeAbliteratedExperiment =
         !paidDailyFreeAllowanceReservation &&
         abliteratedExperiment?.modelKey === selectedModel
           ? abliteratedExperiment
           : undefined;
-      const recordFlashRoutingExposure = createFlashRoutingExposureRecorder({
-        posthog,
-        assignment: activeFlashRoutingAssignment,
-        userId,
-        mode,
-        subscription,
-        requestId: assistantMessageId,
-      });
       const routingExperimentContext: ExperimentAnalyticsContext | undefined =
         activeAbliteratedExperiment
           ? {
@@ -909,11 +879,7 @@ export const createChatHandler = () => {
               variant: activeAbliteratedExperiment.variant,
               requestId: assistantMessageId,
             }
-          : activeFlashRoutingAssignment && {
-              ...activeFlashRoutingAssignment,
-              requestId: assistantMessageId,
-              startedAt: Date.now(),
-            };
+          : undefined;
 
       usageRefundTracker.recordDeductions(rateLimitInfo);
 
@@ -1680,8 +1646,7 @@ export const createChatHandler = () => {
                       activeAbliteratedExperiment.generationStepLimit,
                   },
                 }),
-              onProviderRequestStart: (configuredModel, hasImageInputs) => {
-                recordFlashRoutingExposure(configuredModel);
+              onProviderRequestStart: (_configuredModel, hasImageInputs) => {
                 requestHasImages ||= Boolean(hasImageInputs);
                 if (
                   selectedModelOverride === "hackerai-max" &&
@@ -1720,12 +1685,6 @@ export const createChatHandler = () => {
               agentModelContextEnabled,
               streamStartTime,
               onModelChunk: () => {
-                if (
-                  routingExperimentContext &&
-                  routingExperimentContext.firstModelChunkAt === undefined
-                ) {
-                  routingExperimentContext.firstModelChunkAt = Date.now();
-                }
                 chatLogger?.markFirstChunk();
               },
               onModelStepSelected: (modelName) => {

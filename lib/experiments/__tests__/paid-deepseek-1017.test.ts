@@ -1,5 +1,4 @@
 import { resolvePaidProAutoModel } from "@/lib/ai/paid-model-routing";
-import { evaluateFlashRouting } from "../flash-routing";
 import {
   DEEPSEEK_FLASH_LATEST_MODEL_KEY,
   DEEPSEEK_FLASH_LEGACY_MODEL_KEY,
@@ -29,11 +28,6 @@ const base = {
   selectedModel: "model-deepseek-v4-flash-vision-pro",
   hasImages: false,
 };
-const client = (variant: unknown) => ({
-  getFeatureFlagResult: jest.fn().mockResolvedValue({ enabled: true, variant }),
-  evaluateFlags: jest.fn(),
-  capture: jest.fn(),
-});
 
 describe("paid DeepSeek Flash routing", () => {
   it.each([false, true])(
@@ -135,7 +129,7 @@ describe("paid DeepSeek Flash routing", () => {
 
   it.each(["pro", "pro-plus", "ultra", "team"] as const)(
     "ships exact 1017 high for %s Auto and Pro without PostHog",
-    async (subscription) => {
+    (subscription) => {
       for (const mode of ["ask", "agent"] as const) {
         for (const selectedModelOverride of [
           undefined,
@@ -168,18 +162,6 @@ describe("paid DeepSeek Flash routing", () => {
               enabled: true,
               effort: "high",
             });
-            const posthog = client("control");
-            expect(
-              await evaluateFlashRouting({
-                ...base,
-                subscription,
-                mode,
-                selectedModel: modelKey,
-                posthog: posthog as never,
-              }),
-            ).toBeUndefined();
-            expect(posthog.getFeatureFlagResult).not.toHaveBeenCalled();
-            expect(posthog.evaluateFlags).not.toHaveBeenCalled();
           }
         }
       }
@@ -199,18 +181,6 @@ describe("paid DeepSeek Flash routing", () => {
     const request = { ...base, ...overrides };
     expect(resolvePaidProAutoModel(request)).toBe(request.selectedModel);
   });
-  it.each([null, client("test"), client("control")])(
-    "never creates paid experiment assignments after closure",
-    async (posthog) => {
-      expect(
-        await evaluateFlashRouting({ ...base, posthog: posthog as never }),
-      ).toBeUndefined();
-      expect(resolvePaidProAutoModel(base)).toBe(
-        DEEPSEEK_FLASH_LATEST_MODEL_KEY,
-      );
-      if (posthog) expect(posthog.getFeatureFlagResult).not.toHaveBeenCalled();
-    },
-  );
   it("keeps snapshot through image tool results and compaction, with existing recovery", () => {
     expect(
       myProvider.languageModel(DEEPSEEK_FLASH_LATEST_MODEL_KEY).modelId,

@@ -5,34 +5,15 @@ import {
   resolveAgentModelAfterSummarization,
   resolveAgentModelForImageToolResults,
 } from "@/lib/api/agent-stream-runner";
-import { evaluateFlashRouting } from "../flash-routing";
-
 it.each([false, true])(
-  "keeps Free Agent on DeepSeek 1214 without a routing flag lookup (PDF=%s)",
-  async (hasPdf) => {
-    const posthog = {
-      evaluateFlags: jest.fn(),
-      getFeatureFlagResult: jest.fn().mockResolvedValue({
-        enabled: true,
-        variant: "test",
-      }),
-    };
-    const baseline = selectModel("agent", "free", "auto", false, hasPdf);
-    const assignment = await evaluateFlashRouting({
-      posthog,
-      userId: "free-user",
-      subscription: "free",
-      mode: "agent",
-      selectedModel: baseline,
-      hasImages: false,
-    });
-
-    expect(
-      myProvider.languageModel(assignment?.modelKey ?? baseline).modelId,
-    ).toBe("deepseek/deepseek-v4.1-flash-1214");
-    expect(assignment).toBeUndefined();
-    expect(posthog.getFeatureFlagResult).not.toHaveBeenCalled();
-    expect(posthog.evaluateFlags).not.toHaveBeenCalled();
+  "keeps the Free Ask and Agent defaults distinct (PDF=%s)",
+  (hasPdf) => {
+    const ask = selectModel("ask", "free", "auto", false, hasPdf);
+    const agent = selectModel("agent", "free", "auto", false, hasPdf);
+    expect(myProvider.languageModel(ask).modelId).toBe("z-ai/glm-5.3-flash");
+    expect(myProvider.languageModel(agent).modelId).toBe(
+      "deepseek/deepseek-v4.1-flash-1214",
+    );
   },
 );
 

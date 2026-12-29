@@ -289,11 +289,6 @@ import {
   finishAgentBudgetTurn,
 } from "@/lib/chat/agent-budget-handoff";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
-import {
-  evaluateFlashRouting,
-  getActiveFlashRoutingAssignment,
-  createFlashRoutingExposureRecorder,
-} from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
@@ -2718,18 +2713,6 @@ export const agentLongTask = task({
       let requestHasImages =
         countFileAttachments(messagesForProcessing).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const flashRoutingAssignment = await evaluateFlashRouting({
-        posthog,
-        userId,
-        mode,
-        subscription,
-        selectedModel,
-        hasImages: requestHasImages,
-        limitRescue: Boolean(limitRescue),
-        modelPolicyActive: Boolean(abliteratedExperiment),
-      });
-      if (flashRoutingAssignment)
-        selectedModel = flashRoutingAssignment.modelKey;
       const findingWorkflowToolsRelevant =
         shouldExposeFindingWorkflowTools(processedMessages);
       const findingRetestAssignment = findingWorkflowToolsRelevant
@@ -3100,26 +3083,11 @@ export const agentLongTask = task({
                 !abliteratedExperiment,
               signal: userStopSignal.signal,
             });
-            const activeFlashRoutingAssignment =
-              getActiveFlashRoutingAssignment(
-                flashRoutingAssignment,
-                selectedModel,
-                !!paidDailyFreeAllowanceReservation,
-              );
             const activeAbliteratedExperiment =
               !paidDailyFreeAllowanceReservation &&
               abliteratedExperiment?.modelKey === selectedModel
                 ? abliteratedExperiment
                 : undefined;
-            const recordFlashRoutingExposure =
-              createFlashRoutingExposureRecorder({
-                posthog,
-                assignment: activeFlashRoutingAssignment,
-                userId,
-                mode,
-                subscription,
-                requestId: assistantMessageId,
-              });
             const routingExperimentContext:
               ExperimentAnalyticsContext | undefined =
               activeAbliteratedExperiment
@@ -3128,10 +3096,7 @@ export const agentLongTask = task({
                     variant: activeAbliteratedExperiment.variant,
                     requestId: assistantMessageId,
                   }
-                : activeFlashRoutingAssignment && {
-                    ...activeFlashRoutingAssignment,
-                    requestId: assistantMessageId,
-                  };
+                : undefined;
 
             usageRefundTracker.recordDeductions(rateLimitInfo);
             chatLogger?.setRateLimit(
@@ -4872,8 +4837,7 @@ export const agentLongTask = task({
                       activeAbliteratedExperiment.generationStepLimit,
                   },
                 }),
-              onProviderRequestStart: (configuredModel, hasImageInputs) => {
-                recordFlashRoutingExposure(configuredModel);
+              onProviderRequestStart: (_configuredModel, hasImageInputs) => {
                 requestHasImages ||= Boolean(hasImageInputs);
                 // A Max tool image switches the text baseline to Flash.
                 // Use its recovery policy for the rest of the run.
@@ -4943,12 +4907,6 @@ export const agentLongTask = task({
               onMemoryActivity: (activity) =>
                 memoryTelemetry.recordActivity(activity),
               onModelChunk: () => {
-                if (
-                  routingExperimentContext &&
-                  routingExperimentContext.firstModelChunkAt === undefined
-                ) {
-                  routingExperimentContext.firstModelChunkAt = Date.now();
-                }
                 runTimingTracker.recordFirstModelChunk();
               },
               onModelStepSelected: (modelName) => {
