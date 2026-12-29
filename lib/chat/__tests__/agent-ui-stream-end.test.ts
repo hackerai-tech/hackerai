@@ -37,12 +37,15 @@ it("lets the run finish when the end chunk cannot be written", async () => {
   ).resolves.toBeUndefined();
 });
 
-it("lets the run finish when writing the end chunk hangs", async () => {
+it("holds the run open for the write, but not when it hangs", async () => {
   jest.useFakeTimers();
   try {
-    const sent = sendAgentUiStreamEnd(() => new Promise(() => undefined));
-    await jest.advanceTimersByTimeAsync(1_000);
-    await expect(sent).resolves.toBeUndefined();
+    const done = jest.fn();
+    void sendAgentUiStreamEnd(() => new Promise(() => undefined)).then(done);
+    await jest.advanceTimersByTimeAsync(900);
+    expect(done).not.toHaveBeenCalled();
+    await jest.advanceTimersByTimeAsync(100);
+    expect(done).toHaveBeenCalled();
   } finally {
     jest.useRealTimers();
   }

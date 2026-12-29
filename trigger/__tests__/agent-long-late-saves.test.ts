@@ -61,6 +61,8 @@ const others = [
   "ctx",
 ];
 
+const nextTick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
 const build = (scope: Record<string, unknown>, body: string) =>
   new Function(
     ...Object.keys(scope),
@@ -118,11 +120,15 @@ it("frees the user at once, then keeps the worker and its computer connection un
       triggerSignal: new AbortController().signal,
       streamPiped: true,
       finishCloudSandboxLifecycle: async () => {
+        await nextTick();
         order.push("chat released");
       },
       sendAgentUiStreamEnd,
       agentUiStream: {
-        append: async () => order.push("browser told"),
+        append: async () => {
+          await nextTick();
+          order.push("browser told");
+        },
       },
       releaseFreeRunLockBestEffort: async () => {
         order.push("free slot released");
@@ -136,7 +142,7 @@ it("frees the user at once, then keeps the worker and its computer connection un
     `${endWatch}\nreturn async () => {\n${cleanup}\n};`,
   );
   const done = run().then(() => order.push("worker finished"));
-  await new Promise((resolve) => setTimeout(resolve, 0));
+  await nextTick();
   expect(order).toEqual(["free slot released"]);
 
   land();
