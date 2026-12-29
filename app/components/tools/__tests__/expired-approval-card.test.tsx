@@ -3,7 +3,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import { render, screen } from "@testing-library/react";
 import { getActionText } from "@/app/components/computer-sidebar-utils";
 import { APPROVAL_EXPIRED_TOOL_ERROR_TEXT } from "@/lib/chat/tool-abort-utils";
-import type { SidebarTerminal } from "@/types/chat";
+import type { SidebarContent } from "@/types/chat";
 
 let sidebar: unknown;
 jest.mock("@/app/hooks/useToolSidebar", () => ({
@@ -53,16 +53,17 @@ describe("a tool whose approval expired", () => {
 
     expect(screen.getByText("Approval expired")).toBeInTheDocument();
     expect(screen.getByText("nmap -sV 10.0.0.5")).toBeInTheDocument();
-    expect(getActionText(sidebar as SidebarTerminal)).toBe("Approval expired");
+    expect(getActionText(sidebar as SidebarContent)).toBe("Approval expired");
     expect(sidebar).toMatchObject({ output: APPROVAL_EXPIRED_TOOL_ERROR_TEXT });
   });
 
-  it("names the expiry on the file card", () => {
+  it("names the expiry on the file card and in the sidebar", () => {
     render(
       <FileHandler message={messageWith(edit)} part={edit} status="ready" />,
     );
 
     expect(screen.getByText("Approval expired")).toBeInTheDocument();
+    expect(getActionText(sidebar as SidebarContent)).toBe("Approval expired");
   });
 
   it.each([command, edit])("names the expiry on a shared page", (part) => {

@@ -10,6 +10,7 @@ import {
   type SidebarContent,
   type NoteCategory,
 } from "@/types/chat";
+import { isApprovalExpiredToolError } from "@/lib/chat/tool-abort-utils";
 import {
   getShellActionLabel,
   getTerminalFailureAction,
@@ -92,6 +93,7 @@ export function getLanguageFromPath(filePath: string): string {
 
 export function getActionText(content: SidebarContent): string {
   if (isSidebarFile(content)) {
+    if (isApprovalExpiredToolError(content.error)) return "Approval expired";
     if (content.isExecuting) {
       const streamingActionMap = {
         viewing: "Viewing",
