@@ -79,6 +79,7 @@ describe("tool error display", () => {
     "evidence",
     "chat_not_found",
     "general",
+    "interrupted",
     "invalid_result",
   ] as const)("creates safe finding details for %s failures", (reason) => {
     const content = createFindingFailureContent({

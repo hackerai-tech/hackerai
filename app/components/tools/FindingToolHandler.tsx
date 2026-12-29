@@ -22,6 +22,7 @@ import {
   createFindingFailureContent,
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
+import { isInterruptedToolError } from "@/lib/chat/tool-abort-utils";
 
 type FindingOutput = {
   success?: boolean;
@@ -194,7 +195,7 @@ export const FindingToolHandler = memo(function FindingToolHandler({
       <ToolErrorHandler
         content={createFindingFailureContent({
           toolCallId,
-          reason: "general",
+          reason: isInterruptedToolError(errorText) ? "interrupted" : "general",
         })}
       />
     );

@@ -247,7 +247,12 @@ export function createFindingFailureContent({
 }: {
   toolCallId: string;
   reason:
-    "validation" | "evidence" | "chat_not_found" | "general" | "invalid_result";
+    | "validation"
+    | "evidence"
+    | "chat_not_found"
+    | "general"
+    | "interrupted"
+    | "invalid_result";
 }): SidebarToolError {
   if (reason === "validation") {
     return createToolInputErrorContent({
@@ -281,13 +286,21 @@ export function createFindingFailureContent({
               nextStep:
                 "Ask HackerAI to check the report and retry once. If it still fails, start a new Agent run.",
             }
-          : {
-              title: "The vulnerability report wasn’t saved",
-              summary:
-                "HackerAI couldn’t save the confirmed finding because of a temporary error.",
-              nextStep:
-                "Ask HackerAI to save the finding once more. If it still fails, continue in a new Agent run.",
-            };
+          : reason === "interrupted"
+            ? {
+                title: "The vulnerability report couldn’t be confirmed",
+                summary:
+                  "The run ended before HackerAI confirmed the save. The finding may already be saved.",
+                nextStep:
+                  "Check Findings first. If the finding is missing, ask HackerAI to save it again.",
+              }
+            : {
+                title: "The vulnerability report wasn’t saved",
+                summary:
+                  "HackerAI couldn’t save the confirmed finding because of a temporary error.",
+                nextStep:
+                  "Ask HackerAI to save the finding once more. If it still fails, continue in a new Agent run.",
+              };
 
   return {
     kind: "tool-error",
@@ -298,7 +311,10 @@ export function createFindingFailureContent({
           ? "validation"
           : "execution",
     toolName: "Vulnerability report",
-    action: "Vulnerability report wasn’t saved",
+    action:
+      reason === "interrupted"
+        ? "Vulnerability report save interrupted"
+        : "Vulnerability report wasn’t saved",
     ...details,
     isExecuting: false,
     toolCallId,
@@ -328,7 +344,9 @@ export function createReportToolFailureContent({
               ? "The report or its source chat is no longer available for this action."
               : updating
                 ? "The update response could not be confirmed. The report may already have changed."
-                : "HackerAI could not read the saved reports for this chat.";
+                : reason === "interrupted"
+                  ? "The run ended before HackerAI finished reading the saved reports. Nothing was changed."
+                  : "HackerAI could not read the saved reports for this chat.";
   return {
     kind: "tool-error",
     errorKind:
@@ -343,10 +361,16 @@ export function createReportToolFailureContent({
     isExecuting: false,
     toolName: operation === "list" ? "Reports" : "Vulnerability report",
     toolCallId,
-    action: updating ? "Report update needs attention" : "Report unavailable",
+    action: updating
+      ? "Report update needs attention"
+      : reason === "interrupted"
+        ? "Report reading interrupted"
+        : "Report unavailable",
     title: updating
       ? "The report update needs attention"
-      : "The saved report is unavailable",
+      : reason === "interrupted"
+        ? "Reading the saved report was interrupted"
+        : "The saved report is unavailable",
     summary,
     nextStep:
       reason === "evidence"

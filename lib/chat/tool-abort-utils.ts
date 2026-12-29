@@ -34,6 +34,13 @@ export const isUserStoppedToolError = (errorText: unknown): boolean =>
   typeof errorText === "string" &&
   /(?:stopped|aborted) by (?:the )?user/i.test(errorText);
 
+/** The run ended before this tool returned, so it may still have taken effect. */
+export const isInterruptedToolError = (errorText: unknown): boolean =>
+  errorText === INTERRUPTED_TOOL_ERROR_TEXT ||
+  errorText === LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT ||
+  errorText === OUTPUT_LIMIT_TOOL_ERROR_TEXT ||
+  isUserStoppedToolError(errorText);
+
 export function hasMeaningfulToolInput(input: unknown): boolean {
   if (input == null) return false;
   if (typeof input === "string") return input.trim().length > 0;
