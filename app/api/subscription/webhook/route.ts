@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from "next/server";
 import { stripe } from "@/app/api/stripe";
+import { isConvexWriteRateRejection } from "@/lib/db/convex-write-rate";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
 import Stripe from "stripe";
@@ -3909,10 +3910,18 @@ async function handleSubscriptionWebhook(
 
   // Mark as processed after successful handling
   diagnostic.phase = "mark_processed";
-  try {
-    await getConvexClient().mutation(api.extraUsage.checkAndMarkWebhook, {
+  const markProcessed = () =>
+    getConvexClient().mutation(api.extraUsage.checkAndMarkWebhook, {
       serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
       eventId: event.id,
+    });
+  try {
+    // Only repeat the idempotent marker after an explicit rate rejection.
+    // Never repeat fulfillment or ask Stripe to redeliver a handled event.
+    await markProcessed().catch(async (error: unknown) => {
+      if (!isConvexWriteRateRejection(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await markProcessed();
     });
   } catch (error) {
     // Log but don't fail — the event was already handled successfully
