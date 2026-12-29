@@ -116,6 +116,70 @@ describe("selected computer hydration", () => {
     );
   });
 
+  it("recognizes an online computer on a fast clock and still expires it after a crash", () => {
+    jest.useFakeTimers();
+    mockIsTauriEnvironment.mockReturnValue(false);
+    mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
+    mockGlobalState.localConnections = [
+      { connectionId: "old", environmentId: "machine-a", isDesktop: true },
+    ];
+    const fastBy = 10 * 60_000;
+    const beat = () => {
+      mockHeartbeats = [{ connectionId: "old", lastSeen: Date.now() - fastBy }];
+    };
+    beat();
+    const { result, rerender } = renderHook(useSelectedComputerConnection);
+    // One old heartbeat may also come from a computer that crashed.
+    expect(result.current.selectedComputerUnavailable).toBe(true);
+
+    for (let received = 0; received < 6; received += 1) {
+      act(() => jest.advanceTimersByTime(30_000));
+      beat();
+      rerender();
+      expect(result.current.selectedComputerUnavailable).toBe(false);
+    }
+
+    act(() => jest.advanceTimersByTime(LOCAL_SANDBOX_PRESENCE_GRACE_MS + 1));
+    expect(result.current.selectedComputerUnavailable).toBe(true);
+  });
+
+  it("does not read a switch between two crashed computers as a new heartbeat", () => {
+    mockIsTauriEnvironment.mockReturnValue(false);
+    mockGlobalState.localConnections = ["a", "b"].map((id) => ({
+      connectionId: id,
+      environmentId: `machine-${id}`,
+      isDesktop: true,
+    }));
+    mockHeartbeats = [
+      { connectionId: "a", lastSeen: Date.now() - 2 * 3600_000 },
+      { connectionId: "b", lastSeen: Date.now() - 3600_000 },
+    ];
+    mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
+    const { result, rerender } = renderHook(useSelectedComputerConnection);
+    mockGlobalState.sandboxPreference = "desktop-environment:machine-b";
+    rerender();
+    expect(result.current.selectedComputerUnavailable).toBe(true);
+  });
+
+  it("does not trust one late heartbeat after sleep once the clock was measured", () => {
+    jest.useFakeTimers();
+    mockIsTauriEnvironment.mockReturnValue(false);
+    mockGlobalState.sandboxPreference = "desktop-environment:machine-a";
+    mockGlobalState.localConnections = [
+      { connectionId: "old", environmentId: "machine-a", isDesktop: true },
+    ];
+    mockHeartbeats = [{ connectionId: "old", lastSeen: Date.now() }];
+    const { result, rerender } = renderHook(useSelectedComputerConnection);
+    act(() => jest.advanceTimersByTime(30_000));
+    mockHeartbeats = [{ connectionId: "old", lastSeen: Date.now() }];
+    rerender();
+    const lastBeat = Date.now() + 30_000;
+    act(() => jest.advanceTimersByTime(3600_000));
+    mockHeartbeats = [{ connectionId: "old", lastSeen: lastBeat }];
+    rerender();
+    expect(result.current.selectedComputerUnavailable).toBe(true);
+  });
+
   it("keeps a healthy CLI session available between hourly token refreshes", () => {
     jest.useFakeTimers();
     mockIsTauriEnvironment.mockReturnValue(false);
