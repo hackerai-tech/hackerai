@@ -34,6 +34,7 @@ import { join } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { FileAccumulator } from "../utils/file-accumulator";
+import { PtySessionManager } from "../utils/pty-session-manager";
 import { createGetTerminalFiles } from "../get-terminal-files";
 import { phLogger } from "@/lib/posthog/server";
 import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
@@ -217,6 +218,7 @@ describe("generated artifact delivery over HTTP", () => {
       },
       fileAccumulator: new FileAccumulator(),
       writer: { write: jest.fn() },
+      ptySessionManager: new PtySessionManager(),
     } as unknown as ToolContext;
   }
 
@@ -575,6 +577,7 @@ describe("generated artifact delivery over HTTP", () => {
           if (disconnectStream) throw new Error("Stream closed");
         }),
       },
+      ptySessionManager: new PtySessionManager(),
     } as unknown as ToolContext;
     const tool = createGetTerminalFiles(context);
     const result = await (tool.execute as any)(

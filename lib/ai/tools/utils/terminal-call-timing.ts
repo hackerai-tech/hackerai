@@ -118,7 +118,6 @@ export function withTerminalCallTiming<
           result?.timedOut === true ||
           result?.recovered === true ||
           result?.recordPersistenceFailed === true ||
-          result?.recordPersistenceStatus === "pending" ||
           result?.status === "unknown" ||
           !(
             exitCode === 0 ||

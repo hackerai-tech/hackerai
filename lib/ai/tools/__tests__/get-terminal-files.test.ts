@@ -63,7 +63,7 @@ function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     userID: "user-1",
     chatId: "chat-1",
     assistantMessageId: "assistant-1",
-    ptySessionManager: {} as never,
+    ptySessionManager: { waitForLateSaves: async () => {} } as never,
     mode: "agent",
     modelName: "model-grok-4.6",
     subscription: "pro",

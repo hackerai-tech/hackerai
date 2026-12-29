@@ -2645,6 +2645,39 @@ describe("Agent connection interruption", () => {
       expect(gate).toHaveBeenLastCalledWith(watch);
     });
 
+    it.each([
+      ["lands", false],
+      ["is given up with the computer", true],
+    ])(
+      "keeps the computer reachable for a late save until it %s, without changing how the run ended",
+      async (_end, lost) => {
+        const { onLost, dispose } = await acquire(true);
+        const { options, watch } = lastWatch();
+        const { onLost: watchLost } = options as unknown as {
+          onLost: (error: LocalConnectionLostError) => void;
+        };
+        let land!: () => void;
+        const settled = new Promise<void>((resolve) => (land = resolve));
+        const giveUp = jest.fn(() => land());
+
+        dispose({ settled, onLost: giveUp });
+        // As the worker's finally does again.
+        dispose({ settled, onLost: giveUp });
+        await Promise.resolve();
+        // Stopping the watch would refuse the save's remaining requests.
+        expect(watch.stop).not.toHaveBeenCalled();
+
+        if (lost)
+          watchLost(new LocalConnectionLostError("selected_host_ended"));
+        else land();
+        await settled;
+        await Promise.resolve();
+        expect(watch.stop).toHaveBeenCalled();
+        expect(giveUp).toHaveBeenCalledTimes(lost ? 1 : 0);
+        expect(onLost).not.toHaveBeenCalled();
+      },
+    );
+
     it("keeps fail-closed departure for a CLI host that cannot prove its session", async () => {
       const { dispose } = await acquire(false);
       expect(lastWatch().options.desktopSession).toBeUndefined();

@@ -133,6 +133,8 @@ describe("ToolLoopObserver", () => {
             status: "failed",
             session: `session-${i}`,
             recordPath: `/records/session-${i}.json`,
+            recordPersistenceStatus: ["pending", "saved", "failed"][i % 3],
+            ...(i % 3 === 2 && { recordPersistenceFailed: true }),
             pid: 100 + i,
             rawSnapshot: `replay-${i}`,
             callTiming: { startedAt: `time-${i}`, elapsedMs: i * 100 },

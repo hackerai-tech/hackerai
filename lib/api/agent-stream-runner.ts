@@ -1142,6 +1142,12 @@ export type AgentStreamContext = {
   >;
   /** Follow-ups the user sent to this run, read before each model step. */
   steerInbox?: AgentSteerInbox;
+  /**
+   * The caller always runs ptySessionManager.closeAll again before its process
+   * can stop. The answer then ends without waiting for record saves that were
+   * left open behind their results. Otherwise nothing would wait for them.
+   */
+  drainsLateSaves?: boolean;
   cacheVisionDescription?: AuxiliaryVisionDescriptionCacheWriter;
   /**
    * Durable Agent runs only: copy-on-write renewal of expired run-minted
@@ -1273,6 +1279,7 @@ export async function createAgentStream(
   state: AgentStreamState,
 ) {
   const usageLeg = ctx.cancellationUsage?.beginLeg();
+  const closeAllOptions = { waitForLateSaves: !ctx.drainsLateSaves };
   const reportMemoryActivity = (activity: AgentMemoryActivity) => {
     try {
       ctx.onMemoryActivity?.(activity);
@@ -5121,7 +5128,7 @@ export async function createAgentStream(
       // whose exit is unconfirmed records the terminal as possibly running
       // and only requires the same fresh proof; it is never a lost connection.
       await ptySessionManager
-        .closeAll(ctx.chatId)
+        .closeAll(ctx.chatId, closeAllOptions)
         .catch((err) =>
           console.error("[agent-stream] PTY closeAll (onFinish) failed:", err),
         );
@@ -5367,7 +5374,7 @@ export async function createAgentStream(
           await ctx.usageRefundTracker.refund();
         }
         await ptySessionManager
-          .closeAll(ctx.chatId)
+          .closeAll(ctx.chatId, closeAllOptions)
           .catch((err) =>
             console.error(
               "[agent-stream] PTY closeAll (canceled error) failed:",
@@ -5413,7 +5420,7 @@ export async function createAgentStream(
         await ctx.usageRefundTracker.refund();
       }
       await ptySessionManager
-        .closeAll(ctx.chatId)
+        .closeAll(ctx.chatId, closeAllOptions)
         .catch((err) =>
           console.error("[agent-stream] PTY closeAll (onError) failed:", err),
         );
@@ -5488,7 +5495,7 @@ export async function createAgentStream(
         settled: true,
       });
       await ptySessionManager
-        .closeAll(ctx.chatId)
+        .closeAll(ctx.chatId, closeAllOptions)
         .catch((err) =>
           console.error("[agent-stream] PTY closeAll (onAbort) failed:", err),
         );

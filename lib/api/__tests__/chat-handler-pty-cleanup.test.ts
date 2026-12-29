@@ -26,7 +26,7 @@ const runnerSrc = fs.readFileSync(
 describe("chat-handler — PTY closeAll wired to streamText onFinish", () => {
   test("runner calls closeAll(ctx.chatId) with a .catch guard", () => {
     expect(runnerSrc).toMatch(
-      /ptySessionManager\s*\.\s*closeAll\(\s*ctx\.chatId\s*\)\s*\.\s*catch\s*\(/,
+      /ptySessionManager\s*\.\s*closeAll\(\s*ctx\.chatId\b[^)]*\)\s*\.\s*catch\s*\(/,
     );
   });
 
@@ -35,13 +35,13 @@ describe("chat-handler — PTY closeAll wired to streamText onFinish", () => {
     expect(onErrorIdx).toBeGreaterThan(-1);
 
     const closeAllAfterOnError = runnerSrc.indexOf(
-      ".closeAll(ctx.chatId)",
+      ".closeAll(ctx.chatId",
       onErrorIdx,
     );
     expect(closeAllAfterOnError).toBeGreaterThan(onErrorIdx);
 
     expect(runnerSrc.substring(onErrorIdx)).toMatch(
-      /closeAll\(\s*ctx\.chatId\s*\)\s*\.\s*catch\s*\(/,
+      /closeAll\(\s*ctx\.chatId\b[^)]*\)\s*\.\s*catch\s*\(/,
     );
   });
 
@@ -50,13 +50,13 @@ describe("chat-handler — PTY closeAll wired to streamText onFinish", () => {
     expect(onAbortIdx).toBeGreaterThan(-1);
 
     const closeAllAfterOnAbort = runnerSrc.indexOf(
-      ".closeAll(ctx.chatId)",
+      ".closeAll(ctx.chatId",
       onAbortIdx,
     );
     expect(closeAllAfterOnAbort).toBeGreaterThan(onAbortIdx);
 
     expect(runnerSrc.substring(onAbortIdx)).toMatch(
-      /closeAll\(\s*ctx\.chatId\s*\)\s*\.\s*catch\s*\(/,
+      /closeAll\(\s*ctx\.chatId\b[^)]*\)\s*\.\s*catch\s*\(/,
     );
   });
 
@@ -69,7 +69,7 @@ describe("chat-handler — PTY closeAll wired to streamText onFinish", () => {
     expect(onFinishIdx).toBeGreaterThan(-1);
 
     const closeAllCallIdx = runnerSrc.indexOf(
-      ".closeAll(ctx.chatId)",
+      ".closeAll(ctx.chatId",
       onFinishIdx,
     );
     expect(closeAllCallIdx).toBeGreaterThan(onFinishIdx);

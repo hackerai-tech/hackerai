@@ -1393,6 +1393,11 @@ export const subagentTask = task({
                   await approvalEnsureSandbox(),
                 );
               },
+              onWaitSuspend: () =>
+                ptySessionManager.finishRecordsBeforeSuspend(
+                  row.subagent_id,
+                  activeAbort.signal,
+                ),
               revalidateAfterSuspend: async (
                 input: AgentToolApprovalInputRecord,
               ) => {

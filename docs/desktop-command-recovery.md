@@ -45,7 +45,13 @@ worker checkpoint. This protocol recovers transport disconnects while the native
 bridge and worker operation remain alive. It does not reconstruct a killed
 worker, restart a process after app exit, or promise exactly-once execution across
 crashes. Existing persisted terminal execution records remain the recovery source
-for process loss. Missing state must never be repaired by rerunning a command.
+for process loss. A finished command returns before its record is saved, so a
+worker or computer lost in that gap leaves no record, or one that still says
+"running". The answer does not wait for that save either. The Agent worker does,
+after the answer has ended, and it keeps watching the connection until then,
+because a stopped watch refuses the save's remaining requests. The worker does
+not stay for a save to a computer that is gone.
+Missing state must never be repaired by rerunning a command.
 
 Tests should drop both publications and ACKs, interrupt only one peer, lose the
 terminal frame, reorder controls, cancel during recovery, exhaust bounds, and
@@ -158,6 +164,7 @@ terminal transport failure, unconfirmed input, or a kill with no observed
 exit. The operation is recorded the same way, and no later dispatch is
 admitted until the same session answers a fresh challenge. That re-verification
 does not settle other operations, because their streams were not interrupted.
+Neither does the completion check, which can find a record save in flight.
 The rejection carries the unknown outcome, so automatic retries, such as an
 attachment transfer's timeout retry or a re-staging after reconnect, never send
 it again. An exit that arrives while the host is unverified is still reported

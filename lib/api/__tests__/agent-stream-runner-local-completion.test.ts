@@ -7,10 +7,16 @@
 import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { BrowserHandoffAbandonedError } from "@/lib/chat/manual-agent-resume";
+import { createCommandSessionHandle } from "@/lib/ai/tools/utils/command-session-handle";
 import type { ModelMessage, UIMessage } from "ai";
 
 const mockStreamText = jest.fn();
-const mockCloseAll = jest.fn(async (_chatId: string) => undefined);
+const mockCloseAll = jest.fn(
+  async (
+    _chatId: string,
+    _options?: { waitForLateSaves?: boolean },
+  ): Promise<void> => undefined,
+);
 jest.mock("server-only", () => ({}));
 jest.mock("@/lib/db/actions", () => ({}));
 jest.mock("@/lib/db/model-history", () => ({
@@ -83,7 +89,8 @@ jest.mock("@/lib/ai/providers", () => ({
 jest.mock("@/lib/ai/tools/utils/pty-session-manager", () => ({
   ptySessionManager: {
     closeAllSessions: jest.fn(),
-    closeAll: (chatId: string) => mockCloseAll(chatId),
+    closeAll: (...args: Parameters<typeof mockCloseAll>) =>
+      mockCloseAll(...args),
   },
 }));
 jest.mock("@/lib/ai/tools/prompt-serialization", () => ({
@@ -347,7 +354,97 @@ test("an unwatched (Cloud or Ask) run completes without any host wait", async ()
   const run = await finishableRun(undefined);
   await run.finish();
   expect(run.state.streamFinishReason).toBe("stop");
-  expect(mockCloseAll).toHaveBeenCalledWith("chat");
+  expect(mockCloseAll).toHaveBeenCalledWith("chat", {
+    waitForLateSaves: true,
+  });
+});
+
+describe("a command's record still being saved when the answer ends", () => {
+  const { PtySessionManager } = jest.requireActual<
+    typeof import("@/lib/ai/tools/utils/pty-session-manager")
+  >("@/lib/ai/tools/utils/pty-session-manager");
+  type Run = Awaited<ReturnType<typeof finishableRun>>;
+  const callbacks = () =>
+    mockStreamText.mock.calls[0][0] as {
+      onAbort: (event: { steps: unknown[] }) => Promise<void>;
+      onError: (event: { error: unknown }) => Promise<void>;
+    };
+  const stopRun = (run: Run) =>
+    run.stop.controller.abort(new Error("Stopped by user"));
+  const endings: Array<[string, (run: Run) => Promise<void>]> = [
+    ["the model finishes", (run) => run.finish()],
+    [
+      "the user stops",
+      (run) => {
+        stopRun(run);
+        return callbacks().onAbort({ steps: [] });
+      },
+    ],
+    [
+      "a stopped stream reports an error",
+      (run) => {
+        stopRun(run);
+        return callbacks().onError({ error: new Error("socket closed") });
+      },
+    ],
+    [
+      "the provider fails",
+      () => callbacks().onError({ error: new Error("provider down") }),
+    ],
+  ];
+
+  test.each(
+    endings.flatMap(([when, end]) => [
+      { when, end, caller: "the Agent worker, which waits later" },
+      { when, end, caller: "a web request, which has no later wait" },
+    ]),
+  )("$when in $caller", async ({ end, caller }) => {
+    jest.spyOn(console, "error").mockImplementation(() => {});
+    const worker = caller.startsWith("the Agent worker");
+    const manager = new PtySessionManager();
+    mockCloseAll.mockImplementation((...args) => manager.closeAll(...args));
+    const save = deferred();
+    const saved: string[] = [];
+    const handle = createCommandSessionHandle({ kill: async () => true });
+    const session = await manager.create("chat", {
+      createHandle: async () => handle,
+      cols: 80,
+      rows: 24,
+      kind: "command",
+      sandboxIdentity: "local",
+      originalCommand: "synthetic command",
+      executionRecord: {
+        sandboxInstance: "fixture",
+        artifactPaths: [],
+        save: async ({ status }) => {
+          await save.promise;
+          saved.push(status);
+          return "/fixture/record.json";
+        },
+        prune: async () => {},
+      },
+    });
+    handle.resolveExit(0);
+    await manager.forget("chat", session.sessionId, { waitForRecord: false });
+
+    const run = await finishableRun(undefined, {
+      ...(worker && { drainsLateSaves: true }),
+    });
+    const ended = settled(end(run));
+    const macrotask = () => new Promise((resolve) => setTimeout(resolve, 0));
+    await macrotask();
+    expect(ended).toEqual({ done: worker, error: undefined });
+
+    // What the worker's own cleanup does afterwards.
+    const drained = settled(manager.closeAll("chat"));
+    await macrotask();
+    expect(drained.done).toBe(false);
+    save.resolve();
+    await macrotask();
+    expect(ended.done).toBe(true);
+    expect(drained).toEqual({ done: true, error: undefined });
+    expect(saved).toEqual(["completed"]);
+  });
 });
 
 describe("browser handoff completion gate", () => {
@@ -381,7 +478,9 @@ describe("browser handoff completion gate", () => {
     expect(finished).toEqual({ done: true, error: undefined });
     expect(run.state.streamFinishReason).toBe("browser-handoff-abandoned");
     expect(setCost).toHaveBeenCalled();
-    expect(mockCloseAll).toHaveBeenCalledWith("chat");
+    expect(mockCloseAll).toHaveBeenCalledWith("chat", {
+      waitForLateSaves: true,
+    });
   });
 
   test("a user Stop during the gate still propagates without the abandonment reason", async () => {
