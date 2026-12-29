@@ -1,6 +1,7 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 
 type Pending = Array<{
+  editId?: string;
   id: string;
   text: string;
   runId: string;
@@ -75,6 +76,21 @@ describe("useUnreadSteerRequeue", () => {
 
   const requeuedEvents = () =>
     mockCaptureQueued.mock.calls.map(([{ properties }]) => properties);
+
+  it("keeps an open edit through run completion and recovers the saved text", async () => {
+    const pending = steer("Tuesday");
+    mockPending = [{ ...pending, editId: "editing" }];
+    withdrawAll();
+    const { result, rerender } = render();
+    await settle();
+    expect(mockWithdraw).not.toHaveBeenCalled();
+    expect(result.current.recovering).toBe(true);
+    expect(result.current.pendingSteers).toEqual(mockPending);
+    mockPending = [{ ...pending, text: "Wednesday" }];
+    rerender({ runActive: false, chatId: "chat-1" });
+    await waitFor(() => expect(isQueuedHere(pending.id)).toBe(true));
+    expect(mockWithdraw).toHaveBeenCalledTimes(1);
+  });
 
   it("returns only unread steers, once, and only after the run ends", async () => {
     const read = steer("Already read");

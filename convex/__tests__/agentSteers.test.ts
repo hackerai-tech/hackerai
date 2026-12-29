@@ -147,8 +147,47 @@ function fixture(user = "owner") {
     queue.list.handler(ctx as never, { chatId: "chat" }) as Promise<
       Array<{ id: string; text: string; fromSteer: boolean }>
     >;
-  return { rows, ctx, create, claim, withdraw, enqueue, listQueue };
+  const listPending = () =>
+    steers.listPending.handler(ctx as never, { chatId: "chat" });
+  const change = (args: {
+    id: string;
+    kind?: "steer" | "queue";
+    action: "begin" | "save" | "cancel" | "remove";
+    editId?: string;
+    previousEditId?: string;
+    text?: string;
+    chatId?: string;
+  }) =>
+    steers.changePending.handler(ctx as never, {
+      chatId: "chat",
+      kind: "steer",
+      ...args,
+    });
+  return {
+    rows,
+    ctx,
+    create,
+    claim,
+    withdraw,
+    enqueue,
+    listQueue,
+    listPending,
+    change,
+  };
 }
+
+// The finished run's state as the worker leaves it before onSuccess.
+const finished = (f: ReturnType<typeof fixture>, finishReason = "stop") => {
+  f.rows.chats[0].active_trigger_run_id = undefined;
+  f.rows.chats[0].finish_reason = finishReason;
+};
+const claimNext = (f: ReturnType<typeof fixture>, runId = "run-1") =>
+  queue.claimNextForDispatch.handler(f.ctx as never, {
+    serviceKey: "service-key",
+    chatId: "chat",
+    userId: "owner",
+    completedRunId: runId,
+  });
 
 describe("agent steers", () => {
   it("returns a claimed steer again so a lost response cannot lose it", async () => {
@@ -427,7 +466,19 @@ describe("agent steers", () => {
     expect(await steer("s1", "queued", "check the login form")).toBe("pending");
     // Edited after the steer left: the newer text stays queued.
     rows.queued_messages.find((row) => row.id === "edited")!.text = "new text";
-    await steer("s2", "edited", "old text");
+    await expect(steer("s2", "edited", "old text")).rejects.toThrow(
+      "message changed",
+    );
+    expect(
+      (
+        await steers.claimForBackend.handler(ctx as never, {
+          serviceKey: "service-key",
+          userId: "owner",
+          chatId: "chat",
+          runId: "run-1",
+        })
+      ).map((item) => item.text),
+    ).toEqual(["check the login form"]);
     expect((await listQueue()).map((row) => row.text)).toEqual(["new text"]);
   });
 
@@ -491,30 +542,19 @@ describe("agent steers", () => {
       id: "a",
       chatId: "chat",
       userId: "intruder",
+      text: "queued a",
     });
     expect(await listQueue()).toHaveLength(1);
     await retireQueuedMessage(ctx as never, {
       id: "a",
       chatId: "chat",
       userId: "owner",
+      text: "queued a",
     });
     expect(await listQueue()).toEqual([]);
   });
 
   describe("server dispatch of the next queued message", () => {
-    // The finished run's state as the worker leaves it before onSuccess.
-    const finished = (f: ReturnType<typeof fixture>, finishReason = "stop") => {
-      f.rows.chats[0].active_trigger_run_id = undefined;
-      f.rows.chats[0].finish_reason = finishReason;
-    };
-    const claimNext = (f: ReturnType<typeof fixture>, runId = "run-1") =>
-      queue.claimNextForDispatch.handler(f.ctx as never, {
-        serviceKey: "service-key",
-        chatId: "chat",
-        userId: "owner",
-        completedRunId: runId,
-      });
-
     it("claims the oldest message once, after unread steers join in send order", async () => {
       const f = fixture();
       await f.enqueue("queued-later", "later", 5_000);
@@ -634,6 +674,7 @@ describe("agent steers", () => {
         id: "q",
         chatId: "chat",
         userId: "owner",
+        text: "queued q",
       });
       expect(f.rows.queued_messages).toHaveLength(1);
       // A row queued meanwhile with an earlier send time is not claimed too.
@@ -772,5 +813,392 @@ describe("agent steers", () => {
       finished(f);
       expect(await claimNext(f)).toBeNull();
     });
+  });
+});
+
+describe("editing unread steers and queued messages", () => {
+  it("lets either the run's claim or an edit take an unread steer, never both", async () => {
+    const f = fixture();
+    await f.create("read", "use staging");
+    await f.claim();
+    expect(
+      await f.change({
+        id: "read",
+        action: "begin",
+        editId: "edit-1",
+        text: "use staging",
+      }),
+    ).toBe("unavailable");
+    expect(f.rows.agent_steers[0].edit_id).toBeUndefined();
+
+    await f.create("held", "check X");
+    expect(
+      await f.change({
+        id: "held",
+        action: "begin",
+        editId: "edit-2",
+        text: "check X",
+      }),
+    ).toBe("ok");
+    // The claimed steer still replays; the held one is not read.
+    expect((await f.claim()).map((steer) => steer.id)).toEqual(["read"]);
+    expect(
+      await f.change({
+        id: "held",
+        action: "save",
+        editId: "edit-2",
+        text: "  check Y  ",
+      }),
+    ).toBe("ok");
+    expect(await f.claim()).toEqual([
+      expect.objectContaining({ id: "read", text: "use staging" }),
+      { id: "held", text: "check Y", createdAt: expect.any(Number) },
+    ]);
+    expect(f.rows.agent_steers).toHaveLength(2);
+  });
+
+  it("keeps a held steer through the run's end, then lets recovery queue the saved text", async () => {
+    const f = fixture();
+    await f.enqueue("later", "then write the report", 5_000);
+    await f.create("s", "use staging");
+    await f.change({
+      id: "s",
+      action: "begin",
+      editId: "edit-1",
+      text: "use staging",
+    });
+    finished(f);
+    // Neither the end-of-run send nor the browser's withdrawal moves it.
+    expect(await claimNext(f)).toBeNull();
+    expect(await f.withdraw("s")).toEqual({ outcome: "not_found" });
+    expect((await f.listQueue()).map((row) => row.id)).toEqual(["later"]);
+    expect(await f.listPending()).toEqual([
+      {
+        id: "s",
+        text: "use staging",
+        runId: "run-1",
+        sentAt: 1_000,
+        editId: "edit-1",
+      },
+    ]);
+
+    expect(
+      await f.change({
+        id: "s",
+        action: "save",
+        editId: "edit-1",
+        text: "use production",
+      }),
+    ).toBe("ok");
+    const [released] = await f.listPending();
+    expect(released).not.toHaveProperty("editId");
+    expect(await f.withdraw("s")).toEqual({
+      outcome: "withdrawn",
+      text: "use production",
+    });
+    // Sent before the queued message, so it goes first, once.
+    expect(await claimNext(f)).toEqual(
+      expect.objectContaining({
+        id: "s",
+        text: "use production",
+        sentAt: 1_000,
+        fromSteer: true,
+      }),
+    );
+    expect(f.rows.queued_messages.map((row) => row.id).sort()).toEqual([
+      "later",
+      "s",
+    ]);
+  });
+
+  it("cancels an edit with the original text and lets the run read it", async () => {
+    const f = fixture();
+    await f.create("s", "use staging");
+    const edit = { id: "s", editId: "edit-1" };
+    await f.change({ ...edit, action: "begin", text: "use staging" });
+    expect(await f.change({ ...edit, action: "cancel" })).toBe("ok");
+    expect(await f.change({ ...edit, action: "cancel" })).toBe("unavailable");
+    expect(await f.claim()).toEqual([
+      { id: "s", text: "use staging", createdAt: expect.any(Number) },
+    ]);
+  });
+
+  it("removes an unread steer without queuing it, and drops it from a late save", async () => {
+    const f = fixture();
+    await f.create("s", "use staging");
+    await f.change({
+      id: "s",
+      action: "begin",
+      editId: "edit-1",
+      text: "use staging",
+    });
+    // Only the edit holding it may remove it.
+    expect(await f.change({ id: "s", action: "remove" })).toBe("unavailable");
+    expect(
+      await f.change({ id: "s", action: "remove", editId: "edit-2" }),
+    ).toBe("unavailable");
+    expect(
+      await f.change({ id: "s", action: "remove", editId: "edit-1" }),
+    ).toBe("ok");
+    // One nobody edits can be removed directly.
+    await f.create("t", "also check X");
+    expect(await f.change({ id: "t", action: "remove" })).toBe("ok");
+
+    expect(await f.listPending()).toEqual([]);
+    expect(await f.claim()).toEqual([]);
+    finished(f);
+    expect(await claimNext(f)).toBeNull();
+    expect(f.rows.queued_messages).toEqual([]);
+    const steerPart = {
+      type: "data-agent-steer",
+      id: "s",
+      data: { id: "s", text: "use staging" },
+    };
+    expect(
+      await withoutWithdrawnSteers(f.ctx as never, {
+        chatId: "chat",
+        userId: "owner",
+        parts: [steerPart],
+      }),
+    ).toEqual([]);
+  });
+
+  it("lets only the current editor change a held row, and a reloaded editor take it back", async () => {
+    const f = fixture();
+    await f.create("s", "use staging");
+    const begin = (
+      editId: string,
+      previousEditId?: string,
+      text = "use staging",
+    ) => f.change({ id: "s", action: "begin", editId, previousEditId, text });
+    expect(await begin("edit-1")).toBe("ok");
+    // A retried begin whose first response was lost.
+    expect(await begin("edit-1")).toBe("ok");
+    // Another tab that did not know about the hold.
+    expect(await begin("edit-2")).toBe("unavailable");
+    // A resume that started from text that has since changed.
+    expect(await begin("edit-2", "edit-1", "older text")).toBe("unavailable");
+    expect(await begin("edit-2", "edit-1")).toBe("ok");
+    for (const action of ["save", "cancel", "remove"] as const)
+      expect(
+        await f.change({ id: "s", action, editId: "edit-1", text: "stale" }),
+      ).toBe("unavailable");
+    expect(
+      await f.change({
+        id: "s",
+        action: "save",
+        editId: "edit-2",
+        text: "use production",
+      }),
+    ).toBe("ok");
+    expect(f.rows.agent_steers[0]).toEqual(
+      expect.objectContaining({
+        id: "s",
+        run_id: "run-1",
+        sent_at: 1_000,
+        text: "use production",
+        edit_id: undefined,
+      }),
+    );
+  });
+
+  it("refuses a stale browser send during and after an edit, including removal", async () => {
+    const f = fixture();
+    await f.enqueue("q", "Tuesday");
+    const edit = { id: "q", kind: "queue" as const, editId: "edit-1" };
+    const stale = () =>
+      retireQueuedMessage(f.ctx as never, {
+        id: "q",
+        userId: "owner",
+        chatId: "chat",
+        text: "Tuesday",
+      });
+    await f.change({ ...edit, action: "begin", text: "Tuesday" });
+    await expect(stale()).rejects.toThrow("message changed");
+    await f.change({ ...edit, action: "save", text: "Wednesday" });
+    await expect(stale()).rejects.toThrow("message changed");
+    expect(await f.listQueue()).toEqual([
+      expect.objectContaining({ text: "Wednesday" }),
+    ]);
+    await f.change({ id: "q", kind: "queue", action: "remove" });
+    await expect(
+      steers.create.handler(f.ctx as never, {
+        chatId: "chat",
+        id: "s",
+        text: "Tuesday",
+        sentAt: 1000,
+        queuedId: "q",
+        requireQueued: true,
+      }),
+    ).rejects.toThrow("message changed");
+    expect(await f.claim()).toEqual([]);
+  });
+
+  it("holds a queued message being edited from legacy edits, steering and server sends", async () => {
+    const f = fixture();
+    await f.enqueue("q", "original");
+    const edit = { id: "q", kind: "queue" as const, editId: "edit-1" };
+    expect(await f.change({ ...edit, action: "begin", text: "original" })).toBe(
+      "ok",
+    );
+    expect(await f.listQueue()).toEqual([
+      expect.objectContaining({ id: "q", editId: "edit-1" }),
+    ]);
+    await expect(
+      queue.update.handler(f.ctx as never, {
+        chatId: "chat",
+        id: "q",
+        text: "changed elsewhere",
+      }),
+    ).rejects.toThrow("This message is being edited.");
+    await expect(
+      queue.remove.handler(f.ctx as never, { chatId: "chat", id: "q" }),
+    ).rejects.toThrow("This message is being edited.");
+    const steerQueued = (id: string, queuedId: string) =>
+      steers.create.handler(f.ctx as never, {
+        chatId: "chat",
+        id,
+        text: "original",
+        sentAt: 1_000,
+        queuedId,
+      });
+    await expect(steerQueued("s1", "q")).rejects.toThrow(
+      "This message is being edited.",
+    );
+    expect(f.rows.agent_steers).toEqual([]);
+
+    finished(f);
+    expect(await claimNext(f)).toBeNull();
+    expect(
+      await f.change({ ...edit, action: "save", text: "changed here" }),
+    ).toBe("ok");
+    const [saved] = await f.listQueue();
+    expect(saved).toEqual(
+      expect.objectContaining({ id: "q", text: "changed here", sentAt: 1_000 }),
+    );
+    expect(saved).not.toHaveProperty("editId");
+    expect(await claimNext(f)).toEqual(
+      expect.objectContaining({ id: "q", text: "changed here" }),
+    );
+
+    // Now being sent: no edit or steer can take it.
+    f.rows.chats[0].active_trigger_run_id = "run-2";
+    expect(
+      await f.change({
+        ...edit,
+        editId: "edit-2",
+        action: "begin",
+        text: "changed here",
+      }),
+    ).toBe("unavailable");
+    await expect(steerQueued("s3", "q")).rejects.toThrow(
+      "This message is already being sent.",
+    );
+    expect(f.rows.agent_steers).toEqual([]);
+    expect(f.rows.queued_messages).toHaveLength(1);
+    // A queued message that only one browser holds still steers.
+    expect(await steerQueued("s4", "never-stored")).toBe("pending");
+  });
+
+  it("saves a queued message down to its attachments, and deletes one", async () => {
+    const f = fixture();
+    await queue.enqueue.handler(f.ctx as never, {
+      chatId: "chat",
+      id: "q",
+      text: "see file",
+      sentAt: 1_000,
+      files: [{ type: "file", fileId: "file-1", name: "scan.txt" }],
+    });
+    const edit = { id: "q", kind: "queue" as const, editId: "edit-1" };
+    await f.change({ ...edit, action: "begin", text: "see file" });
+    expect(await f.change({ ...edit, action: "save", text: "" })).toBe("ok");
+    expect(f.rows.queued_messages[0]).toEqual(
+      expect.objectContaining({
+        text: "",
+        files: [{ type: "file", fileId: "file-1", name: "scan.txt" }],
+      }),
+    );
+    await f.change({ ...edit, editId: "edit-2", action: "begin", text: "" });
+    expect(
+      await f.change({ ...edit, editId: "edit-2", action: "remove" }),
+    ).toBe("ok");
+    expect(f.rows.queued_messages).toEqual([]);
+  });
+
+  it("rejects blank, oversize and malformed edits without releasing the hold", async () => {
+    const f = fixture();
+    await f.create("s", "use staging");
+    await f.enqueue("q", "original");
+    const steerEdit = { id: "s", editId: "edit-1" };
+    const queueEdit = { id: "q", kind: "queue" as const, editId: "edit-2" };
+    await f.change({ ...steerEdit, action: "begin", text: "use staging" });
+    await f.change({ ...queueEdit, action: "begin", text: "original" });
+    for (const [edit, text, error] of [
+      [steerEdit, "   ", "Write a message before saving."],
+      [steerEdit, "x".repeat(20_001), "This message is too long."],
+      [queueEdit, "  ", "Write a message before saving."],
+      [queueEdit, "x".repeat(200_001), "This message is too long."],
+    ] as const)
+      await expect(f.change({ ...edit, action: "save", text })).rejects.toThrow(
+        error,
+      );
+    for (const malformed of [
+      { id: "s", action: "begin", editId: "not a valid id!", text: "x" },
+      { id: "s", action: "begin", editId: "edit-3" },
+      { id: "s", action: "save", text: "x" },
+    ] as const)
+      await expect(f.change(malformed)).rejects.toThrow(
+        "This edit cannot be saved.",
+      );
+    expect(f.rows.agent_steers[0]).toEqual(
+      expect.objectContaining({ text: "use staging", edit_id: "edit-1" }),
+    );
+    expect(f.rows.queued_messages[0]).toEqual(
+      expect.objectContaining({ text: "original", edit_id: "edit-2" }),
+    );
+  });
+
+  it("keeps other accounts and signed-out callers from editing", async () => {
+    const owner = fixture();
+    await owner.create("s", "use staging");
+    await owner.enqueue("q", "original");
+    const intruder = fixture("intruder");
+    const signedOut = fixture("");
+    for (const other of [intruder, signedOut]) {
+      other.rows.agent_steers = owner.rows.agent_steers;
+      other.rows.queued_messages = owner.rows.queued_messages;
+    }
+    for (const [id, kind, text] of [
+      ["s", "steer", "use staging"],
+      ["q", "queue", "original"],
+    ] as const) {
+      for (const action of ["begin", "remove"] as const)
+        expect(
+          await intruder.change({ id, kind, action, editId: "edit-1", text }),
+        ).toBe("unavailable");
+      // The owner's row under another chat's ID.
+      expect(
+        await owner.change({
+          id,
+          kind,
+          action: "begin",
+          editId: "edit-1",
+          text,
+          chatId: "other-chat",
+        }),
+      ).toBe("unavailable");
+      await expect(
+        signedOut.change({ id, kind, action: "remove" }),
+      ).rejects.toThrow("User not authenticated");
+    }
+    expect(owner.rows.agent_steers).toEqual([
+      expect.objectContaining({ id: "s", text: "use staging" }),
+    ]);
+    expect(owner.rows.agent_steers[0].settled_at).toBeUndefined();
+    expect(owner.rows.agent_steers[0].edit_id).toBeUndefined();
+    expect(owner.rows.queued_messages).toEqual([
+      expect.objectContaining({ id: "q", text: "original" }),
+    ]);
+    expect(owner.rows.queued_messages[0].edit_id).toBeUndefined();
   });
 });

@@ -2,6 +2,7 @@ import { ConvexError, v } from "convex/values";
 import { mutation, query } from "./lib/serviceFunctions";
 import { getOwnedChat, requireUserId } from "./lib/ownedChat";
 import {
+  assertQueueMutable,
   findQueuedMessage,
   insertQueuedMessage,
   isDispatchClaimed,
@@ -25,6 +26,8 @@ const queuedMessageValidator = v.object({
   fromSteer: v.boolean(),
   /** While the server sends it: when its claim started (the lease ends later). */
   dispatchClaimedAt: v.optional(v.number()),
+  /** While a user edit holds it (`agentSteers.changePending`). */
+  editId: v.optional(v.string()),
 });
 
 /** The chat's queue, oldest first. */
@@ -50,6 +53,7 @@ export const list = query({
         ...(isDispatchClaimed(row, now)
           ? { dispatchClaimedAt: row.dispatch_claimed_at }
           : {}),
+        ...(row.edit_id !== undefined ? { editId: row.edit_id } : {}),
       }));
   },
 });
@@ -90,12 +94,6 @@ async function ownedRow(
     : null;
 }
 
-const sendingError = () =>
-  new ConvexError({
-    code: "QUEUED_MESSAGE_SENDING",
-    message: "This message is already being sent.",
-  });
-
 /** Edits a queued message's text. Missing rows were already sent or removed. */
 export const update = mutation({
   args: { chatId: v.string(), id: v.string(), text: v.string() },
@@ -108,8 +106,9 @@ export const update = mutation({
       });
     }
     const row = await ownedRow(ctx, args);
-    if (row && isDispatchClaimed(row, Date.now())) throw sendingError();
-    if (row) await ctx.db.patch(row._id, { text: args.text });
+    if (!row) return null;
+    assertQueueMutable(row, Date.now());
+    await ctx.db.patch(row._id, { text: args.text });
     return null;
   },
 });
@@ -121,8 +120,9 @@ export const remove = mutation({
     const row = await ownedRow(ctx, args);
     // A server send holds its row until the run is attached; removing it
     // would let the next message start first.
-    if (row && isDispatchClaimed(row, Date.now())) throw sendingError();
-    if (row) await ctx.db.delete(row._id);
+    if (!row) return null;
+    assertQueueMutable(row, Date.now());
+    await ctx.db.delete(row._id);
     return null;
   },
 });
@@ -139,7 +139,9 @@ const ACTIVE_GOAL_STATES = new Set([
  * the server to send, as T3 Code does. Nothing is claimed when the user must
  * act first: the run stopped or failed (no normal finish), the Agent waits for
  * a reply, a goal owns the chat, or another run already started. Steers the
- * finished run never read join the queue first, in send order.
+ * finished run never read join the queue first, in send order. A message or
+ * steer the user is editing stays where it is and holds every send: it may
+ * belong ahead of the rest once saved.
  */
 export const claimNextForDispatch = mutation({
   args: {
@@ -181,15 +183,22 @@ export const claimNextForDispatch = mutation({
     )
       return null;
 
+    // Every open steer of the chat, so a held one from an earlier run also
+    // holds the queue.
     const unread = await ctx.db
       .query("agent_steers")
-      .withIndex("by_run_and_settled", (q) =>
-        q.eq("run_id", args.completedRunId).eq("settled_at", undefined),
+      .withIndex("by_chat_and_settled", (q) =>
+        q.eq("chat_id", args.chatId).eq("settled_at", undefined),
       )
       .take(AGENT_STEER_MAX_PENDING);
+    let held = false;
     for (const steer of unread) {
-      if (steer.chat_id !== args.chatId || steer.user_id !== args.userId)
+      if (steer.user_id !== args.userId) continue;
+      if (steer.edit_id !== undefined) {
+        held = true;
         continue;
+      }
+      if (steer.run_id !== args.completedRunId) continue;
       // Settled as withdrawn, so a later save drops it (withoutWithdrawnSteers).
       await settleSteer(ctx, steer, "withdrawn");
       await insertQueuedMessage(ctx, {
@@ -209,6 +218,8 @@ export const claimNextForDispatch = mutation({
     const next = queue[0];
     if (
       !next ||
+      held ||
+      queue.some((row) => row.edit_id !== undefined) ||
       // One send at a time per chat, whichever row it holds.
       queue.some((row) => isDispatchClaimed(row, now)) ||
       // Only the user's current settings allowing unattended work let it

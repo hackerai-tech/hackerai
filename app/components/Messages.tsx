@@ -15,6 +15,7 @@ import {
   useSyncExternalStore,
   Dispatch,
   MutableRefObject,
+  ReactNode,
   RefCallback,
   SetStateAction,
 } from "react";
@@ -256,6 +257,8 @@ interface MessagesProps {
   contentInsetEndAdjustment?: number;
   /** Steers sent to the running Agent that it has not read yet. */
   pendingSteers?: Array<{ id: string; text: string }>;
+  /** Unread steers and queued messages with direct edit controls. */
+  pendingFollowUps?: ReactNode;
 }
 
 const EMPTY_PENDING_STEERS: Array<{ id: string; text: string }> = [];
@@ -341,6 +344,7 @@ export const Messages = memo(function Messages({
   anchorMessageId = null,
   contentInsetEndAdjustment = 0,
   pendingSteers = EMPTY_PENDING_STEERS,
+  pendingFollowUps = null,
 }: MessagesProps) {
   const { isAutoResuming } = useDataStreamStatus();
   // Prefetch and cache image URLs for better performance
@@ -1105,6 +1109,7 @@ export const Messages = memo(function Messages({
     (lastAssistantMessageIndex ?? -1) <= (lastUserMessageIndex ?? -1);
   const timelineFooter =
     pendingSteers.length > 0 ||
+    !!pendingFollowUps ||
     showManualResumeWithoutAssistant ||
     showSummarizationSeparately ||
     uploadStatus?.isUploading ||
@@ -1140,6 +1145,7 @@ export const Messages = memo(function Messages({
         {pendingSteers.map((steer) => (
           <SteerMessageBubble key={steer.id} text={steer.text} pending />
         ))}
+        {pendingFollowUps}
         {shouldShowLoadingDots ? (
           showPendingAgentReasoning ? (
             <PendingAgentReasoning />

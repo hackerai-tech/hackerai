@@ -80,6 +80,14 @@ beforeEach(() => {
   global.fetch = fetchMock;
 });
 
+it("does not submit an edit in progress even from a stale send action", async () => {
+  const paused = { ...message, editId: "another-tab" };
+  const { result } = setup({ message: paused });
+  await act(() => result.current.send(paused.id, {}));
+  expect(sendMessage).not.toHaveBeenCalled();
+  expect(result.current.queue).toEqual([paused]);
+});
+
 it("holds a queued Desktop attachment whose local path was lost", async () => {
   const queued = {
     ...message,

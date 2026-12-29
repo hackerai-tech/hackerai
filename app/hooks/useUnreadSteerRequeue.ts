@@ -27,6 +27,7 @@ export const wasRunStopped = (runId: string) => stoppedRuns.has(runId);
 const WITHDRAW_RETRY_BASE_MS = 1_000;
 
 export type PendingAgentSteer = {
+  editId?: string;
   id: string;
   text: string;
   runId: string;
@@ -93,7 +94,7 @@ export function useUnreadSteerRequeue({
   useEffect(() => {
     if (!enabled || runActive || !pending?.length) return;
     const unread = pending.filter(
-      (steer) => !withdrawing.current.has(steer.id),
+      (steer) => !steer.editId && !withdrawing.current.has(steer.id),
     );
     if (!unread.length) return;
     for (const steer of unread) withdrawing.current.add(steer.id);

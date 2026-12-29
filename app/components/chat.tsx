@@ -51,6 +51,11 @@ import Footer from "./Footer";
 import { useMessageScroll } from "../hooks/useMessageScroll";
 import { useQueuedMessageDelivery } from "@/app/hooks/useQueuedMessageDelivery";
 import { useUnreadSteerRequeue } from "@/app/hooks/useUnreadSteerRequeue";
+import { useEditableFollowUps } from "@/app/hooks/useEditableFollowUps";
+import {
+  PendingFollowUpList,
+  type PendingFollowUpItem,
+} from "./PendingFollowUp";
 import { useChatHandlers } from "../hooks/useChatHandlers";
 import type { ActiveAgentUserWait } from "@/lib/chat/agent-user-wait";
 import { userInputQuestionsSchema } from "@/lib/chat/user-input-questions";
@@ -3391,6 +3396,107 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       // Until the chat loads, an active run is unknown; never withdraw early.
       runActive: !hasLoadedCurrentChat || agentRunActive,
     });
+  const editableFollowUps = useEditableFollowUps(
+    user?.id,
+    chatMode === "agent" &&
+      (agentRunActive || !!messageQueue.length || !!pendingSteers.length),
+  );
+  // Unread steers and stored queued messages the conversation shows with
+  // direct Edit/Remove (and Send now). An edit held on the server always
+  // shows, so a reload or a flag change can still resume or release it. The
+  // rest keep their legacy rendering.
+  const { pendingFollowUpItems, legacyPendingSteers, conversationQueueIds } =
+    useMemo(() => {
+      const pendingFollowUpItems: PendingFollowUpItem[] = [];
+      const legacyPendingSteers = [];
+      const conversationQueueIds = new Set<string>();
+      for (const steer of pendingSteers) {
+        if (steer.editId || (editableFollowUps && agentRunActive)) {
+          pendingFollowUpItems.push({
+            kind: "steer",
+            id: steer.id,
+            text: steer.text,
+            editId: steer.editId,
+          });
+        } else if (agentRunActive) {
+          legacyPendingSteers.push(steer);
+        }
+      }
+      for (const message of messageQueue) {
+        // Keep a legacy editor mounted if the flag or enqueue resolves late.
+        // A paused row always needs a recovery action, even after a reload
+        // that lost a local attachment or switched the selected mode.
+        if (
+          !message.editId &&
+          (!editableFollowUps ||
+            !message.onServer ||
+            message.dispatching ||
+            message.deliveryStatus ||
+            message.id === editingQueuedMessageId ||
+            hasPendingUserWait ||
+            message.files?.some(isUnavailableLocalAttachment))
+        )
+          continue;
+        conversationQueueIds.add(message.id);
+        pendingFollowUpItems.push({
+          kind: "queue",
+          id: message.id,
+          text: message.text,
+          editId: message.editId,
+          held: message.held,
+          fileCount: message.files?.length,
+        });
+      }
+      return {
+        pendingFollowUpItems,
+        legacyPendingSteers,
+        conversationQueueIds,
+      };
+    }, [
+      agentRunActive,
+      editableFollowUps,
+      editingQueuedMessageId,
+      hasPendingUserWait,
+      messageQueue,
+      pendingSteers,
+    ]);
+  // Send now steers the run when it can, otherwise it stops the run first.
+  // Say so, rather than offering an interrupting send as a gentle one.
+  const goalOwnsRun =
+    !!persistedGoal?.state &&
+    ["queued", "running", "waiting", "needs_approval"].includes(
+      persistedGoal.state,
+    );
+  const sendNowLabel = useCallback(
+    (item: PendingFollowUpItem) =>
+      agentRunActive &&
+      !(
+        agentSteeringEnabled &&
+        chatMode === "agent" &&
+        !item.fileCount &&
+        !goalOwnsRun
+      )
+        ? ("Stop and send" as const)
+        : ("Send now" as const),
+    [agentRunActive, agentSteeringEnabled, chatMode, goalOwnsRun],
+  );
+  const handleSendNowRef = useCommittedRef(handleSendNow);
+  const sendQueuedNow = useCallback(
+    (messageId: string) => handleSendNowRef.current(messageId),
+    [handleSendNowRef],
+  );
+  const pendingFollowUps = useMemo(
+    () =>
+      pendingFollowUpItems.length ? (
+        <PendingFollowUpList
+          chatId={chatId}
+          items={pendingFollowUpItems}
+          sendNowLabel={sendNowLabel}
+          onSendNow={sendQueuedNow}
+        />
+      ) : null,
+    [chatId, pendingFollowUpItems, sendNowLabel, sendQueuedNow],
+  );
 
   // The server continued a run whose computer came back. Attach to it here,
   // as a reload would; its resume message is hidden, so nothing is added.
@@ -3513,6 +3619,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       !messageQueue[0].files?.some(isUnavailableLocalAttachment) &&
       // The server is sending a queued message: wait for its run.
       !messageQueue.some((message) => message.dispatching) &&
+      // An edit holds a queued message on the server; keep the order.
+      !messageQueue.some((message) => message.editId) &&
       !headWaitsForServer &&
       editingQueuedMessageId === null &&
       !isProcessingQueue &&
@@ -4136,9 +4244,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       <Messages
                         key={chatId}
                         chatId={chatId}
-                        pendingSteers={
-                          agentRunActive ? pendingSteers : undefined
-                        }
+                        pendingSteers={legacyPendingSteers}
+                        pendingFollowUps={pendingFollowUps}
                         scrollRef={scrollRef}
                         contentRef={contentRef}
                         messages={messages}
@@ -4260,6 +4367,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                     onStop={handleStop}
                     onReconnect={resumeStream}
                     onSendNow={handleSendNow}
+                    conversationQueueIds={
+                      showChatLayout &&
+                      !isChatNotFound &&
+                      !isInitialExistingChatLoad &&
+                      !isRouteTransitioning
+                        ? conversationQueueIds
+                        : undefined
+                    }
                     status={status}
                     hideStop={isAgentRunUiTerminal && !hasActiveGoalRun}
                     isCentered={isComposerCentered}
