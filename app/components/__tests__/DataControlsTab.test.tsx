@@ -11,6 +11,7 @@ import { toast } from "sonner";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
 import {
   CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+  NULL_THREAD_DRAFT_ID,
   readDraftStore,
   upsertDraft,
 } from "@/lib/utils/client-storage";
@@ -75,8 +76,8 @@ describe("destructive data controls", () => {
   });
 
   it.each([
-    ["finishes", "complete", ["new"]],
-    ["fails", "failed", ["chat-1", "new"]],
+    ["finishes", "complete", ["new", NULL_THREAD_DRAFT_ID]],
+    ["fails", "failed", ["chat-1", "new", NULL_THREAD_DRAFT_ID]],
   ])(
     "leaves the right local task data when deletion %s",
     async (_name, status, drafts) => {
@@ -84,6 +85,7 @@ describe("destructive data controls", () => {
       window.localStorage.clear();
       upsertDraft("chat-1", "Follow-up for a saved task");
       upsertDraft("new", "Task not started yet");
+      upsertDraft(NULL_THREAD_DRAFT_ID, "Typed before a task had an ID");
       window.localStorage.setItem(
         CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
         JSON.stringify({ entries: { "chat-1": { open: true } } }),
