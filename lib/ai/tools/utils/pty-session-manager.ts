@@ -141,6 +141,14 @@ export interface CreateSessionOpts {
   };
 }
 
+/** Stop came before the request was sent, so nothing ran. */
+export class StoppedBeforeRequestError extends Error {
+  constructor() {
+    super("The request was not sent because the run was stopped.");
+    this.name = "StoppedBeforeRequestError";
+  }
+}
+
 type RecordWork = {
   sessionId: string;
   pending: Set<Promise<void>>;
@@ -294,20 +302,28 @@ export class PtySessionManager {
    * save is subscribing there, that computer drops its whole connection 5 s
    * later, and with it a request sent in the meantime: it never runs, and its
    * outcome is unknown. A settled save shows that the computer answers again.
+   *
+   * Throws StoppedBeforeRequestError after Stop, so that no caller can send
+   * its request by forgetting to check.
    */
   async waitForLateSaves(chatId: string, signal?: AbortSignal): Promise<void> {
-    const now = Date.now();
+    const limit = Date.now() + LATE_SAVE_WAIT_MS;
     const deadline = (work: RecordWork) =>
-      (work.finishedAt ?? 0) + LATE_SAVE_WAIT_MS;
-    const late = [...(this.recordWork.get(chatId) ?? [])].filter(
-      (work) => work.checkpoints.size > 0 && deadline(work) > now,
-    );
-    if (late.length)
+      Math.min(limit, (work.finishedAt ?? 0) + LATE_SAVE_WAIT_MS);
+    // A parallel command can open its save while earlier ones are landing.
+    for (;;) {
+      if (signal?.aborted) throw new StoppedBeforeRequestError();
+      const now = Date.now();
+      const late = [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.checkpoints.size > 0 && deadline(work) > now,
+      );
+      if (!late.length) return;
       await this.waitForCheckpoints(
         late,
         Math.max(...late.map(deadline)) - now,
         signal,
       );
+    }
   }
 
   /**

@@ -2,6 +2,7 @@ import { withTerminalCallTiming } from "./utils/terminal-call-timing";
 import { tool } from "ai";
 import type { AnySandbox, ToolContext } from "@/types";
 import {
+  StoppedBeforeRequestError,
   terminalRecordPersistenceFields,
   type PtySession,
 } from "./utils/pty-session-manager";
@@ -754,6 +755,17 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         kill: handleKill,
       };
 
+      const waitBeforeRequest = async (): Promise<ActionResult | undefined> => {
+        try {
+          await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+        } catch (error) {
+          if (!(error instanceof StoppedBeforeRequestError)) throw error;
+          return errorResult(
+            `The ${action} was canceled because the run was stopped. Nothing was sent to the terminal.`,
+          );
+        }
+      };
+
       // Nothing is left to wait for once the command has finished.
       const handler = justFinished ? handleView : handlers[action];
       // Historical records are evidence only: never adopt their PIDs, replay
@@ -778,8 +790,9 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             },
           };
         }
+        const stopped = await waitBeforeRequest();
+        if (stopped) return stopped;
         try {
-          await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
           const { sandbox } = await getSandboxWithFallbackGuard({
             sandboxManager: context.sandboxManager,
           });
@@ -834,8 +847,10 @@ export const createInteractTerminalSession = (context: ToolContext) => {
       if (handler) {
         const session =
           ptySessionManager.get(ptyScopeId, sessionId) ?? justFinished;
-        if (action === "send" || action === "kill")
-          await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+        if (action === "send" || action === "kill") {
+          const stopped = await waitBeforeRequest();
+          if (stopped) return stopped;
+        }
         const result = await handler();
         if (session) {
           // The save of a command that just finished is already on its way.

@@ -59,6 +59,7 @@ import {
 import {
   DEFAULT_PTY_COLS,
   DEFAULT_PTY_ROWS,
+  StoppedBeforeRequestError,
   terminalRecordPersistenceFields,
   type PtySession,
 } from "./utils/pty-session-manager";
@@ -409,7 +410,18 @@ export const createRunTerminalCmd = (context: ToolContext) => {
       const drainEmitQueue = () => emitQueue;
 
       // An earlier result may have left its save open. See waitForLateSaves.
-      await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+      try {
+        await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+      } catch (error) {
+        if (!(error instanceof StoppedBeforeRequestError)) throw error;
+        return {
+          result: {
+            output: "",
+            exitCode: 130,
+            error: "Command execution aborted by user",
+          },
+        };
+      }
 
       // Calculate effective stream timeout (capped at MAX_TIMEOUT_SECONDS)
       // This controls how long we wait for output, not how long the command runs

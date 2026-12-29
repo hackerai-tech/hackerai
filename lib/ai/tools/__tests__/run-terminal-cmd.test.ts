@@ -5301,6 +5301,9 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
       sandbox.commands.run.mock.calls.filter(
         ([, opts]) => (opts as { displayName?: string })?.displayName !== "",
       ).length;
+    const changedFiles = (files: ReturnType<typeof makeFiles>["files"]) =>
+      files.write.mock.calls.filter(([path]) => path.endsWith("notes.txt"))
+        .length;
     const execute = (
       tool: unknown,
       input: unknown,
@@ -5342,34 +5345,85 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
       },
     );
 
-    test("Stop ends the wait and the command is not sent", async () => {
-      const { context, sandbox } = await finishOne(5_000);
+    test.each([
+      // A save that opens during the wait counts too.
+      [5_000, 7_000],
+      // One limit for the whole wait, however many saves follow each other.
+      [60_000, 11_000],
+    ])(
+      "with a parallel command that ends later, and %d ms saves, it is sent at %d ms",
+      async (saveMs, sentAtMs) => {
+        const { files } = makeFiles(saveMs);
+        const sandbox = makeDesktop(files, 0, "done\n");
+        const parallel = makeDesktop(files, 0, "done\n", 2_000);
+        sandbox.commands.run.mockImplementationOnce(parallel.commands.run);
+        const { context } = start(sandbox);
+        void execute(createRunTerminalCmd(context), NEXT_COMMAND);
+        await jest.advanceTimersByTimeAsync(1_000);
+
+        void execute(createRunTerminalCmd(context), NEXT_COMMAND);
+        await jest.advanceTimersByTimeAsync(sentAtMs - 1_000 - 1);
+        expect(agentCommands(sandbox)).toBe(2);
+        await jest.advanceTimersByTimeAsync(1);
+        expect(agentCommands(sandbox)).toBe(3);
+      },
+    );
+
+    // Full access: no approval stands between the wait and the request.
+    test.each([
+      ["a command", { ...NEXT_COMMAND }],
+      ["an interactive command", { ...NEXT_COMMAND, interactive: true }],
+      [
+        "a file change",
+        {
+          action: "write",
+          path: "/home/user/project/notes.txt",
+          text: "hello",
+        },
+      ],
+      ["terminal input", { action: "send", input: "id\n" }],
+      ["a kill", { action: "kill" }],
+    ])("Stop ends the wait and %s never runs", async (_request, input) => {
+      const { context, ptySessionManager, sandbox, files } =
+        await finishOne(5_000);
+      const handle = makeFakeHandle();
+      mockCreateCentrifugoPtyHandle.mockClear();
+      mockCreateCentrifugoPtyHandle.mockResolvedValue(makeFakeHandle());
+      const { sessionId } = await ptySessionManager.create(context.chatId, {
+        createHandle: async () => handle,
+        cols: 80,
+        rows: 24,
+        sandboxIdentity: getAgentApprovalSandboxIdentity(sandbox as never),
+        originalCommand: "sh",
+      });
+      const tool =
+        "command" in input
+          ? createRunTerminalCmd(context)
+          : "path" in input
+            ? createFile(context)
+            : createInteractTerminalSession(context);
       const stop = new AbortController();
 
-      const next = execute(
-        createRunTerminalCmd(context),
-        NEXT_COMMAND,
-        stop.signal,
-      );
-      let ended = false;
-      void next.then(
-        () => (ended = true),
-        () => (ended = true),
+      let answer: unknown;
+      void execute(tool, { session: sessionId, ...input }, stop.signal).then(
+        (output) => (answer = output),
       );
       await jest.advanceTimersByTimeAsync(1_000);
-      expect(ended).toBe(false);
+      expect(answer).toBeUndefined();
       stop.abort();
       await jest.advanceTimersByTimeAsync(0);
 
-      expect(ended).toBe(true);
+      expect(JSON.stringify(answer)).toMatch(/aborted|stopped|canceled/);
+      await jest.advanceTimersByTimeAsync(20_000);
       expect(agentCommands(sandbox)).toBe(1);
+      expect(mockCreateCentrifugoPtyHandle).not.toHaveBeenCalled();
+      expect(changedFiles(files)).toBe(0);
+      expect(handle.sendInput).not.toHaveBeenCalled();
+      expect(handle.kill).not.toHaveBeenCalled();
     });
 
     test("a file change waits for the save", async () => {
       const { context, files } = await finishOne(5_000);
-      const written = () =>
-        files.write.mock.calls.filter(([path]) => path.endsWith("notes.txt"))
-          .length;
 
       void execute(createFile(context), {
         action: "write",
@@ -5377,9 +5431,9 @@ describe("run_terminal_cmd — recovery record of a finished command", () => {
         text: "hello",
       });
       await jest.advanceTimersByTimeAsync(4_999);
-      expect(written()).toBe(0);
+      expect(changedFiles(files)).toBe(0);
       await jest.advanceTimersByTimeAsync(1);
-      expect(written()).toBe(1);
+      expect(changedFiles(files)).toBe(1);
     });
 
     test("input for another session waits for the save", async () => {
