@@ -4092,7 +4092,7 @@ it.each([
   ["agent", "success", true, undefined, false, false],
   ["agent", "success", true, "stop", true, false],
 ] as const)(
-  "records experiment terminal outcome (%s %s)",
+  "distinguishes natural completion in the active Free policy (%s %s)",
   (
     mode,
     outcome,
@@ -4102,7 +4102,6 @@ it.each([
     naturalCompletion,
   ) => {
     const capture = jest.fn();
-    const startedAt = Date.now() - 250;
     captureAgentCompletionAnalytics({
       abliteratedProviderSummary: undefined,
       posthog: { capture } as any,
@@ -4123,16 +4122,14 @@ it.each([
       chatLogger: undefined,
       stepLimitTelemetry: { stepLimitReached } as any,
       experiment: {
-        key: "free_ask_deepseek_1214_conversion_v3",
+        key: "abliterated_free_three_steps_default_v1",
         variant: "test",
         requestId: "original-request",
-        startedAt,
-        firstModelChunkAt: startedAt + 50,
       },
     });
     const events = capture.mock.calls
       .map(([e]) => e as any)
-      .filter((e) => e.event === "free_ask_model_response_outcome");
+      .filter((e) => e.event === "abliterated_model_response_outcome");
     expect(events).toHaveLength(1);
     expect(events[0].properties).toMatchObject({
       experiment_request_id: "original-request",
@@ -4145,67 +4142,9 @@ it.each([
       natural_completion_version: 2,
       fallback_served: true,
       response_model: "z-ai/glm-5.3-flash",
-      time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1214-outcome",
+      $insert_id: "original-request:free-three-step-outcome",
       $process_person_profile: false,
     });
-    expect(events[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
-  },
-);
-
-it.each(["success", "error", "aborted"] as const)(
-  "retains Free Ask first assignment through fallback and %s termination",
-  (outcome) => {
-    const capture = jest.fn();
-    const startedAt = Date.now() - 250;
-    captureAgentCompletionAnalytics({
-      posthog: { capture } as any,
-      userId: "synthetic",
-      chatId: "synthetic-chat",
-      endpoint: "/api/chat",
-      mode: "ask",
-      subscription: "free",
-      outcome,
-      hasResponseContent: outcome === "success",
-      finishReason: outcome === "success" ? "stop" : "error",
-      responseMessageId: "recovered-message",
-      selectedModel: "ask-model-free-deepseek-v41",
-      configuredModelId: "deepseek/deepseek-v4.1-flash-1214",
-      responseModel: "z-ai/glm-5.3-flash",
-      fallbackServed: true,
-      sandboxInfo: null,
-      chatLogger: undefined,
-      abliteratedProviderSummary: undefined,
-      experiment: {
-        key: "free_ask_deepseek_1214_conversion_v3",
-        variant: "test",
-        requestId: "original-request",
-        startedAt,
-        firstModelChunkAt: startedAt + 50,
-      },
-    });
-    const events = capture.mock.calls.map(([event]) => event);
-    const terminal = events.filter(
-      (event) => event.event === "free_ask_model_response_outcome",
-    );
-    expect(terminal).toHaveLength(1);
-    expect(terminal[0].properties).toMatchObject({
-      experiment_request_id: "original-request",
-      experiment_key: "free_ask_deepseek_1214_conversion_v3",
-      experiment_variant: "test",
-      message_id: "recovered-message",
-      outcome,
-      has_response_content: outcome === "success",
-      natural_completion: outcome === "success",
-      response_model: "z-ai/glm-5.3-flash",
-      fallback_served: true,
-      time_to_first_chunk_ms: 50,
-      $insert_id: "original-request:free-ask-1214-outcome",
-    });
-    expect(terminal[0].properties.duration_ms).toBeGreaterThanOrEqual(250);
-    expect(
-      events.some((event) => event.event === "paid_model_response_outcome"),
-    ).toBe(false);
   },
 );
 

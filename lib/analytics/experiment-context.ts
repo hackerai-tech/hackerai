@@ -4,8 +4,6 @@ export type ExperimentAnalyticsContext = {
   key: string;
   variant: string;
   requestId?: string;
-  startedAt?: number;
-  firstModelChunkAt?: number;
   baselineModel?: string;
   selectedModelOverride?: string;
 };
