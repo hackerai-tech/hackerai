@@ -526,6 +526,7 @@ type DesktopUploadExit = {
   route: DesktopUploadExitRoute;
   http?: DesktopUploadHttp;
   responseBytesObserved?: boolean;
+  redirected?: boolean;
 };
 
 async function uploadGeneratedFileFromSandboxToUrl(args: {
@@ -609,7 +610,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
       let exit: DesktopUploadExit | undefined;
       await sandbox.files.uploadToUrl(
         ...uploadArgs,
-        (route, http, responseBytesObserved) => {
+        (route, http, responseBytesObserved, redirected) => {
           if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
             exit = {
               route,
@@ -620,6 +621,9 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
                 typeof responseBytesObserved === "boolean" && {
                   responseBytesObserved,
                 }),
+              ...(route === "posix_curl" &&
+                http === "200" &&
+                typeof redirected === "boolean" && { redirected }),
             };
           }
         },
@@ -1208,6 +1212,9 @@ export async function uploadSandboxFileToConvex(args: {
             ...(desktopUploadExit.responseBytesObserved !== undefined && {
               desktop_upload_response_bytes_observed_v1:
                 desktopUploadExit.responseBytesObserved,
+            }),
+            ...(desktopUploadExit.redirected !== undefined && {
+              desktop_upload_redirected_v1: desktopUploadExit.redirected,
             }),
           }),
       },
