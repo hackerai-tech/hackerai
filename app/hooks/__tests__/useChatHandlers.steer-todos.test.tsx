@@ -3655,6 +3655,63 @@ describe("useChatHandlers steer todo handoff", () => {
     },
   );
 
+  it.each([
+    ["another task", "chat-2", 1],
+    ["the same task", "chat-1", 0],
+  ])(
+    "says a stop-and-send was not sent only after leaving for %s",
+    async (_name, nextChatId, notices) => {
+      const infoToast = jest.spyOn(toast, "info").mockReturnValue(0);
+      mockQueueBehavior = "stop-and-send";
+      mockInput = "Change direction";
+      let finishStop!: () => void;
+      mockCancelStream.mockImplementationOnce(
+        () =>
+          new Promise<null>((resolve) => {
+            finishStop = () => resolve(null);
+          }),
+      );
+      const { result, rerender } = renderHook(
+        ({ chatId }) =>
+          useChatHandlers({
+            chatId,
+            messages,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate: jest.fn(),
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: "streaming",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            activeTriggerRunRef: { current: "run-1" },
+          }),
+        { initialProps: { chatId: "chat-1" } },
+      );
+      let submission!: Promise<boolean>;
+      act(() => {
+        submission = result.current.handleSubmit({
+          preventDefault: jest.fn(),
+        } as any);
+      });
+      await waitFor(() => expect(mockCancelStream).toHaveBeenCalled());
+      rerender({ chatId: nextChatId });
+      await act(async () => {
+        finishStop();
+        expect(await submission).toBe(notices === 0);
+      });
+
+      expect(mockSendMessage).toHaveBeenCalledTimes(notices ? 0 : 1);
+      expect(infoToast).toHaveBeenCalledTimes(notices);
+      if (notices)
+        expect(infoToast).toHaveBeenCalledWith("Your message was not sent", {
+          description:
+            "You left the task before it could be sent. Your draft is saved there.",
+        });
+      infoToast.mockRestore();
+    },
+  );
+
   it("keeps the queued message when the todo snapshot cannot be persisted", async () => {
     mockCancelStream.mockRejectedValueOnce(new Error("write failed"));
     const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
