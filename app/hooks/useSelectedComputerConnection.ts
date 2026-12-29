@@ -8,7 +8,10 @@ import { isTauriEnvironment } from "./useTauri";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { useInitialConnectionPending } from "./useInitialConnectionPending";
 import { connectionMatchesPreference } from "@/lib/sandbox/environment";
-import { LOCAL_SANDBOX_PRESENCE_GRACE_MS } from "@/lib/centrifugo/presence";
+import {
+  LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS,
+  LOCAL_SANDBOX_PRESENCE_GRACE_MS,
+} from "@/lib/centrifugo/presence";
 
 // The native environment is fixed for the page lifetime. Use a server snapshot
 // so hydration starts with the same environment as the server render.
@@ -64,34 +67,40 @@ export function useSelectedComputerConnection() {
   // Heartbeats carry server time, so on a fast clock each one looks old. A new
   // heartbeat for the same selection has just been written, which shows how far
   // ahead this clock runs. The first one can belong to a crashed computer, so
-  // it shows nothing. The smallest reading wins, because a late delivery (such
-  // as after sleep) can only make the difference look larger.
+  // it shows nothing. One that took longer to arrive than the time between the
+  // two was held up, such as by sleep, and shows nothing either. The smallest
+  // reading wins, because a delay can only make the difference look larger.
   const selectionKey = selectedDesktopIds.join(",");
-  const clockRef = useRef({ selectionKey, heartbeat: NaN, aheadMs: NaN });
-  const getHeartbeatExpiry = useCallback(
-    () =>
-      latestHeartbeat +
-      LOCAL_SANDBOX_PRESENCE_GRACE_MS +
-      (clockRef.current.aheadMs || 0),
-    [latestHeartbeat],
-  );
+  const clockRef = useRef({
+    selectionKey,
+    heartbeat: NaN,
+    receivedAt: NaN,
+    aheadMs: Infinity,
+  });
+  const getHeartbeatExpiry = useCallback(() => {
+    const { aheadMs } = clockRef.current;
+    const allowance = Number.isFinite(aheadMs) ? aheadMs : 0;
+    return latestHeartbeat + LOCAL_SANDBOX_PRESENCE_GRACE_MS + allowance;
+  }, [latestHeartbeat]);
   const subscribeToHeartbeatExpiry = useCallback(
     (onStoreChange: () => void) => {
       const previous = clockRef.current;
+      const receivedAt = Date.now();
       let { aheadMs } = previous;
+      // Loading and a lost connection leave no heartbeat to compare with.
+      const heartbeat = Number.isFinite(latestHeartbeat)
+        ? latestHeartbeat
+        : NaN;
+      const sincePrevious = heartbeat - previous.heartbeat;
       if (
         previous.selectionKey === selectionKey &&
-        latestHeartbeat > previous.heartbeat
+        sincePrevious > 0 &&
+        receivedAt - previous.receivedAt <=
+          sincePrevious + LOCAL_SANDBOX_HEARTBEAT_INTERVAL_MS
       ) {
-        const reading = Math.max(0, Date.now() - latestHeartbeat);
-        aheadMs = Number.isNaN(aheadMs) ? reading : Math.min(aheadMs, reading);
+        aheadMs = Math.min(aheadMs, Math.max(0, receivedAt - heartbeat));
       }
-      clockRef.current = {
-        selectionKey,
-        // Loading and a lost connection leave no heartbeat to compare with.
-        heartbeat: Number.isFinite(latestHeartbeat) ? latestHeartbeat : NaN,
-        aheadMs,
-      };
+      clockRef.current = { selectionKey, heartbeat, receivedAt, aheadMs };
       if (aheadMs !== previous.aheadMs) onStoreChange();
 
       if (selectedNativeDesktop || !Number.isFinite(latestHeartbeat)) {
