@@ -1,9 +1,9 @@
 diff --git a/dist/esm/entryPoints/child-completion-probe.js b/dist/esm/entryPoints/child-completion-probe.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..e1536c85fc788919bb698ef8fd5137e1c0d17afb
+index 0000000..89fc543
 --- /dev/null
 +++ b/dist/esm/entryPoints/child-completion-probe.js
-@@ -0,0 +1,95 @@
+@@ -0,0 +1,97 @@
 +// Bounded public child-side evidence. IPC return is not a receiver acknowledgement.
 +// Diagnostic faults must never change the existing completion protocol or lifecycle.
 +const quiet = (fn) => { try { return fn(); } catch {} };
@@ -22,10 +22,12 @@ index 0000000000000000000000000000000000000000..e1536c85fc788919bb698ef8fd5137e1
 +            pending = false;
 +            quiet(() => {
 +                const attributes = {
-+                    "hackerai.child_completion.version": 1,
++                    "hackerai.child_completion.version": 2,
 +                    "hackerai.child_completion.association": "current_child_context",
 +                    "hackerai.child_completion.phase": phase,
-+                    "hackerai.child_completion.disable_context": live.disableContext === true,
++                    // The parent sends disableContext when it leaves this process running (a pause,
++                    // or keep-alive). Without it the process ends after this flush.
++                    "hackerai.child_completion.parent_keeps_process": live.disableContext === true,
 +                    "hackerai.child_completion.worker_running": live.isRunning === true,
 +                    "hackerai.child_completion.worker_cancelled": live.isCancelled === true,
 +                    "hackerai.child_completion.process_connected": live.connected === true,
@@ -100,19 +102,19 @@ index 0000000000000000000000000000000000000000..e1536c85fc788919bb698ef8fd5137e1
 +    }) ?? inert;
 +}
 diff --git a/dist/esm/entryPoints/managed-run-worker.js b/dist/esm/entryPoints/managed-run-worker.js
-index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3c6fdc875 100644
+index 3b6a232..284a989 100644
 --- a/dist/esm/entryPoints/managed-run-worker.js
 +++ b/dist/esm/entryPoints/managed-run-worker.js
-@@ -9,6 +9,8 @@ import sourceMapSupport from "source-map-support";
- import { env } from "std-env";
- import { normalizeImportPath } from "../utilities/normalizeImportPath.js";
+@@ -17,6 +17,8 @@ import { installUsageJwt } from "./usageJwt.js";
+ import { WARMUP_FLAG } from "./warmupCommand.js";
+ import { pickStartupOnlyEnv, startupOnlyEnvNotApplied, startupOnlyEnvWarning, } from "./startupEnv.js";
  import { VERSION } from "../version.js";
 +import { createChildCompletionProbe } from "./child-completion-probe.js";
 +import { annotateS2Uncaught, createS2UncaughtProbe } from "./s2-uncaught-diagnostic.js";
  sourceMapSupport.install({
      handleUncaughtExceptions: false,
      environment: "node",
-@@ -25,15 +27,18 @@ function safeSend(message) {
+@@ -33,6 +35,8 @@ function safeSend(message) {
          // swallow: a throw here would re-enter this handler and busy-loop the worker
      }
  }
@@ -121,8 +123,7 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
  process.on("uncaughtException", function (error, origin) {
      console.error("Uncaught exception", { error, origin });
      if (error instanceof Error) {
-         safeSend({
-             type: "EVENT",
+@@ -41,7 +45,8 @@ process.on("uncaughtException", function (error, origin) {
              message: {
                  type: "UNCAUGHT_EXCEPTION",
                  payload: {
@@ -132,7 +133,7 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
                      origin,
                  },
                  version: "v1",
-@@ -193,7 +198,11 @@ let _executionMeasurement;
+@@ -257,7 +262,11 @@ let _executionMeasurement;
  let _cancelController = new AbortController();
  let _lastFlushPromise;
  let _sharedWorkerRuntime;
@@ -144,16 +145,16 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
      _execution = undefined;
      _isRunning = false;
      _isCancelled = false;
-@@ -230,6 +239,8 @@ const zodIpc = new ZodIpcConnection({
+@@ -296,6 +305,8 @@ const zodIpc = new ZodIpcConnection({
      process,
      handlers: {
-         EXECUTE_TASK_RUN: async ({ execution, traceContext, metadata, metrics, env, isWarmStart }, sender) => {
+         EXECUTE_TASK_RUN: async ({ execution, traceContext, metadata, metrics, env, isWarmStart, requiresRunToken }, sender) => {
 +            // Fence any earlier S2 uncaught context before this EXECUTE's first await.
 +            _s2UncaughtProbe = undefined;
+             const startupEnvNotApplied = env ? startupOnlyEnvNotApplied(_startupEnv, env) : [];
              if (env) {
-                 populateEnv(env, {
-                     override: true,
-@@ -389,6 +400,7 @@ const zodIpc = new ZodIpcConnection({
+                 dropInheritedRunToken(env);
+@@ -477,6 +488,7 @@ const zodIpc = new ZodIpcConnection({
                      isWarmStart,
                      executionCount: _executionCount,
                  });
@@ -161,9 +162,10 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
                  try {
                      _execution = execution;
                      _isRunning = true;
-@@ -403,9 +415,24 @@ const zodIpc = new ZodIpcConnection({
-                     // Cleared in the surrounding finally below.
-                     resourceCatalog.setCurrentFileContext(NO_FILE_CONTEXT, NO_FILE_CONTEXT);
+@@ -493,10 +505,25 @@ const zodIpc = new ZodIpcConnection({
+                     if (startupEnvNotApplied.length > 0) {
+                         context.with(standardTraceContextManager.extractContext(), () => logger.warn(startupOnlyEnvWarning(startupEnvNotApplied)));
+                     }
 +                    // Optional Agent-only S2 uncaught context; the helper fences it to this live execution.
 +                    const s2UncaughtProbe = createS2UncaughtProbe({
 +                        execution,
@@ -187,7 +189,7 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
                              execution,
                              result: {
                                  ...result,
-@@ -414,8 +441,15 @@ const zodIpc = new ZodIpcConnection({
+@@ -505,8 +532,15 @@ const zodIpc = new ZodIpcConnection({
                                  },
                                  flushedMetadata: await runMetadataManager.stopAndReturnLastFlush(),
                              },
@@ -204,7 +206,7 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
                  }
                  finally {
                      standardHeartbeatsManager.stopHeartbeat();
-@@ -456,6 +490,8 @@ const zodIpc = new ZodIpcConnection({
+@@ -578,6 +612,8 @@ const zodIpc = new ZodIpcConnection({
              await flushAll(timeoutInMs);
          },
          FLUSH: async ({ timeoutInMs, disableContext }) => {
@@ -215,7 +217,7 @@ index e1c45b0ee731a135627f52daa6e4a3ac0d4db212..921acfcbb794211b55fb3bfe96eac9e3
                  taskContext.disable();
 diff --git a/dist/esm/entryPoints/s2-uncaught-diagnostic.js b/dist/esm/entryPoints/s2-uncaught-diagnostic.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..6a5e032d993ef9cd3718c96e1654956a90c92d4f
+index 0000000..6a5e032
 --- /dev/null
 +++ b/dist/esm/entryPoints/s2-uncaught-diagnostic.js
 @@ -0,0 +1,127 @@
@@ -346,26 +348,3 @@ index 0000000000000000000000000000000000000000..6a5e032d993ef9cd3718c96e1654956a
 +        return serialized;
 +    }
 +}
-diff --git a/dist/esm/build/externals.js b/dist/esm/build/externals.js
---- a/dist/esm/build/externals.js
-+++ b/dist/esm/build/externals.js
-@@ -1,4 +1,3 @@
--import { makeRe } from "minimatch";
- import { access, mkdir, symlink } from "node:fs/promises";
- import { dirname, join } from "node:path";
- import { readPackageJSON, resolvePackageJSON } from "pkg-types";
-@@ -308,13 +307,9 @@
- function discoverMaybeExternals(target, config, forcedExternal = []) {
-     const external = [];
-     for (const externalName of forcedExternal) {
--        const externalRegex = makeRe(externalName);
--        if (!externalRegex) {
--            continue;
--        }
-         external.push({
-             raw: externalName,
--            filter: new RegExp(`^${externalName}$|${externalRegex.source}`),
-+            filter: new RegExp(`^${escapeRegExp(externalName)}$`),
-         });
-     }
-     if (config.build?.external) {

@@ -2342,6 +2342,131 @@ describe("Agent connection interruption", () => {
 
       await expect(connectionIds()).resolves.toEqual([]);
     });
+
+    describe("interactive terminal support before each step", () => {
+      const cli = makeConnection({ connectionId: WATCHED });
+      const withPty = (connection: ConnectionInfo, pty: boolean) => ({
+        ...connection,
+        capabilities: { ...connection.capabilities!, pty },
+      });
+      const register = (...connections: ConnectionInfo[]) =>
+        mockConvexQuery.mockImplementation(async (_query, args) =>
+          "preference" in args
+            ? args.preference
+            : connections.map((c) => ({ ...c, lastSeen: Date.now() })),
+        );
+      const create = (
+        preference: string,
+        subscription: "free" | "pro" = "pro",
+        cloud: any = null,
+      ) =>
+        new HybridSandboxManager(
+          "u",
+          jest.fn(),
+          preference,
+          "key",
+          cloud,
+          subscription,
+        );
+      const readsDuring = async (work: () => Promise<unknown>) => {
+        const before = mockConvexQuery.mock.calls.length;
+        await work();
+        return mockConvexQuery.mock.calls.length - before;
+      };
+
+      // A Remote Control selection is a session ID, which each lookup first
+      // tries to upgrade, so it costs two reads.
+      it.each([
+        ["Desktop", "desktop-environment:machine", watched, 1],
+        ["Remote Control", WATCHED, cli, 2],
+        ["a host without terminals", WATCHED, withPty(cli, false), 2],
+      ])(
+        "reads the registry for each of ten commands, never for the step, on %s",
+        async (_host, preference, connection, readsPerCommand) => {
+          register(connection);
+          const run = create(preference);
+          const stop = run.stopOnLocalDisconnect(onLost);
+          const answers: boolean[] = [];
+          const stepReads: number[] = [];
+          const commandReads: number[] = [];
+
+          for (let step = 0; step < 10; step++) {
+            stepReads.push(
+              await readsDuring(async () =>
+                answers.push(await run.supportsInteractivePty()),
+              ),
+            );
+            commandReads.push(await readsDuring(() => run.getSandbox()));
+          }
+
+          expect(stepReads).toEqual(Array(10).fill(0));
+          expect(commandReads).toEqual(Array(10).fill(readsPerCommand));
+          // Nothing is connected before the first command.
+          expect(answers).toEqual([
+            true,
+            ...Array(9).fill(connection.capabilities!.pty),
+          ]);
+          stop();
+        },
+      );
+
+      it("uses the new connection's answer after a reconnect under a new ID", async () => {
+        const run = create("desktop-environment:machine");
+        register(withPty(watched, false));
+        await run.getSandbox();
+        await expect(run.supportsInteractivePty()).resolves.toBe(false);
+
+        register({ ...watched, connectionId: OTHER });
+        await run.getSandbox();
+
+        await expect(run.supportsInteractivePty()).resolves.toBe(true);
+      });
+
+      it("looks up a newly selected computer until a command connects to it", async () => {
+        const run = create("desktop-environment:machine");
+        register(withPty(watched, false), other);
+        await run.getSandbox();
+        await expect(run.supportsInteractivePty()).resolves.toBe(false);
+
+        await run.setSandboxPreference("desktop-environment:other-machine");
+
+        const answers: boolean[] = [];
+        const ask = async () =>
+          answers.push(await run.supportsInteractivePty());
+        await expect(readsDuring(ask)).resolves.toBe(1);
+        await run.getSandbox();
+        await expect(readsDuring(ask)).resolves.toBe(0);
+        expect(answers).toEqual([true, true]);
+      });
+
+      it("still stops a free run at the next command once its computer is gone", async () => {
+        const run = create("desktop-environment:machine", "free");
+        const stop = run.stopOnLocalDisconnect(onLost);
+        register(watched);
+        await run.getSandbox();
+        register();
+
+        // The step keeps the tool; only the command notices the loss.
+        await expect(run.supportsInteractivePty()).resolves.toBe(true);
+        expect(onLost).not.toHaveBeenCalled();
+        const error = await run.getSandbox().catch((error) => error);
+        expect(getLocalStopDiagnostic(error)).toEqual({
+          reason: "selected_connection_unavailable",
+          connectionId: WATCHED,
+        });
+        expect(onLost.mock.calls).toEqual([[error]]);
+        stop();
+      });
+
+      it("answers for a cloud sandbox without reading the registry", async () => {
+        const run = create("e2b", "pro", { sandboxId: "cloud" });
+        await expect(
+          readsDuring(async () =>
+            expect(await run.supportsInteractivePty()).toBe(true),
+          ),
+        ).resolves.toBe(0);
+      });
+    });
   });
 
   it.each(["prompt", "acquisition"])(

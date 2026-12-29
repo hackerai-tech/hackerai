@@ -493,6 +493,7 @@ test("a host-only relay drop recovers the same session: the run continues, outpu
       ({ channel, host }) => channel === receiverChannel && !host,
     ).length;
   expect(receiverSubscribes()).toBe(1);
+  const epoch = run.watch.readinessEpoch();
 
   // Only the host's transport fails. It finishes the command meanwhile and
   // retains the output it cannot deliver.
@@ -528,6 +529,10 @@ test("a host-only relay drop recovers the same session: the run continues, outpu
       .some(({ data }) => data.commandId === commandId),
   ).toBe(true);
   expect(relay.published("desktop_session_proof")).toHaveLength(2);
+
+  // Ready again, yet checks started before the drop are still recognized.
+  expect(run.watch.isReady()).toBe(true);
+  expect(run.watch.readinessEpoch()).not.toBe(epoch);
 
   // Readiness reopened: the waiting command is published once and runs once.
   await until(() => run.host.executions.length === 2);
@@ -1226,10 +1231,11 @@ describe("a published execution whose outcome becomes unknown", () => {
       ["command -v curl", "/usr/bin/curl\n"],
       ["curl --help all", ""],
     ]) {
-      const index = run.host.executions.length;
-      await until(() => run.host.executions.length > index);
-      const commandId = run.host.executions[index];
-      expect(commandText(commandId)).toContain(probe);
+      // The curl probes run side by side, so find each by its command.
+      const asked = () =>
+        run.host.executions.find((id) => commandText(id).includes(probe));
+      await until(() => asked() !== undefined);
+      const commandId = asked()!;
       run.host.output(commandId).append({ type: "stdout", data: stdout });
       run.host.output(commandId).append({ type: "exit", exitCode: 0 });
     }
