@@ -9,6 +9,8 @@ import {
 
 const useConvex = useConvexMock as unknown as () => { query: jest.Mock };
 
+import { INTERRUPTED_TOOL_ERROR_TEXT } from "@/lib/chat/tool-abort-utils";
+
 const mockOpenInSidebar = jest.fn();
 const mockHandleKeyDown = jest.fn();
 const mockCapture = jest.fn();
@@ -141,6 +143,22 @@ describe("FindingToolHandler", () => {
       expect(mockHandleKeyDown).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    [INTERRUPTED_TOOL_ERROR_TEXT, "Vulnerability report save interrupted"],
+    ["Private raw error", "Vulnerability report wasn’t saved"],
+  ])("does not call an unconfirmed save failed: %s", (errorText, action) => {
+    render(
+      <FindingToolHandler
+        status="ready"
+        part={{ toolCallId: "tool-1", state: "output-error", errorText }}
+      />,
+    );
+    expect(screen.getByText(action)).toBeVisible();
+    expect(JSON.stringify(mockSidebarContent.mock.lastCall)).not.toContain(
+      errorText,
+    );
+  });
 
   it("links a duplicate to the existing finding without showing an error", () => {
     render(

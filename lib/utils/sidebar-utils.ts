@@ -23,6 +23,7 @@ import {
   createToolInputErrorContent,
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
+import { isInterruptedToolError } from "@/lib/chat/tool-abort-utils";
 import { getWebToolFailure } from "@/lib/chat/web-tool-failure";
 import { parseAgentAutoReviewLifecycle } from "@/types";
 import { extractFileReadContent } from "@/lib/utils/file-read-content";
@@ -1002,8 +1003,11 @@ function extractSidebarContentFromMessageInternal(
         createReportToolFailureContent({
           toolCallId: part.toolCallId || "",
           operation,
-          reason:
-            result?.validation_kind === "evidence" ? "evidence" : result?.error,
+          reason: isInterruptedToolError(part.errorText)
+            ? "interrupted"
+            : result?.validation_kind === "evidence"
+              ? "evidence"
+              : result?.error,
         }),
       );
       return;
@@ -1047,7 +1051,9 @@ function extractSidebarContentFromMessageInternal(
             toolCallId: part.toolCallId || "",
             reason:
               part.state === "output-error"
-                ? "general"
+                ? isInterruptedToolError(part.errorText)
+                  ? "interrupted"
+                  : "general"
                 : result?.success === false
                   ? result.error === "validation" ||
                     result.error === "chat_not_found"

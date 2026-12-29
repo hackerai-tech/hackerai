@@ -22,6 +22,7 @@ import {
   createReportToolFailureContent,
   isToolInputValidationError,
 } from "@/lib/chat/tool-error-display";
+import { isInterruptedToolError } from "@/lib/chat/tool-abort-utils";
 
 type ReportToolName =
   "list_reports" | "get_report" | "update_vulnerability_report";
@@ -216,8 +217,11 @@ export const ReportToolHandler = memo(function ReportToolHandler({
         content={createReportToolFailureContent({
           toolCallId,
           operation,
-          reason:
-            result?.validation_kind === "evidence" ? "evidence" : result?.error,
+          reason: isInterruptedToolError(errorText)
+            ? "interrupted"
+            : result?.validation_kind === "evidence"
+              ? "evidence"
+              : result?.error,
         })}
       />
     );

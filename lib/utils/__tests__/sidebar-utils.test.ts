@@ -5,6 +5,7 @@ import {
   reconcileSidebarContentAfterRegeneration,
 } from "../sidebar-utils";
 import type { SidebarContent } from "@/types/chat";
+import { OUTPUT_LIMIT_TOOL_ERROR_TEXT } from "@/lib/chat/tool-abort-utils";
 
 describe("terminal sidebar output", () => {
   it("rebuilds a saved retired CAPTCHA command as ordinary terminal history", () => {
@@ -483,6 +484,25 @@ describe("terminal sidebar output", () => {
       expect(JSON.stringify(contents)).not.toContain("private");
     },
   );
+
+  it.each([
+    ["create_vulnerability_report", "Vulnerability report save interrupted"],
+    ["get_report", "Report reading interrupted"],
+  ])("keeps an interrupted %s in sidebar navigation", (toolName, action) => {
+    expect(
+      extractSidebarContentFromMessage({
+        role: "assistant",
+        parts: [
+          {
+            type: `tool-${toolName}`,
+            toolCallId: "interrupted",
+            state: "output-error",
+            errorText: OUTPUT_LIMIT_TOOL_ERROR_TEXT,
+          },
+        ],
+      }),
+    ).toEqual([expect.objectContaining({ kind: "tool-error", action })]);
+  });
 
   it("does not offer sidebar details for duplicate finding rejections", () => {
     expect(
