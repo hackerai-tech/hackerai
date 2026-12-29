@@ -130,6 +130,9 @@ export function getActionText(content: SidebarContent): string {
     if (content.executionPhase === "awaiting_approval") {
       return "Awaiting approval";
     }
+    if (content.executionPhase === "approval_expired") {
+      return "Approval expired";
+    }
     if (content.executionPhase === "failed") {
       return getTerminalFailureAction(undefined, content.shellAction);
     }

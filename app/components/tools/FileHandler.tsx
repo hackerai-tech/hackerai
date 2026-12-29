@@ -7,7 +7,10 @@ import type { SidebarFile } from "@/types/chat";
 import { isSidebarFile } from "@/types/chat";
 import type { FilePart } from "@/types/file";
 import { useToolSidebar } from "../../hooks/useToolSidebar";
-import { isUserStoppedToolError } from "@/lib/chat/tool-abort-utils";
+import {
+  isApprovalExpiredToolError,
+  isUserStoppedToolError,
+} from "@/lib/chat/tool-abort-utils";
 import {
   getAgentAutoReviewDisplayState,
   getStreamedAgentAutoReviewSummary,
@@ -132,7 +135,11 @@ export const FileHandler = memo(function FileHandler({
   const briefTarget = (fallback: string | undefined) =>
     useBriefOnly ? undefined : getFileToolDisplayTarget(fallback);
   const errorLabel = (failed: string, stopped: string) =>
-    isStoppedByUser ? stopped : failed;
+    isApprovalExpiredToolError(outputErrorText)
+      ? "Approval expired"
+      : isStoppedByUser
+        ? stopped
+        : failed;
 
   // Compute sidebar content based on action and state
   const sidebarContent = useMemo((): SidebarFile | null => {
