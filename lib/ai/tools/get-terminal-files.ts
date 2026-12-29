@@ -271,6 +271,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           context,
           abortSignal,
         );
+        await context.ptySessionManager.waitForLateSaves(
+          context.ptyScopeId ?? context.chatId,
+          abortSignal,
+        );
         // A pending command can recover/reconnect the selected sandbox.
         if (foregroundCommandsWaited > 0) {
           setupStage = "reacquisition";

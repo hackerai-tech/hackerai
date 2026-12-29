@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { memo, useMemo } from "react";
 import ToolBlock from "@/components/ui/tool-block";
 import { Radar } from "lucide-react";
 import type { ChatStatus, SidebarProxy } from "@/types/chat";
@@ -219,11 +219,11 @@ export function formatProxyOutput(toolName: string, result: any): string {
   }
 }
 
-export const ProxyToolHandler = ({
+export const ProxyToolHandler = memo(function ProxyToolHandler({
   part,
   status,
   toolName,
-}: ProxyToolHandlerProps) => {
+}: ProxyToolHandlerProps) {
   const { toolCallId, state, input, output, errorText } = part;
   const isStoppedByUser = isUserStoppedToolError(errorText);
 
@@ -352,4 +352,4 @@ export const ProxyToolHandler = ({
     default:
       return null;
   }
-};
+});

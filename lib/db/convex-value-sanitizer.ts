@@ -124,6 +124,20 @@ const sanitizeError = (error: Error, seen: WeakSet<object>) => {
   return sanitized;
 };
 
+const buildUsedKeys = (keysList: string[]): Set<string> => {
+  const usedKeys = new Set<string>();
+  for (let i = 0; i < keysList.length; i++) {
+    const candidateKey = keysList[i];
+    if (
+      candidateKey !== RENAMED_FIELDS_METADATA_KEY &&
+      isValidConvexObjectFieldName(candidateKey)
+    ) {
+      usedKeys.add(candidateKey);
+    }
+  }
+  return usedKeys;
+};
+
 /**
  * Convert arbitrary SDK/tool payloads into values Convex can persist.
  *
@@ -183,10 +197,12 @@ export function sanitizeForConvexValue(
   seen.add(value);
 
   if (Array.isArray(value)) {
-    const sanitized = value.map((item) => {
-      const sanitizedItem = sanitizeForConvexValue(item, seen);
-      return sanitizedItem === undefined ? null : sanitizedItem;
-    });
+    const len = value.length;
+    const sanitized = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const sanitizedItem = sanitizeForConvexValue(value[i], seen);
+      sanitized[i] = sanitizedItem === undefined ? null : sanitizedItem;
+    }
     seen.delete(value);
     return sanitized;
   }
@@ -205,44 +221,45 @@ export function sanitizeForConvexValue(
     }
   }
 
+  const record = value as Record<string, unknown>;
+  const keysList = Object.keys(record);
   const sanitized: Record<string, unknown> = {};
-  const entries = Object.entries(value as Record<string, unknown>);
-  const usedKeys = new Set(
-    entries
-      .map(([key]) => (isValidConvexObjectFieldName(key) ? key : undefined))
-      .filter((key) => key !== RENAMED_FIELDS_METADATA_KEY)
-      .filter((key): key is string => key !== undefined),
-  );
-  const renamedFields: Array<{ storedKey: string; originalKey: string }> = [];
+  let usedKeys: Set<string> | undefined;
+  let renamedFields:
+    Array<{ storedKey: string; originalKey: string }> | undefined;
   let userMetadataValue: unknown;
   let hasUserMetadataValue = false;
 
-  for (const [key, childValue] of entries) {
-    const sanitizedChild = sanitizeForConvexValue(childValue, seen);
-    if (sanitizedChild !== undefined) {
-      if (isValidConvexObjectFieldName(key)) {
-        if (key === RENAMED_FIELDS_METADATA_KEY) {
-          userMetadataValue = sanitizedChild;
-          hasUserMetadataValue = true;
-          continue;
-        }
+  for (let i = 0; i < keysList.length; i++) {
+    const key = keysList[i];
+    const sanitizedChild = sanitizeForConvexValue(record[key], seen);
+    if (sanitizedChild === undefined) continue;
 
-        sanitized[key] = sanitizedChild;
+    if (isValidConvexObjectFieldName(key)) {
+      if (key === RENAMED_FIELDS_METADATA_KEY) {
+        userMetadataValue = sanitizedChild;
+        hasUserMetadataValue = true;
         continue;
       }
 
-      const sanitizedKey = sanitizeInvalidFieldName(key, usedKeys);
-      usedKeys.add(sanitizedKey);
-      sanitized[sanitizedKey] = sanitizedChild;
-      renamedFields.push({
-        storedKey: sanitizedKey,
-        originalKey: previewFieldName(key),
-      });
+      sanitized[key] = sanitizedChild;
+      continue;
     }
+
+    if (!usedKeys) usedKeys = buildUsedKeys(keysList);
+    const sanitizedKey = sanitizeInvalidFieldName(key, usedKeys);
+    usedKeys.add(sanitizedKey);
+    sanitized[sanitizedKey] = sanitizedChild;
+    if (!renamedFields) renamedFields = [];
+    renamedFields.push({
+      storedKey: sanitizedKey,
+      originalKey: previewFieldName(key),
+    });
   }
 
-  if (renamedFields.length > 0) {
+  if (renamedFields && renamedFields.length > 0) {
     if (hasUserMetadataValue) {
+      if (!usedKeys) usedKeys = buildUsedKeys(keysList);
       const sanitizedKey = sanitizeInvalidFieldName(
         RENAMED_FIELDS_METADATA_KEY,
         usedKeys,

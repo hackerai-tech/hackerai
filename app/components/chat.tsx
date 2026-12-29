@@ -1154,22 +1154,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   );
   const hasLoadedCurrentChat = chatDataForCurrentChat !== undefined;
 
-  useEffect(() => {
-    if (
-      !hasLoadedCurrentChat ||
-      activeTriggerRunId ||
-      storedAgentApprovalRequest
-    ) {
-      return;
-    }
-    clearAgentApprovalSession();
-  }, [
-    activeTriggerRunId,
-    clearAgentApprovalSession,
-    hasLoadedCurrentChat,
-    storedAgentApprovalRequest,
-  ]);
-
   // Convert paginated Convex messages to UI format for useChat and useAutoResume
   // Messages come from server in descending order (newest first from pagination); reverse for chronological order
   const serverMessages = useServerMessages(paginatedMessageResults);
@@ -3254,6 +3238,24 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   // Keep that exact local run available to Stop after the pending POST settles.
   const activeDurableRunId = agentLongRunId ?? activeTriggerRunId;
   const cancellationTriggerRunRef = useCommittedRef(activeDurableRunId);
+  // For the same reason, a saved chat without a run does not end the approval
+  // session of a run this page is attached to: that would remove its Approve
+  // button until a reload.
+  useEffect(() => {
+    if (
+      !hasLoadedCurrentChat ||
+      activeDurableRunId ||
+      storedAgentApprovalRequest
+    ) {
+      return;
+    }
+    clearAgentApprovalSession();
+  }, [
+    activeDurableRunId,
+    clearAgentApprovalSession,
+    hasLoadedCurrentChat,
+    storedAgentApprovalRequest,
+  ]);
   // Gate entry during a durable run defers the queue fence until that run
   // ends. An explicit submit or Send now cancels it.
   const activationQueueFencePendingRef = useRef(false);

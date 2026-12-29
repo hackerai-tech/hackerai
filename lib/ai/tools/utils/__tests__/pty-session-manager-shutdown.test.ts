@@ -1,3 +1,4 @@
+import { createCommandSessionHandle } from "../command-session-handle";
 import { PtySessionManager } from "../pty-session-manager";
 
 const deferred = () => {
@@ -154,5 +155,208 @@ describe("terminal record work at response shutdown", () => {
     await shutdown;
     expect(workerFinished).toBe(true);
     expect(save).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("terminal record work before the run suspends", () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => {
+    jest.clearAllTimers();
+    jest.useRealTimers();
+  });
+
+  /** A finished command whose result did not wait for its `saveMs` save. */
+  const finishCommand = async (
+    manager: PtySessionManager,
+    saveMs: number,
+    saved: string[],
+    chatId = "chat",
+  ) => {
+    const handle = createCommandSessionHandle({ kill: async () => true });
+    const session = await manager.create(chatId, {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "printf QA",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save: async (record) => {
+          await new Promise((resolve) => setTimeout(resolve, saveMs));
+          saved.push(`${chatId}:${record.status}`);
+          return "/qa/record.json";
+        },
+        prune: async () => {},
+      },
+    });
+    handle.resolveExit(0);
+    await manager.forget(chatId, session.sessionId, { waitForRecord: false });
+  };
+
+  const suspend = (manager: PtySessionManager, signal?: AbortSignal) => {
+    const startedAt = Date.now();
+    const wait = { afterMs: -1 };
+    void manager.finishRecordsBeforeSuspend("chat", signal).then(() => {
+      wait.afterMs = Date.now() - startedAt;
+    });
+    return wait;
+  };
+
+  it("waits for every open save of this chat and for no other chat", async () => {
+    const manager = new PtySessionManager();
+    const saved: string[] = [];
+    await finishCommand(manager, 500, saved);
+    await finishCommand(manager, 1_500, saved);
+    await finishCommand(manager, 3_000, saved, "other");
+
+    const wait = suspend(manager);
+    await jest.advanceTimersByTimeAsync(1_499);
+    expect(wait.afterMs).toBe(-1);
+    await jest.advanceTimersByTimeAsync(1);
+
+    expect(wait.afterMs).toBe(1_500);
+    expect(saved).toEqual(["chat:completed", "chat:completed"]);
+  });
+
+  it.each([
+    // Its save opens 1 s into the wait and lands before the limit, or not.
+    [1_500, 2_500],
+    [9_000, 4_000],
+  ])(
+    "also waits, within the same limit, for a parallel command's %d ms save that opens meanwhile",
+    async (saveMs, expectedMs) => {
+      const manager = new PtySessionManager();
+      await finishCommand(manager, 2_000, []);
+
+      const wait = suspend(manager);
+      await jest.advanceTimersByTimeAsync(1_000);
+      await finishCommand(manager, saveMs, []);
+      await jest.advanceTimersByTimeAsync(9_000);
+
+      expect(wait.afterMs).toBe(expectedMs);
+    },
+  );
+
+  it("does not hold up the user when nothing is being saved", async () => {
+    const manager = new PtySessionManager();
+    await finishCommand(manager, 100, []);
+    await jest.advanceTimersByTimeAsync(100);
+
+    const wait = suspend(manager);
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(wait.afterMs).toBe(0);
+  });
+
+  it("gives up after 4 s, and the end of the run still waits for the save", async () => {
+    const manager = new PtySessionManager();
+    const saved: string[] = [];
+    await finishCommand(manager, 9_000, saved);
+
+    const wait = suspend(manager);
+    await jest.advanceTimersByTimeAsync(4_000);
+    expect(wait.afterMs).toBe(4_000);
+    expect(saved).toEqual([]);
+
+    const closing = manager.closeAll("chat");
+    await jest.advanceTimersByTimeAsync(5_000);
+    await closing;
+    expect(saved).toEqual(["chat:completed"]);
+  });
+
+  it.each([0, 1_000])(
+    "ends at once when Stop comes after %d ms",
+    async (ms) => {
+      const manager = new PtySessionManager();
+      const stop = new AbortController();
+      await finishCommand(manager, 3_000, []);
+      if (ms === 0) stop.abort();
+      else setTimeout(() => stop.abort(), ms);
+
+      const wait = suspend(manager, stop.signal);
+      await jest.advanceTimersByTimeAsync(ms);
+
+      expect(wait.afterMs).toBe(ms);
+    },
+  );
+
+  it.each([
+    ["before the run closes", 0],
+    ["while the run is closing", 1_000],
+  ])(
+    "does not hold the run open for a save to a computer that is gone %s",
+    async (_when, goneAfterMs) => {
+      const manager = new PtySessionManager();
+      const saved: string[] = [];
+      await finishCommand(manager, 60_000, saved);
+      await finishCommand(manager, 3_000, saved, "other");
+      if (goneAfterMs === 0) manager.stopWaitingForRecords("chat");
+      else setTimeout(() => manager.stopWaitingForRecords("chat"), goneAfterMs);
+
+      const closed: Record<string, number> = {};
+      const startedAt = Date.now();
+      for (const chat of ["chat", "other"])
+        void manager.closeAll(chat).then(() => {
+          closed[chat] = Date.now() - startedAt;
+        });
+      await jest.advanceTimersByTimeAsync(10_000);
+
+      // The other chat's computer is still there, so its record is kept.
+      expect(closed).toEqual({ chat: goneAfterMs, other: 3_000 });
+      expect(saved).toEqual(["other:completed"]);
+    },
+  );
+
+  it("can close without the late save only: a running command is still ended and recorded first, and the next close finds the late save", async () => {
+    const manager = new PtySessionManager();
+    const saved: string[] = [];
+    await finishCommand(manager, 9_000, saved);
+    const handle = createCommandSessionHandle({
+      kill: async () => {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        handle.resolveExit(130);
+        return true;
+      },
+    });
+    await manager.create("chat", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "sleep 60",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save: async (record) => {
+          // Longer than ending the command waits for it.
+          await new Promise((resolve) => setTimeout(resolve, 6_000));
+          saved.push(`running command:${record.status}`);
+          return "/qa/record.json";
+        },
+        prune: async () => {},
+        checkpointOnStart: false,
+      },
+    });
+
+    const startedAt = Date.now();
+    const closed: Array<{ afterMs: number; saved: string[] }> = [];
+    const close = (options?: { waitForLateSaves: boolean }) =>
+      manager.closeAll("chat", options).then(() => {
+        closed.push({ afterMs: Date.now() - startedAt, saved: [...saved] });
+      });
+    void close({ waitForLateSaves: false }).then(() => close());
+    await jest.advanceTimersByTimeAsync(9_000);
+
+    expect(manager.list("chat")).toEqual([]);
+    expect(closed).toEqual([
+      { afterMs: 6_200, saved: ["running command:stopped"] },
+      {
+        afterMs: 9_000,
+        saved: ["running command:stopped", "chat:completed"],
+      },
+    ]);
   });
 });

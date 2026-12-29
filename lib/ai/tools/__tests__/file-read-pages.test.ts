@@ -77,6 +77,7 @@ function reader(
       isSandboxUnavailable: () => false,
     },
     writer: { write: jest.fn() },
+    ptySessionManager: { waitForLateSaves: async () => {} },
     userID: "user-1",
     chatId: "chat-1",
     mode: "agent",

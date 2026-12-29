@@ -255,7 +255,7 @@ function makeContext(sandbox: unknown): ToolContext {
     chatId: "chat-1",
     fileAccumulator: {} as never,
     backgroundProcessTracker: {} as never,
-    ptySessionManager: {} as never,
+    ptySessionManager: { waitForLateSaves: async () => {} } as never,
     mode: "agent",
     modelName: "model-grok-4.6",
     subscription: "pro",
