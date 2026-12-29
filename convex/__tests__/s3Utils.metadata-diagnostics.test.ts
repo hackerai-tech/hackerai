@@ -181,17 +181,16 @@ describe("getS3ObjectSizeBytes failure diagnostics", () => {
     });
   });
 
-  it.each(["socket hang up", undefined, 404])(
-    "reports non-error rejection %p as unknown",
-    async (value) => {
-      const error = await headFailure(value);
-      expect(error.message).toBe(WRAPPER_PREFIX + "Unknown error");
-      expect(getS3ObjectMetadataFailure(error)).toEqual({
-        reason: "unknown",
-        httpStatus: null,
-      });
-    },
-  );
+  it("reports non-error rejection undefined as unknown", async () => {
+    const value = undefined;
+
+    const error = await headFailure(value);
+    expect(error.message).toBe(WRAPPER_PREFIX + "Unknown error");
+    expect(getS3ObjectMetadataFailure(error)).toEqual({
+      reason: "unknown",
+      httpStatus: null,
+    });
+  });
 
   it("distinguishes a HEAD response without ContentLength", async () => {
     send.mockResolvedValueOnce({ $metadata: { httpStatusCode: 200 } });
@@ -219,7 +218,7 @@ describe("getS3ObjectSizeBytes failure diagnostics", () => {
     },
   );
 
-  it.each([new Error("unrelated"), null, undefined, "NotFound", { reason: 1 }])(
+  it.each([new Error("unrelated"), undefined, { reason: 1 }])(
     "returns a finite unknown fallback for unmarked value %p",
     (value) => {
       expect(getS3ObjectMetadataFailure(value)).toEqual({

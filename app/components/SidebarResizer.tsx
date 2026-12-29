@@ -1,7 +1,11 @@
 "use client";
 
 import { useEffect, useRef } from "react";
-import { SIDEBAR_DEFAULT_WIDTH_PX, useSidebar } from "@/components/ui/sidebar";
+import {
+  SIDEBAR_DEFAULT_WIDTH_PX,
+  useSidebar,
+  useSidebarWidth,
+} from "@/components/ui/sidebar";
 import {
   recordDesktopAction,
   useDesktopWorkflow,
@@ -43,7 +47,15 @@ function storeWidth(width: number | null) {
  */
 export function SidebarResizer() {
   const { enabled } = useDesktopWorkflow();
-  const { isMobile, state, width, setWidth, setResizing } = useSidebar();
+  const {
+    isMobile,
+    state,
+    width: legacyWidth,
+    setWidth,
+    setResizing,
+  } = useSidebar();
+  const widthFromContext = useSidebarWidth();
+  const width = widthFromContext ?? legacyWidth ?? null;
   // Only the pointer that started a drag can move, finish or cancel it.
   const drag = useRef<{
     pointerId: number;

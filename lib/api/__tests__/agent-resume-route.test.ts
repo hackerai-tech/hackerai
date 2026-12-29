@@ -128,6 +128,7 @@ describe("agent resume route", () => {
         replay_limit_diagnostic_version: 1,
         replay_accepted_chunk_count: 4096,
         replay_accepted_tool_chunks_v1: 1200,
+        replay_accepted_tool_input_deltas_v1: 700,
         replay_accepted_step_boundaries_v1: 900,
         replay_accepted_content_deltas_v1: 800,
         replay_record_count: 100_000,

@@ -26,12 +26,15 @@ const REPLAY_TIMEOUT_MS = 15_000;
 // chunk. Read at most MAX_REPLAY_CHUNKS tags across the entire retained prefix.
 function describeReplayPrefix(groups: UIMessageChunk[][]) {
   let tools = 0;
+  let toolInputDeltas = 0;
   let stepBoundaries = 0;
   let contentDeltas = 0;
   for (const group of groups) {
     for (const { type } of group) {
-      if (type.startsWith("tool-")) tools++;
-      else if (type === "start-step" || type === "finish-step")
+      if (type.startsWith("tool-")) {
+        tools++;
+        if (type === "tool-input-delta") toolInputDeltas++;
+      } else if (type === "start-step" || type === "finish-step")
         stepBoundaries++;
       else if (type === "text-delta" || type === "reasoning-delta")
         contentDeltas++;
@@ -39,6 +42,7 @@ function describeReplayPrefix(groups: UIMessageChunk[][]) {
   }
   return {
     replay_accepted_tool_chunks_v1: tools,
+    replay_accepted_tool_input_deltas_v1: toolInputDeltas,
     replay_accepted_step_boundaries_v1: stepBoundaries,
     replay_accepted_content_deltas_v1: contentDeltas,
   };

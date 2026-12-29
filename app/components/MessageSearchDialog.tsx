@@ -36,6 +36,7 @@ import { useSharedChatList } from "../contexts/ChatLayoutLists";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useChats } from "../hooks/useChats";
+import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import {
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
@@ -245,7 +246,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
     try {
       const result = await convex.query(api.messages.searchMessages, {
         searchQuery: trimmedDebouncedQuery,
-        paginationOpts: { numItems: 10, cursor: continueCursor },
+        paginationOpts: { numItems: 50, cursor: continueCursor },
       });
       if (searchGenerationRef.current !== generation) return;
 
@@ -545,6 +546,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
               variant="ghost"
               size="sm"
               onClick={onClose}
+              aria-label="Close"
               className="h-8 w-8 p-0 hover:bg-muted/50 shrink-0"
             >
               <X size={18} />
@@ -560,7 +562,11 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
             className="h-full overflow-y-auto"
           >
             {!trimmedDebouncedQuery ? (
-              chats.length === 0 ? (
+              chatsQuery.status === "LoadingFirstPage" ? (
+                <div className="flex justify-center py-8">
+                  <SlowLoadingNotice label="Loading tasks…" />
+                </div>
+              ) : chats.length === 0 ? (
                 <div className="flex items-center justify-center py-12 text-muted-foreground">
                   <div className="text-center">
                     <MessageCircle

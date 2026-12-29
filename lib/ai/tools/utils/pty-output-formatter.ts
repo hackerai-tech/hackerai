@@ -209,17 +209,14 @@ export async function cleanPtyForUI(
       const buf = term.buffer.active;
       const rows: Array<{
         trimmed: string;
-        full: string;
         isWrapped: boolean;
       }> = [];
       let lastNonEmpty = -1;
       for (let i = 0; i < buf.length; i++) {
         const line = buf.getLine(i);
         const trimmed = line ? line.translateToString(true) : "";
-        const full = line ? line.translateToString(false) : "";
         rows.push({
           trimmed,
-          full,
           isWrapped: line?.isWrapped ?? false,
         });
         if (trimmed.trim()) lastNonEmpty = i;
@@ -235,12 +232,13 @@ export async function cleanPtyForUI(
             end++;
           }
           if (end - i > 1) {
-            const logical = activeRows
-              .slice(i, end)
-              .map((row, offset) =>
-                offset < end - i - 1 ? row.full : row.trimmed,
-              )
-              .join("");
+            let logical = "";
+            for (let k = i; k < end; k++) {
+              logical +=
+                k < end - 1
+                  ? (buf.getLine(k)?.translateToString(false) ?? "")
+                  : activeRows[k].trimmed;
+            }
             const redacted = redactText(logical);
             if (redacted !== logical) {
               lines.push(redacted);

@@ -14,8 +14,16 @@ export const suites = [
     ],
   },
   {
+    name: "agent-hooks",
+    files: [
+      ".agents/hooks/agent-shell.test.mjs",
+      ".agents/hooks/git-revision-paths.test.mjs",
+    ],
+  },
+  {
     name: "desktop",
     files: [
+      "packages/desktop/scripts/build.test.mjs",
       "scripts/desktop-qa/preview-login.test.mjs",
       "scripts/desktop-qa/qa.test.mjs",
       "scripts/desktop-qa/terminal-output.test.mjs",
@@ -108,19 +116,22 @@ const triggerRuntimeAppPaths = new Set([
 
 /** Select inspected tooling dependencies, falling back to all for unknown paths. */
 export function selectSuites(paths) {
-  const selected = new Set(["testing"]);
+  const selected = new Set();
   for (const path of paths) {
     if (path.startsWith(".agents/skills/hackerai-user-research/"))
       selected.add("research");
+    else if (path.startsWith(".agents/hooks/")) selected.add("agent-hooks");
     else if (
       path.startsWith("scripts/desktop-qa/") ||
       path.startsWith("packages/desktop/") ||
       path.startsWith(".agents/skills/hackerai-desktop-qa/") ||
       path === "scripts/verify-local-dependencies.mjs" ||
       path === "docs/desktop-local-acceptance.md"
-    )
+    ) {
       selected.add("desktop");
-    else if (
+      // The release boundary tests inspect tracked Desktop paths.
+      selected.add("testing");
+    } else if (
       path.startsWith("scripts/diagnostics/") ||
       path === "docs/safe-local-diagnostics.md"
     )
@@ -130,7 +141,12 @@ export function selectSuites(paths) {
       markdownRendererPaths.has(path)
     )
       selected.add("markdown");
-    else if (triggerRuntimeAppPaths.has(path)) selected.add("trigger-runtime");
+    else if (
+      triggerRuntimeAppPaths.has(path) ||
+      /^trigger\/.+\.ts$/.test(path) ||
+      /^scripts\/trigger-runtime\/[^/]+\.mjs$/.test(path)
+    )
+      selected.add("trigger-runtime");
     else if (
       path.startsWith("scripts/billing/") ||
       path === "lib/billing/operating-costs.ts"

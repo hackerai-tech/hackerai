@@ -15,6 +15,7 @@ import type {
   SidebarTerminalCommandSource,
 } from "@/types";
 import {
+  isApprovalExpiredToolError,
   isUserStoppedToolError,
   LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT,
 } from "@/lib/chat/tool-abort-utils";
@@ -45,6 +46,7 @@ export function getTerminalExecutionPhase({
   if (toolState === "output-error") {
     if (errorText === LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT)
       return "interrupted";
+    if (isApprovalExpiredToolError(errorText)) return "approval_expired";
     return isUserStoppedToolError(errorText) ? "stopped" : "failed";
   }
   if (toolState === "output-available") return "completed";
@@ -196,6 +198,7 @@ export function getTerminalFailureAction(
 ): string {
   if (errorText === LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT)
     return "Command interrupted";
+  if (isApprovalExpiredToolError(errorText)) return "Approval expired";
   if (action === "wait") return "Couldn’t check command output";
   return isToolInputValidationError(errorText)
     ? "Invalid command"
@@ -379,17 +382,20 @@ export function getShellOutput(
 // from the user-facing Computer sidebar. These patterns intentionally match only
 // platform-authored suffixes so command output containing similar prose is left
 // untouched.
-const AGENT_ONLY_TERMINAL_GUIDANCE_SUFFIXES = [
-  /\s+Use interact_terminal_session with this exact session ID to wait, view, or kill it\.(?=\s*$)/,
-  /\s+Do not derive a session ID from the PID or call interact_terminal_session for this command\.(?=\s*$)/,
-  /\s+Only use the exact session ID returned by run_terminal_cmd; a PID is not a session ID and must never be converted into one\.(?=\s*$)/,
-  /\s+Use action=view to read final output, or start a new session via run_terminal_cmd\.(?=\s*$)/,
-  /\s+Use action=wait, view, or kill\.(?=\s*$)/,
-  /\s+Use non-interactive terminal commands instead\.(?=\s*$)/,
-  /\s+The session was retained so cleanup can be retried\.(?=\s*$)/,
-  /\s+The bounded cleanup limit was reached, so local session tracking was removed\.(?=\s*$)/,
-  /\s+Another attempt may be made but the sandbox will be marked unavailable after repeated failures\.(?=\s*$)/,
+const AGENT_ONLY_TERMINAL_GUIDANCE_LITERAL_SUFFIXES = [
+  "Use interact_terminal_session with this exact session ID to wait, view, or kill it.",
+  "Do not derive a session ID from the PID or call interact_terminal_session for this command.",
+  "Only use the exact session ID returned by run_terminal_cmd; a PID is not a session ID and must never be converted into one.",
+  "Use action=view to read final output, or start a new session via run_terminal_cmd.",
+  "Use action=wait, view, or kill.",
+  "Use non-interactive terminal commands instead.",
+  "The session was retained so cleanup can be retried.",
+  "The bounded cleanup limit was reached, so local session tracking was removed.",
+  "Another attempt may be made but the sandbox will be marked unavailable after repeated failures.",
 ] as const;
+
+const PID_GUIDANCE_SUFFIX =
+  "; do not pass this PID to interact_terminal_session.";
 
 const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   [
@@ -402,47 +408,174 @@ const AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS = new Map([
   ],
 ]);
 
-const stripCloudUnavailableGuidance = (output: string): string => {
-  const trimmed = output.trimEnd();
-  const guidance = CLOUD_UNAVAILABLE_AGENT_GUIDANCE.find((suffix) =>
-    trimmed.endsWith(suffix),
-  );
-  return guidance
-    ? trimmed.slice(0, -guidance.length) + output.slice(trimmed.length)
-    : output;
+// The notice for output that could not be saved, exactly as written by
+// terminal-output-saver.ts, and what the sidebar shows instead.
+const OUTPUT_NOT_SAVED_NOTICE =
+  "\n[Full terminal output could not be saved. The output below is truncated. Do not rerun the original command unchanged. If the omitted content is necessary, use a safe, read-only follow-up with narrower output, filters, or line ranges. Otherwise, explain the limitation and continue.]";
+const OUTPUT_NOT_SAVED_SHOWN =
+  "\n[Full terminal output could not be saved. The output below is truncated.]";
+// One of these lines can follow, also word for word.
+const OUTPUT_NOT_SAVED_REASONS = [
+  [
+    "\n[Cloud workspace permissions blocked creation of the output folder. Tell the user. Do not change permissions or ownership to work around this.]",
+    "\n[Cloud workspace permissions blocked creation of the output folder.]",
+  ],
+  [
+    "\n[The Cloud workspace is out of storage space. Tell the user before attempting more writes. Do not delete files without their permission.]",
+    "\n[The Cloud workspace is out of storage space.]",
+  ],
+  [
+    "\n[Private artifact storage preparation failed. Check the local client's startup storage diagnostics, resolve the reported ownership or filesystem problem, then restart and reconnect the client. Do not use sudo or remove another user's files to bypass the checks.]",
+    "\n[Private artifact storage preparation failed. Check the local client's startup storage diagnostics, resolve the reported ownership or filesystem problem, then restart and reconnect the client.]",
+  ],
+  [
+    "\n[Desktop file access is unavailable. Ask the user to restart or update the Desktop app and reconnect this computer. Do not work around the private-storage guard.]",
+    "\n[Desktop file access is unavailable. Restart or update the Desktop app and reconnect this computer.]",
+  ],
+  [
+    "\n[The local client has not enabled private artifact storage. Ask the user to reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error. Do not bypass the ownership checks.]",
+    "\n[The local client has not enabled private artifact storage. Reconnect an up-to-date local client; if it persists, check the local client's private-storage startup error.]",
+  ],
+] as const;
+// Longer than the notice with any reason, so long output is never searched.
+const OUTPUT_NOT_SAVED_MAX_LEN = 1_000;
+
+function showOutputNotSavedNotice(output: string): string {
+  // A saved result starts with the notice. Live output ends with it.
+  const start = output.startsWith(OUTPUT_NOT_SAVED_NOTICE)
+    ? 0
+    : output.indexOf(
+        OUTPUT_NOT_SAVED_NOTICE,
+        Math.max(0, output.length - OUTPUT_NOT_SAVED_MAX_LEN),
+      );
+  if (start < 0) return output;
+  const end = start + OUTPUT_NOT_SAVED_NOTICE.length;
+  const [reason, shownReason] = OUTPUT_NOT_SAVED_REASONS.find(([line]) =>
+    output.startsWith(line, end),
+  ) ?? ["", ""];
+  const rest = output.slice(end + reason.length);
+  // Anywhere else, the same text is the command's own output.
+  if (start > 0 && rest.trim()) return output;
+  return output.slice(0, start) + OUTPUT_NOT_SAVED_SHOWN + shownReason + rest;
+}
+
+const MAX_EXACT_REPLACEMENT_LEN = Math.max(
+  ...Array.from(
+    AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.keys(),
+    (k) => k.length,
+  ),
+);
+
+const ACTION_SESSION_REQUIRED_RE =
+  /^action=(?:send|wait|view|kill) requires `session`\.$/;
+const INPUT_EXCEEDS_MAX_BYTES_RE =
+  /^Input exceeds MAX_INPUT_BYTES_PER_SEND=\d+ \(got \d+\)\.$/;
+
+const ALL_GUIDANCE_ENDS_WITH_DOT = CLOUD_UNAVAILABLE_AGENT_GUIDANCE.every((s) =>
+  s.endsWith("."),
+);
+
+const isJsWhitespace = (code: number): boolean =>
+  code === 32 ||
+  (code >= 9 && code <= 13) ||
+  (code >= 160 && /\s/.test(String.fromCharCode(code)));
+
+const findTrimmedEnd = (value: string): number => {
+  let end = value.length;
+  while (end > 0 && isJsWhitespace(value.charCodeAt(end - 1))) {
+    end--;
+  }
+  return end;
+};
+
+const endsWithAt = (value: string, end: number, suffix: string): boolean => {
+  const start = end - suffix.length;
+  return start >= 0 && value.startsWith(suffix, start);
 };
 
 /**
  * Removes platform-authored recovery guidance before terminal output is shown
  * in the Computer sidebar. The persisted/model-facing tool result is unchanged.
  */
-export function stripAgentOnlyTerminalGuidance(output: string): string {
-  const trimmedOutput = output.trimEnd();
-  const trailingWhitespace = output.slice(trimmedOutput.length);
-  const replacement =
-    AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.get(trimmedOutput);
-  let userFacingOutput = replacement
-    ? replacement + trailingWhitespace
-    : output
-        .replace(
-          /^action=(?:send|wait|view|kill) requires `session`\.(?=\s*$)/,
-          "Terminal session was not specified.",
-        )
-        .replace(
-          /^Input exceeds MAX_INPUT_BYTES_PER_SEND=\d+ \(got \d+\)\.(?=\s*$)/,
-          "Terminal input is too large.",
-        );
-
-  userFacingOutput = userFacingOutput.replace(
-    /; do not pass this PID to interact_terminal_session\.(?=\s*$)/,
-    ".",
-  );
-
-  for (const suffix of AGENT_ONLY_TERMINAL_GUIDANCE_SUFFIXES) {
-    userFacingOutput = userFacingOutput.replace(suffix, "");
+export function stripAgentOnlyTerminalGuidance(rawOutput: string): string {
+  const output = showOutputNotSavedNotice(rawOutput);
+  const origEnd = findTrimmedEnd(output);
+  if (origEnd === 0) return output;
+  if (ALL_GUIDANCE_ENDS_WITH_DOT && output.charCodeAt(origEnd - 1) !== 46) {
+    return output;
   }
 
-  return stripCloudUnavailableGuidance(userFacingOutput);
+  let body = output;
+  let end = origEnd;
+  let modified = false;
+
+  if (end <= MAX_EXACT_REPLACEMENT_LEN) {
+    const trimmed = output.slice(0, end);
+    const replacement = AGENT_ONLY_TERMINAL_MESSAGE_REPLACEMENTS.get(trimmed);
+    if (replacement !== undefined) {
+      body = replacement;
+      end = replacement.length;
+      modified = true;
+    } else if (
+      trimmed.startsWith("action=") &&
+      ACTION_SESSION_REQUIRED_RE.test(trimmed)
+    ) {
+      body = "Terminal session was not specified.";
+      end = body.length;
+      modified = true;
+    } else if (
+      trimmed.startsWith("Input exceeds ") &&
+      INPUT_EXCEEDS_MAX_BYTES_RE.test(trimmed)
+    ) {
+      body = "Terminal input is too large.";
+      end = body.length;
+      modified = true;
+    }
+  } else if (
+    output.startsWith("Input exceeds ") &&
+    INPUT_EXCEEDS_MAX_BYTES_RE.test(output.slice(0, end))
+  ) {
+    body = "Terminal input is too large.";
+    end = body.length;
+    modified = true;
+  }
+
+  if (endsWithAt(body, end, PID_GUIDANCE_SUFFIX)) {
+    body = body.slice(0, end - PID_GUIDANCE_SUFFIX.length) + ".";
+    end = body.length;
+    modified = true;
+  }
+
+  for (
+    let i = 0;
+    i < AGENT_ONLY_TERMINAL_GUIDANCE_LITERAL_SUFFIXES.length;
+    i++
+  ) {
+    const suffix = AGENT_ONLY_TERMINAL_GUIDANCE_LITERAL_SUFFIXES[i];
+    if (endsWithAt(body, end, suffix)) {
+      const before = end - suffix.length;
+      if (before > 0 && isJsWhitespace(body.charCodeAt(before - 1))) {
+        let nextEnd = before - 1;
+        while (nextEnd > 0 && isJsWhitespace(body.charCodeAt(nextEnd - 1))) {
+          nextEnd--;
+        }
+        end = nextEnd;
+        modified = true;
+      }
+    }
+  }
+
+  for (let i = 0; i < CLOUD_UNAVAILABLE_AGENT_GUIDANCE.length; i++) {
+    const suffix = CLOUD_UNAVAILABLE_AGENT_GUIDANCE[i];
+    if (endsWithAt(body, end, suffix)) {
+      end -= suffix.length;
+      modified = true;
+      break;
+    }
+  }
+
+  if (!modified) return output;
+  return body.slice(0, end) + output.slice(origEnd);
 }
 
 // ---------------------------------------------------------------------------

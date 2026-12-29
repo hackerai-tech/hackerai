@@ -23,6 +23,11 @@ import {
 import { trackForegroundCommand } from "../utils/foreground-commands";
 import { SandboxFileNotFoundError } from "../utils/sandbox-file-errors";
 import { SandboxNotRunningError } from "../utils/e2b-errors";
+import {
+  CloudAcquisitionBudget,
+  CloudAcquisitionBudgetExhaustedError,
+  CloudAcquisitionTimeoutError,
+} from "../utils/cloud-acquisition-budget";
 
 const mockUploadSandboxFileToConvex =
   uploadSandboxFileToConvex as jest.MockedFunction<
@@ -58,7 +63,7 @@ function makeContext(overrides: Partial<ToolContext> = {}): ToolContext {
     userID: "user-1",
     chatId: "chat-1",
     assistantMessageId: "assistant-1",
-    ptySessionManager: {} as never,
+    ptySessionManager: { waitForLateSaves: async () => {} } as never,
     mode: "agent",
     modelName: "model-grok-4.6",
     subscription: "pro",
@@ -684,12 +689,136 @@ describe("get_terminal_files", () => {
     },
   );
 
+  const setupWarning = {
+    setup_stage: "initial_acquisition",
+    abort_signal_aborted: false,
+    chat_id: "chat-1",
+    trigger_run_id: null,
+    requested_file_count: 1,
+  };
+
+  it("labels a delivery refused during a real readiness cooldown", async () => {
+    const budget = new CloudAcquisitionBudget();
+    budget.recordReadinessFailure({ userId: "user-1" });
+    const acquire = jest.fn();
+    const context = makeContext();
+    const getSandbox = jest
+      .mocked(context.sandboxManager.getSandbox)
+      .mockImplementation(() => budget.run(acquire, { userId: "user-1" }));
+
+    const result = await runTool(createGetTerminalFiles(context), {
+      files: ["/secret/file"],
+    });
+
+    expect(result).toMatchObject({
+      files: [],
+      failedFiles: [
+        {
+          path: "/secret/file",
+          reason: expect.stringContaining("temporarily unavailable"),
+        },
+      ],
+    });
+    expect(getSandbox).toHaveBeenCalledTimes(1);
+    expect(acquire).not.toHaveBeenCalled();
+    // Strict equality also proves no retry time or other error field is logged.
+    expect(jest.mocked(logger.warn).mock.calls).toStrictEqual([
+      [
+        "agent_file_delivery_setup_failed",
+        { ...setupWarning, cloud_availability_state: "cooldown" },
+      ],
+    ]);
+  });
+
+  const disabledError = () =>
+    new CloudAcquisitionBudgetExhaustedError(new Error("PRIVATE cause"), {
+      kind: "disabled",
+      reason: "authorization",
+    });
+
+  it.each<[string, () => Error, "disabled" | undefined]>([
+    ["disabled cloud tools", disabledError, "disabled"],
+    [
+      "a typed error nested as a cause",
+      () => new Error("PRIVATE wrapper", { cause: disabledError() }),
+      undefined,
+    ],
+    [
+      "an untyped error with matching fields",
+      () =>
+        Object.assign(new Error("PRIVATE lookalike"), {
+          name: "CloudAcquisitionBudgetExhaustedError",
+          retryAfterMs: 1_000,
+        }),
+      undefined,
+    ],
+    [
+      "an acquisition timeout",
+      () => new CloudAcquisitionTimeoutError("connect"),
+      undefined,
+    ],
+    [
+      "a malformed retry time",
+      () =>
+        new CloudAcquisitionBudgetExhaustedError(undefined, {
+          kind: "cooldown",
+          retryAfterMs: Number.NaN,
+        }),
+      undefined,
+    ],
+    [
+      "contradictory states",
+      () => Object.assign(disabledError(), { retryAfterMs: 1_000 }),
+      undefined,
+    ],
+    [
+      "an unreadable state",
+      () =>
+        Object.defineProperty(disabledError(), "disabledReason", {
+          get: () => {
+            throw new Error("PRIVATE getter");
+          },
+        }),
+      undefined,
+    ],
+  ])(
+    "bounds the cloud availability label for %s",
+    async (_case, makeError, state) => {
+      const context = makeContext();
+      const error = makeError();
+      jest
+        .mocked(context.sandboxManager.getSandbox)
+        .mockRejectedValueOnce(error);
+
+      const result = await runTool(createGetTerminalFiles(context), {
+        files: ["/secret/file"],
+      });
+
+      expect(result).toMatchObject({
+        files: [],
+        failedFiles: [{ path: "/secret/file", reason: error.message }],
+      });
+      expect(jest.mocked(logger.warn).mock.calls).toStrictEqual([
+        [
+          "agent_file_delivery_setup_failed",
+          state
+            ? { ...setupWarning, cloud_availability_state: state }
+            : setupWarning,
+        ],
+      ]);
+    },
+  );
+
   it("distinguishes sandbox reacquisition after foreground commands without retrying", async () => {
     const context = makeContext();
     jest
       .mocked(context.sandboxManager.getSandbox)
       .mockResolvedValueOnce({ sandbox: { id: "sandbox-1" } } as never)
-      .mockRejectedValueOnce(new Error("PRIVATE reacquisition"));
+      .mockRejectedValueOnce(
+        new CloudAcquisitionBudgetExhaustedError(
+          new Error("PRIVATE reacquisition"),
+        ),
+      );
     let finish!: () => void;
     const command = trackForegroundCommand(
       context,
@@ -721,6 +850,10 @@ describe("get_terminal_files", () => {
           abort_signal_aborted: false,
           requested_file_count: 1,
         }),
+      );
+      // The availability label describes the initial acquisition only.
+      expect(jest.mocked(logger.warn).mock.calls[0][1]).not.toHaveProperty(
+        "cloud_availability_state",
       );
     } finally {
       finish();
@@ -823,7 +956,7 @@ describe("get_terminal_files", () => {
     }
   });
 
-  it.each(["cloud", "desktop", "remote-connection"] as const)(
+  it.each(["cloud", "desktop"] as const)(
     "retains the original stored file when a %s stream disconnects",
     async (type) => {
       mockUploadSandboxFileToConvex.mockResolvedValue({
@@ -1429,6 +1562,108 @@ describe("get_terminal_files", () => {
         delivered_file_count: 1,
         failed_file_count: 1,
         failure_phase_counts: { unknown: 1 },
+      }),
+    );
+  });
+
+  it("times failed uploads but not the reconnect when a delivery partly fails and is stopped", async () => {
+    let now = 0;
+    const controller = new AbortController();
+    const machine = (id: string) => ({
+      sandbox: { sandboxKind: "centrifugo", getConnectionId: () => id },
+    });
+    const base = makeContext();
+    const context = makeContext({
+      sandboxManager: {
+        ...base.sandboxManager,
+        getSandbox: jest
+          .fn()
+          .mockResolvedValueOnce(machine("old"))
+          .mockResolvedValue(machine("new")),
+        recoverLocalConnection: jest.fn(async () => {
+          now += 4_000;
+          return machine("new");
+        }),
+      } as never,
+    });
+    const upload =
+      (uploadMs: number, failure?: () => Error) =>
+      async (args: Parameters<typeof uploadSandboxFileToConvex>[0]) => {
+        args.onPhase?.("file_metadata");
+        now += 500;
+        args.onPhase?.("transfer");
+        now += uploadMs;
+        if (failure) throw failure();
+        args.onPhase?.("file_registration");
+        now += 100;
+        return {
+          url: "https://files.example/private",
+          fileId: "stored" as never,
+          name: "stored.txt",
+          mediaType: "text/plain",
+          tokens: 0,
+          sizeBytes: 1024 * 1024,
+        };
+      };
+    mockUploadSandboxFileToConvex
+      .mockImplementationOnce(upload(1_000))
+      .mockImplementationOnce(
+        upload(2_000, () => new LocalCommandRelayUnsubscribedError("old")),
+      )
+      .mockImplementationOnce(
+        upload(3_000, () => {
+          controller.abort(new Error("Canceled"));
+          return new Error("PRIVATE");
+        }),
+      );
+    const clock = jest.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await runTool(
+        createGetTerminalFiles(context),
+        { files: ["/stored.txt", "/lost.txt", "/unattempted.txt"] },
+        controller.signal,
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(phLogger.event).toHaveBeenCalledTimes(1);
+    const [, fields] = jest.mocked(phLogger.event).mock.calls[0];
+    expect(fields).toMatchObject({
+      delivered_file_count: 1,
+      failed_file_count: 2,
+      duration_ms: 11_600,
+      upload_duration_ms: 1_000 + 2_000 + 3_000,
+      file_overhead_duration_ms: 3 * 500 + 100 + 4_000,
+      // Exactly 1 MiB, from the only delivered file.
+      largest_delivered_size_group: "gt_100_kib_lte_1_mib",
+      total_delivered_size_group: "gt_100_kib_lte_1_mib",
+    });
+    expect(JSON.stringify(fields)).not.toMatch(/PRIVATE|\.txt|1048576/);
+  });
+
+  it("reports the wait and zero file time when setup fails", async () => {
+    let now = 0;
+    const context = makeContext();
+    jest
+      .mocked(context.sandboxManager.getSandbox)
+      .mockImplementationOnce(async () => {
+        now += 7_000;
+        throw new Error("Setup failed");
+      });
+    const clock = jest.spyOn(performance, "now").mockImplementation(() => now);
+    try {
+      await runTool(createGetTerminalFiles(context), { files: ["/one.txt"] });
+    } finally {
+      clock.mockRestore();
+    }
+    expect(phLogger.event).toHaveBeenLastCalledWith(
+      "agent_file_delivery_completed",
+      expect.objectContaining({
+        duration_ms: 7_000,
+        upload_duration_ms: 0,
+        file_overhead_duration_ms: 0,
+        largest_delivered_size_group: "none",
+        total_delivered_size_group: "none",
       }),
     );
   });

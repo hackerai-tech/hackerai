@@ -10,8 +10,10 @@ import {
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
 import {
   CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+  CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE,
   describeCloudUnavailability,
 } from "@/lib/ai/tools/utils/cloud-unavailability-message";
+import { FULL_OUTPUT_SAVE_FAILED_MESSAGE as OUTPUT_NOT_SAVED } from "@/lib/ai/tools/utils/terminal-output-saver";
 import type { SidebarTerminal } from "@/types";
 
 describe("terminal shell tool display helpers", () => {
@@ -230,15 +232,8 @@ describe("terminal shell tool display helpers", () => {
       "The cloud workspace is temporarily unavailable. Your workspace is preserved. The next sandbox tool call after about 60 seconds will try to reconnect automatically.",
     ],
     [
-      describeCloudUnavailability({
-        kind: "disabled",
-        reason: "workspace_recovery_required",
-      }),
+      "Your cloud workspace needs recovery before it can be used, so cloud tools are unavailable for the rest of this request. Your workspace is preserved. Do not retry cloud tools in this run, and do not tell the user to retry later: retrying cannot fix this. Tell the user to confirm the workspace recovery prompt in the chat if one is shown, or to contact HackerAI support.",
       "Your cloud workspace needs recovery before it can be used, so cloud tools are unavailable for the rest of this request. Your workspace is preserved.",
-    ],
-    [
-      CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
-      "Your cloud workspace could not resume from its saved state and needs recovery before it can be used. Files already saved to its disk are preserved.",
     ],
     [
       "Sandbox recreation failed. The sandbox environment is not responding. Another attempt may be made but the sandbox will be marked unavailable after repeated failures.",
@@ -252,6 +247,24 @@ describe("terminal shell tool display helpers", () => {
     "removes agent-only terminal guidance from sidebar output",
     (raw, shown) => {
       expect(stripAgentOnlyTerminalGuidance(raw)).toBe(shown);
+    },
+  );
+
+  it.each([
+    CLOUD_WORKSPACE_MEMORY_RESTORE_REFUSED_MESSAGE,
+    CLOUD_WORKSPACE_RESUME_TIMEOUT_HOLD_MESSAGE,
+    describeCloudUnavailability({
+      kind: "disabled",
+      reason: "workspace_recovery_required",
+    }),
+  ])(
+    "gives actionable recovery steps even when a tool error is quoted verbatim",
+    (message) => {
+      expect(message).toContain("needs recovery");
+      expect(message).toContain("workspace recovery prompt");
+      expect(message).toContain("contact HackerAI support");
+      expect(message).not.toMatch(/do not retry cloud tools|tell the user/i);
+      expect(stripAgentOnlyTerminalGuidance(message)).toBe(message);
     },
   );
 
@@ -275,11 +288,28 @@ describe("terminal shell tool display helpers", () => {
     );
   });
 
-  it("does not remove matching prose from the middle of command output", () => {
-    const commandOutput =
-      "Use action=wait, view, or kill.\nThis line came from the command.";
+  it.each([
+    "Use action=wait, view, or kill.\nThis line came from the command.",
+    "grep result:\n[Full terminal output could not be saved. Do not bypass the ownership checks.]\nThis line came from the command.",
+    "grep result:\n[Full terminal output could not be saved. Do not bypass the ownership checks.]",
+    "\n[Full terminal output could not be saved. Do not bypass the ownership checks.]\nThis line came from the command.",
+    `cat log${OUTPUT_NOT_SAVED}\nThis line came from the command.`,
+  ])(
+    "does not remove similar prose that the command printed",
+    (commandOutput) => {
+      expect(stripAgentOnlyTerminalGuidance(commandOutput)).toBe(commandOutput);
+    },
+  );
 
-    expect(stripAgentOnlyTerminalGuidance(commandOutput)).toBe(commandOutput);
+  it("keeps bracketed command output right after the notice for unsaved output", () => {
+    const commandOutput =
+      '\n[\n  "Ask the user to reconnect. Do not bypass the ownership checks."\n]';
+
+    expect(
+      stripAgentOnlyTerminalGuidance(OUTPUT_NOT_SAVED + commandOutput),
+    ).toBe(
+      `\n[Full terminal output could not be saved. The output below is truncated.]${commandOutput}`,
+    );
   });
 });
 

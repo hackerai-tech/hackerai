@@ -1,6 +1,12 @@
 import "@testing-library/jest-dom";
 import { act, render, screen } from "@testing-library/react";
+import type { UIMessageStreamWriter } from "ai";
+import { MessagePartHandler } from "../MessagePartHandler";
 import { SummarizationStatusDivider } from "../SummarizationStatusDivider";
+import {
+  writeSummarizationCompleted,
+  writeSummarizationFailed,
+} from "@/lib/utils/stream-writer-utils";
 import {
   __resetVisualActivityForTests,
   __setDesktopWindowVisibleForTests,
@@ -40,7 +46,6 @@ describe("SummarizationStatusDivider", () => {
     expect(
       screen.getByText("Compacting context · This can take a few minutes"),
     ).toBeVisible();
-    expect(screen.queryByText(/stop the task/)).not.toBeInTheDocument();
     expect(
       screen.queryByLabelText("Time spent preparing"),
     ).not.toBeInTheDocument();
@@ -208,5 +213,38 @@ describe("SummarizationStatusDivider", () => {
       __resetVisualActivityForTests();
       jest.useRealTimers();
     }
+  });
+
+  it("replaces the failure line when a later summary succeeds in the same answer", () => {
+    const written: any[] = [];
+    const writer = {
+      write: (part: unknown) => written.push(part),
+    } as unknown as UIMessageStreamWriter;
+    writeSummarizationFailed(writer, 1);
+    writeSummarizationCompleted(writer, 1);
+    const [failed, completed] = written;
+    // One id, so the stream updates the same part instead of adding another.
+    expect(completed.id).toBe(failed.id);
+
+    const terminalOutput = new Map<string, string>();
+    const row = (part: any) => (
+      <MessagePartHandler
+        message={{ id: "answer-1", role: "assistant", parts: [part] }}
+        part={part}
+        partIndex={0}
+        status="streaming"
+        terminalOutputByToolCallId={terminalOutput}
+      />
+    );
+    const { rerender } = render(row(failed));
+    expect(
+      screen.getByText(/Couldn’t summarize earlier messages/),
+    ).toBeVisible();
+
+    rerender(row(completed));
+    expect(screen.getByText("Context automatically compacted")).toBeVisible();
+    expect(
+      screen.queryByText(/Couldn’t summarize earlier messages/),
+    ).not.toBeInTheDocument();
   });
 });

@@ -2,6 +2,7 @@ import "@testing-library/jest-dom";
 import { beforeEach, expect, it, jest } from "@jest/globals";
 import { fireEvent, render, screen } from "@testing-library/react";
 import { resetMockConvexQueries, setMockQueryResult } from "convex/react";
+import { LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT } from "@/lib/chat/tool-abort-utils";
 const mockOpen = jest.fn();
 const mockContent = jest.fn();
 jest.mock("@/app/hooks/useToolSidebar", () => ({
@@ -159,6 +160,26 @@ it.each([
       summary: expect.any(String),
       nextStep: expect.any(String),
     }),
+  );
+});
+it.each([
+  ["list_reports", "Report reading interrupted"],
+  ["get_report", "Report reading interrupted"],
+  ["update_vulnerability_report", "Report update needs attention"],
+] as const)("explains an interrupted %s", (toolName, action) => {
+  render(
+    <ReportToolHandler
+      status="ready"
+      toolName={toolName}
+      part={{
+        toolCallId: "tool-1",
+        state: "output-error",
+        errorText: LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT,
+      }}
+    />,
+  );
+  expect(mockContent).toHaveBeenLastCalledWith(
+    expect.objectContaining({ action }),
   );
 });
 it("renders update progress and does not claim a malformed success", () => {

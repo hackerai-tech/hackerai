@@ -1,12 +1,5 @@
 import Image from "next/image";
-import React, {
-  useState,
-  memo,
-  useMemo,
-  useCallback,
-  useEffect,
-  useRef,
-} from "react";
+import React, { useState, memo, useCallback, useEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { useAction } from "convex/react";
 import { ConvexError } from "convex/values";
@@ -24,6 +17,257 @@ import { isAbortError } from "../hooks/useFileUrlCache";
 
 const IMAGE_PREFETCH_ROOT_MARGIN = "300px";
 
+interface FilePreviewCardProps {
+  partId: string;
+  icon: React.ReactNode;
+  fileName: string;
+  subtitle: string;
+  url?: string;
+  fileId?: string;
+  downloadingFile: boolean;
+  onDownloadClick: (fileName: string) => void;
+}
+
+const FilePreviewCard = memo(function FilePreviewCard({
+  partId,
+  icon,
+  fileName,
+  subtitle,
+  url,
+  fileId,
+  downloadingFile,
+  onDownloadClick,
+}: FilePreviewCardProps) {
+  const content = (
+    <div className="flex flex-row items-center gap-2">
+      <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-[#FF5588] flex items-center justify-center">
+        {icon}
+      </div>
+      <div className="overflow-hidden flex-1">
+        <div dir="auto" className="truncate font-semibold text-sm text-left">
+          {fileName}
+        </div>
+        <div className="text-muted-foreground truncate text-xs text-left">
+          {subtitle}
+        </div>
+      </div>
+      {(url || fileId) && (
+        <div className="flex items-center justify-center w-6 h-6 rounded-md border border-border opacity-0 group-hover:opacity-100 transition-opacity">
+          <Download className="w-4 h-4 text-muted-foreground" />
+        </div>
+      )}
+    </div>
+  );
+
+  if (url || fileId) {
+    return (
+      <button
+        key={partId}
+        onClick={() => onDownloadClick(fileName)}
+        disabled={downloadingFile}
+        className="group p-2 w-full max-w-80 min-w-64 border rounded-lg bg-background hover:bg-secondary transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+        type="button"
+        aria-label={`Download ${fileName}`}
+      >
+        {content}
+      </button>
+    );
+  }
+
+  return (
+    <div
+      key={partId}
+      className="p-2 w-full max-w-80 min-w-64 border rounded-lg bg-background"
+    >
+      {content}
+    </div>
+  );
+});
+
+interface ConvexFilePartProps {
+  part: FilePart;
+  partId: string;
+  partIndex: number;
+  totalFileParts: number;
+  fileUrl: string | null;
+  urlError: string | null;
+  failedImageUrl: string | null;
+  showsInlineImage: boolean;
+  canLoadImage: boolean;
+  downloadingFile: boolean;
+  setPlaceholderNode: (node: HTMLDivElement | null) => void;
+  onDownloadClick: (fileName: string) => void;
+  onSelectImage: (image: { src: string; alt: string }) => void;
+  onImageError: (failedUrl: string) => void;
+}
+
+const ConvexFilePart = memo(function ConvexFilePart({
+  part,
+  partId,
+  partIndex,
+  totalFileParts,
+  fileUrl,
+  urlError,
+  failedImageUrl,
+  showsInlineImage,
+  canLoadImage,
+  downloadingFile,
+  setPlaceholderNode,
+  onDownloadClick,
+  onSelectImage,
+  onImageError,
+}: ConvexFilePartProps) {
+  // Show error state if URL fetch failed
+  if (urlError) {
+    return (
+      <FilePreviewCard
+        partId={partId}
+        icon={<AlertCircle className="h-6 w-6 text-red-500" />}
+        fileName={part.name || part.filename || "Unknown file"}
+        subtitle={urlError}
+        url={undefined}
+        fileId={undefined}
+        downloadingFile={downloadingFile}
+        onDownloadClick={onDownloadClick}
+      />
+    );
+  }
+
+  // Use the fetched URL or the URL from props. A stored image shows only
+  // its resolved URL; part.url may be stale or no longer authorized.
+  const actualUrl =
+    (showsInlineImage && part.fileId ? fileUrl : fileUrl || part.url) ||
+    undefined;
+
+  if (part.storage === "local-desktop") {
+    return (
+      <LocalFilePreviewCard
+        fileName={part.name || part.filename || "Local file"}
+      />
+    );
+  }
+
+  if (!actualUrl && !part.fileId) {
+    // Error state for files without URLs or storage references
+    return (
+      <FilePreviewCard
+        partId={partId}
+        icon={<AlertCircle className="h-6 w-6 text-red-500" />}
+        fileName={part.name || part.filename || "Unknown file"}
+        subtitle="File not available"
+        url={undefined}
+        fileId={undefined}
+        downloadingFile={downloadingFile}
+        onDownloadClick={onDownloadClick}
+      />
+    );
+  }
+
+  // An image the browser could not display falls back to its file card.
+  const imageFailed = Boolean(actualUrl) && actualUrl === failedImageUrl;
+
+  // Handle image files - resolve fetchable URLs before showing a real error
+  if (showsInlineImage && !imageFailed) {
+    if (!actualUrl) {
+      if (part.fileId) {
+        const isMultipleImages = totalFileParts > 1;
+        const loadingClass = isMultipleImages
+          ? "h-32 w-32"
+          : "h-36 w-36 max-w-64";
+
+        return (
+          <div
+            key={partId}
+            ref={setPlaceholderNode}
+            className="overflow-hidden rounded-lg"
+          >
+            <div
+              className={`${loadingClass} bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden rounded-lg`}
+              aria-label={`Loading ${part.name || part.filename || "image"}`}
+              role="status"
+            >
+              {canLoadImage ? (
+                <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none text-muted-foreground" />
+              ) : null}
+            </div>
+          </div>
+        );
+      }
+
+      return (
+        <FilePreviewCard
+          partId={partId}
+          icon={<AlertCircle className="h-6 w-6 text-red-500" />}
+          fileName={part.name || part.filename || "Unknown image"}
+          subtitle="Image URL not available"
+          url={undefined}
+          fileId={undefined}
+          downloadingFile={downloadingFile}
+          onDownloadClick={onDownloadClick}
+        />
+      );
+    }
+
+    const altText = part.name || `Uploaded image ${partIndex + 1}`;
+    const isMultipleImages = totalFileParts > 1;
+
+    // Different styling for single vs multiple images
+    const containerClass = isMultipleImages
+      ? "overflow-hidden rounded-lg"
+      : "overflow-hidden rounded-lg max-w-64";
+
+    const innerContainerClass =
+      "bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden";
+
+    const buttonClass = isMultipleImages
+      ? "overflow-hidden rounded-lg"
+      : "overflow-hidden rounded-lg w-full";
+
+    const imageClass = isMultipleImages
+      ? "aspect-square object-cover object-center h-32 w-32 rounded-se-2xl rounded-ee-sm overflow-hidden transition-opacity duration-300 opacity-100"
+      : "w-full h-auto max-h-96 max-w-64 object-contain rounded-lg transition-opacity duration-300 opacity-100";
+
+    return (
+      <div key={partId} className={containerClass}>
+        <div className={innerContainerClass}>
+          <button
+            onClick={() => onSelectImage({ src: actualUrl, alt: altText })}
+            className={buttonClass}
+            aria-label={`View ${altText} in full size`}
+            type="button"
+          >
+            <Image
+              src={actualUrl}
+              alt={altText}
+              width={902}
+              height={2048}
+              loading="lazy"
+              decoding="async"
+              className={imageClass}
+              style={{ maxWidth: "100%", height: "auto" }}
+              onError={() => onImageError(actualUrl)}
+            />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Handle all non-image files with the new UI.
+  return (
+    <FilePreviewCard
+      partId={partId}
+      icon={<File className="h-6 w-6 text-white" />}
+      fileName={part.name || part.filename || "Document"}
+      subtitle="Document"
+      url={actualUrl}
+      fileId={part.fileId}
+      downloadingFile={downloadingFile}
+      onDownloadClick={onDownloadClick}
+    />
+  );
+});
+
 const FilePartRendererComponent = ({
   part,
   partIndex,
@@ -38,7 +282,9 @@ const FilePartRendererComponent = ({
   // Use ref to access cache without adding to useEffect dependencies
   // This prevents re-renders from triggering URL refetches
   const fileUrlCacheRef = useRef(fileUrlCache);
-  fileUrlCacheRef.current = fileUrlCache;
+  useEffect(() => {
+    fileUrlCacheRef.current = fileUrlCache;
+  }, [fileUrlCache]);
   // Changes when authentication does, so a waiting image loads again.
   const loadImageUrl = fileUrlCache?.loadImageUrl;
 
@@ -199,248 +445,33 @@ const FilePartRendererComponent = ({
     [downloadAttachment, part.fileId, part.url, part.sizeBytes, part.size],
   );
 
-  // Memoize file preview component to prevent unnecessary re-renders
-  const FilePreviewCard = useMemo(() => {
-    const PreviewCard = ({
-      partId,
-      icon,
-      fileName,
-      subtitle,
-      url,
-      fileId,
-    }: {
-      partId: string;
-      icon: React.ReactNode;
-      fileName: string;
-      subtitle: string;
-      url?: string;
-      fileId?: string;
-    }) => {
-      const content = (
-        <div className="flex flex-row items-center gap-2">
-          <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg bg-[#FF5588] flex items-center justify-center">
-            {icon}
-          </div>
-          <div className="overflow-hidden flex-1">
-            <div
-              dir="auto"
-              className="truncate font-semibold text-sm text-left"
-            >
-              {fileName}
-            </div>
-            <div className="text-muted-foreground truncate text-xs text-left">
-              {subtitle}
-            </div>
-          </div>
-          {(url || fileId) && (
-            <div className="flex items-center justify-center w-6 h-6 rounded-md border border-border opacity-0 group-hover:opacity-100 transition-opacity">
-              <Download className="w-4 h-4 text-muted-foreground" />
-            </div>
-          )}
-        </div>
-      );
+  const handleImageError = useCallback((failedUrl: string) => {
+    setFailedImageUrl(failedUrl);
+    setSelectedImage((current) =>
+      current?.src === failedUrl ? null : current,
+    );
+  }, []);
 
-      if (url || fileId) {
-        return (
-          <button
-            key={partId}
-            onClick={() => handleNonImageFileClick(fileName)}
-            disabled={downloadingFile}
-            className="group p-2 w-full max-w-80 min-w-64 border rounded-lg bg-background hover:bg-secondary transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-            type="button"
-            aria-label={`Download ${fileName}`}
-          >
-            {content}
-          </button>
-        );
-      }
-
-      return (
-        <div
-          key={partId}
-          className="p-2 w-full max-w-80 min-w-64 border rounded-lg bg-background"
-        >
-          {content}
-        </div>
-      );
-    };
-    PreviewCard.displayName = "FilePreviewCard";
-    return PreviewCard;
-  }, [handleNonImageFileClick, downloadingFile]);
-
-  // Memoize ConvexFilePart to prevent unnecessary re-renders
-  const ConvexFilePart = memo(
-    ({ part, partId }: { part: FilePart; partId: string }) => {
-      // Show error state if URL fetch failed
-      if (urlError) {
-        return (
-          <FilePreviewCard
-            partId={partId}
-            icon={<AlertCircle className="h-6 w-6 text-red-500" />}
-            fileName={part.name || part.filename || "Unknown file"}
-            subtitle={urlError}
-            url={undefined}
-            fileId={undefined}
-          />
-        );
-      }
-
-      // Use the fetched URL or the URL from props. A stored image shows only
-      // its resolved URL; part.url may be stale or no longer authorized.
-      const actualUrl =
-        (showsInlineImage && part.fileId ? fileUrl : fileUrl || part.url) ||
-        undefined;
-
-      if (part.storage === "local-desktop") {
-        return (
-          <LocalFilePreviewCard
-            fileName={part.name || part.filename || "Local file"}
-          />
-        );
-      }
-
-      if (!actualUrl && !part.fileId) {
-        // Error state for files without URLs or storage references
-        return (
-          <FilePreviewCard
-            partId={partId}
-            icon={<AlertCircle className="h-6 w-6 text-red-500" />}
-            fileName={part.name || part.filename || "Unknown file"}
-            subtitle="File not available"
-            url={undefined}
-            fileId={undefined}
-          />
-        );
-      }
-
-      // An image the browser could not display falls back to its file card.
-      const imageFailed = Boolean(actualUrl) && actualUrl === failedImageUrl;
-
-      // Handle image files - resolve fetchable URLs before showing a real error
-      if (showsInlineImage && !imageFailed) {
-        if (!actualUrl) {
-          if (part.fileId) {
-            const isMultipleImages = totalFileParts > 1;
-            const loadingClass = isMultipleImages
-              ? "h-32 w-32"
-              : "h-36 w-36 max-w-64";
-
-            return (
-              <div
-                key={partId}
-                ref={setPlaceholderNode}
-                className="overflow-hidden rounded-lg"
-              >
-                <div
-                  className={`${loadingClass} bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden rounded-lg`}
-                  aria-label={`Loading ${part.name || part.filename || "image"}`}
-                  role="status"
-                >
-                  {canLoadImage ? (
-                    <Loader2 className="h-5 w-5 animate-spin motion-reduce:animate-none text-muted-foreground" />
-                  ) : null}
-                </div>
-              </div>
-            );
-          }
-
-          return (
-            <FilePreviewCard
-              partId={partId}
-              icon={<AlertCircle className="h-6 w-6 text-red-500" />}
-              fileName={part.name || part.filename || "Unknown image"}
-              subtitle="Image URL not available"
-              url={undefined}
-              fileId={undefined}
-            />
-          );
-        }
-
-        const altText = part.name || `Uploaded image ${partIndex + 1}`;
-        const isMultipleImages = totalFileParts > 1;
-
-        // Different styling for single vs multiple images
-        const containerClass = isMultipleImages
-          ? "overflow-hidden rounded-lg"
-          : "overflow-hidden rounded-lg max-w-64";
-
-        const innerContainerClass = isMultipleImages
-          ? "bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden"
-          : "bg-token-main-surface-secondary text-token-text-tertiary relative flex items-center justify-center overflow-hidden";
-
-        const buttonClass = isMultipleImages
-          ? "overflow-hidden rounded-lg"
-          : "overflow-hidden rounded-lg w-full";
-
-        const imageClass = isMultipleImages
-          ? "aspect-square object-cover object-center h-32 w-32 rounded-se-2xl rounded-ee-sm overflow-hidden transition-opacity duration-300 opacity-100"
-          : "w-full h-auto max-h-96 max-w-64 object-contain rounded-lg transition-opacity duration-300 opacity-100";
-
-        return (
-          <div key={partId} className={containerClass}>
-            <div className={innerContainerClass}>
-              <button
-                onClick={() =>
-                  setSelectedImage({ src: actualUrl, alt: altText })
-                }
-                className={buttonClass}
-                aria-label={`View ${altText} in full size`}
-                type="button"
-              >
-                <Image
-                  src={actualUrl}
-                  alt={altText}
-                  width={902}
-                  height={2048}
-                  loading="lazy"
-                  decoding="async"
-                  className={imageClass}
-                  style={{ maxWidth: "100%", height: "auto" }}
-                  onError={() => {
-                    setFailedImageUrl(actualUrl);
-                    setSelectedImage((current) =>
-                      current?.src === actualUrl ? null : current,
-                    );
-                  }}
-                />
-              </button>
-            </div>
-          </div>
-        );
-      }
-
-      // Handle all non-image files with the new UI.
-      return (
-        <FilePreviewCard
-          partId={partId}
-          icon={<File className="h-6 w-6 text-white" />}
-          fileName={part.name || part.filename || "Document"}
-          subtitle="Document"
-          url={actualUrl}
-          fileId={part.fileId}
-        />
-      );
-    },
-  );
-
-  ConvexFilePart.displayName = "ConvexFilePart";
-
-  // Memoize the rendered file part to prevent re-renders
-  const renderedFilePart = useMemo(() => {
-    const partId = `${messageId}-file-${partIndex}`;
-
-    // Check if this is a file part with either URL, fileId, or local metadata.
-    if (
-      part.url ||
-      part.fileId ||
-      part.storage === "local-desktop" ||
-      fileUrl
-    ) {
-      return <ConvexFilePart part={part} partId={partId} />;
-    }
-
-    // Fallback for unsupported file types
-    return (
+  const partId = `${messageId}-file-${partIndex}`;
+  const renderedFilePart =
+    part.url || part.fileId || part.storage === "local-desktop" || fileUrl ? (
+      <ConvexFilePart
+        part={part}
+        partId={partId}
+        partIndex={partIndex}
+        totalFileParts={totalFileParts}
+        fileUrl={fileUrl}
+        urlError={urlError}
+        failedImageUrl={failedImageUrl}
+        showsInlineImage={showsInlineImage}
+        canLoadImage={canLoadImage}
+        downloadingFile={downloadingFile}
+        setPlaceholderNode={setPlaceholderNode}
+        onDownloadClick={handleNonImageFileClick}
+        onSelectImage={setSelectedImage}
+        onImageError={handleImageError}
+      />
+    ) : (
       <FilePreviewCard
         partId={partId}
         icon={<File className="h-6 w-6 text-white" />}
@@ -448,21 +479,10 @@ const FilePartRendererComponent = ({
         subtitle="Document"
         url={part.url}
         fileId={part.fileId}
+        downloadingFile={downloadingFile}
+        onDownloadClick={handleNonImageFileClick}
       />
     );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    messageId,
-    partIndex,
-    part.url,
-    part.fileId,
-    fileUrl,
-    urlError,
-    failedImageUrl,
-    showsInlineImage,
-    canLoadImage,
-    FilePreviewCard,
-  ]);
 
   return (
     <>

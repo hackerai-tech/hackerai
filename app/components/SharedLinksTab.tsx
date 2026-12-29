@@ -141,7 +141,7 @@ const SharedLinksTab = () => {
             className="flex items-center justify-between p-4 rounded-lg border bg-card hover:bg-accent/50 transition-colors"
           >
             <div className="flex-1 min-w-0 mr-4">
-              <div className="font-medium truncate">
+              <div className="font-medium truncate" dir="auto">
                 {formatTaskTitle(chat.title)}
               </div>
               <div className="text-xs text-muted-foreground mt-1">

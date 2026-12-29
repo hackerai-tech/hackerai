@@ -8,34 +8,6 @@ import {
 } from "./lib/influencerAnalytics";
 
 const auth = { serviceKey: v.string() };
-export const recordVisit = mutation({
-  args: {
-    ...auth,
-    code: v.string(),
-    visitorId: v.string(),
-    visitId: v.string(),
-    timestamp: v.optional(v.number()),
-  },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    validateServiceKey(args.serviceKey);
-    if (!validVisitor(args.visitorId) || !validVisitor(args.visitId))
-      return null;
-    const partner = await ctx.db
-      .query("influencer_partners")
-      .withIndex("by_code", (q) => q.eq("code", args.code))
-      .unique();
-    if (!partner?.active) return null;
-    await queueInfluencerEvent(ctx, {
-      key: `visit:${args.visitId}`,
-      event: "influencer_link_visited",
-      visitor_id: args.visitorId,
-      code: partner.code,
-      timestamp: args.timestamp ?? Date.now(),
-    });
-    return null;
-  },
-});
 export const recordCheckout = mutation({
   args: {
     ...auth,

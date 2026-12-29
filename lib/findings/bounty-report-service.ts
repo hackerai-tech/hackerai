@@ -34,6 +34,15 @@ import {
   type BountyStep,
 } from "./bounty-report";
 import type { Cvss40Basis, Cvss40Breakdown } from "./cvss40";
+import { hasFindingCheckResult } from "./independent-check";
+import { renderFindingCheckMarkdown } from "./markdown";
+import {
+  collectCredentialValues,
+  createValueMatcher,
+  findSecrets,
+  redactSecrets,
+  SecretScanLimitError,
+} from "./secrets";
 
 const serviceKey = () => process.env.CONVEX_SERVICE_ROLE_KEY!;
 
@@ -66,7 +75,8 @@ export type BountyReportAgentInput = {
 
 export type BountyReportFailure = {
   success: false;
-  error: "not_found" | "conflict" | "invalid" | "too_large" | "blocked";
+  error:
+    "not_found" | "conflict" | "invalid" | "too_large" | "blocked" | "refuted";
   message: string;
   checks?: BountyCheck[];
 };
@@ -525,6 +535,585 @@ const loadCheckedReport = async (
   };
 };
 
+/** The finding's independent check, as the page and the download show it. */
+export type BountyReportCheck = { refuted: boolean; markdown: string };
+
+const KNOWN_AUTH_SCHEMES = new Set([
+  "bearer",
+  "basic",
+  "token",
+  "digest",
+  "negotiate",
+  "ntlm",
+  "apikey",
+]);
+const PROSE_AUTH_VALUES = new Set([
+  "absent",
+  "accepted",
+  "active",
+  "bypassed",
+  "checked",
+  "denied",
+  "disabled",
+  "empty",
+  "enabled",
+  "enforced",
+  "error",
+  "example",
+  "expired",
+  "failed",
+  "forbidden",
+  "hidden",
+  "inactive",
+  "invalid",
+  "masked",
+  "missing",
+  "needed",
+  "none",
+  "not",
+  "null",
+  "ok",
+  "omitted",
+  "optional",
+  "passed",
+  "pending",
+  "placeholder",
+  "present",
+  "redacted",
+  "rejected",
+  "removed",
+  "required",
+  "revoked",
+  "skipped",
+  "unauthorized",
+  "undefined",
+  "unknown",
+  "unset",
+  "valid",
+]);
+const INLINE_AUTH_HEADER =
+  /\b((?:proxy-)?authorization)["'`]?[ \t]*:[ \t]*["'`]?(bearer|basic|token|negotiate|ntlm|apikey)[ \t]+["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
+const INLINE_AUTH_START = /\b((?:proxy-)?authorization)["'`]?[ \t]*:[ \t]*/gi;
+const INLINE_DIGEST_START =
+  /\b(?:proxy-)?authorization["'`]?[ \t]*:[ \t]*["'`]?digest[ \t]+/gi;
+const INLINE_COOKIE_START = /\b((?:set-)?cookie)["'`]?[ \t]*:[ \t]*/gi;
+const INLINE_TOKEN_HEADER =
+  /\b((?:x-[A-Za-z0-9_-]{0,48}(?:api[_-]?key|token|secret|auth|session)[A-Za-z0-9_-]{0,48}|api[_-]?key))[ \t]*:[ \t]*["'`]?([^\s,;'"`)\]]{6,1024})["'`]?/gi;
+const INLINE_SIGNATURE_OR_CRED_PARAM =
+  /(?:^|[?&#;,\s])([A-Za-z0-9_.-]{0,64}(?:token|secret|passw(?:or)?d|passwd|pwd|api[_-]?key|apikey|jwt|bearer|session|sess(?:ion)?id|credential|private[_-]?key|signature)[A-Za-z0-9_.-]{0,64})=([^\s'"`)\]]{6,1024})/gi;
+const DIGEST_SENSITIVE_PARAM = /^(?:response|nonce|cnonce)$/i;
+const HEADER_TOKEN_NAME_STICKY = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)[ \t]*=/y;
+const COOKIE_NAME_STICKY = /([!#$%&'*+\-.^_`|~0-9A-Za-z]+)=/y;
+// Bare Cookie/Digest values may contain apostrophes, backticks, or internal
+// brackets; strip unmatched trailing ")" or "]" when prose wraps the header.
+const HEADER_BARE_VALUE_STICKY = /([^\s,;)\]]*)/y;
+const COOKIE_BARE_VALUE_STICKY = /([^\s,;]*)/y;
+const DIGEST_SEP_STICKY = /[ \t]*,[ \t]*/y;
+const COOKIE_SEP_STICKY = /[ \t]*;[ \t]*/y;
+
+const WITHHELD_CHECK_RESULT =
+  "Withheld: this result could not be scanned for secrets.";
+
+const stripTrailingPunctuation = (value: string) =>
+  value.replace(/[.,;:!?]+$/, "");
+
+const hasSurplusClosingBracket = (
+  value: string,
+  open: string,
+  close: string,
+) => {
+  if (!value.endsWith(close)) return false;
+  let balance = 0;
+  for (const ch of value) {
+    if (ch === open) balance++;
+    else if (ch === close) balance--;
+  }
+  return balance < 0;
+};
+
+const stripOuterWrapperQuote = (value: string, outerQuote: string) => {
+  let stripped = stripTrailingPunctuation(value);
+  while (
+    hasSurplusClosingBracket(stripped, "(", ")") ||
+    hasSurplusClosingBracket(stripped, "[", "]")
+  ) {
+    stripped = stripTrailingPunctuation(stripped.slice(0, -1));
+  }
+  if (outerQuote) {
+    if (stripped.endsWith(`\\${outerQuote}`)) {
+      return stripped.slice(0, -2);
+    }
+    if (stripped.endsWith(outerQuote)) {
+      return stripped.slice(0, -1);
+    }
+  }
+  return stripped;
+};
+
+const decodeJsonStringBody = (raw: string): string | undefined => {
+  if (!raw.includes("\\")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(`"${raw}"`);
+    return typeof parsed === "string" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+};
+
+const collectTailCredential = (
+  tail: string,
+  wrapper: string,
+  values: string[],
+): boolean => {
+  const trimmed = tail.trim();
+  if (!trimmed) return true;
+  const val = scanHeaderValue(trimmed, 0, HEADER_BARE_VALUE_STICKY);
+  if (!val.ok) return false;
+  if (val.quoted) {
+    addDecodedVariant(values, val.raw);
+    if (val.unescaped !== val.raw) {
+      addDecodedVariant(values, val.unescaped);
+    }
+  } else {
+    const stripped = stripOuterWrapperQuote(val.raw, wrapper);
+    if (stripped) addDecodedVariant(values, stripped);
+  }
+  return true;
+};
+
+const scanCookiePairs = (
+  text: string,
+  startPos: number,
+  wrapper: string,
+  isSetCookie: boolean,
+  values: string[],
+): boolean => {
+  let pos = startPos;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos++;
+  }
+  let pairIndex = 0;
+  while (pos < text.length) {
+    COOKIE_NAME_STICKY.lastIndex = pos;
+    const nameMatch = COOKIE_NAME_STICKY.exec(text);
+    if (!nameMatch) break;
+    pos = COOKIE_NAME_STICKY.lastIndex;
+    const val = scanHeaderValue(text, pos, COOKIE_BARE_VALUE_STICKY);
+    if (!val.ok) return false;
+    pos = val.next;
+    if (!isSetCookie || pairIndex === 0) {
+      const raw = val.quoted
+        ? val.raw
+        : stripOuterWrapperQuote(val.raw, wrapper);
+      addDecodedVariant(values, raw);
+      if (val.unescaped !== val.raw) {
+        addDecodedVariant(values, val.unescaped);
+      }
+      const jsonDecoded = decodeJsonStringBody(val.raw);
+      if (jsonDecoded !== undefined) addDecodedVariant(values, jsonDecoded);
+    }
+    pairIndex++;
+    if (isSetCookie) break;
+    COOKIE_SEP_STICKY.lastIndex = pos;
+    const sep = COOKIE_SEP_STICKY.exec(text);
+    if (!sep) break;
+    pos = COOKIE_SEP_STICKY.lastIndex;
+  }
+  return true;
+};
+
+const addDecodedVariant = (values: string[], raw: string) => {
+  const value = raw.trim();
+  if (!value) return;
+  values.push(value);
+  if (/%[0-9A-Fa-f]{2}/.test(value)) {
+    try {
+      const decoded = decodeURIComponent(value);
+      if (decoded !== value) values.push(decoded);
+    } catch {
+      // Not valid percent-encoding: keep the raw value.
+    }
+  }
+};
+
+/**
+ * Scan a quoted parameter/cookie value supporting backslash-escaped characters
+ * with no length cap. Returns `closed: false` if the closing quote is missing.
+ */
+const scanQuotedHeaderValue = (
+  text: string,
+  start: number,
+  quote: string,
+):
+  | { closed: true; raw: string; unescaped: string; next: number }
+  | { closed: false } => {
+  let i = start + 1;
+  let unescaped = "";
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\r" || ch === "\n") return { closed: false };
+    if (ch === "\\" && i + 1 < text.length) {
+      const nextCh = text[i + 1];
+      if (nextCh === "\r" || nextCh === "\n") return { closed: false };
+      unescaped += nextCh;
+      i += 2;
+      continue;
+    }
+    if (ch === quote) {
+      return {
+        closed: true,
+        raw: text.slice(start + 1, i),
+        unescaped,
+        next: i + 1,
+      };
+    }
+    unescaped += ch;
+    i++;
+  }
+  return { closed: false };
+};
+
+const scanHeaderValue = (
+  text: string,
+  pos: number,
+  bareRegex: RegExp,
+):
+  | { ok: true; quoted: boolean; raw: string; unescaped: string; next: number }
+  | { ok: false } => {
+  const ch = text[pos];
+  if (ch === '"' || ch === "'" || ch === "`") {
+    const scanned = scanQuotedHeaderValue(text, pos, ch);
+    if (!scanned.closed) return { ok: false };
+    return {
+      ok: true,
+      quoted: true,
+      raw: scanned.raw,
+      unescaped: scanned.unescaped,
+      next: scanned.next,
+    };
+  }
+  bareRegex.lastIndex = pos;
+  const bare = bareRegex.exec(text);
+  if (!bare) return { ok: false };
+  return {
+    ok: true,
+    quoted: false,
+    raw: bare[1],
+    unescaped: bare[1],
+    next: bareRegex.lastIndex,
+  };
+};
+
+/**
+ * Validator summaries and steps are prose, so headers often appear mid-sentence
+ * rather than at line start. Scan inline credential headers linearly with RFC
+ * token names, escaped-quote support, and no pair/length caps. Signals
+ * `incomplete: true` when parsing cannot finish safely so the caller withholds
+ * the prose instead of returning a partially scanned result.
+ */
+const preHeaderWrapperQuote = (text: string, index: number): string => {
+  if (index <= 0) return "";
+  const prev = text[index - 1];
+  return prev === '"' || prev === "'" || prev === "`" ? prev : "";
+};
+
+const scanDigestParams = (
+  text: string,
+  startPos: number,
+  wrapper: string,
+  values: string[],
+): boolean => {
+  let pos = startPos;
+  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+    pos++;
+  }
+  while (pos < text.length) {
+    HEADER_TOKEN_NAME_STICKY.lastIndex = pos;
+    const nameMatch = HEADER_TOKEN_NAME_STICKY.exec(text);
+    if (!nameMatch) break;
+    pos = HEADER_TOKEN_NAME_STICKY.lastIndex;
+    while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) {
+      pos++;
+    }
+    const val = scanHeaderValue(text, pos, HEADER_BARE_VALUE_STICKY);
+    if (!val.ok) return false;
+    pos = val.next;
+    if (DIGEST_SENSITIVE_PARAM.test(nameMatch[1])) {
+      const raw = val.quoted
+        ? val.raw
+        : stripOuterWrapperQuote(val.raw, wrapper);
+      addDecodedVariant(values, raw);
+      if (val.unescaped !== val.raw) {
+        addDecodedVariant(values, val.unescaped);
+      }
+    }
+    DIGEST_SEP_STICKY.lastIndex = pos;
+    const sep = DIGEST_SEP_STICKY.exec(text);
+    if (!sep) break;
+    pos = DIGEST_SEP_STICKY.lastIndex;
+  }
+  return true;
+};
+
+const extractInlineCheckCredentials = (
+  text: string,
+): { headerLines: string[]; values: string[]; incomplete: boolean } => {
+  const hasColon = text.includes(":");
+  const hasEquals = text.includes("=");
+  if (!hasColon && !hasEquals) {
+    return { headerLines: [], values: [], incomplete: false };
+  }
+  const headerLines: string[] = [];
+  const values: string[] = [];
+  if (hasColon) {
+    for (const match of text.matchAll(INLINE_AUTH_HEADER)) {
+      const token = stripTrailingPunctuation(match[3]);
+      if (token) headerLines.push(`${match[1]}: ${match[2]} ${token}`);
+    }
+    for (const match of text.matchAll(INLINE_AUTH_START)) {
+      const pos = (match.index ?? 0) + match[0].length;
+      if (pos >= text.length) continue;
+      const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
+      const ch = text[pos];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const scanned = scanQuotedHeaderValue(text, pos, ch);
+        if (!scanned.closed) {
+          return { headerLines, values, incomplete: true };
+        }
+        const jsonDecoded = decodeJsonStringBody(scanned.raw);
+        const candidates = [
+          scanned.raw.trim(),
+          scanned.unescaped.trim(),
+          ...(jsonDecoded !== undefined ? [jsonDecoded.trim()] : []),
+        ];
+        const firstMatch = candidates[0].match(/^([A-Za-z]+)[ \t]+(.+)$/);
+        const scheme = firstMatch?.[1]?.toLowerCase() ?? "";
+        if (firstMatch && KNOWN_AUTH_SCHEMES.has(scheme)) {
+          for (const candidate of new Set(candidates)) {
+            const tail = candidate.replace(/^[A-Za-z]+[ \t]+/, "");
+            if (scheme === "digest") {
+              if (!scanDigestParams(tail, 0, "", values)) {
+                return { headerLines, values, incomplete: true };
+              }
+            } else if (!collectTailCredential(tail, "", values)) {
+              return { headerLines, values, incomplete: true };
+            }
+          }
+          continue;
+        }
+        if (KNOWN_AUTH_SCHEMES.has(candidates[0].toLowerCase())) continue;
+        for (const candidate of new Set(candidates)) {
+          addDecodedVariant(values, candidate);
+        }
+        continue;
+      }
+      HEADER_BARE_VALUE_STICKY.lastIndex = pos;
+      const bare = HEADER_BARE_VALUE_STICKY.exec(text);
+      const raw = bare ? stripOuterWrapperQuote(bare[1], wrapper) : "";
+      if (!raw) continue;
+      const lower = raw.toLowerCase();
+      if (lower === "digest" || PROSE_AUTH_VALUES.has(lower)) continue;
+      if (KNOWN_AUTH_SCHEMES.has(lower)) {
+        let tokenPos = HEADER_BARE_VALUE_STICKY.lastIndex;
+        while (
+          tokenPos < text.length &&
+          (text[tokenPos] === " " || text[tokenPos] === "\t")
+        ) {
+          tokenPos++;
+        }
+        if (tokenPos >= text.length) continue;
+        const val = scanHeaderValue(text, tokenPos, HEADER_BARE_VALUE_STICKY);
+        if (!val.ok) {
+          return { headerLines, values, incomplete: true };
+        }
+        if (val.quoted) {
+          addDecodedVariant(values, val.raw);
+          if (val.unescaped !== val.raw) {
+            addDecodedVariant(values, val.unescaped);
+          }
+        } else {
+          const token = stripOuterWrapperQuote(val.raw, wrapper);
+          if (token) {
+            headerLines.push(`${match[1]}: ${raw} ${token}`);
+            addDecodedVariant(values, token);
+          }
+        }
+        continue;
+      }
+      headerLines.push(`${match[1]}: ${raw}`);
+    }
+    for (const match of text.matchAll(INLINE_DIGEST_START)) {
+      const startPos = (match.index ?? 0) + match[0].length;
+      const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
+      if (!scanDigestParams(text, startPos, wrapper, values)) {
+        return { headerLines, values, incomplete: true };
+      }
+    }
+    for (const match of text.matchAll(INLINE_COOKIE_START)) {
+      const pos = (match.index ?? 0) + match[0].length;
+      if (pos >= text.length) continue;
+      const isSetCookie = match[1].toLowerCase() === "set-cookie";
+      const ch = text[pos];
+      if (ch === '"' || ch === "'" || ch === "`") {
+        const scanned = scanQuotedHeaderValue(text, pos, ch);
+        if (!scanned.closed) {
+          return { headerLines, values, incomplete: true };
+        }
+        const jsonDecoded = decodeJsonStringBody(scanned.raw);
+        const bodies = new Set([
+          scanned.raw,
+          scanned.unescaped,
+          ...(jsonDecoded !== undefined ? [jsonDecoded] : []),
+        ]);
+        for (const body of bodies) {
+          if (!scanCookiePairs(body, 0, "", isSetCookie, values)) {
+            return { headerLines, values, incomplete: true };
+          }
+        }
+        continue;
+      }
+      const wrapper = preHeaderWrapperQuote(text, match.index ?? 0);
+      if (!scanCookiePairs(text, pos, wrapper, isSetCookie, values)) {
+        return { headerLines, values, incomplete: true };
+      }
+    }
+    for (const match of text.matchAll(INLINE_TOKEN_HEADER)) {
+      const token = stripTrailingPunctuation(match[2]);
+      if (token) headerLines.push(`${match[1]}: ${token}`);
+    }
+  }
+  if (hasEquals) {
+    for (const match of text.matchAll(INLINE_SIGNATURE_OR_CRED_PARAM)) {
+      const raw = match[2];
+      const stripped = stripTrailingPunctuation(raw);
+      if (stripped && stripped !== raw) {
+        addDecodedVariant(values, stripped);
+      }
+    }
+  }
+  return { headerLines, values, incomplete: false };
+};
+
+/**
+ * Redact raw check text fields before renderFindingCheckMarkdown flattens
+ * newlines and adds list prefixes, so line-anchored header and multipart
+ * secret patterns still match. Also cross-matches credentials from the finding,
+ * inline prose headers, and across check fields.
+ */
+const redactCheckForBounty = (
+  check: NonNullable<
+    FunctionReturnType<
+      typeof api.findingIndependentChecks.getLatestCheckForBackend
+    >
+  >,
+  findingSources: readonly string[],
+): string | undefined => {
+  if (!hasFindingCheckResult(check)) return undefined;
+  try {
+    const rawCheckSources = [
+      check.summary ?? "",
+      ...(check.steps ?? []),
+      ...(check.limitations ?? []),
+      ...(check.unverified_assumptions ?? []),
+    ];
+    const inline = rawCheckSources.map(extractInlineCheckCredentials);
+    if (inline.some((entry) => entry.incomplete)) {
+      return WITHHELD_CHECK_RESULT;
+    }
+    const inlineHeaders = inline.flatMap((entry) => entry.headerLines);
+    const inlineValues = inline.flatMap((entry) => entry.values);
+    const matcher = createValueMatcher([
+      ...[...findingSources, ...rawCheckSources, ...inlineHeaders].flatMap(
+        collectCredentialValues,
+      ),
+      ...inlineValues,
+    ]);
+    const redactText = (text: string) =>
+      redactSecrets(text, findSecrets(text, matcher), () => "<REDACTED>");
+    const redactedCheck = {
+      ...check,
+      evidence_refs: [],
+      ...(check.summary !== undefined
+        ? { summary: redactText(check.summary) }
+        : {}),
+      ...(check.steps ? { steps: check.steps.map(redactText) } : {}),
+      ...(check.limitations
+        ? { limitations: check.limitations.map(redactText) }
+        : {}),
+      ...(check.unverified_assumptions
+        ? {
+            unverified_assumptions:
+              check.unverified_assumptions.map(redactText),
+          }
+        : {}),
+    };
+    const markdown = renderFindingCheckMarkdown(redactedCheck);
+    return markdown ? redactText(markdown) : undefined;
+  } catch (error) {
+    if (error instanceof SecretScanLimitError)
+      return "Withheld: this result could not be scanned for secrets.";
+    throw error;
+  }
+};
+
+/**
+ * The finding's latest check result, or undefined without one. It is not part
+ * of the stored report, so it is redacted here: secrets of its own, and any
+ * the finding labels. Evidence paths are private to the sandbox and left out.
+ */
+const loadIndependentCheck = async (
+  userId: string,
+  chatId: string,
+  findingId: string,
+  reportFindingUpdatedAt: number,
+): Promise<BountyReportCheck | undefined> => {
+  const check = await getConvexClient().query(
+    api.findingIndependentChecks.getLatestCheckForBackend,
+    { serviceKey: serviceKey(), userId, findingId },
+  );
+  // An owned finding without a check returns status: "not_checked". Null means
+  // the finding is missing or inaccessible, so fail closed instead of silently
+  // omitting the check and refutation gate.
+  if (!check) {
+    throw new Error("Independent check is unavailable.");
+  }
+  if (!hasFindingCheckResult(check)) return undefined;
+  const finding = await readFinding(userId, chatId, findingId);
+  if (!finding) {
+    throw new Error("Independent check is unavailable.");
+  }
+  // Attach check text only when this report version matches the finding
+  // revision currently on record, so a verdict for claim B never attaches to
+  // report A. Preserve the refutation gate with empty markdown when refuted so
+  // closing or updating a refuted finding cannot bypass export confirmation.
+  if (reportFindingUpdatedAt !== finding.updated_at) {
+    return check.status === "refuted"
+      ? { refuted: true, markdown: "" }
+      : undefined;
+  }
+  // An outdated check evaluated an earlier revision whose removed credentials
+  // are no longer in the current finding; withhold its prose rather than
+  // risking disclosure, while preserving status and refutation confirmation.
+  const markdown = check.outdated
+    ? renderFindingCheckMarkdown({
+        status: check.status,
+        outdated: true,
+        finished_at: check.finished_at,
+        reason: check.reason,
+        summary:
+          "Check details withheld: this check evaluated an earlier revision of the finding and cannot be rescanned against that revision's credentials.",
+      })
+    : redactCheckForBounty(
+        check,
+        BOUNTY_RESTORE_FIELDS.map((field) => finding[field] ?? ""),
+      );
+  if (!markdown) return undefined;
+  return {
+    refuted: check.status === "refuted",
+    markdown,
+  };
+};
+
 /**
  * The stored report in the parts the report view lays out, with no value
  * restored. A row that no longer renders gives none; the view then shows
@@ -550,14 +1139,25 @@ export async function getBountyReportView({
   userId,
   findingId,
   version,
+  independentCheck = false,
 }: {
   userId: string;
   findingId: string;
   version?: number;
+  /** Include the finding's independent check, when this user may see it. */
+  independentCheck?: boolean;
 }) {
   const loaded = await loadCheckedReport(userId, findingId, version);
   if (!loaded) return failure("not_found", "The report is not available.");
   const { row, keptValues, checks, canExport } = loaded;
+  const check = independentCheck
+    ? await loadIndependentCheck(
+        userId,
+        row.chat_id,
+        findingId,
+        row.finding_updated_at,
+      )
+    : undefined;
   return {
     success: true as const,
     version: row.version,
@@ -568,6 +1168,7 @@ export async function getBountyReportView({
     checks,
     canExport,
     secrets: toSecretViews(row.secrets, keptValues),
+    ...(check && { independentCheck: check }),
   };
 }
 
@@ -578,12 +1179,14 @@ export async function setBountySecretDecision({
   version,
   secretId,
   decision,
+  independentCheck,
 }: {
   userId: string;
   findingId: string;
   version: number;
   secretId: string;
   decision: "redact" | "keep";
+  independentCheck?: boolean;
 }) {
   const result = await getConvexClient().mutation(
     api.findingBountyReports.setDecisionForBackend,
@@ -597,23 +1200,28 @@ export async function setBountySecretDecision({
     },
   );
   if (!result.success) return failure(result.error, result.message);
-  return getBountyReportView({ userId, findingId, version });
+  return getBountyReportView({ userId, findingId, version, independentCheck });
 }
 
 /**
  * The Markdown to download. Refused while a check blocks export, with the
  * same checks the view shows. Kept values are read again from the finding
  * and restored in memory only; a Keep whose value no longer matches its hash
- * is unresolved, so it blocks the download.
+ * is unresolved, so it blocks the download. A finding its independent check
+ * refuted is refused too, until the user confirms.
  */
 export async function renderBountyReportDownload({
   userId,
   findingId,
   version,
+  independentCheck = false,
+  confirmRefuted = false,
 }: {
   userId: string;
   findingId: string;
   version?: number;
+  independentCheck?: boolean;
+  confirmRefuted?: boolean;
 }) {
   const loaded = await loadCheckedReport(userId, findingId, version, false);
   if (!loaded) return failure("not_found", "The report is not available.");
@@ -624,9 +1232,28 @@ export async function renderBountyReportDownload({
       "Resolve the checklist before downloading the report.",
       checks,
     );
+  const check = independentCheck
+    ? await loadIndependentCheck(
+        userId,
+        row.chat_id,
+        findingId,
+        row.finding_updated_at,
+      )
+    : undefined;
+  if (check?.refuted && !confirmRefuted)
+    return failure(
+      "refuted",
+      "An independent check refuted this finding. Confirm to export it anyway.",
+    );
+  const withCheck = (report: string) => ({
+    success: true as const,
+    version: row.version,
+    markdown: check?.markdown
+      ? `${report.trimEnd()}\n\n## Independent check\n\n${check.markdown}\n`
+      : report,
+  });
   // With kept values, the rendering the checks were derived from.
-  if (restored !== undefined)
-    return { success: true as const, version: row.version, markdown: restored };
+  if (restored !== undefined) return withCheck(restored);
   let markdown;
   try {
     markdown = renderRedactedBountyReportMarkdown({
@@ -638,5 +1265,5 @@ export async function renderBountyReportDownload({
       return failure("invalid", error.message);
     throw error;
   }
-  return { success: true as const, version: row.version, markdown };
+  return withCheck(markdown);
 }

@@ -53,6 +53,10 @@ import {
   createStartFindingHunt,
 } from "./finding-hunts";
 import { createComposeBountyReport } from "./finding-bounty-report";
+import {
+  createCheckFindingIndependently,
+  type StartFindingCheck,
+} from "./check-finding-independently";
 import { createManageSchedules } from "./schedules";
 import type { ScheduledAgentRunTemplate } from "@/lib/schedules/agent-run";
 // match tool removed — usage analytics showed it wasn't being used enough to justify
@@ -75,7 +79,6 @@ import type {
   ReaderUsageReporter,
 } from "@/types";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
-import { createRunToolOutputLimits } from "@/lib/experiments/agent-output-limits";
 import type { Geo } from "@vercel/functions";
 import { FileAccumulator } from "./utils/file-accumulator";
 import { BackgroundProcessTracker } from "./utils/background-process-tracker";
@@ -86,6 +89,7 @@ import {
   isE2BSandbox,
 } from "./utils/sandbox-types";
 import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
+import { SANDBOX_ENVIRONMENT_TOOLS } from "./utils/sandbox-tools";
 import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
 import { e2bCostPerMs } from "./utils/e2b-cost";
 import { getE2BSandboxBilledResources } from "./utils/e2b-workspace-size";
@@ -143,6 +147,12 @@ export type CreateToolsRuntimePolicy = {
   /** finding_project_occurrences_v1 decision for this run. Off keeps finding
    * comparison and report access inside the current chat. */
   projectFindingsEnabled?: boolean;
+  /** Durable Agent runs with finding_independent_check_v1 on: starts an
+   * independent check of a finding this run just created. */
+  checkCreatedFinding?: StartFindingCheck;
+  /** Same runs, once the chat is about a saved finding: starts the check the
+   * user asked for. */
+  checkFindingOnDemand?: StartFindingCheck;
   /** Present only when the caller already found Schedules available for this
    * user; carries the request's organization for saved schedules. The tool
    * re-checks access on every call. */
@@ -457,13 +467,6 @@ export const createTools = (
     requestHostCommandApproval: runtimePolicy.requestHostCommandApproval,
     autoReviewEvidenceEnabled,
     measureAgentActiveTime,
-    outputLimits: createRunToolOutputLimits({
-      userId: userID,
-      chatId,
-      triggerRunId,
-      subscription,
-      signal: runtimePolicy.signal,
-    }),
     onSandboxResourceMetrics,
     auxiliaryVision,
   };
@@ -517,6 +520,15 @@ export const createTools = (
     return savedLogins.load(browserSessions, current);
   };
 
+  // Full access only: a reviewed action may still be refused. The caller must
+  // also end the run's lease, which releases a connection no tool used.
+  const connectEarly =
+    isAgentMode(mode) &&
+    !requestToolApproval &&
+    runtimePolicy.keepE2BLeaseAliveForRun
+      ? () => sandboxManager.connectEarly?.()
+      : undefined;
+
   const buildTools = (): ToolSet => {
     // Create all available tools. This is intentionally a factory rather than a
     // one-time object so model-specific tool schemas can be rebuilt for
@@ -547,6 +559,7 @@ export const createTools = (
       create_vulnerability_report: createCreateVulnerabilityReport(
         context,
         () => sandbox,
+        runtimePolicy.checkCreatedFinding,
       ),
       list_reports: createListReports(context),
       get_report: createGetReport(context),
@@ -577,6 +590,12 @@ export const createTools = (
       ...(runtimePolicy.findingBountyReportToolsEnabled && {
         compose_bounty_report: createComposeBountyReport(context),
       }),
+      ...(runtimePolicy.checkFindingOnDemand && {
+        check_finding_independently: createCheckFindingIndependently(
+          context,
+          runtimePolicy.checkFindingOnDemand,
+        ),
+      }),
       ...(runtimePolicy.scheduleTools && {
         manage_schedules: createManageSchedules(
           context,
@@ -599,6 +618,10 @@ export const createTools = (
       }),
       ...(runtimePolicy.additionalTools?.(context) ?? {}),
     };
+
+    if (connectEarly)
+      for (const name of SANDBOX_ENVIRONMENT_TOOLS)
+        allTools[name].onInputStart = connectEarly;
 
     const browserGuardedTools = browserSessions
       ? browserSessions.guardTools(allTools, runtimePolicy.signal)
@@ -758,6 +781,7 @@ export const createTools = (
     suspendedE2BLeaseWaitCount = 0;
     settleHumanWaits();
     await stopHeartbeat();
+    await sandboxManager.releaseEarlyConnection?.();
   };
 
   /**

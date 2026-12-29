@@ -62,6 +62,16 @@ const events = (name: string) =>
 describe("due schedule dispatch", () => {
   beforeEach(() => jest.clearAllMocks());
 
+  it("runs every minute everywhere except Preview, with the default retries", () => {
+    // A Preview clock run has no payload to name its branch's Convex deployment.
+    expect(dispatchFindingReports.cron).toEqual({
+      pattern: "* * * * *",
+      window: "0m",
+      environments: ["DEVELOPMENT", "STAGING", "PRODUCTION"],
+    });
+    expect(dispatchFindingReports.retry).toBeUndefined();
+  });
+
   it("posts a due reminder for a user in the experiment and records it", async () => {
     mockQuery.mockResolvedValue([reminder]);
     mockReminders.mockResolvedValue(true);

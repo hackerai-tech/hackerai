@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from "next/server";
 import { stripe } from "@/app/api/stripe";
+import { isConvexWriteRateRejection } from "@/lib/db/convex-write-rate";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
 import Stripe from "stripe";
@@ -2300,6 +2301,77 @@ async function handleInvoicePaymentFailed(
     // failed attempt tries again.
     after(() => queueRenewalSwitchEmail(renewal));
   }
+
+  if (
+    resolved?.kind === "resolved" &&
+    subscription?.status === "past_due" &&
+    failureInvoice.billing_reason === "subscription_cycle" &&
+    failureInvoice.status === "open"
+  ) {
+    queueTopCustomerEmail({
+      kind: "payment_failed",
+      sourceId: failureInvoice.id,
+      userIds,
+      tier: resolved.tier,
+      customerId,
+      subscriptionId,
+      occurredAt: firstFailureAt ?? eventOccurredAtMs,
+    });
+  }
+}
+
+/**
+ * Convex decides whether this is a top customer. Optional: it must not delay,
+ * fail or retry the billing webhook.
+ */
+function queueTopCustomerEmail({
+  userIds,
+  tier,
+  ...email
+}: {
+  kind: "payment_failed" | "canceled";
+  sourceId: string;
+  userIds: string[];
+  tier: SubscriptionTier | null;
+  customerId: string;
+  subscriptionId: string;
+  occurredAt: number;
+}): void {
+  const appUrl = process.env.NEXT_PUBLIC_BASE_URL;
+  if (
+    !appUrl ||
+    userIds.length !== 1 ||
+    (tier !== "pro" && tier !== "pro-plus" && tier !== "ultra")
+  )
+    return;
+  const userId = userIds[0];
+  after(async () => {
+    const logFields = {
+      userId,
+      kind: email.kind,
+      stripe_subscription_id: email.subscriptionId,
+    };
+    try {
+      const result = await getConvexClient().mutation(
+        api.topCustomerEmails.enqueue,
+        {
+          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+          appUrl,
+          userId,
+          tier,
+          ...email,
+        },
+      );
+      phLogger.info("top_customer_email_queued", {
+        ...logFields,
+        queued: result.queued,
+        reason: result.reason,
+      });
+    } catch (error) {
+      phLogger.warn("top_customer_email_queue_failed", { ...logFields, error });
+    }
+    await phLogger.flush();
+  });
 }
 
 async function queueRenewalSwitchEmail(renewal: {
@@ -3231,6 +3303,18 @@ async function recordCancellationCompleted(args: {
     return;
   }
 
+  if (cancellationReasonId) {
+    queueTopCustomerEmail({
+      kind: "canceled",
+      sourceId: cancellationReasonId,
+      userIds: args.userIds,
+      tier: args.tier,
+      customerId: args.customerId,
+      subscriptionId: args.subscription.id,
+      occurredAt: completedAt,
+    });
+  }
+
   for (const uid of args.userIds) {
     phLogger.event(
       PAID_FUNNEL_EVENTS.cancellationCompleted,
@@ -3708,7 +3792,6 @@ async function handleSubscriptionWebhook(
     );
   }
 
-  // Handle events
   diagnostic.phase = "ignored_event";
   switch (event.type) {
     case "checkout.session.completed": {
@@ -3827,10 +3910,18 @@ async function handleSubscriptionWebhook(
 
   // Mark as processed after successful handling
   diagnostic.phase = "mark_processed";
-  try {
-    await getConvexClient().mutation(api.extraUsage.checkAndMarkWebhook, {
+  const markProcessed = () =>
+    getConvexClient().mutation(api.extraUsage.checkAndMarkWebhook, {
       serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
       eventId: event.id,
+    });
+  try {
+    // Only repeat the idempotent marker after an explicit rate rejection.
+    // Never repeat fulfillment or ask Stripe to redeliver a handled event.
+    await markProcessed().catch(async (error: unknown) => {
+      if (!isConvexWriteRateRejection(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      await markProcessed();
     });
   } catch (error) {
     // Log but don't fail — the event was already handled successfully

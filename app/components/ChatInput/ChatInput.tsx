@@ -20,7 +20,10 @@ import { useNextActions } from "@/app/hooks/useNextActions";
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
-import { useGlobalState } from "@/app/contexts/GlobalState";
+import {
+  useGlobalStateCoreCompat,
+  useSidebarVisibilityCompat,
+} from "@/app/contexts/sidebar-selectors";
 import {
   useComposerActions,
   useComposerInput,
@@ -64,6 +67,7 @@ import {
 } from "@/lib/chat/goal-submission";
 import { CloudWorkspaceRegionChoice } from "../CloudWorkspaceRegionChoice";
 import { NULL_THREAD_DRAFT_ID } from "@/lib/utils/client-storage";
+import { getQuestionAnswerKey } from "@/lib/utils/question-answer-storage";
 import { SandboxSelector } from "../SandboxSelector";
 import { ChatInputTextarea } from "./ChatInputTextarea";
 import { ChatInputToolbar } from "./ChatInputToolbar";
@@ -315,7 +319,7 @@ const uploadedFileToDraftAttachment = (
 
 export const ChatInput = (props: ChatInputProps) => {
   const { activeToolApprovalRequest } = useAgentApproval();
-  const { editingQueuedMessageId } = useGlobalState();
+  const { editingQueuedMessageId } = useGlobalStateCoreCompat();
   return (
     <RegionalSubscriptionGate
       fallbackHeader={
@@ -405,11 +409,11 @@ const ChatInputContent = ({
     retryDesktopBridge,
     defaultLocalSandboxPreference,
     todos,
-    sidebarOpen,
     freeAgentActivationStatus,
     freeAgentGateActive = false,
     agentPermissionMode,
-  } = useGlobalState();
+  } = useGlobalStateCoreCompat();
+  const { sidebarOpen } = useSidebarVisibilityCompat();
   const { user } = useAuth();
   const input = useComposerInput();
   const { setInput, getInput } = useComposerActions();
@@ -505,7 +509,13 @@ const ChatInputContent = ({
   }, [questionSource]);
   const questionKey =
     isWaitingForReply && user
-      ? `hackerai-question:${user.id}:${chatId}:${pendingUserWait ? `${pendingUserWait.runId}:${pendingUserWait.toolCallId}` : `goal:${pendingGoalQuestions!.generation}`}`
+      ? getQuestionAnswerKey(
+          user.id,
+          chatId,
+          pendingUserWait
+            ? `${pendingUserWait.runId}:${pendingUserWait.toolCallId}`
+            : `goal:${pendingGoalQuestions!.generation}`,
+        )
       : undefined;
   const answerQuestions = questions.length ? questions : PLAIN_REPLY_QUESTIONS;
   const questionAnswers = useQuestionAnswers(

@@ -23,6 +23,11 @@ import {
   findingRevisionValidator,
   findingFeedbackValidator,
 } from "./findingValidators";
+import {
+  findingCheckOriginValidator,
+  findingCheckResultFields,
+  findingCheckStatusValidator,
+} from "./findingIndependentCheckValidators";
 import { analyticsFields } from "./lib/influencerAnalytics";
 import { defineSchema, defineTable } from "convex/server";
 import {
@@ -383,7 +388,9 @@ export default defineSchema({
     .index("by_user_and_updated", ["user_id", "updated_at"])
     .index("by_user_and_pinned", ["user_id", "pinned_at"]),
 
-  agent_goals: defineTable(goalFields).index("by_chatId", ["chatId"]),
+  agent_goals: defineTable(goalFields)
+    .index("by_chatId", ["chatId"])
+    .index("by_userId_and_state", ["userId", "state"]),
 
   // Deprecated scope data remains schema-compatible until all historical
   // rows have been removed through normal chat/account deletion.
@@ -1080,6 +1087,26 @@ export default defineSchema({
     .index("by_user_and_started", ["user_id", "started_at"])
     .index("by_user_and_chat", ["user_id", "chat_id"]),
 
+  // One independent check of a finding by a separate validator run. The latest
+  // row by started_at is the finding's current state; no row means not checked.
+  // A record never changes the finding itself.
+  finding_independent_checks: defineTable({
+    user_id: v.string(),
+    chat_id: v.string(),
+    finding_id: v.string(),
+    subagent_id: v.string(),
+    origin: findingCheckOriginValidator,
+    // The claim and evidence as they were when the check started.
+    claim_revision: v.string(),
+    status: findingCheckStatusValidator,
+    ...findingCheckResultFields,
+    started_at: v.number(),
+    finished_at: v.optional(v.number()),
+  })
+    .index("by_finding_and_started", ["finding_id", "started_at"])
+    .index("by_subagent_id", ["subagent_id"])
+    .index("by_user_and_chat", ["user_id", "chat_id"]),
+
   // One Agent hunt for surfaces sharing a finding's root cause. Provenance is
   // server-supplied. Candidates are saved one at a time, are immutable, and are
   // never findings; the seed finding is never changed.
@@ -1522,6 +1549,8 @@ export default defineSchema({
     // A saved product preference, not consent or eligibility for a data export.
     predictions_enabled: v.optional(v.boolean()),
     require_manual_desktop_resume: v.optional(v.boolean()),
+    // Independent checks of new High and Critical findings; missing is on.
+    auto_check_high_findings: v.optional(v.boolean()),
     // Applies when a cloud workspace is created or resumes; missing is standard.
     cloud_workspace_size: v.optional(
       v.union(v.literal("standard"), v.literal("performance")),
@@ -2070,6 +2099,39 @@ export default defineSchema({
     sent_at: v.optional(v.number()),
   })
     .index("by_invoice", ["stripe_invoice_id"])
+    .index("by_user_and_created", ["user_id", "created_at"])
+    .index("by_unsubscribe_token", ["unsubscribe_token"]),
+
+  // Personal emails to top customers whose renewal failed or who canceled.
+  top_customer_emails: defineTable({
+    user_id: v.string(),
+    kind: v.union(v.literal("payment_failed"), v.literal("canceled")),
+    // The unpaid invoice, or the cancellation reason row: one email for each.
+    source_id: v.string(),
+    tier: v.union(v.literal("pro"), v.literal("pro-plus"), v.literal("ultra")),
+    stripe_customer_id: v.string(),
+    stripe_subscription_id: v.string(),
+    app_url: v.string(),
+    unsubscribe_token: v.string(),
+    status: v.union(
+      v.literal("pending"),
+      v.literal("sending"),
+      v.literal("sent"),
+      v.literal("failed"),
+      v.literal("uncertain"),
+      v.literal("canceled"),
+    ),
+    attempts: v.number(),
+    error: v.optional(v.string()),
+    // Planned delivery. The email is stale a day later.
+    send_at: v.number(),
+    created_at: v.number(),
+    updated_at: v.number(),
+    sent_at: v.optional(v.number()),
+    // When the Extra Usage promised for a reply was added.
+    reply_credited_at: v.optional(v.number()),
+  })
+    .index("by_source", ["source_id"])
     .index("by_user_and_created", ["user_id", "created_at"])
     .index("by_unsubscribe_token", ["unsubscribe_token"]),
 
@@ -2816,6 +2878,11 @@ export default defineSchema({
       }),
     ),
     candidate_fingerprint: v.string(),
+    // Set when this run is an independent check of a saved finding. Only an
+    // automatic check has a key; the keys count toward this run's limit.
+    finding_check: v.optional(
+      v.object({ finding_id: v.string(), key: v.optional(v.string()) }),
+    ),
     context_refs: v.array(v.any()),
     sandbox_preference: v.optional(v.string()),
     sandbox_identity: v.optional(v.string()),

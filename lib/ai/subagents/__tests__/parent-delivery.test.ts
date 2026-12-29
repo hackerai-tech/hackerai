@@ -80,4 +80,84 @@ describe("subagent parent delivery", () => {
       ),
     ).toBe(true);
   });
+
+  it("defers active and unconsumed automatic checks until completion unless includeDeferred is set", () => {
+    const activeAutoOnly = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    expect(requiresSubagentParentGate(activeAutoOnly)).toBe(false);
+    expect(
+      requiresSubagentParentGate(activeAutoOnly, [], { includeDeferred: true }),
+    ).toBe(true);
+
+    const finishedAutoOnly = {
+      activeCount: 0,
+      unconsumedSubagentIds: ["sa_auto"],
+      deferredActiveCount: 0,
+      deferredUnconsumedSubagentIds: ["sa_auto"],
+    };
+    expect(requiresSubagentParentGate(finishedAutoOnly)).toBe(false);
+    expect(
+      requiresSubagentParentGate(finishedAutoOnly, [], {
+        includeDeferred: true,
+      }),
+    ).toBe(true);
+    expect(
+      requiresSubagentParentGate(
+        finishedAutoOnly,
+        [{ subagent_id: "sa_auto", claim_id: "claim_auto" }],
+        { includeDeferred: true },
+      ),
+    ).toBe(false);
+  });
+
+  it("still blocks immediately when a regular or on-demand child runs alongside a deferred check", () => {
+    const mixedActive = {
+      activeCount: 2,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    expect(requiresSubagentParentGate(mixedActive)).toBe(true);
+
+    const mixedUnconsumed = {
+      activeCount: 0,
+      unconsumedSubagentIds: ["sa_regular", "sa_auto"],
+      deferredActiveCount: 0,
+      deferredUnconsumedSubagentIds: ["sa_auto"],
+    };
+    expect(requiresSubagentParentGate(mixedUnconsumed)).toBe(true);
+    expect(
+      requiresSubagentParentGate(mixedUnconsumed, [
+        { subagent_id: "sa_regular", claim_id: "claim_regular" },
+      ]),
+    ).toBe(false);
+    expect(
+      requiresSubagentParentGate(
+        mixedUnconsumed,
+        [{ subagent_id: "sa_regular", claim_id: "claim_regular" }],
+        { includeDeferred: true },
+      ),
+    ).toBe(true);
+  });
+
+  it("ignores non-finite or negative deferred counts defensively", () => {
+    expect(
+      requiresSubagentParentGate({
+        activeCount: 1,
+        unconsumedSubagentIds: [],
+        deferredActiveCount: Number.NaN,
+      }),
+    ).toBe(true);
+    expect(
+      requiresSubagentParentGate({
+        activeCount: 1,
+        unconsumedSubagentIds: [],
+        deferredActiveCount: -2,
+      }),
+    ).toBe(true);
+  });
 });

@@ -458,19 +458,3 @@ Your main goal is to follow the USER's instructions at each message.`;
 
   return `${sections.filter(Boolean).join("\n\n")}${SYSTEM_PROMPT_RUNTIME_BOUNDARY}${runtimeContext}\n</runtime_context>`;
 };
-
-/**
- * Build notes context to append to the last user message.
- * Returns empty string if no notes.
- */
-export const buildNotesContext = (
-  notes?: Array<{ title: string; content: string; category: string }>,
-): string => {
-  if (!notes || notes.length === 0) return "";
-
-  const notesText = notes
-    .map((n) => `### ${n.title} [${n.category}]\n${n.content}`)
-    .join("\n\n");
-
-  return `\n\n<user_notes>\nThe user has saved these notes from previous sessions. Reference them when relevant:\n\n${notesText}\n</user_notes>`;
-};

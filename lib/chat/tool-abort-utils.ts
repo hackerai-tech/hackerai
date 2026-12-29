@@ -12,6 +12,12 @@ export const INTERRUPTED_TOOL_ERROR_TEXT =
 export const LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT =
   "Stopped after the local connection was lost. The command outcome is unknown; inspect its state before retrying.";
 
+export const APPROVAL_EXPIRED_TOOL_ERROR_TEXT =
+  "This approval request expired before a response arrived. The operation was not run, and this Agent run was stopped. Start a new Agent request to try again.";
+
+export const isApprovalExpiredToolError = (errorText: unknown): boolean =>
+  errorText === APPROVAL_EXPIRED_TOOL_ERROR_TEXT;
+
 export const getIncompleteToolErrorText = (
   finishReason: string | undefined,
   userInitiated = false,
@@ -27,6 +33,13 @@ export const getIncompleteToolErrorText = (
 export const isUserStoppedToolError = (errorText: unknown): boolean =>
   typeof errorText === "string" &&
   /(?:stopped|aborted) by (?:the )?user/i.test(errorText);
+
+/** The run ended before this tool returned, so it may still have taken effect. */
+export const isInterruptedToolError = (errorText: unknown): boolean =>
+  errorText === INTERRUPTED_TOOL_ERROR_TEXT ||
+  errorText === LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT ||
+  errorText === OUTPUT_LIMIT_TOOL_ERROR_TEXT ||
+  isUserStoppedToolError(errorText);
 
 export function hasMeaningfulToolInput(input: unknown): boolean {
   if (input == null) return false;
@@ -44,6 +57,35 @@ type MessageLike = {
   role?: string;
   parts?: unknown[];
 };
+
+/**
+ * An expired approval stops the run before the refused tool can return its
+ * result, so the finished message holds an unfinished call. Without this, the
+ * save would report that the action may have taken effect.
+ */
+export function markExpiredApprovalTools<
+  T extends { parts: Array<{ type: string }> },
+>(message: T, expiredToolCallIds: ReadonlySet<string>): T {
+  if (expiredToolCallIds.size === 0) return message;
+  return {
+    ...message,
+    parts: message.parts.map((part) => {
+      const { toolCallId, state } = part as {
+        toolCallId?: string;
+        state?: string;
+      };
+      return toolCallId &&
+        expiredToolCallIds.has(toolCallId) &&
+        state !== "output-available"
+        ? {
+            ...part,
+            state: "output-error",
+            errorText: APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
+          }
+        : part;
+    }),
+  };
+}
 
 export function summarizeIncompleteToolParts(messages: MessageLike[]) {
   const summaries: Array<{

@@ -4,6 +4,7 @@ import {
   onSignOut,
   runSignOutHandlers,
 } from "@/lib/utils/sign-out-intent";
+import { getQuestionAnswerKey } from "@/lib/utils/question-answer-storage";
 
 const cleared: string[] = [];
 jest.mock("@/lib/auth/shared-token", () => ({
@@ -63,6 +64,8 @@ describe("clientLogout", () => {
       });
     });
     expect(isSigningOut()).toBe(false);
+    const answerKey = getQuestionAnswerKey("user", "chat", "run:call");
+    localStorage.setItem(answerKey, "{}");
     clientLogout("#signed-out");
     // A second click shares the first sign-out instead of skipping its wait.
     clientLogout("#signed-out");
@@ -71,9 +74,11 @@ describe("clientLogout", () => {
     await flush();
     // Nothing is cleared, and the page stays, until the handler finishes.
     expect(cleared).toEqual([]);
+    expect(localStorage.getItem(answerKey)).not.toBeNull();
     release();
     await flush();
     expect(cleared).toEqual(["token", "token"]);
+    expect(localStorage.getItem(answerKey)).toBeNull();
     remove();
   });
 });

@@ -65,6 +65,35 @@ jest.mock("@/app/contexts/GlobalState", () => {
       ...original.useGlobalState(),
       ...mockSandboxState,
     }),
+    useGlobalStateCore: () => ({
+      ...original.useGlobalStateCore(),
+      ...mockSandboxState,
+    }),
+    useSidebarVisibility: () => {
+      const visibility = original.useSidebarVisibility();
+      return {
+        sidebarOpen:
+          "sidebarOpen" in mockSandboxState
+            ? Boolean(mockSandboxState.sidebarOpen)
+            : visibility.sidebarOpen,
+        sidebarExplicitCloseCount:
+          "sidebarExplicitCloseCount" in mockSandboxState
+            ? (mockSandboxState.sidebarExplicitCloseCount ?? 0)
+            : visibility.sidebarExplicitCloseCount,
+        isGoalSidebar:
+          "sidebarContent" in mockSandboxState
+            ? Boolean(
+                mockSandboxState.sidebarContent &&
+                "kind" in mockSandboxState.sidebarContent &&
+                mockSandboxState.sidebarContent.kind === "goal",
+              )
+            : visibility.isGoalSidebar,
+      };
+    },
+    useGlobalStateActions: () => ({
+      ...original.useGlobalStateActions(),
+      ...mockSandboxState,
+    }),
   };
 });
 
@@ -1257,21 +1286,6 @@ describe("ChatInput - Integration Tests", () => {
         screen.queryByLabelText("Stop generation"),
       ).not.toBeInTheDocument();
       expect(screen.getByLabelText("Send message")).toBeDisabled();
-    });
-
-    it("should not show queue panel in ask mode even with queued messages", () => {
-      render(
-        <TestWrapper>
-          <ChatInput
-            onSubmit={mockOnSubmit}
-            onStop={mockOnStop}
-            status="ready"
-          />
-        </TestWrapper>,
-      );
-
-      // Queue panel should not be visible in ask mode
-      expect(screen.queryByText("Queued messages")).not.toBeInTheDocument();
     });
 
     it("keeps composer Stop available for a persisted goal run while the local stream is ready", () => {
@@ -3890,7 +3904,6 @@ describe("ChatInput - Integration Tests", () => {
     });
 
     it("keeps the committed pasted-text draft while an edit is uploading", async () => {
-      const previousContent = "Previously saved source material";
       const editedContent = "Edited source material";
       const uploadedFile: UploadedFileState = {
         file: new File([editedContent], "pasted_content.txt", {
@@ -3929,7 +3942,6 @@ describe("ChatInput - Integration Tests", () => {
           window.localStorage.getItem(CONVERSATION_DRAFTS_STORAGE_KEY) ?? "";
         expect(storedDraft).toContain("file_pasted_previous");
         expect(storedDraft).toContain("generated_123");
-        expect(storedDraft).not.toContain(previousContent);
         expect(storedDraft).not.toContain(editedContent);
       });
     });

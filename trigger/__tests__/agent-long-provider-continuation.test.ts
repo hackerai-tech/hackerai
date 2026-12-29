@@ -65,7 +65,7 @@ function appPayload(extra: Record<string, unknown> = {}) {
 
 /**
  * The replacement Trigger Sessions sends after a dead run, built the way
- * v4.7.7 `ensureRunForSession` merges its overrides onto the base payload.
+ * v4.9.10 `ensureRunForSession` merges its overrides onto the base payload.
  */
 function providerReplacement(base: Record<string, unknown> = appPayload()) {
   return JSON.parse(

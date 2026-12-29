@@ -6,15 +6,14 @@ import type {
   ToolContext,
 } from "@/types";
 import {
+  FILE_READ_PAGE_MAX_TOKENS,
   FILE_READ_TRUNCATION_MESSAGE,
-  TOOL_DEFAULT_MAX_TOKENS,
   safeCountTokens,
   sliceByTokens,
   truncateContent,
   truncateOutput,
 } from "@/lib/token-utils";
 import { sliceHead } from "@/lib/utils/terminal-executor";
-import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import { supportsMultimodalToolResults } from "@/lib/ai/providers";
 import { buildSandboxCommandOptions } from "./utils/sandbox-command-options";
 import {
@@ -38,9 +37,15 @@ import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls"
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
 import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
+  getUserFacingE2BErrorMessage,
+  isE2BFileNotFoundError,
+  TimeoutError,
+} from "./utils/e2b-errors";
+import {
   getSandboxWithFallbackGuard,
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
+import { StoppedBeforeRequestError } from "./utils/pty-session-manager";
 import {
   classifyHostPath,
   describeHostCommandRisks,
@@ -921,9 +926,25 @@ else:
                 payload["originalDiffContext"] = sep.join(orig_parts) + omission_note
                 payload["modifiedDiffContext"] = sep.join(mod_parts) + omission_note
 
+def overwrite(fd, data):
+    os.lseek(fd, 0, os.SEEK_SET)
+    remaining = memoryview(data)
+    while remaining:
+        remaining = remaining[os.write(fd, remaining):]
+    os.ftruncate(fd, len(data))
+
+# Emptying the file first would lose it when the disk is full. Write over the
+# old bytes and shorten the file last, so a failed write can put them back.
 encoded_content = encode_js_utf8(content_u16)
-with open(target_path, "wb") as f:
-    f.write(encoded_content)
+target_fd = os.open(target_path, os.O_WRONLY | os.O_CREAT, 0o666)
+try:
+    try:
+        overwrite(target_fd, encoded_content)
+    except OSError:
+        overwrite(target_fd, raw_bytes)
+        raise
+finally:
+    os.close(target_fd)
 
 emit(payload)
 `;
@@ -1423,22 +1444,41 @@ function toWindowsBashPath(path: string): string {
   return path.replace(/\\/g, "/");
 }
 
+const cachedWindowsSandboxShell = new WeakMap<
+  object,
+  Promise<"bash" | "cmd">
+>();
+
 async function detectSandboxShell(
   sandbox: AnySandbox,
 ): Promise<"bash" | "cmd"> {
   if (!isWindowsSandbox(sandbox)) return "bash";
 
-  const probe = await runSandboxCommand(
+  if (
+    isCentrifugoSandbox(sandbox) &&
+    typeof sandbox.detectShell === "function"
+  ) {
+    return sandbox.detectShell();
+  }
+
+  const cached = cachedWindowsSandboxShell.get(sandbox);
+  if (cached) return cached;
+
+  const probePromise = runSandboxCommand(
     sandbox,
     "echo $BASH_VERSION",
     undefined,
     10_000,
-  ).catch(() => null);
-  if (probe?.exitCode === 0 && /^\d/.test(probe.stdout.trim())) {
-    return "bash";
-  }
-
-  return "cmd";
+  )
+    .then((probe): "bash" | "cmd" =>
+      probe?.exitCode === 0 && /^\d/.test(probe.stdout.trim()) ? "bash" : "cmd",
+    )
+    .catch((): "bash" | "cmd" => {
+      cachedWindowsSandboxShell.delete(sandbox);
+      return "cmd";
+    });
+  cachedWindowsSandboxShell.set(sandbox, probePromise);
+  return probePromise;
 }
 
 async function runPythonScript(
@@ -1478,6 +1518,8 @@ async function runPythonScript(
   }
 }
 
+const FILE_STATE_TIMEOUT_MS = 30_000;
+
 async function getSandboxFileState(
   sandbox: AnySandbox,
   path: string,
@@ -1487,12 +1529,56 @@ async function getSandboxFileState(
     return nativeFiles.stat(path);
   }
 
+  // E2B provides a direct envd stat RPC via files.getInfo, avoiding a bash +
+  // python3 subprocess fork on every edit/append/stat. Symlinks and unexpected
+  // errors fall through to FILE_STATE_SCRIPT to preserve Python os.path.isfile
+  // / os.path.getsize semantics.
+  if (
+    isE2BSandbox(sandbox) &&
+    typeof (sandbox.files as { getInfo?: unknown }).getInfo === "function"
+  ) {
+    try {
+      const info = await sandbox.files.getInfo(path, {
+        user: "user" as const,
+        requestTimeoutMs: FILE_STATE_TIMEOUT_MS,
+      });
+      if (
+        info.type === "file" &&
+        !info.symlinkTarget &&
+        typeof info.size === "number" &&
+        Number.isFinite(info.size)
+      ) {
+        return { kind: "file", path, sizeBytes: info.size };
+      }
+      if (info.type === "dir" && !info.symlinkTarget) {
+        return { kind: "not_file", path };
+      }
+    } catch (error) {
+      if (isE2BFileNotFoundError(error)) {
+        return { kind: "missing", path };
+      }
+      // A stopped, unreachable or unresponsive sandbox cannot run the script
+      // either. Report it now instead of waiting through a second timeout. The
+      // SDK raises all three as TimeoutError subclasses.
+      if (error instanceof TimeoutError) {
+        return {
+          kind: "unknown",
+          path,
+          error:
+            getUserFacingE2BErrorMessage(error) ??
+            "Sandbox could not be reached. Please try again.",
+        };
+      }
+      // Fall through to FILE_STATE_SCRIPT for permission/transient edge cases.
+    }
+  }
+
   const pythonPath = getPythonPathForSandbox(sandbox, path);
   const result = await runPythonScript(
     sandbox,
     FILE_STATE_SCRIPT,
     { HACKERAI_FILE_STATE_PATH: pythonPath },
-    30_000,
+    FILE_STATE_TIMEOUT_MS,
   ).catch((error) => {
     const message = error instanceof Error ? error.message : String(error);
     return {
@@ -1541,13 +1627,8 @@ function buildNumberedFileContent(args: {
   filename: string;
   payload: SandboxTextReadPayload & { content: string };
   requestedEndLine?: number;
-  maxTokens: number;
-}): {
-  output: { content: string; originalContent?: string };
-  /** The full result is over the default limit, so the page size matters. */
-  isLarge: boolean;
-} {
-  const { filename, payload, requestedEndLine, maxTokens } = args;
+}): { content: string; originalContent?: string } {
+  const { filename, payload, requestedEndLine } = args;
   const { content, totalLines, startLine = 1 } = payload;
   const header = `Text file: ${filename}\nLatest content with line numbers:\n`;
   const lines = content.split("\n");
@@ -1564,15 +1645,11 @@ function buildNumberedFileContent(args: {
       break;
     }
   }
-  const tokenCount = safeCountTokens(numbered);
-  if (fitsPageChars && tokenCount <= maxTokens) {
-    return {
-      output: { content: `${header}${numbered}` },
-      isLarge: tokenCount > TOOL_DEFAULT_MAX_TOKENS,
-    };
+  if (fitsPageChars && safeCountTokens(numbered) <= FILE_READ_PAGE_MAX_TOKENS) {
+    return { content: `${header}${numbered}` };
   }
 
-  let page = sliceByTokens(numbered, maxTokens);
+  let page = sliceByTokens(numbered, FILE_READ_PAGE_MAX_TOKENS);
   // A cut inside a multi-token character decodes to replacement characters.
   while (!numbered.startsWith(page)) page = page.slice(0, -1);
   const endsOnWholeLine = numbered[page.length] === "\n";
@@ -1604,14 +1681,11 @@ function buildNumberedFileContent(args: {
   // whose raw source fits the read budget over the page limit.
   const preserveCompleteRaw =
     content.length <= MAX_FILE_READ_PAGE_CHARS &&
-    safeCountTokens(content) <= maxTokens;
+    safeCountTokens(content) <= FILE_READ_PAGE_MAX_TOKENS;
 
   return {
-    output: {
-      content: `${header}${page}${notice}`,
-      ...(preserveCompleteRaw ? { originalContent: content } : {}),
-    },
-    isLarge: true,
+    content: `${header}${page}${notice}`,
+    ...(preserveCompleteRaw ? { originalContent: content } : {}),
   };
 }
 
@@ -1888,9 +1962,9 @@ function applyNormalizedEdits(
   for (const edit of normalizedEdits) {
     const { find, replace, all = false } = edit;
     if (all) {
-      const count = content.split(find).length - 1;
-      content = content.split(find).join(replace);
-      totalReplacements += count;
+      const parts = content.split(find);
+      totalReplacements += parts.length - 1;
+      content = parts.join(replace);
     } else {
       // A replacer function keeps `$$`, `$&`, etc. literal.
       content = content.replace(find, () => replace);
@@ -2389,13 +2463,19 @@ export const createFile = (
     context.auxiliaryVision?.isEnabled?.() === false
       ? undefined
       : context.auxiliaryVision;
-  const getSandboxForFileTool = (
+  const getSandboxForFileTool = async (
+    abortSignal?: AbortSignal,
     expectedSandboxIdentity?: AgentApprovalSandboxIdentity,
-  ) =>
-    getSandboxWithFallbackGuard({
+  ) => {
+    await context.ptySessionManager.waitForLateSaves(
+      context.ptyScopeId ?? context.chatId,
+      abortSignal,
+    );
+    return getSandboxWithFallbackGuard({
       sandboxManager,
       expectedSandboxIdentity,
     });
+  };
   const canViewMultimodalFiles = () =>
     supportsMultimodalToolResults(getCurrentModelName?.() ?? modelName);
   // Agent streams consume image-data as a handoff boundary: prepareStep
@@ -2407,6 +2487,29 @@ export const createFile = (
     canViewMultimodalFiles();
   const auxiliaryDescriptionCache = new Map<string, Promise<string>>();
   const previewUrlCache = new Map<string, string>();
+  // The AI SDK converts each tool result twice: once to record the step and
+  // once for the next model request. Only the first success counts as a view.
+  const capturedViewCallIds = new Set<string>();
+  const captureViewSuccess = (
+    toolCallId: string,
+    usage: Omit<
+      Parameters<typeof captureFileViewImageUsage>[0],
+      "context" | "stage" | "outcome"
+    >,
+  ) => {
+    if (capturedViewCallIds.has(toolCallId)) return;
+    try {
+      captureFileViewImageUsage({
+        ...usage,
+        context,
+        stage: "model_output",
+        outcome: "success",
+      });
+      capturedViewCallIds.add(toolCallId);
+    } catch {
+      // Telemetry must never break a successful image handoff.
+    }
+  };
   const describeViewPayload = (
     viewPayload: SandboxViewPayload,
     filename: string,
@@ -2453,7 +2556,7 @@ export const createFile = (
           ReturnType<typeof createFileEditToolSchema>
         >["edits"];
       },
-      { toolCallId },
+      { toolCallId, abortSignal },
     ) => {
       let source: { environment: string; identity: string } | undefined;
       const executeOperation = async () => {
@@ -2503,7 +2606,7 @@ export const createFile = (
             hostAccess &&
             sandboxManager?.getEffectivePreference?.() !== "e2b"
           ) {
-            const { sandbox } = await getSandboxForFileTool();
+            const { sandbox } = await getSandboxForFileTool(abortSignal);
             if (isCentrifugoSandbox(sandbox)) {
               // Resolve a relative path where the connected machine would.
               hostFileRisks = classifyHostPath(path, {
@@ -2554,55 +2657,58 @@ export const createFile = (
                 executionOutcome: "not_executed" as const,
               };
             }
-            const serializedEdits = edits ? JSON.stringify(edits) : undefined;
-            const exactContent =
-              action === "edit" ? serializedEdits : (text ?? undefined);
-            const autoReviewContentComplete =
-              exactContent !== undefined &&
-              exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
-            const approval = await requestApproval?.({
-              toolCallId,
-              toolName,
-              operation:
-                action === "write"
-                  ? "file_write"
-                  : action === "append"
-                    ? "file_append"
-                    : "file_edit",
-              target: path,
-              brief,
-              autoReviewContext: {
-                type: "file_change",
-                action,
-                path,
-                ...(action === "edit"
-                  ? autoReviewContentComplete
-                    ? { edits }
-                    : {}
-                  : exactContent !== undefined
-                    ? {
-                        text: exactContent.slice(
-                          0,
-                          MAX_AUTO_REVIEW_FILE_CHANGE_CHARS,
-                        ),
-                      }
-                    : {}),
-                complete: autoReviewContentComplete,
-              },
-              ...(hostCommandGuard ? { hostCommandGuard } : {}),
-            });
-            if (approval && !approval.approved) {
-              return {
-                error: approval.reason,
-                approvalDenied: true,
-              };
+            if (requestApproval) {
+              const serializedEdits = edits ? JSON.stringify(edits) : undefined;
+              const exactContent =
+                action === "edit" ? serializedEdits : (text ?? undefined);
+              const autoReviewContentComplete =
+                exactContent !== undefined &&
+                exactContent.length <= MAX_AUTO_REVIEW_FILE_CHANGE_CHARS;
+              const approval = await requestApproval({
+                toolCallId,
+                toolName,
+                operation:
+                  action === "write"
+                    ? "file_write"
+                    : action === "append"
+                      ? "file_append"
+                      : "file_edit",
+                target: path,
+                brief,
+                autoReviewContext: {
+                  type: "file_change",
+                  action,
+                  path,
+                  ...(action === "edit"
+                    ? autoReviewContentComplete
+                      ? { edits }
+                      : {}
+                    : exactContent !== undefined
+                      ? {
+                          text: exactContent.slice(
+                            0,
+                            MAX_AUTO_REVIEW_FILE_CHANGE_CHARS,
+                          ),
+                        }
+                      : {}),
+                  complete: autoReviewContentComplete,
+                },
+                ...(hostCommandGuard ? { hostCommandGuard } : {}),
+              });
+              if (approval && !approval.approved) {
+                return {
+                  error: approval.reason,
+                  approvalDenied: true,
+                };
+              }
+              approvedSandboxIdentity = approval?.approved
+                ? approval.sandboxIdentity
+                : undefined;
             }
-            approvedSandboxIdentity = approval?.approved
-              ? approval.sandboxIdentity
-              : undefined;
           }
 
           const { sandbox } = await getSandboxForFileTool(
+            abortSignal,
             approvedSandboxIdentity,
           );
           // Check again against the machine actually acquired, with its own
@@ -2782,17 +2888,11 @@ export const createFile = (
               }
 
               // Return numbered content once; UI readers strip line prefixes on demand.
-              const limits =
-                (await context.outputLimits?.resolve()) ??
-                CURRENT_TOOL_OUTPUT_LIMITS;
-              const { output, isLarge } = buildNumberedFileContent({
+              return buildNumberedFileContent({
                 filename,
                 payload: { ...readPayload, content: readPayload.content },
                 requestedEndLine: range?.[1],
-                maxTokens: limits.fileReadTokens,
               });
-              if (isLarge) context.outputLimits?.recordLargeOutput("file_read");
-              return output;
             }
 
             case "write": {
@@ -3151,6 +3251,11 @@ export const createFile = (
               return { error: `Unknown action ${action}` };
           }
         } catch (error) {
+          if (error instanceof StoppedBeforeRequestError)
+            return {
+              error: error.message,
+              executionOutcome: "not_executed" as const,
+            };
           if (context.auxiliaryVision?.isAborted?.()) throw error;
           if (error instanceof IncompleteFileWriteError)
             return {
@@ -3179,7 +3284,7 @@ export const createFile = (
       };
     },
     // Control what the model sees (exclude large diff content)
-    async toModelOutput({ output }) {
+    async toModelOutput({ toolCallId, output }) {
       // If output is a string (write action), pass through
       if (typeof output === "string") {
         return { type: "text" as const, value: output };
@@ -3280,20 +3385,13 @@ export const createFile = (
                 if (!previewUrlResolver) {
                   previewUrlCache.set(previewFileId, imageUrl);
                 }
-                try {
-                  captureFileViewImageUsage({
-                    context,
-                    path: viewOutput.path,
-                    stage: "model_output",
-                    outcome: "success",
-                    durationMs: Date.now() - viewStartedAt,
-                    mediaType: viewOutput.mediaType,
-                    sizeBytes: viewOutput.sizeBytes,
-                    previewUploadSucceeded: viewOutput.previewUploadSucceeded,
-                  });
-                } catch {
-                  // Telemetry must never break a successful image handoff.
-                }
+                captureViewSuccess(toolCallId, {
+                  path: viewOutput.path,
+                  durationMs: Date.now() - viewStartedAt,
+                  mediaType: viewOutput.mediaType,
+                  sizeBytes: viewOutput.sizeBytes,
+                  previewUploadSucceeded: viewOutput.previewUploadSucceeded,
+                });
 
                 return {
                   type: "content" as const,
@@ -3318,21 +3416,14 @@ export const createFile = (
               true,
             );
 
-            try {
-              captureFileViewImageUsage({
-                context,
-                sandbox,
-                path: viewOutput.path,
-                stage: "model_output",
-                outcome: "success",
-                durationMs: Date.now() - viewStartedAt,
-                mediaType: viewPayload.mediaType,
-                sizeBytes: viewPayload.sizeBytes,
-                previewUploadSucceeded: viewOutput.previewUploadSucceeded,
-              });
-            } catch {
-              // Telemetry must never break a successful image handoff.
-            }
+            captureViewSuccess(toolCallId, {
+              sandbox,
+              path: viewOutput.path,
+              durationMs: Date.now() - viewStartedAt,
+              mediaType: viewPayload.mediaType,
+              sizeBytes: viewPayload.sizeBytes,
+              previewUploadSucceeded: viewOutput.previewUploadSucceeded,
+            });
 
             return {
               type: "content" as const,

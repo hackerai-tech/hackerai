@@ -1,6 +1,6 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { SWRConfig } from "swr";
 import type { SubscriptionTier } from "@/types";
 import type { TeamExtraUsageStatusResponse } from "@/app/api/team/extra-usage/status/route";
@@ -118,6 +118,36 @@ describe("OnDemandUsageCard", () => {
     expect(
       screen.queryByRole("button", { name: /Set up team extra usage/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it("keeps the team load error visible while a retry is pending", async () => {
+    jest.useFakeTimers();
+    const retryJitter = jest.spyOn(Math, "random").mockReturnValue(0.5);
+    const logError = jest.spyOn(console, "error").mockImplementation(() => {});
+    (global.fetch as jest.Mock<any>)
+      .mockResolvedValueOnce({ ok: false })
+      .mockReturnValueOnce(new Promise(() => {}));
+    const { unmount } = renderCard("team");
+
+    try {
+      expect(screen.getByText("Loading...")).toBeInTheDocument();
+      await act(() => jest.advanceTimersByTimeAsync(0));
+      expect(
+        screen.getByText("Unable to load team extra usage."),
+      ).toBeInTheDocument();
+
+      await act(() => jest.advanceTimersByTimeAsync(60_000));
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+      expect(
+        screen.getByText("Unable to load team extra usage."),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Loading...")).not.toBeInTheDocument();
+    } finally {
+      unmount();
+      retryJitter.mockRestore();
+      logError.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   it("renders personal Convex extra usage without calling the team status route on Pro", () => {

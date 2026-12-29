@@ -5,6 +5,7 @@ import {
   reconcileSidebarContentAfterRegeneration,
 } from "../sidebar-utils";
 import type { SidebarContent } from "@/types/chat";
+import { OUTPUT_LIMIT_TOOL_ERROR_TEXT } from "@/lib/chat/tool-abort-utils";
 
 describe("terminal sidebar output", () => {
   it("rebuilds a saved retired CAPTCHA command as ordinary terminal history", () => {
@@ -484,6 +485,25 @@ describe("terminal sidebar output", () => {
     },
   );
 
+  it.each([
+    ["create_vulnerability_report", "Vulnerability report save interrupted"],
+    ["get_report", "Report reading interrupted"],
+  ])("keeps an interrupted %s in sidebar navigation", (toolName, action) => {
+    expect(
+      extractSidebarContentFromMessage({
+        role: "assistant",
+        parts: [
+          {
+            type: `tool-${toolName}`,
+            toolCallId: "interrupted",
+            state: "output-error",
+            errorText: OUTPUT_LIMIT_TOOL_ERROR_TEXT,
+          },
+        ],
+      }),
+    ).toEqual([expect.objectContaining({ kind: "tool-error", action })]);
+  });
+
   it("does not offer sidebar details for duplicate finding rejections", () => {
     expect(
       extractSidebarContentFromMessage({
@@ -543,6 +563,33 @@ describe("web search sidebar output", () => {
     expect(webSearch).toMatchObject({
       query: "fallback sidebar query",
       isSearching: true,
+      toolCallId: "call-search",
+    });
+  });
+
+  it.each([
+    ["Error performing web search: Unknown error occurred", "failed"],
+    ["Error: Operation aborted", "stopped"],
+    [[], undefined],
+  ])("records how a completed search ended for %j", (output, failure) => {
+    const [webSearch] = extractSidebarContentFromMessage({
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-web_search",
+          toolCallId: "call-search",
+          state: "output-available",
+          input: { queries: ["example query"] },
+          output,
+        },
+      ],
+    });
+
+    expect(webSearch).toEqual({
+      query: "example query",
+      results: [],
+      isSearching: false,
+      failure,
       toolCallId: "call-search",
     });
   });
@@ -909,4 +956,120 @@ it("does not return stale sidebar content when the live trailing message mutates
     isExecuting: false,
     output: "Linux\n",
   });
+});
+
+it("avoids joining throwaway data-terminal chunks for completed commands with final output", () => {
+  const terminalParts = Array.from({ length: 40 }, (_, i) => [
+    {
+      type: "data-terminal",
+      data: {
+        toolCallId: `cmd-${i}`,
+        terminal: `chunk-a-${i}\n`,
+      },
+    },
+    {
+      type: "data-terminal",
+      data: {
+        toolCallId: `cmd-${i}`,
+        terminal: `chunk-b-${i}\n`,
+      },
+    },
+    {
+      type: "tool-run_terminal_cmd",
+      toolCallId: `cmd-${i}`,
+      state: "output-available",
+      input: { command: `echo ${i}` },
+      output: {
+        result: {
+          output: `final-output-${i}\n`,
+          exitCode: 0,
+        },
+      },
+    },
+  ]).flat();
+
+  const liveStreamingTool = [
+    {
+      type: "data-terminal",
+      data: { toolCallId: "cmd-live", terminal: "part-1-" },
+    },
+    {
+      type: "data-terminal",
+      data: { toolCallId: "cmd-live", terminal: "part-2" },
+    },
+    {
+      type: "tool-run_terminal_cmd",
+      toolCallId: "cmd-live",
+      state: "input-available",
+      input: { command: "tail -f app.log" },
+    },
+  ];
+
+  const joinSpy = jest.spyOn(Array.prototype, "join");
+  try {
+    const items = extractSidebarContentFromMessage(
+      {
+        id: "msg-stream",
+        role: "assistant",
+        parts: [...terminalParts, ...liveStreamingTool],
+      },
+      true,
+    );
+
+    const terminalChunkJoins = joinSpy.mock.calls.filter(
+      ([sep]) => sep === "",
+    ).length;
+    expect(items).toHaveLength(41);
+    expect((items[0] as any).output).toBe("final-output-0\n");
+    expect((items[40] as any).output).toBe("part-1-part-2");
+    // Only the single live tool without final output should join its chunks,
+    // never the 40 already-completed commands.
+    expect(terminalChunkJoins).toBeLessThanOrEqual(2);
+  } finally {
+    joinSpy.mockRestore();
+  }
+});
+
+it("indexes data-subagent-lifecycle parts once instead of scanning message.parts per subagent call", () => {
+  const parts = Array.from({ length: 30 }, (_, i) => [
+    {
+      type: "tool-delegate_task",
+      toolCallId: `sub-${i}`,
+      state: "output-available",
+      input: { prompt: `task ${i}` },
+      output: { agent_id: `agent-${i}` },
+    },
+    {
+      type: "data-subagent-lifecycle",
+      data: {
+        parent_tool_call_id: `sub-${i}`,
+        parent_message_id: `parent-msg-${i}`,
+        subagent_id: `agent-${i}`,
+      },
+    },
+  ]).flat();
+
+  const findSpy = jest.spyOn(Array.prototype, "find");
+  try {
+    const items = extractSidebarContentFromMessage({
+      id: "msg-subagents",
+      role: "assistant",
+      parts,
+    });
+
+    expect(items).toHaveLength(30);
+    expect(items[0]).toMatchObject({
+      kind: "subagents",
+      parentMessageId: "parent-msg-0",
+      toolCallId: "sub-0",
+    });
+    expect(items[29]).toMatchObject({
+      kind: "subagents",
+      parentMessageId: "parent-msg-29",
+      toolCallId: "sub-29",
+    });
+    expect(findSpy).not.toHaveBeenCalled();
+  } finally {
+    findSpy.mockRestore();
+  }
 });

@@ -1,4 +1,5 @@
 import { createFindingWithDedupe } from "@/lib/findings/semantic-dedupe";
+import type { StartFindingCheck } from "./check-finding-independently";
 import { observeFindingTool } from "./finding-telemetry";
 import { tool } from "ai";
 import type { AnySandbox, ToolContext } from "@/types";
@@ -8,7 +9,12 @@ import {
 } from "@/lib/ai/subagents/evidence-references";
 import { getSubagentSandboxIdentity } from "@/lib/ai/subagents/sandbox-identity";
 import type { EvidenceVerification } from "@/lib/ai/subagents/contracts";
-import { listReports, getReport, updateFinding } from "@/lib/db/actions";
+import {
+  getEarlierChatMatch,
+  getReport,
+  listReports,
+  updateFinding,
+} from "@/lib/db/actions";
 import { phLogger } from "@/lib/posthog/server";
 import {
   listReportsTool,
@@ -72,6 +78,36 @@ export async function prepareFindingEvidence<
   return { accepted: true as const, report, evidenceVerification };
 }
 
+const EARLIER_CHAT_MATCH_WAIT_MS = 1_000;
+
+/**
+ * Start before the save so the new finding is not compared with itself. The
+ * returned wait is bounded and never rejects: analytics must not delay or fail
+ * a finding that was saved.
+ */
+function startEarlierChatMatch(
+  context: ToolContext,
+  { target, cwe }: CreateVulnerabilityReportInput,
+) {
+  const match = getEarlierChatMatch({
+    userId: context.userID,
+    chatId: context.chatId,
+    target,
+    ...(cwe ? { cwe } : {}),
+  }).catch(() => "unknown" as const);
+  return async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<"unknown">((resolve) => {
+      timer = setTimeout(() => resolve("unknown"), EARLIER_CHAT_MATCH_WAIT_MS);
+    });
+    try {
+      return await Promise.race([match, expired]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+}
+
 /** Present only when this run's rollout decision enabled project scope. */
 const projectFindingsScope = (context: ToolContext) =>
   context.projectFindingsEnabled ? { projectFindings: true as const } : {};
@@ -86,6 +122,8 @@ const projectFindingsDescription = (
 export const createCreateVulnerabilityReport = (
   context: ToolContext,
   getCurrentSandbox: () => AnySandbox | null = () => null,
+  /** Present only when this run may check new findings automatically. */
+  checkCreatedFinding?: StartFindingCheck,
 ) =>
   tool({
     ...createVulnerabilityReportTool,
@@ -125,6 +163,7 @@ export const createCreateVulnerabilityReport = (
             };
           const { report, evidenceVerification } = prepared;
           abortSignal?.throwIfAborted();
+          const earlierChatMatch = startEarlierChatMatch(context, report);
           const result = await createFindingWithDedupe(
             {
               userId: context.userID,
@@ -142,13 +181,41 @@ export const createCreateVulnerabilityReport = (
             phLogger.event("finding_duplicate_rejected", {
               userId: context.userID,
             });
+          } else if (
+            result.success &&
+            "occurrence_recorded" in result &&
+            result.occurrence_recorded
+          ) {
+            phLogger.event("finding_occurrence_recorded", {
+              userId: context.userID,
+            });
           } else if (result.success) {
-            phLogger.event(
-              "occurrence_recorded" in result && result.occurrence_recorded
-                ? "finding_occurrence_recorded"
-                : "finding_created",
-              { userId: context.userID },
-            );
+            phLogger.event("finding_created", {
+              userId: context.userID,
+              earlier_chat_match: await earlierChatMatch(),
+            });
+            if (
+              !abortSignal?.aborted &&
+              checkCreatedFinding &&
+              !("occurrence_recorded" in result) &&
+              (result.severity === "high" || result.severity === "critical")
+            ) {
+              // The finding is saved: a check that cannot start changes nothing.
+              const check = await checkCreatedFinding(context, {
+                findingId: result.finding_id,
+                toolCallId,
+                abortSignal,
+              }).catch(() => undefined);
+              if (check?.started)
+                return {
+                  ...result,
+                  independent_check: {
+                    agent_id: check.agentId,
+                    message:
+                      "A separate Agent is checking this finding. Continue your work and wait for its result before your final answer. The result is saved with the finding: report it to the user, and do not change, downgrade or close the finding because of it.",
+                  },
+                };
+            }
           }
 
           return result;

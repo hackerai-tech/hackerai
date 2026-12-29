@@ -117,6 +117,8 @@ it("reports an unpaid renewal after portal return without claiming payment", asy
     cancelAtPeriodEnd: false,
     subscriptionStatus: "past_due",
     renewalPaymentRequired: true,
+    latestInvoiceId: "in_unpaid",
+    renewalSubscriptionId: "sub_unpaid",
     renewalPaymentFailure: "insufficient_funds",
   });
   render(<BillingRecoveryReturnNotice />);
@@ -140,6 +142,11 @@ it("reports an unpaid renewal after portal return without claiming payment", asy
   // Returning from the portal is traced as unpaid, never as a payment.
   expect(toast.success).not.toHaveBeenCalled();
   expect(returnedStates()).toEqual(["unpaid"]);
+  expect(traceMock.mock.calls[0][0].properties).toMatchObject({
+    stripe_invoice_id: "in_unpaid",
+    stripe_subscription_id: "sub_unpaid",
+    recovery_reason: "insufficient_funds",
+  });
 });
 
 it("offers an access refresh only after Stripe confirms the renewal is paid", async () => {
@@ -149,6 +156,8 @@ it("offers an access refresh only after Stripe confirms the renewal is paid", as
     cancelAtPeriodEnd: false,
     subscriptionStatus: "active",
     renewalInvoicePaid: true,
+    latestInvoiceId: "in_paid",
+    renewalSubscriptionId: "sub_paid",
   });
   render(<BillingRecoveryReturnNotice />);
   await waitFor(() =>
@@ -168,6 +177,11 @@ it("offers an access refresh only after Stripe confirms the renewal is paid", as
   expect(reloadWithEntitlementRefresh).toHaveBeenCalledTimes(1);
   expect(toast.error).not.toHaveBeenCalled();
   expect(returnedStates()).toEqual(["paid"]);
+  expect(traceMock.mock.calls[0][0].properties).toMatchObject({
+    handoff_stage: "returned",
+    stripe_invoice_id: "in_paid",
+    stripe_subscription_id: "sub_paid",
+  });
 });
 
 it("does not claim invoice success from an active plan alone", async () => {

@@ -1,11 +1,29 @@
 import type { ChatMessage, ChatStatus } from "@/types";
 import { isAgentSteerPart } from "@/lib/chat/agent-steer";
+import { mayContainSandboxAttachmentLink } from "@/lib/chat/sandbox-attachment-links";
 import {
   projectAgentWorkParts,
   projectAgentWorkTimelineItems,
   splitWorkedForParts,
   type AgentWorkActivity,
 } from "./worked-for-parts";
+
+type CachedSettledAgentWork = {
+  split: ReturnType<typeof splitWorkedForParts>;
+  projection: ReturnType<typeof projectAgentWorkParts>;
+  settledTimelineItems?: ReturnType<typeof projectAgentWorkTimelineItems>;
+};
+
+const settledAgentWorkCache = new WeakMap<
+  ChatMessage["parts"],
+  CachedSettledAgentWork
+>();
+
+const IMMUTABLE_STREAM_PART_TYPES = new Set([
+  "data-terminal",
+  "step-start",
+  "finish-step",
+]);
 
 type BaseTimelineRow = {
   id: string;
@@ -105,6 +123,10 @@ export type DeriveChatTimelineRowsOptions = {
 };
 
 const EMPTY_MESSAGE_IDS: ReadonlySet<string> = new Set();
+
+/** The timeline row that holds a message's text, edit form and feedback form. */
+export const getMessageTimelineRowId = (messageId: string): string =>
+  `message:${messageId}`;
 
 const REDACTED_REASONING_PATTERN = /^(\[REDACTED\])+$/;
 
@@ -332,18 +354,29 @@ function captureActivitySnapshot(
 
 function captureRowSnapshot(
   row: ChatTimelineRow,
+  isLastRow: boolean,
   contextCache: Map<ChatMessage, MessagePartContext>,
 ): CommittedTimelineRowSnapshot | undefined {
   if (row.kind === "message") {
-    if (row.message.role !== "assistant") return undefined;
+    if (!isLastRow || row.message.role !== "assistant") return undefined;
     const parts = Array.isArray(row.message.parts) ? row.message.parts : [];
     return {
       kind: "message",
-      parts: parts.map(shallowClonePart),
+      parts: parts.map((part) => {
+        const partType = (part as { type?: unknown } | null)?.type;
+        if (
+          typeof partType === "string" &&
+          IMMUTABLE_STREAM_PART_TYPES.has(partType)
+        ) {
+          return part;
+        }
+        return shallowClonePart(part);
+      }),
       fileDetails: row.message.fileDetails,
     };
   }
   if (row.kind === "agent-activity") {
+    if (!row.isLastMessage) return undefined;
     return {
       kind: "agent-activity",
       activity: captureActivitySnapshot(
@@ -355,6 +388,7 @@ function captureRowSnapshot(
     };
   }
   if (row.kind === "agent-tool-group") {
+    if (!row.isLastMessage) return undefined;
     return {
       kind: "agent-tool-group",
       activities: row.activities.map((activity) =>
@@ -471,7 +505,12 @@ function isActivityUnchangedAgainstSnapshot(
   const partType = part?.type;
 
   // Text parts in work rows can contain sandbox links resolved from message.parts.
-  if (partType === "text") return false;
+  if (partType === "text") {
+    if (mayContainSandboxAttachmentLink((part as { text?: unknown }).text)) {
+      return false;
+    }
+    return true;
+  }
   // Active approval requests react to streaming auto-review metadata.
   if (part?.state === "approval-requested") return false;
 
@@ -719,7 +758,7 @@ export function deriveChatTimelineRows({
     if (!isAgentAssistant) {
       rows.push({
         kind: "message",
-        id: `message:${message.id}`,
+        id: getMessageTimelineRowId(message.id),
         message,
         messageIndex,
         workPresentation: "inline",
@@ -727,9 +766,26 @@ export function deriveChatTimelineRows({
       continue;
     }
 
+    const isSettledHistoricalMessage =
+      messageIndex < messages.length - 1 &&
+      messageIndex !== lastAssistantMessageIndex;
+    let cachedWork = isSettledHistoricalMessage
+      ? settledAgentWorkCache.get(message.parts)
+      : undefined;
+    if (!cachedWork) {
+      const split = splitWorkedForParts(message.parts);
+      const projection = projectAgentWorkParts(
+        message.parts,
+        split.workPartIndexes,
+      );
+      cachedWork = { split, projection };
+      if (isSettledHistoricalMessage) {
+        settledAgentWorkCache.set(message.parts, cachedWork);
+      }
+    }
     const { fileParts, trailingTextParts, workPartIndexes, savedResults } =
-      splitWorkedForParts(message.parts);
-    const projection = projectAgentWorkParts(message.parts, workPartIndexes);
+      cachedWork.split;
+    const { projection } = cachedWork;
     const isPendingEmptyAgentMessage =
       messageIndex === lastAssistantMessageIndex &&
       (status === "submitted" || status === "streaming") &&
@@ -790,7 +846,7 @@ export function deriveChatTimelineRows({
       if (omitCard) continue;
       rows.push({
         kind: "message",
-        id: `message:${message.id}`,
+        id: getMessageTimelineRowId(message.id),
         message: cardMessage,
         ...(scheduledResultRunId && { scheduledResultRunId }),
         messageIndex,
@@ -808,12 +864,6 @@ export function deriveChatTimelineRows({
     const canToggle = !isTiming && hasFinalAnswer;
     const expanded =
       isTiming || !hasFinalAnswer || expandedAgentMessageIds.has(message.id);
-    const timelineItems = projectAgentWorkTimelineItems({
-      activities: projection.activities,
-      messageSettled: !isTiming,
-      parts: message.parts,
-      workPartIndexes,
-    });
 
     // A finished run whose only activity is a steer has no work to collapse,
     // so its steer shows without an empty Worked for header.
@@ -842,11 +892,29 @@ export function deriveChatTimelineRows({
 
     // Steers are the user's own words, so they stay visible after a finished
     // run collapses its work, between Worked for and the answer.
-    const visibleItems = expanded
-      ? timelineItems
-      : timelineItems.filter(
-          (item) => item.kind === "activity" && isAgentSteerPart(item.part),
-        );
+    // When collapsed, skip tool-group summarization completely since only
+    // steer activities are rendered.
+    let visibleItems: ReturnType<typeof projectAgentWorkTimelineItems>;
+    if (!expanded) {
+      visibleItems = projection.activities
+        .filter((activity) => isAgentSteerPart(activity.part))
+        .map((activity) => ({ kind: "activity" as const, ...activity }));
+    } else if (isSettledHistoricalMessage && !isTiming) {
+      cachedWork.settledTimelineItems ??= projectAgentWorkTimelineItems({
+        activities: projection.activities,
+        messageSettled: true,
+        parts: message.parts,
+        workPartIndexes,
+      });
+      visibleItems = cachedWork.settledTimelineItems;
+    } else {
+      visibleItems = projectAgentWorkTimelineItems({
+        activities: projection.activities,
+        messageSettled: !isTiming,
+        parts: message.parts,
+        workPartIndexes,
+      });
+    }
     for (const item of visibleItems) {
       if (item.kind === "tool-group") {
         rows.push({
@@ -882,7 +950,7 @@ export function deriveChatTimelineRows({
     if (omitCard) continue;
     rows.push({
       kind: "message",
-      id: `message:${message.id}`,
+      id: getMessageTimelineRowId(message.id),
       message: cardMessage,
       ...(scheduledResultRunId && { scheduledResultRunId }),
       messageIndex,
@@ -932,7 +1000,7 @@ export function stabilizeChatTimelineRows(
     byId.set(row.id, stableRow);
     const nextSnapshot = unchanged
       ? previousSnapshot
-      : captureRowSnapshot(row, contextCache);
+      : captureRowSnapshot(row, isLastRow, contextCache);
     if (nextSnapshot) {
       snapshots.set(row.id, nextSnapshot);
     }

@@ -1,5 +1,6 @@
 import {
   desktopUploadConnectEvidence,
+  desktopUploadResolveEvidence,
   getUploadFailureDiagnostics,
 } from "../sandbox-upload-diagnostics";
 
@@ -150,4 +151,71 @@ describe("Windows curl connect hints", () => {
       desktopUploadConnectEvidence("private", line + ": Connection refused"),
     ).toStrictEqual({ desktop_upload_connect_hint_v1: "unclassified" });
   });
+});
+
+describe("Windows curl resolve hints", () => {
+  const line = "curl: (6) Could not resolve host: ";
+  const label = "a".repeat(63);
+  const longest = `${label}.${label}.${label}.${"a".repeat(61)}`;
+  const hint = (value: string) => ({ desktop_upload_resolve_hint_v1: value });
+
+  test.each([
+    ["upload.example", "upload_host"],
+    ["UPLOAD.example\n", "upload_host"],
+    ["upload.example\r\n", "upload_host"],
+    ["other.example\r\n", "other_host"],
+    // Neither a parent, a child nor a lookalike is the exact upload host.
+    ["example", "other_host"],
+    ["cdn.upload.example", "other_host"],
+    ["upload.example.attacker.test", "other_host"],
+    [longest, "other_host"],
+  ])("compares the exact reported host %#", (host, expected) => {
+    expect(desktopUploadResolveEvidence(signedUrl, line + host)).toStrictEqual(
+      hint(expected),
+    );
+  });
+
+  test.each([
+    ["no output", ""],
+    ["no host", "curl: (6) Could not resolve host"],
+    ["an empty host", line],
+    ["another exit-6 reason", "curl: (6) getaddrinfo() thread failed to start"],
+    ["another exit code", line.replace("(6)", "(7)") + "upload.example"],
+    ["a proxy line", line.replace("host", "proxy") + "upload.example"],
+    ["a prefix", `private ${line}upload.example`],
+    ["a suffix", `${line}upload.example private`],
+    ["a preceding line", `private\n${line}upload.example`],
+    ["a following line", `${line}upload.example\nprivate`],
+    ["a trailing blank line", `${line}upload.example\n\n`],
+    ["repeated lines", `${line}upload.example\n${line}upload.example\n`],
+    ["conflicting lines", `${line}upload.example\n${line}other.example\n`],
+    ["a URL", `${line}https://upload.example/`],
+    ["a port", `${line}upload.example:443`],
+    ["userinfo", `${line}user@upload.example`],
+    ["an IPv4 address", `${line}192.0.2.1`],
+    ["an IPv6 address", `${line}[2001:db8::1]`],
+    ["an empty label", `${line}upload..example`],
+    ["a trailing dot", `${line}upload.example.`],
+    ["a leading hyphen", `${line}-upload.example`],
+    ["a trailing hyphen", `${line}upload-.example`],
+    ["a non-ASCII host", `${line}uplo\u0430d.example`],
+    ["a control character", `${line}upload.example\u0000`],
+    ["a label over 63 characters", `${line}${label}a.example`],
+    ["a host over 253 characters", `${line}${longest}a`],
+    ["output over the limit", `${line}upload.example${"\n".repeat(2048)}`],
+    ["non-string output", undefined as unknown as string],
+  ])("leaves %s unclassified", (_, stderr) => {
+    expect(desktopUploadResolveEvidence(signedUrl, stderr)).toStrictEqual(
+      hint("unclassified"),
+    );
+  });
+
+  test.each(["private", "file://upload.example/private"])(
+    "does not compare against an unusable upload URL (%s)",
+    (url) => {
+      expect(
+        desktopUploadResolveEvidence(url, `${line}upload.example`),
+      ).toStrictEqual(hint("unclassified"));
+    },
+  );
 });

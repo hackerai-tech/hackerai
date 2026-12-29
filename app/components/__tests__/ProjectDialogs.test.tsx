@@ -22,6 +22,15 @@ jest.mock("@/app/hooks/useTauri", () => ({
   pickLocalFolder: () => mockPickLocalFolder(),
 }));
 
+let mockActiveProjectId: string | null = null;
+jest.mock("@/app/contexts/GlobalState", () => ({
+  useGlobalStateActions: () => ({
+    setActiveProjectId: (update: (current: string | null) => string | null) => {
+      mockActiveProjectId = update(mockActiveProjectId);
+    },
+  }),
+}));
+
 const { ProjectEditDialog } =
   require("../ProjectEditDialog") as typeof import("../ProjectEditDialog");
 const { ProjectDeleteDialog } =
@@ -81,6 +90,11 @@ describe("project management dialogs", () => {
     expect(
       screen.getByText("/Users/hackerai/targets/acme"),
     ).toBeInTheDocument();
+    // The folder's own name stays outside the part that is cut off.
+    expect(screen.getByText("acme")).toHaveClass("shrink-0");
+    expect(screen.getByText("/Users/hackerai/targets/")).toHaveClass(
+      "truncate",
+    );
     expect(
       screen.getByText(
         "Open HackerAI Desktop to change or remove this folder.",
@@ -175,5 +189,73 @@ describe("project management dialogs", () => {
       });
       expect(onOpenChange).toHaveBeenCalledWith(false);
     });
+  });
+
+  it.each([
+    ["leaves the deleted project", "project-1", true, null, "/"],
+    ["stays in another project", "project-2", true, "project-2", null],
+    [
+      "stays when the deletion is refused",
+      "project-1",
+      false,
+      "project-1",
+      null,
+    ],
+  ])(
+    "a new task %s",
+    async (_name, active, accepted, expectedProject, expectedUrl) => {
+      const url = `/?project=${active}`;
+      window.history.replaceState({}, "", url);
+      mockActiveProjectId = active;
+      if (!accepted)
+        mockDeleteProject.mockRejectedValueOnce(new Error("Refused"));
+      const consoleError = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      const user = userEvent.setup();
+      render(
+        <ProjectDeleteDialog project={project} open onOpenChange={jest.fn()} />,
+      );
+      await user.click(screen.getByRole("button", { name: "Delete" }));
+      await waitFor(() =>
+        expect(screen.getByRole("button", { name: "Delete" })).toBeEnabled(),
+      );
+
+      expect(mockActiveProjectId).toBe(expectedProject);
+      expect(window.location.pathname + window.location.search).toBe(
+        expectedUrl ?? url,
+      );
+      consoleError.mockRestore();
+      window.history.replaceState({}, "", "/");
+    },
+  );
+
+  it("keeps a project that was chosen while the deletion was running", async () => {
+    window.history.replaceState({}, "", "/?project=project-1");
+    mockActiveProjectId = "project-1";
+    let finishDeletion = () => {};
+    mockDeleteProject.mockReturnValueOnce(
+      new Promise<void>((resolve) => {
+        finishDeletion = resolve;
+      }),
+    );
+    const onOpenChange = jest.fn();
+    const user = userEvent.setup();
+    render(
+      <ProjectDeleteDialog
+        project={project}
+        open
+        onOpenChange={onOpenChange}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    mockActiveProjectId = "project-2";
+    window.history.replaceState({}, "", "/?project=project-2");
+    finishDeletion();
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+
+    expect(mockActiveProjectId).toBe("project-2");
+    expect(window.location.search).toBe("?project=project-2");
+    window.history.replaceState({}, "", "/");
   });
 });

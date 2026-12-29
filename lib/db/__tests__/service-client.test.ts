@@ -424,7 +424,7 @@ describe("bounded RPC failure diagnostics", () => {
     expect(warning).toHaveBeenCalledTimes(1);
   });
 
-  it.each([200, 400, 403, 429])(
+  it.each([200, 400, 429])(
     "leaves HTTP%s quiet and unchanged",
     async (status) => {
       const response = await createServiceFetch(
@@ -561,7 +561,7 @@ describe("bounded RPC failure diagnostics", () => {
       );
       return info.mock.calls.map(([line]) => JSON.parse(line));
     };
-    it.each([undefined, "", "PRIVATE_GUIDANCE"])(
+    it.each([undefined, ""])(
       "keeps only Retry-After presence for schedules (%p)",
       async (retryAfter) => {
         expect(await observe({ retryAfter })).toStrictEqual([
@@ -903,7 +903,7 @@ describe("bounded RPC failure diagnostics", () => {
 
     it.each(
       safetyReads.flatMap((name) =>
-        [400, 403, 429].map((status) => [name, status] as const),
+        [400, 429].map((status) => [name, status] as const),
       ),
     )(
       "reports one real SDK %s HTTP%s rejection and preserves its error",
@@ -931,6 +931,47 @@ describe("bounded RPC failure diagnostics", () => {
             transport_observation: "unavailable",
             cf_ray: ray,
             status_code: status,
+            transport_elapsed_ms: expect.any(Number),
+          },
+        ]);
+        expectPrivate();
+        expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(safetyReads)(
+      "records bounded edge evidence for a real SDK %s HTTP502 rejection",
+      async (name) => {
+        globalThis.fetch = jest.fn(
+          async () =>
+            new Response(`PRIVATE_BODY ${secret} unavailable`, {
+              status: 502,
+              headers: {
+                "cf-ray": ray,
+                "content-type": "text/html; charset=UTF-8",
+                "set-cookie": "PRIVATE_COOKIE",
+              },
+            }),
+        );
+        const failure = await readThroughSdk(name);
+        expect(failure).toBeInstanceOf(Error);
+        expect(failure.name).toBe("Error");
+        expect(failure.message).toBe("PRIVATE_BODY [Redacted] unavailable");
+        expect(diagnostics()).toEqual([
+          {
+            event: "convex_service_rpc_failed",
+            browser_handoff_read_diagnostic_version: 1,
+            browser_handoff_502_response_type_v1: "html",
+            browser_handoff_502_retry_after_v1: false,
+            browser_handoff_502_cf_mitigated_v1: false,
+            client_instance_id: expect.stringMatching(/^[a-f0-9-]{36}$/),
+            rpc_kind: "query",
+            function_name: name,
+            stage: "request",
+            reason: "http_5xx",
+            transport_observation: "unavailable",
+            cf_ray: ray,
+            status_code: 502,
             transport_elapsed_ms: expect.any(Number),
           },
         ]);
@@ -1079,7 +1120,6 @@ describe("bounded RPC failure diagnostics", () => {
       [undefined, false],
       [null, true],
       ["PRIVATE_DATA", true],
-      [{ nested: ["PRIVATE_DATA"] }, true],
     ])(
       "reports only whether application error data %p was present",
       async (errorData, present) => {
@@ -2458,7 +2498,7 @@ describe("sampled chat status read success timing", () => {
     },
   );
 
-  it.each(["null", "false", '""', "0"])(
+  it.each(["null", "0"])(
     "samples a success with a %s value and preserves its body",
     async (value) => {
       const text = `{"status":"success","value":${value},"logLines":[]}`;

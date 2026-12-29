@@ -180,7 +180,7 @@ const logAgentStartForbidden = (
   );
 };
 
-/** Trigger 4.7.7's exact JSON error for a sessions.start on a closed externalId. */
+/** Trigger 4.9.10's exact JSON error for a sessions.start on a closed externalId. */
 const TRIGGER_CLOSED_SESSION_MESSAGE =
   "Session is closed; use a different externalId to create a new session";
 const AGENT_START_CLOSED_SESSION_CAUSE =

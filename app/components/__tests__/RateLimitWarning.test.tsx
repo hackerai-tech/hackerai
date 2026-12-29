@@ -97,11 +97,6 @@ describe("RateLimitWarning", () => {
 
   it.each([
     { reason: "disabled", extraUsageAvailable: false, hasBalance: true },
-    {
-      reason: "monthly_cap_exhausted",
-      extraUsageAvailable: false,
-      hasBalance: true,
-    },
     { reason: "empty", extraUsageAvailable: false, hasBalance: false },
     { reason: "available", extraUsageAvailable: true, hasBalance: false },
   ])(

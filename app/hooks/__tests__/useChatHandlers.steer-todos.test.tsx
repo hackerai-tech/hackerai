@@ -709,6 +709,39 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(mockClearInput).not.toHaveBeenCalled();
   });
 
+  it("keeps the command and explains a dropped connection", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    mockInput = "/goal pause";
+    jest
+      .mocked(global.fetch)
+      .mockRejectedValue(new TypeError("Failed to fetch"));
+    const { result } = renderHook(() =>
+      useChatHandlers({
+        chatId: "chat-1",
+        messages,
+        sendMessage: mockSendMessage,
+        stop: mockStop,
+        regenerate: jest.fn(),
+        setMessages: mockSetMessages,
+        isExistingChat: true,
+        status: "ready",
+        goalState: "running",
+        isSendingNowRef: { current: false },
+        hasManuallyStoppedRef: { current: false },
+      }),
+    );
+    await act(async () => {
+      expect(
+        await result.current.handleSubmit({ preventDefault: jest.fn() } as any),
+      ).toBe(false);
+    });
+    expect(errorToast).toHaveBeenCalledWith(
+      "Goal control failed. Your draft is saved. Check your connection and try again.",
+    );
+    errorToast.mockRestore();
+    expect(mockClearInput).not.toHaveBeenCalled();
+  });
+
   it("targets the persisted continuation when the local stream still identifies its predecessor", async () => {
     mockInput = "/goal pause";
     jest.mocked(global.fetch).mockImplementation(
@@ -812,14 +845,20 @@ describe("useChatHandlers steer todo handoff", () => {
   });
 
   describe("explicit Stop marker", () => {
-    const renderStop = ({
+    const renderStopHook = ({
       mode,
       runId,
       currentMessages = messages,
+      status = "streaming",
+      sendQueuedMessage,
     }: {
       mode: "ask" | "agent";
       runId?: string;
       currentMessages?: ChatMessage[];
+      status?: "streaming" | "ready";
+      sendQueuedMessage?: Parameters<
+        typeof useChatHandlers
+      >[0]["sendQueuedMessage"];
     }) => {
       mockChatMode = mode;
       return renderHook(() =>
@@ -827,17 +866,20 @@ describe("useChatHandlers steer todo handoff", () => {
           chatId: "chat-1",
           messages: currentMessages,
           sendMessage: mockSendMessage,
+          sendQueuedMessage,
           stop: mockStop,
           regenerate: jest.fn(),
           setMessages: mockSetMessages,
           isExistingChat: true,
-          status: "streaming",
+          status,
           isSendingNowRef: { current: false },
           hasManuallyStoppedRef: { current: false },
           activeTriggerRunRef: { current: runId },
         }),
-      ).result;
+      );
     };
+    const renderStop = (options: Parameters<typeof renderStopHook>[0]) =>
+      renderStopHook(options).result;
     const stop = async (
       result: { current: ReturnType<typeof useChatHandlers> },
       options?: Parameters<ReturnType<typeof useChatHandlers>["handleStop"]>[0],
@@ -883,6 +925,98 @@ describe("useChatHandlers steer todo handoff", () => {
         { ...messages[1], metadata: { userStopped: true } },
       ]);
     });
+
+    it.each([
+      {
+        label: "a new message",
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSubmit({ preventDefault: jest.fn() } as any),
+      },
+      {
+        label: "Send now",
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSendNow("queued-1"),
+      },
+      {
+        label: "Send now through the saved queue",
+        savedQueue: true,
+        send: (handlers: ReturnType<typeof useChatHandlers>) =>
+          handlers.handleSendNow("queued-1"),
+      },
+    ])(
+      "holds $label until the Stop before it is saved, or for five seconds",
+      async ({ send, savedQueue }) => {
+        mockInput = "Do something else";
+        for (const saved of [true, false]) {
+          jest.useFakeTimers();
+          try {
+            mockSendMessage.mockClear();
+            const sent = savedQueue ? jest.fn(async () => {}) : mockSendMessage;
+            let finishMark!: (marked: boolean) => void;
+            mockMarkUserStopped.mockImplementationOnce(
+              () => new Promise((resolve) => (finishMark = resolve)),
+            );
+            const result = renderStop({
+              mode: "agent",
+              runId: "run-1",
+              status: "ready",
+              sendQueuedMessage: savedQueue ? sent : undefined,
+            });
+            await act(async () => {
+              void result.current.handleStop();
+              void send(result.current);
+              await jest.advanceTimersByTimeAsync(4_900);
+            });
+            expect(finishMark).toBeDefined();
+            expect(sent).not.toHaveBeenCalled();
+
+            await act(async () => {
+              if (saved) finishMark(true);
+              await jest.advanceTimersByTimeAsync(saved ? 0 : 200);
+            });
+            expect(sent).toHaveBeenCalledTimes(1);
+          } finally {
+            jest.useRealTimers();
+          }
+        }
+      },
+    );
+
+    it.each([
+      { change: "edited", text: "Edited direction" },
+      { change: "removed", text: undefined },
+    ])(
+      "honors a queued message $change while Send now waits for a Stop",
+      async ({ text }) => {
+        let finishMark!: (marked: boolean) => void;
+        mockMarkUserStopped.mockImplementationOnce(
+          () => new Promise((resolve) => (finishMark = resolve)),
+        );
+        const { result, rerender } = renderStopHook({
+          mode: "agent",
+          runId: "run-1",
+          status: "ready",
+        });
+        let sending!: Promise<unknown>;
+        act(() => {
+          void result.current.handleStop();
+          sending = result.current.handleSendNow("queued-1");
+        });
+        await waitFor(() => expect(finishMark).toBeDefined());
+        mockMessageQueue = text ? [{ ...mockMessageQueue[0], text }] : [];
+        rerender();
+        await act(async () => {
+          finishMark(true);
+          await sending;
+        });
+
+        expect(
+          (mockSendMessage.mock.calls as unknown[][]).map(
+            ([message]) => message,
+          ),
+        ).toEqual(text ? [expect.objectContaining({ text })] : []);
+      },
+    );
 
     it("anchors a Stop before any reply to the user's request", async () => {
       mockCancelStream.mockResolvedValueOnce(true);
@@ -1295,6 +1429,38 @@ describe("useChatHandlers steer todo handoff", () => {
         }),
       );
       expect(mockStop).not.toHaveBeenCalled();
+    });
+
+    it("does not queue a follow-up after leaving the task and coming back", async () => {
+      const infoToast = jest.spyOn(toast, "info").mockReturnValue(0);
+      let endRun!: () => void;
+      mockCreateAgentSteer.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            endRun = () => resolve("no_active_run");
+          }),
+      );
+      const { result, rerender } = renderSummarySteer(false);
+      let submission!: Promise<boolean>;
+      act(() => {
+        submission = result.current.handleSubmit({
+          preventDefault: jest.fn(),
+        } as any);
+      });
+      await waitFor(() => expect(mockCreateAgentSteer).toHaveBeenCalled());
+      for (const chatId of ["chat-2", "chat-1"])
+        rerender({ isSummarizing: false, chatId, currentMessages: messages });
+      await act(async () => {
+        endRun();
+        expect(await submission).toBe(false);
+      });
+
+      expect(mockQueueMessage).not.toHaveBeenCalled();
+      expect(infoToast).toHaveBeenCalledWith(
+        "Your message was not sent",
+        expect.anything(),
+      );
+      infoToast.mockRestore();
     });
 
     it("moves a queued message into the running Agent from its Steer button", async () => {
@@ -3518,6 +3684,72 @@ describe("useChatHandlers steer todo handoff", () => {
       }
       if (action === "send_now")
         expect(mockRemoveQueuedMessage).toHaveBeenCalledWith("queued-1");
+    },
+  );
+
+  it.each([
+    ["after leaving for another task", "chat-2", false, 1],
+    ["after leaving, also when the run could not stop", "chat-2", true, 1],
+    ["never in the same task", "chat-1", false, 0],
+    ["only as a stop error in the same task", "chat-1", true, 0],
+  ])(
+    "says a stop-and-send was not sent %s",
+    async (_name, nextChatId, stopFails, notices) => {
+      const infoToast = jest.spyOn(toast, "info").mockReturnValue(0);
+      const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+      const consoleError = jest.spyOn(console, "error").mockImplementation();
+      const sends = notices || stopFails ? 0 : 1;
+      mockQueueBehavior = "stop-and-send";
+      mockInput = "Change direction";
+      let finishStop!: () => void;
+      mockCancelStream.mockImplementationOnce(
+        () =>
+          new Promise<null>((resolve, reject) => {
+            finishStop = () =>
+              stopFails ? reject(new Error("offline")) : resolve(null);
+          }),
+      );
+      const { result, rerender } = renderHook(
+        ({ chatId }) =>
+          useChatHandlers({
+            chatId,
+            messages,
+            sendMessage: mockSendMessage,
+            stop: mockStop,
+            regenerate: jest.fn(),
+            setMessages: mockSetMessages,
+            isExistingChat: true,
+            status: "streaming",
+            isSendingNowRef: { current: false },
+            hasManuallyStoppedRef: { current: false },
+            activeTriggerRunRef: { current: "run-1" },
+          }),
+        { initialProps: { chatId: "chat-1" } },
+      );
+      let submission!: Promise<boolean>;
+      act(() => {
+        submission = result.current.handleSubmit({
+          preventDefault: jest.fn(),
+        } as any);
+      });
+      await waitFor(() => expect(mockCancelStream).toHaveBeenCalled());
+      rerender({ chatId: nextChatId });
+      await act(async () => {
+        finishStop();
+        expect(await submission).toBe(sends === 1);
+      });
+
+      expect(mockSendMessage).toHaveBeenCalledTimes(sends);
+      expect(infoToast).toHaveBeenCalledTimes(notices);
+      if (notices)
+        expect(infoToast).toHaveBeenCalledWith("Your message was not sent", {
+          description:
+            "You left the task before it could be sent. Your draft is saved there.",
+        });
+      expect(errorToast).toHaveBeenCalledTimes(stopFails && !notices ? 1 : 0);
+      infoToast.mockRestore();
+      errorToast.mockRestore();
+      consoleError.mockRestore();
     },
   );
 

@@ -47,20 +47,65 @@ const TEXT_ENCODER = new TextEncoder();
 const INITIAL_REPLAY_DELAY_MS = 1_000;
 const MAX_REPLAY_DELAY_MS = 10_000;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
+const MAX_WINDOW_FRAMES = 32;
+const MAX_FRAME_BYTES = 16 * 1024;
+/** A slower publish means the link is filling up; the client gives up at 5 s. */
+const FAST_PUBLISH_MS = 1_000;
+
+type PendingFrame = {
+  frame: AcknowledgedCommandFrame;
+  bytes: number;
+  queuedAt: number;
+  sentAt: number;
+  nextRetryAt: number;
+  attempts: number;
+  backoffAttempts: number;
+};
+
+/**
+ * Extra publishes that every command on one relay connection shares. Each
+ * command may always have one in flight. The relay also sends each frame back
+ * to this client and disconnects it when 1 MiB of unread data has queued.
+ */
+export class OverlappingPublishes {
+  private used = 0;
+
+  constructor(readonly limit = 16) {}
+
+  take(): boolean {
+    if (this.used >= this.limit) return false;
+    this.used++;
+    return true;
+  }
+
+  release(): void {
+    this.used--;
+  }
+}
+
+/**
+ * Halves long output until each piece fits one frame, keeping characters whole.
+ * A process can hand over 64 KiB at once; sent as one frame, that is four relay
+ * messages which must all arrive before the client's publish timeout.
+ */
+export function splitCommandOutput(data: string): string[] {
+  // One UTF-16 unit is at most three UTF-8 bytes, so most chunks skip encoding.
+  if (
+    data.length * 3 <= MAX_FRAME_BYTES ||
+    TEXT_ENCODER.encode(data).byteLength <= MAX_FRAME_BYTES
+  )
+    return [data];
+  let middle = data.length >> 1;
+  const code = data.charCodeAt(middle);
+  if (code >= 0xdc00 && code <= 0xdfff) middle++;
+  return [
+    ...splitCommandOutput(data.slice(0, middle)),
+    ...splitCommandOutput(data.slice(middle)),
+  ];
+}
 
 export class AcknowledgedCommandOutput {
-  private pending = new Map<
-    number,
-    {
-      frame: AcknowledgedCommandFrame;
-      bytes: number;
-      queuedAt: number;
-      sentAt: number;
-      nextRetryAt: number;
-      attempts: number;
-      backoffAttempts: number;
-    }
-  >();
+  private pending = new Map<number, PendingFrame>();
   private readonly startedAt = Date.now();
   private observedFrames = 0;
   private publishAttempts = 0;
@@ -74,11 +119,18 @@ export class AcknowledgedCommandOutput {
   private highestSent = -1;
   private acknowledged = -1;
   private lastAcknowledgementAt: number | null = null;
-  private publishStartedAt: number | null = null;
+  /** Start times of publishes the broker has not answered, oldest first. */
+  private publishing = new Map<number, number>();
+  /** Adapts to the link. Two lets a short command's exit follow its output. */
+  private publishLimit = 2;
+  private overlapAllowed = true;
   private terminalSequence: number | undefined;
   private pumping = false;
   private pumpNeeded = false;
   private resumePending = false;
+  private wakePump: (() => void) | undefined;
+  private publishFailed = false;
+  private windowBlocked = false;
   private closed = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private timerWakeAt: number | null = null;
@@ -95,6 +147,7 @@ export class AcknowledgedCommandOutput {
     private onSettled?: (
       settlement: Readonly<AcknowledgedCommandSettlement>,
     ) => void,
+    private overlapping = new OverlappingPublishes(),
   ) {
     this.delivered = new Promise((resolve, reject) => {
       this.resolve = resolve;
@@ -139,7 +192,7 @@ export class AcknowledgedCommandOutput {
       (chunk.type === "stdout" || chunk.type === "stderr") &&
       tail?.frame.type === chunk.type &&
       tail.attempts === 0 &&
-      tail.bytes + bytes <= 16 * 1024;
+      tail.bytes + bytes <= MAX_FRAME_BYTES;
     if (
       (!canCombine && this.pending.size >= 4096) ||
       this.bytes + bytes > 8 * 1024 * 1024
@@ -157,7 +210,7 @@ export class AcknowledgedCommandOutput {
       tail.bytes += bytes;
       this.bytes += bytes;
       this.peakPendingBytes = Math.max(this.peakPendingBytes, this.bytes);
-      this.triggerPump();
+      this.triggerPumpOnAppend();
       return;
     }
     const sequence = this.nextSequence++;
@@ -179,7 +232,7 @@ export class AcknowledgedCommandOutput {
     });
     this.bytes += bytes;
     this.peakPendingBytes = Math.max(this.peakPendingBytes, this.bytes);
-    this.triggerPump();
+    this.triggerPumpOnAppend();
   }
 
   /** Cumulative receipt; never allow a future/unpublished cursor to discard data. */
@@ -209,7 +262,15 @@ export class AcknowledgedCommandOutput {
       entry.nextRetryAt = -Infinity;
       entry.backoffAttempts = 0;
     }
+    this.windowBlocked = false;
+    this.publishOneAtATime();
     this.triggerPump(true);
+  }
+
+  /** After a loss, a gap or a failure, finish this command the cautious way. */
+  private publishOneAtATime(): void {
+    this.publishLimit = 1;
+    this.overlapAllowed = false;
   }
 
   private applyAcknowledgement(sequence: number): boolean {
@@ -228,6 +289,7 @@ export class AcknowledgedCommandOutput {
       if (id > sequence) break;
       this.bytes -= entry.bytes;
       this.pending.delete(id);
+      this.windowBlocked = false;
     }
     if (
       this.terminalSequence !== undefined &&
@@ -288,9 +350,11 @@ export class AcknowledgedCommandOutput {
       // its original queue time; cumulative ACKs remove only the oldest prefix.
       oldestPendingAgeMs: age(this.pending.values().next().value?.queuedAt),
       lastAcknowledgementAgeMs: age(this.lastAcknowledgementAt),
-      publishInFlightAgeMs: age(this.publishStartedAt),
+      publishInFlightAgeMs: age(this.publishing.values().next().value),
     });
     this.closed = true;
+    this.wakePump?.();
+    this.windowBlocked = false;
     this.clearTimer();
     this.pending.clear();
     this.bytes = 0;
@@ -312,23 +376,33 @@ export class AcknowledgedCommandOutput {
 
   private scheduleTimer(afterFailure: boolean): void {
     if (this.closed) {
+      this.windowBlocked = false;
       this.clearTimer();
       return;
     }
     const now = Date.now();
     let wakeAt = this.deadline;
+    let windowSaturatedInBackoff = false;
     if (!this.pumping) {
       let count = 0;
+      let allInBackoff = true;
       for (const entry of this.pending.values()) {
-        if (count++ >= 32) break;
+        if (count >= MAX_WINDOW_FRAMES) break;
+        count++;
         if (entry.nextRetryAt > now) {
           if (entry.nextRetryAt < wakeAt) wakeAt = entry.nextRetryAt;
-        } else if (!afterFailure) {
-          wakeAt = now;
-          break;
+        } else {
+          allInBackoff = false;
+          if (!afterFailure) {
+            wakeAt = now;
+            break;
+          }
         }
       }
+      windowSaturatedInBackoff =
+        !afterFailure && count === MAX_WINDOW_FRAMES && allInBackoff;
     }
+    this.windowBlocked = windowSaturatedInBackoff;
     if (this.timer !== undefined && this.timerWakeAt === wakeAt) return;
     this.clearTimer();
     const delay = Math.min(MAX_TIMEOUT_DELAY_MS, Math.max(0, wakeAt - now));
@@ -336,8 +410,30 @@ export class AcknowledgedCommandOutput {
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.timerWakeAt = null;
+      this.windowBlocked = false;
       void this.pump();
     }, delay);
+  }
+
+  private triggerPumpOnAppend(): void {
+    if (this.closed) return;
+    if (
+      !this.pumping &&
+      this.windowBlocked &&
+      this.timerWakeAt !== null &&
+      Date.now() < this.timerWakeAt
+    ) {
+      if (!this.isActive()) {
+        this.stop(
+          new Error(
+            "Command output acknowledgement deadline exceeded; completion is unknown.",
+          ),
+          "ownership_lost",
+        );
+      }
+      return;
+    }
+    this.triggerPump();
   }
 
   private triggerPump(fromResume = false): void {
@@ -345,9 +441,67 @@ export class AcknowledgedCommandOutput {
     if (this.pumping) {
       if (fromResume) this.resumePending = true;
       else this.pumpNeeded = true;
+      this.wakePump?.();
       return;
     }
     void this.pump();
+  }
+
+  /** Whether this frame may be published now, given what is in flight. */
+  private canPublish(sequence: number, entry: PendingFrame): boolean {
+    if (this.publishing.size === 0) return true;
+    // The receiver is waiting for the oldest frame: its retry never waits.
+    if (sequence === this.acknowledged + 1 && entry.attempts > 0) return true;
+    // More output can still join the newest frame. Hold it while another is in
+    // flight, so a chatty command does not become many messages.
+    const canGrow =
+      entry.attempts === 0 &&
+      sequence === this.nextSequence - 1 &&
+      this.terminalSequence === undefined;
+    return !canGrow && this.publishing.size < this.publishLimit;
+  }
+
+  private async publishFrame(
+    sequence: number,
+    entry: PendingFrame,
+    overlaps: boolean,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    this.highestSent = Math.max(this.highestSent, sequence);
+    this.publishAttempts++;
+    if (entry.attempts++ > 0) this.replayAttempts++;
+    entry.backoffAttempts++;
+    this.publishing.set(sequence, startedAt);
+    try {
+      await this.publish(entry.frame);
+      const step = Date.now() - startedAt < FAST_PUBLISH_MS ? 1 : -1;
+      if (this.overlapAllowed)
+        this.publishLimit = Math.min(
+          this.overlapping.limit + 1,
+          Math.max(1, this.publishLimit + step),
+        );
+    } catch {
+      if (!this.closed) this.publishFailures++;
+      this.publishOneAtATime();
+      // Back off, unless the frame was acknowledged or a resume asked for it again
+      // while this publish was in flight: neither should wait for a retry.
+      if (this.pending.has(sequence) && entry.backoffAttempts > 0)
+        this.publishFailed = true;
+    } finally {
+      this.publishing.delete(sequence);
+      if (overlaps) this.overlapping.release();
+      const settledAt = Date.now();
+      entry.sentAt = settledAt;
+      if (entry.backoffAttempts > 0) {
+        const delay = Math.min(
+          MAX_REPLAY_DELAY_MS,
+          INITIAL_REPLAY_DELAY_MS * 2 ** Math.min(entry.backoffAttempts - 1, 4),
+        );
+        entry.nextRetryAt = settledAt + delay;
+      }
+      this.pumpNeeded = true;
+      this.wakePump?.();
+    } // Retain on uncertain transport outcomes until receipt/deadline.
   }
 
   private async pump(): Promise<void> {
@@ -364,60 +518,52 @@ export class AcknowledgedCommandOutput {
     }
     if (this.pumping) return;
     this.pumping = true;
-    // Keep the deadline watchdog armed even if a publish hangs indefinitely.
-    this.scheduleTimer(false);
-    let hadFailure = false;
+    this.windowBlocked = false;
+    let watchdogArmed = false;
+    this.publishFailed = false;
     try {
       // A sliding window bounds unacknowledged traffic. Lost ACKs and messages
       // both cause idempotent output replay; neither causes command replay.
       do {
+        if (this.resumePending) this.publishFailed = false;
         this.pumpNeeded = false;
         this.resumePending = false;
-        hadFailure = false;
         let count = 0;
         for (const [sequence, entry] of this.pending) {
           if (
+            this.publishFailed ||
             this.closed ||
             !this.isActive() ||
             Date.now() >= this.deadline ||
-            count++ >= 32
+            count++ >= MAX_WINDOW_FRAMES
           )
             break;
-          if (Date.now() < entry.nextRetryAt) continue;
-          this.highestSent = Math.max(this.highestSent, sequence);
-          this.publishAttempts++;
-          if (entry.attempts++ > 0) this.replayAttempts++;
-          entry.backoffAttempts++;
-          try {
-            this.publishStartedAt = Date.now();
-            await this.publish(entry.frame);
-          } catch {
-            if (!this.closed) this.publishFailures++;
-            if (this.pending.has(sequence)) {
-              hadFailure = true;
-              break;
-            }
-            // The frame was acknowledged while its publish was in flight; do not
-            // suppress queued frames behind it or wait until the overall deadline.
-          } finally {
-            this.publishStartedAt = null;
-            const settledAt = Date.now();
-            entry.sentAt = settledAt;
-            if (entry.backoffAttempts > 0) {
-              const delay = Math.min(
-                MAX_REPLAY_DELAY_MS,
-                INITIAL_REPLAY_DELAY_MS *
-                  2 ** Math.min(entry.backoffAttempts - 1, 4),
-              );
-              entry.nextRetryAt = settledAt + delay;
-            }
-          } // Retain on uncertain transport outcomes until receipt/deadline.
+          if (this.publishing.has(sequence) || Date.now() < entry.nextRetryAt)
+            continue;
+          if (!this.canPublish(sequence, entry)) break;
+          const overlaps = this.publishing.size > 0;
+          if (overlaps && !this.overlapping.take()) break;
+          if (!watchdogArmed) {
+            watchdogArmed = true;
+            // Keep the deadline watchdog armed while a publish is awaited.
+            this.scheduleTimer(false);
+          }
+          void this.publishFrame(sequence, entry, overlaps);
+        }
+        // After a failure, leave the next step to the retry timer.
+        if (this.publishing.size > 0 && !this.publishFailed && !this.closed) {
+          await new Promise<void>((resolve) => {
+            this.wakePump = resolve;
+          });
+          this.wakePump = undefined;
         }
       } while (
         !this.closed &&
         this.isActive() &&
         Date.now() < this.deadline &&
-        (this.resumePending || (this.pumpNeeded && !hadFailure))
+        (this.resumePending ||
+          (!this.publishFailed &&
+            (this.publishing.size > 0 || this.pumpNeeded)))
       );
     } finally {
       this.pumping = false;
@@ -431,7 +577,7 @@ export class AcknowledgedCommandOutput {
             stillActive ? "deadline_exceeded" : "ownership_lost",
           );
         } else {
-          this.scheduleTimer(hadFailure);
+          this.scheduleTimer(this.publishFailed);
         }
       }
     }

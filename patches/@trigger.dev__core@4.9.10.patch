@@ -1,0 +1,72 @@
+diff --git a/dist/commonjs/v3/apiClient/index.js b/dist/commonjs/v3/apiClient/index.js
+index ce33d02..894aac9 100644
+--- a/dist/commonjs/v3/apiClient/index.js
++++ b/dist/commonjs/v3/apiClient/index.js
+@@ -522,6 +522,9 @@ class ApiClient {
+         return (0, core_js_1.zodfetch)(index_js_1.RetrieveRunResponse, `${this.baseUrl}/api/v3/runs/${runId}`, {
+             method: "GET",
+             headers: this.#getHeaders(false, undefined, "retrieveRun"),
++            // HackerAI patch: opt-in cancellation of this one read, including
++            // its response body. Without a signal the request is unchanged.
++            ...(requestOptions?.signal ? { signal: requestOptions.signal } : {}),
+         }, this.#requestOptions("retrieveRun", requestOptions));
+     }
+     retrieveRunTrace(runId, requestOptions) {
+diff --git a/dist/commonjs/v3/runEngineWorker/workload/http.js b/dist/commonjs/v3/runEngineWorker/workload/http.js
+index 234d79d..ad0d798 100644
+--- a/dist/commonjs/v3/runEngineWorker/workload/http.js
++++ b/dist/commonjs/v3/runEngineWorker/workload/http.js
+@@ -124,6 +124,17 @@ class WorkloadHttpClient {
+                 ...this.defaultHeaders(),
+             },
+             body: JSON.stringify(body),
++        }, {
++            // HackerAI patch: the controller drops an unacknowledged completion
++            // and moves on, so give this one idempotent request a longer budget.
++            // Same delays as wrapZodFetch's default; only the attempt cap differs.
++            retry: {
++                minTimeoutInMs: 500,
++                maxTimeoutInMs: 5000,
++                maxAttempts: 8,
++                factor: 2,
++                randomize: false,
++            },
+         });
+     }
+     async getSnapshotsSince(runId, snapshotId) {
+diff --git a/dist/esm/v3/apiClient/index.js b/dist/esm/v3/apiClient/index.js
+index d3f4948..9e93490 100644
+--- a/dist/esm/v3/apiClient/index.js
++++ b/dist/esm/v3/apiClient/index.js
+@@ -497,6 +497,9 @@ export class ApiClient {
+         return zodfetch(RetrieveRunResponse, `${this.baseUrl}/api/v3/runs/${runId}`, {
+             method: "GET",
+             headers: this.#getHeaders(false, undefined, "retrieveRun"),
++            // HackerAI patch: opt-in cancellation of this one read, including
++            // its response body. Without a signal the request is unchanged.
++            ...(requestOptions?.signal ? { signal: requestOptions.signal } : {}),
+         }, this.#requestOptions("retrieveRun", requestOptions));
+     }
+     retrieveRunTrace(runId, requestOptions) {
+diff --git a/dist/esm/v3/runEngineWorker/workload/http.js b/dist/esm/v3/runEngineWorker/workload/http.js
+index b12b1c1..90f0456 100644
+--- a/dist/esm/v3/runEngineWorker/workload/http.js
++++ b/dist/esm/v3/runEngineWorker/workload/http.js
+@@ -121,6 +121,17 @@ export class WorkloadHttpClient {
+                 ...this.defaultHeaders(),
+             },
+             body: JSON.stringify(body),
++        }, {
++            // HackerAI patch: the controller drops an unacknowledged completion
++            // and moves on, so give this one idempotent request a longer budget.
++            // Same delays as wrapZodFetch's default; only the attempt cap differs.
++            retry: {
++                minTimeoutInMs: 500,
++                maxTimeoutInMs: 5000,
++                maxAttempts: 8,
++                factor: 2,
++                randomize: false,
++            },
+         });
+     }
+     async getSnapshotsSince(runId, snapshotId) {

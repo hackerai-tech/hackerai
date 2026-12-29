@@ -221,6 +221,7 @@ import {
   getMaxTokensForSubscription,
   safeCountTokens,
 } from "@/lib/token-utils";
+import { countTokensOnce } from "@/lib/token-count-cache";
 import { isValidTokenCount } from "@/lib/token-usage";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
@@ -280,7 +281,9 @@ import {
   SUBAGENT_PARENT_GATE_EXTRA_STEPS,
   type SubagentDeliveryClaim,
   type SubagentParentCompletionGate,
+  type SubagentParentCompletionState,
 } from "@/lib/ai/subagents/parent-delivery";
+import { waitForPendingSubagentsOnFinish } from "@/lib/ai/subagents/parent-finish-wait";
 import {
   isIncompletePostSummarizationStop,
   POST_SUMMARIZATION_CONTINUATION_PROMPT,
@@ -575,6 +578,11 @@ export type AgentStreamState = {
   startupSummaryGateRecorded?: boolean;
   requestSizeRecovery?: ProviderRequestSizeRecoveryState;
   browserHandoffRecovery?: { attempted?: boolean };
+  /**
+   * Latched once the parent tries to finish while deferred background checks
+   * are still pending; survives provider retries until all results are delivered.
+   */
+  finishingDeferredSubagents?: boolean;
   providerRecoveryContext?: ProviderRecoveryContext;
   /** Set in streamText.onFinish; read by the caller's toUIMessageStream.onFinish. */
   streamFinishReason: string | undefined;
@@ -1129,9 +1137,17 @@ export type AgentStreamContext = {
   canRecoverBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
   browserHandoffGoalObjective?: string;
   waitForBrowserHandoff?: (signal?: AbortSignal) => Promise<boolean>;
-  getBrowserHandoffNotes?: () => Promise<Array<{ id: string; text: string }>>;
+  getBrowserHandoffNotes?: () => Promise<
+    Array<{ id: string; text: string; createdAt?: number }>
+  >;
   /** Follow-ups the user sent to this run, read before each model step. */
   steerInbox?: AgentSteerInbox;
+  /**
+   * The caller always runs ptySessionManager.closeAll again before its process
+   * can stop. The answer then ends without waiting for record saves that were
+   * left open behind their results. Otherwise nothing would wait for them.
+   */
+  drainsLateSaves?: boolean;
   cacheVisionDescription?: AuxiliaryVisionDescriptionCacheWriter;
   /**
    * Durable Agent runs only: copy-on-write renewal of expired run-minted
@@ -1263,6 +1279,7 @@ export async function createAgentStream(
   state: AgentStreamState,
 ) {
   const usageLeg = ctx.cancellationUsage?.beginLeg();
+  const closeAllOptions = { waitForLateSaves: !ctx.drainsLateSaves };
   const reportMemoryActivity = (activity: AgentMemoryActivity) => {
     try {
       ctx.onMemoryActivity?.(activity);
@@ -1316,18 +1333,25 @@ export async function createAgentStream(
   const toolCallRunNamespace = randomUUID().replaceAll("-", "").slice(0, 8);
   const stepUsageCostIndexes: Array<number | undefined> = [];
   let pendingDeliveryClaims: SubagentDeliveryClaim[] = [];
+  let stepInjectedClaims: SubagentDeliveryClaim[] = [];
+  let stepHasDeferredSubagents = false;
   let hasObservedSubagents = false;
   const parentGateReminder =
     "A delegated subagent is still active or has an unconsumed result. Call wait_for_agents now. You cannot finish this response until every delegated result has been incorporated.";
   const resolveParentGate = async (
     toolResults: readonly unknown[],
+    options?: { includeDeferred?: boolean },
   ): Promise<{
     blocked: boolean;
+    hasDeferredPending: boolean;
+    completionState?: SubagentParentCompletionState;
     reminder?: string;
     toolChoice?: { type: "tool"; toolName: "wait_for_agents" };
   }> => {
+    stepInjectedClaims = [];
+    stepHasDeferredSubagents = false;
     const gate = ctx.subagentCompletionGate;
-    if (!gate) return { blocked: false };
+    if (!gate) return { blocked: false, hasDeferredPending: false };
 
     const claims = extractSubagentDeliveryClaims(toolResults);
     let injectedClaims: SubagentDeliveryClaim[] = [];
@@ -1337,6 +1361,7 @@ export async function createAgentStream(
         await gate.markInjected(claims);
         pendingDeliveryClaims = claims;
         injectedClaims = claims;
+        stepInjectedClaims = claims;
       } catch {
         console.warn(
           JSON.stringify({
@@ -1352,6 +1377,7 @@ export async function createAgentStream(
         );
         return {
           blocked: true,
+          hasDeferredPending: false,
           reminder: parentGateReminder,
           toolChoice: { type: "tool", toolName: "wait_for_agents" },
         };
@@ -1363,19 +1389,45 @@ export async function createAgentStream(
       hasObservedSubagents ||=
         completionState.activeCount > 0 ||
         completionState.unconsumedSubagentIds.length > 0;
+      const hasAnyPending = requiresSubagentParentGate(
+        completionState,
+        injectedClaims,
+        { includeDeferred: true },
+      );
+      if (!hasAnyPending) {
+        state.finishingDeferredSubagents = false;
+        return { blocked: false, hasDeferredPending: false, completionState };
+      }
+      const includeDeferred =
+        Boolean(options?.includeDeferred) ||
+        Boolean(state.finishingDeferredSubagents);
       const blocked = requiresSubagentParentGate(
         completionState,
         injectedClaims,
+        { includeDeferred },
       );
-      if (!blocked) return { blocked: false };
+      if (!blocked) {
+        stepHasDeferredSubagents = true;
+        return { blocked: false, hasDeferredPending: true, completionState };
+      }
+      if (
+        includeDeferred &&
+        !requiresSubagentParentGate(completionState, injectedClaims)
+      ) {
+        state.finishingDeferredSubagents = true;
+      }
       gate.onBlocked?.(completionState);
       return {
         blocked: true,
+        hasDeferredPending: false,
+        completionState,
         reminder: parentGateReminder,
         toolChoice: { type: "tool", toolName: "wait_for_agents" },
       };
     } catch {
-      if (!hasObservedSubagents) return { blocked: false };
+      if (!hasObservedSubagents) {
+        return { blocked: false, hasDeferredPending: false };
+      }
       console.warn(
         JSON.stringify({
           timestamp: new Date().toISOString(),
@@ -1389,9 +1441,44 @@ export async function createAgentStream(
       );
       return {
         blocked: true,
+        hasDeferredPending: false,
         reminder: parentGateReminder,
         toolChoice: { type: "tool", toolName: "wait_for_agents" },
       };
+    }
+  };
+  const shouldWaitForDeferredSubagentsOnFinish = async (
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    const gate = ctx.subagentCompletionGate;
+    if (!gate || !stepHasDeferredSubagents || signal?.aborted) return false;
+    try {
+      const completionState = await gate.getState();
+      if (signal?.aborted) return false;
+      const pending = requiresSubagentParentGate(
+        completionState,
+        stepInjectedClaims,
+        { includeDeferred: true },
+      );
+      if (!pending) return false;
+      state.finishingDeferredSubagents = true;
+      gate.onBlocked?.(completionState);
+      return true;
+    } catch {
+      if (signal?.aborted) return false;
+      console.warn(
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          level: "warn",
+          event: "subagent_parent_gate_lookup_failed",
+          service: "agent-stream",
+          environment:
+            process.env.TRIGGER_ENV ?? process.env.NODE_ENV ?? "unknown",
+          request_id: ctx.chatId,
+        }),
+      );
+      state.finishingDeferredSubagents = true;
+      return true;
     }
   };
   const getActiveToolsWithExclusions = async (
@@ -1613,16 +1700,25 @@ export async function createAgentStream(
       },
       maxToolCalls: MAX_PROVIDER_TOOL_CALLS_PER_RESPONSE,
     });
-    return namespaceLanguageModelToolCalls(
+    const handoffRecoveredModel =
       ctx.mode === "agent" &&
-        ctx.canRecoverBrowserHandoff &&
-        stepIndex + 1 < configuredMaxSteps
+      ctx.canRecoverBrowserHandoff &&
+      stepIndex + 1 < configuredMaxSteps
         ? recoverBrowserHandoffCompletion(guardedModel, {
             state: (state.browserHandoffRecovery ??= {}),
             canRecover: ctx.canRecoverBrowserHandoff,
             goalObjective: ctx.browserHandoffGoalObjective,
           })
-        : guardedModel,
+        : guardedModel;
+    const subagentCompletionGuardedModel =
+      ctx.subagentCompletionGate &&
+      stepIndex < configuredMaxSteps + SUBAGENT_PARENT_GATE_EXTRA_STEPS
+        ? waitForPendingSubagentsOnFinish(handoffRecoveredModel, {
+            shouldWait: shouldWaitForDeferredSubagentsOnFinish,
+          })
+        : handoffRecoveredModel;
+    return namespaceLanguageModelToolCalls(
+      subagentCompletionGuardedModel,
       `r${toolCallRunNamespace}c${ctx.summarizationTracker.summarizationCount}s${stepIndex}`,
     );
   };
@@ -2091,7 +2187,7 @@ export async function createAgentStream(
       preparedMessageTokens = estimateSummaryInputTokens(prepared);
       preparedSystemTokens = Math.max(
         ctx.systemPromptTokens + runtimePromptTokens,
-        safeCountTokens(
+        countTokensOnce(
           JSON.stringify(requestSystemPrompt(effectiveModelName)),
         ),
       );
@@ -2224,6 +2320,7 @@ export async function createAgentStream(
   // Request-only instruction for the current finish phase. Never part of a
   // replay commit or compaction checkpoint.
   let budgetFinishNotice: string | undefined;
+  let lateParentGateNotice: string | undefined;
   const limitWrapUpNotes = () =>
     limitWrapUpNotice
       ? [{ id: AGENT_LIMIT_WRAPUP_NOTE_ID, text: limitWrapUpNotice }]
@@ -2755,7 +2852,15 @@ export async function createAgentStream(
         ),
     }));
   let lastHistoryResponseCursor = 0;
-  let historyToSave: ModelHistorySnapshot | undefined;
+  let pendingHistorySave:
+    | {
+        sourceBase: ModelMessage[];
+        sourceResponseCursor: number;
+        lastHistoryRequest: ModelMessage[];
+        lastHistoryResponseCursor: number;
+        responseMessages: ModelMessage[];
+      }
+    | undefined;
   let historyExposed = false;
   const exposeHistory = () => {
     if (historyExposed || !historyEnabled) return;
@@ -3000,6 +3105,7 @@ export async function createAgentStream(
       preparedBudgetFinish = undefined;
       finishReserve = undefined;
       budgetFinishNotice = undefined;
+      lateParentGateNotice = undefined;
       reportMemoryActivity({ operation: "prepare_step" });
       await ctx.waitForBrowserHandoff?.(abortSignal);
       // Keep admission outside preparation recovery: an exhausted shared ledger
@@ -3080,6 +3186,11 @@ export async function createAgentStream(
         finishInputTokens,
         forecastCost,
       );
+      // Read alongside the notes and steers, but only once the gates above pass.
+      // The await below still reports a failure; the empty handler covers a
+      // notes failure that leaves this step before reaching it.
+      const cloudNetworkRead = cloudNetworkPrompt();
+      cloudNetworkRead.catch(() => undefined);
       // Saved handoff notes can change the user's instructions. If the read
       // fails, retry/fail this step rather than act with silently missing context.
       // Steers are user messages too, replayed at the step where they were read.
@@ -3097,7 +3208,7 @@ export async function createAgentStream(
         historyEnabled = false;
         historyReplay.reset();
       }
-      const nextCloudNetwork = await cloudNetworkPrompt();
+      const nextCloudNetwork = await cloudNetworkRead;
       if (nextCloudNetwork !== cloudNetworkSection && historyEnabled) {
         historyEnabled = false;
         historyReplay.reset();
@@ -3183,6 +3294,9 @@ export async function createAgentStream(
         ...(budgetFinishNotice
           ? [{ role: "user" as const, content: budgetFinishNotice }]
           : []),
+        ...(lateParentGateNotice
+          ? [{ role: "user" as const, content: lateParentGateNotice }]
+          : []),
       ];
       preparedToolCycleRecovery = undefined;
       preparedToolFailureRecovery = undefined;
@@ -3211,7 +3325,14 @@ export async function createAgentStream(
           undefined,
           modelPruneCheckpoint,
         ).messages as ModelMessage[];
-      const parentGate = await resolveParentGate(toolResults);
+      const forceFinishStep =
+        budgetFinishDecision !== undefined ||
+        generationStepIndex >= configuredMaxSteps ||
+        (limitWrapUpNotice !== undefined &&
+          generationStepIndex + 1 >= configuredMaxSteps);
+      let parentGate = await resolveParentGate(toolResults, {
+        includeDeferred: forceFinishStep,
+      });
       // A blocked parent must still call wait_for_agents; finish afterwards.
       if (parentGate.blocked) budgetFinishDecision = undefined;
       if (budgetFinishDecision)
@@ -3238,6 +3359,23 @@ export async function createAgentStream(
               runtimePromptTokens
             : finishInputTokens;
           budgetFinishDecision = forecastFinish(inputTokens, cost, modelName);
+        }
+        if (budgetFinishDecision && parentGate.hasDeferredPending) {
+          budgetFinishDecision = undefined;
+          checkpointNotice = undefined;
+          state.finishingDeferredSubagents = true;
+          stepHasDeferredSubagents = false;
+          if (parentGate.completionState) {
+            ctx.subagentCompletionGate?.onBlocked?.(parentGate.completionState);
+          }
+          parentGate = {
+            ...parentGate,
+            blocked: true,
+            hasDeferredPending: false,
+            reminder: parentGateReminder,
+            toolChoice: { type: "tool", toolName: "wait_for_agents" },
+          };
+          lateParentGateNotice = parentGateReminder;
         }
         if (budgetFinishDecision) {
           if (
@@ -3364,8 +3502,15 @@ export async function createAgentStream(
           );
           if (historyEnabled) {
             if (options?.commitHistory) {
-              historyReplay.commit(committedMessages, rawModelMessages.length);
-              lastHistoryRequest = structuredClone(committedMessages);
+              // prepareProviderMessages just cloned `committedMessages` into
+              // `trustedHistoryPrefix`; reuse that isolated snapshot across
+              // replay checkpointing and save tracking instead of cloning twice more.
+              historyReplay.commit(
+                trustedHistoryPrefix,
+                rawModelMessages.length,
+                { clone: false },
+              );
+              lastHistoryRequest = trustedHistoryPrefix;
               if (options.updateResponseCursor) {
                 lastHistoryResponseCursor =
                   rawModelMessages.length - initialModelMessages.length;
@@ -4680,7 +4825,7 @@ export async function createAgentStream(
         state.hasCompletedAbliterationStep = true;
       }
       // Never persist an earlier partial candidate after an unsupported final step.
-      historyToSave = undefined;
+      pendingHistorySave = undefined;
       if (
         historyEnabled &&
         response.modelId &&
@@ -4696,29 +4841,13 @@ export async function createAgentStream(
         historyRevision !== undefined &&
         !abortSignal.aborted
       ) {
-        const source = [
-          ...sourceModelMessages,
-          ...response.messages.slice(sourceResponseCursor),
-        ];
-        const digests = sourceMessageDigests(source);
-        const replay = [
-          ...lastHistoryRequest,
-          ...response.messages
-            .slice(lastHistoryResponseCursor)
-            .map(sanitizeToolResultAuthorization),
-        ];
-        if (
-          digests.length === source.length &&
-          isReplayableTextHistory(replay)
-        ) {
-          historyToSave = {
-            version: 1,
-            identity: historyIdentity,
-            source: digests,
-            messages: replay,
-            system: frozenSystemPrompt,
-          };
-        }
+        pendingHistorySave = {
+          sourceBase: sourceModelMessages,
+          sourceResponseCursor,
+          lastHistoryRequest,
+          lastHistoryResponseCursor,
+          responseMessages: response.messages,
+        };
       }
       ctx.onModelStreamFinish?.();
       state.agentStepCount += 1;
@@ -4999,7 +5128,7 @@ export async function createAgentStream(
       // whose exit is unconfirmed records the terminal as possibly running
       // and only requires the same fresh proof; it is never a lost connection.
       await ptySessionManager
-        .closeAll(ctx.chatId)
+        .closeAll(ctx.chatId, closeAllOptions)
         .catch((err) =>
           console.error("[agent-stream] PTY closeAll (onFinish) failed:", err),
         );
@@ -5179,30 +5308,55 @@ export async function createAgentStream(
 
       if (
         historyEnabled &&
-        historyToSave &&
+        pendingHistorySave &&
         historyRevision !== undefined &&
         !abortSignal.aborted &&
         state.streamFinishReason === "stop"
       ) {
-        // Accounting/cleanup above must never wait on optional replay storage.
-        // The database wrapper also bounds the work if no registrar is available.
-        historyTelemetry.save = "pending";
-        const save = saveModelHistory(
-          ctx.chatId,
-          ctx.userId,
-          historyRevision,
-          ctx.streamStartTime,
-          historyToSave,
-        )
-          .then((result) => {
-            historyTelemetry.save = result;
-          })
-          .catch((error) => {
-            historyTelemetry.save =
-              error instanceof ModelHistoryTimeoutError ? "timeout" : "error";
-          });
-        if (ctx.registerBackgroundWork) ctx.registerBackgroundWork(save);
-        else await save;
+        const source = [
+          ...pendingHistorySave.sourceBase,
+          ...pendingHistorySave.responseMessages.slice(
+            pendingHistorySave.sourceResponseCursor,
+          ),
+        ];
+        const digests = sourceMessageDigests(source);
+        const replay = [
+          ...pendingHistorySave.lastHistoryRequest,
+          ...pendingHistorySave.responseMessages
+            .slice(pendingHistorySave.lastHistoryResponseCursor)
+            .map(sanitizeToolResultAuthorization),
+        ];
+        if (
+          digests.length === source.length &&
+          isReplayableTextHistory(replay)
+        ) {
+          const historyToSave: ModelHistorySnapshot = {
+            version: 1,
+            identity: historyIdentity,
+            source: digests,
+            messages: replay,
+            system: frozenSystemPrompt,
+          };
+          // Accounting/cleanup above must never wait on optional replay storage.
+          // The database wrapper also bounds the work if no registrar is available.
+          historyTelemetry.save = "pending";
+          const save = saveModelHistory(
+            ctx.chatId,
+            ctx.userId,
+            historyRevision,
+            ctx.streamStartTime,
+            historyToSave,
+          )
+            .then((result) => {
+              historyTelemetry.save = result;
+            })
+            .catch((error) => {
+              historyTelemetry.save =
+                error instanceof ModelHistoryTimeoutError ? "timeout" : "error";
+            });
+          if (ctx.registerBackgroundWork) ctx.registerBackgroundWork(save);
+          else await save;
+        }
       }
     },
 
@@ -5220,7 +5374,7 @@ export async function createAgentStream(
           await ctx.usageRefundTracker.refund();
         }
         await ptySessionManager
-          .closeAll(ctx.chatId)
+          .closeAll(ctx.chatId, closeAllOptions)
           .catch((err) =>
             console.error(
               "[agent-stream] PTY closeAll (canceled error) failed:",
@@ -5266,7 +5420,7 @@ export async function createAgentStream(
         await ctx.usageRefundTracker.refund();
       }
       await ptySessionManager
-        .closeAll(ctx.chatId)
+        .closeAll(ctx.chatId, closeAllOptions)
         .catch((err) =>
           console.error("[agent-stream] PTY closeAll (onError) failed:", err),
         );
@@ -5341,7 +5495,7 @@ export async function createAgentStream(
         settled: true,
       });
       await ptySessionManager
-        .closeAll(ctx.chatId)
+        .closeAll(ctx.chatId, closeAllOptions)
         .catch((err) =>
           console.error("[agent-stream] PTY closeAll (onAbort) failed:", err),
         );

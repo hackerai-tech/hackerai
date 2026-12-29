@@ -9,6 +9,13 @@ import userEvent from "@testing-library/user-event";
 import { useConvex } from "convex/react";
 import { toast } from "sonner";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
+import {
+  CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+  NULL_THREAD_DRAFT_ID,
+  readDraftStore,
+  upsertDraft,
+} from "@/lib/utils/client-storage";
+import { getQuestionAnswerKey } from "@/lib/utils/question-answer-storage";
 import { DataControlsTab } from "../DataControlsTab";
 
 jest.mock("sonner", () => ({
@@ -68,6 +75,51 @@ describe("destructive data controls", () => {
     ).toBeEnabled();
     expect(global.fetch).toHaveBeenCalledTimes(1);
   });
+
+  it.each([
+    ["finishes", "complete", ["new", NULL_THREAD_DRAFT_ID]],
+    ["fails", "failed", ["chat-1", "new", NULL_THREAD_DRAFT_ID]],
+  ])(
+    "leaves the right local task data when deletion %s",
+    async (_name, status, drafts) => {
+      const user = userEvent.setup();
+      window.localStorage.clear();
+      upsertDraft("chat-1", "Follow-up for a saved task");
+      upsertDraft("new", "Task not started yet");
+      upsertDraft(NULL_THREAD_DRAFT_ID, "Typed before a task had an ID");
+      window.localStorage.setItem(
+        CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY,
+        JSON.stringify({ entries: { "chat-1": { open: true } } }),
+      );
+      const answerKey = getQuestionAnswerKey("user", "chat-1", "run:call");
+      window.localStorage.setItem(answerKey, "{}");
+      global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 202 });
+      (useConvex().query as jest.Mock).mockResolvedValue(status);
+      // jsdom reports the reload to "/" as an unimplemented navigation.
+      const consoleError = jest.spyOn(console, "error").mockImplementation();
+
+      render(<DataControlsTab />);
+      await user.click(
+        screen.getByRole("button", { name: "Delete all tasks" }),
+      );
+      await user.click(
+        screen.getByRole("button", { name: "Confirm deletion" }),
+      );
+      await waitFor(() => expect(toast.dismiss).toHaveBeenCalled());
+
+      await waitFor(() =>
+        expect(readDraftStore().drafts.map(({ id }) => id)).toEqual(drafts),
+      );
+      expect(
+        window.localStorage.getItem(CHAT_COMPUTER_SIDEBAR_STATE_STORAGE_KEY) ===
+          null,
+      ).toBe(status === "complete");
+      expect(window.localStorage.getItem(answerKey) === null).toBe(
+        status === "complete",
+      );
+      consoleError.mockRestore();
+    },
+  );
 
   it("shows the recovery hold with the sandbox deletion dialog still open", async () => {
     const user = userEvent.setup();

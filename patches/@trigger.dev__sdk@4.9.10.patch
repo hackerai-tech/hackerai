@@ -1,0 +1,38 @@
+diff --git a/dist/commonjs/v3/streams.js b/dist/commonjs/v3/streams.js
+index 41ab45c..842c9b7 100644
+--- a/dist/commonjs/v3/streams.js
++++ b/dist/commonjs/v3/streams.js
+@@ -92,9 +92,13 @@ function pipeInternal(key, value, opts, spanName) {
+             target: runId,
+             requestOptions,
+         });
++        // Callers observe the stream's outcome through their own
++        // `waitUntilComplete()` promise. This chain only ends the span, so
++        // consume it: otherwise a failed stream (or a throwing `span.end()`)
++        // also surfaces as an unhandled rejection.
+         instance.wait().finally(() => {
+             span.end();
+-        });
++        }).catch(() => { });
+         return {
+             stream: instance.stream,
+             waitUntilComplete: async () => {
+diff --git a/dist/esm/v3/streams.js b/dist/esm/v3/streams.js
+index 66e02a3..4cc0bc1 100644
+--- a/dist/esm/v3/streams.js
++++ b/dist/esm/v3/streams.js
+@@ -88,9 +88,13 @@ function pipeInternal(key, value, opts, spanName) {
+             target: runId,
+             requestOptions,
+         });
++        // Callers observe the stream's outcome through their own
++        // `waitUntilComplete()` promise. This chain only ends the span, so
++        // consume it: otherwise a failed stream (or a throwing `span.end()`)
++        // also surfaces as an unhandled rejection.
+         instance.wait().finally(() => {
+             span.end();
+-        });
++        }).catch(() => { });
+         return {
+             stream: instance.stream,
+             waitUntilComplete: async () => {

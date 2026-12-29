@@ -1,4 +1,5 @@
 jest.mock("../lib/serviceFunctions", () => ({
+  internalMutation: (definition: unknown) => definition,
   mutation: (definition: unknown) => definition,
   query: (definition: unknown) => definition,
 }));

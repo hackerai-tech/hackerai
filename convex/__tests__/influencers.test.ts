@@ -281,7 +281,6 @@ describe("influencer financial ledger", () => {
       "finishPayout",
       "syncInvoice",
       "attribute",
-      "recordVisit",
       "recordCheckout",
       "pending",
       "acknowledge",

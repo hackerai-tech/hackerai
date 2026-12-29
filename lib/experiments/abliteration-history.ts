@@ -12,7 +12,6 @@ export type AbliterationHistoryEntry = {
 };
 
 export const ABLITERATION_HISTORY_WINDOW = 5;
-export const ABLITERATION_HISTORY_THRESHOLD = 2;
 
 export function getAbliterationHistoryEntry(message: {
   id: string;

@@ -17,6 +17,11 @@ import { useGlobalState } from "@/app/contexts/GlobalState";
 import { ManageSharedChatsDialog } from "./ManageSharedChatsDialog";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import {
+  clearAllChatComputerSidebarStates,
+  removeSavedTaskDrafts,
+} from "@/lib/utils/client-storage";
+import { clearQuestionAnswers } from "@/lib/utils/question-answer-storage";
+import {
   AnalyticsConsentPreferences,
   useAnalyticsConsentPreferencesAvailable,
 } from "@/app/components/AnalyticsConsentManager";
@@ -51,6 +56,9 @@ const DataControlsTab = () => {
         "Deleting all tasks…",
       );
 
+      removeSavedTaskDrafts();
+      clearAllChatComputerSidebarStates();
+      clearQuestionAnswers();
       setShowDeleteChats(false);
       window.location.href = "/";
     } catch (error) {

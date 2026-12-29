@@ -14,6 +14,7 @@ import { api } from "@/convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 import { ChatSDKError } from "../errors";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
+import { isConvexWriteRateRejection } from "./convex-write-rate";
 import { createServiceConvexClient } from "./service-client";
 import { hasServiceQueryRecoveryScope } from "./service-query-recovery";
 import {
@@ -55,6 +56,10 @@ import { buildUserMessageContext } from "@/lib/chat/summarization/user-message-c
 import { buildRuntimeContext } from "@/lib/chat/summarization/runtime-context";
 import { hasVisibleAssistantContent } from "@/lib/chat/abort-persistence";
 import {
+  noteStoppedRequests,
+  type SavedHistoryMessage,
+} from "@/lib/chat/stopped-request-note";
+import {
   projectMessagesToTokenBudget,
   projectRetainedTailFromMessages,
   type RetainedTailMetadata,
@@ -92,6 +97,9 @@ const GET_MESSAGES_PAGE_RETRY_DELAYS_MS =
   process.env.NODE_ENV === "test" ? [0, 0] : [250, 1000];
 const CHAT_DELETION_RETRY_DELAYS_MS =
   process.env.NODE_ENV === "test" ? [0, 0] : [250, 1000];
+// Outlasts Convex's per-second write window, yet normally fits the canceled
+// Agent settlement budget, which awaits this reporting write.
+const USAGE_LOG_WRITE_RATE_RETRY_DELAY_MS = 1000;
 const MAX_CHAT_DELETION_FENCE_BATCHES = 50;
 const MAX_ACTIVE_AGENT_RESOURCES_TO_RETURN = 100;
 const REDACTED_ERROR_DATA_VALUE = "[Redacted]";
@@ -389,7 +397,8 @@ const getRetryableDatabaseErrorReason = (
   ) {
     return "transient_service_unavailable";
   }
-  if (/TooManyRequests|rate.?limit|429/i.test(errorText)) {
+  // Whole number only: request IDs and document sizes can contain 429.
+  if (/TooManyRequests|rate.?limit|\b429\b/i.test(errorText)) {
     return "convex_rate_limited";
   }
   return undefined;
@@ -781,7 +790,7 @@ const databaseError = (
 };
 
 type MessagesPageForBackendResult = {
-  page: UIMessage[];
+  page: SavedHistoryMessage[];
   abliterationHistory?: AbliterationHistoryEntry[];
   fileTokens?: Array<{ fileId: Id<"files">; tokenSize: number }>;
   isDone: boolean;
@@ -1532,7 +1541,20 @@ export async function saveMessage({
   let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
   let partsForSave = message.parts;
-  let persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
+  let cachedDiagnosticsParts: UIMessagePart<any, any>[] | undefined;
+  let cachedPersistenceDiagnostics:
+    ReturnType<typeof getMessagePersistenceDiagnostics> | undefined;
+  const getPersistenceDiagnostics = () => {
+    if (
+      !cachedPersistenceDiagnostics ||
+      cachedDiagnosticsParts !== partsForSave
+    ) {
+      cachedDiagnosticsParts = partsForSave;
+      cachedPersistenceDiagnostics =
+        getMessagePersistenceDiagnostics(partsForSave);
+    }
+    return cachedPersistenceDiagnostics;
+  };
 
   try {
     // Fix incomplete tool invocations for assistant messages (from interrupted streams)
@@ -1578,30 +1600,38 @@ export async function saveMessage({
       });
     }
 
-    partsForSave = sanitizeForConvexValue(storageSafeParts) as UIMessagePart<
-      any,
-      any
-    >[];
-    persistenceDiagnostics = getMessagePersistenceDiagnostics(partsForSave);
-    if (
-      message.role === "assistant" &&
-      persistenceDiagnostics.parts_size_bytes > LARGE_MESSAGE_SAVE_WARNING_BYTES
-    ) {
-      console.warn(
-        JSON.stringify({
-          level: "warn",
-          event: "large_message_save_attempt",
-          service: "chat-handler",
-          timestamp: new Date().toISOString(),
-          chat_id: chatId,
-          user_id: userId,
-          message_id: message.id,
-          mode,
-          model,
-          finish_reason: finishReason,
-          ...persistenceDiagnostics,
-        }),
-      );
+    const reusedConvexSafeParts = storageSafeParts === convexSafeParts;
+    partsForSave = reusedConvexSafeParts
+      ? storageSafeParts
+      : (sanitizeForConvexValue(storageSafeParts) as UIMessagePart<any, any>[]);
+    if (message.role === "assistant") {
+      const shouldCheckLargeMessageWarning =
+        !reusedConvexSafeParts ||
+        storageSafeMessage === null ||
+        storageSafeMessage.afterSizeBytes > LARGE_MESSAGE_SAVE_WARNING_BYTES;
+      if (shouldCheckLargeMessageWarning) {
+        const persistenceDiagnostics = getPersistenceDiagnostics();
+        if (
+          persistenceDiagnostics.parts_size_bytes >
+          LARGE_MESSAGE_SAVE_WARNING_BYTES
+        ) {
+          console.warn(
+            JSON.stringify({
+              level: "warn",
+              event: "large_message_save_attempt",
+              service: "chat-handler",
+              timestamp: new Date().toISOString(),
+              chat_id: chatId,
+              user_id: userId,
+              message_id: message.id,
+              mode,
+              model,
+              finish_reason: finishReason,
+              ...persistenceDiagnostics,
+            }),
+          );
+        }
+      }
     }
 
     // Extract file IDs from file parts
@@ -1728,7 +1758,7 @@ export async function saveMessage({
             finish_reason: finishReason,
             update_only: updateOnly === true,
             hidden: isHidden === true,
-            ...persistenceDiagnostics,
+            ...getPersistenceDiagnostics(),
           }),
         );
         if (signal) await abortableDelay(retryDelayMs, signal);
@@ -1753,7 +1783,7 @@ export async function saveMessage({
         was_preemptive_timeout: wasPreemptiveTimeout,
         extra_file_count: extraFileIds?.length ?? 0,
         usage_keys: usage ? Object.keys(usage).sort() : undefined,
-        ...persistenceDiagnostics,
+        ...getPersistenceDiagnostics(),
       },
       signal,
       userTextLoneSurrogate === undefined
@@ -2040,6 +2070,7 @@ export async function getMessagesByChatId({
   let chat = undefined;
   let isNewChat = true;
   let existingMessages: UIMessage[] = [];
+  let historyTruncated = false;
   const abliterationHistory: AbliterationHistoryEntry[] = [];
 
   // Retry payloads can include client history for local attachment restaging.
@@ -2114,6 +2145,7 @@ export async function getMessagesByChatId({
         const retryBudget = { used: 0 };
         let cursor: string | null = null;
         let pagesFetched = 0;
+        let savedDesc: SavedHistoryMessage[] = [];
         let fetchedDesc: UIMessage[] = [];
         let truncatedFromLoop: UIMessage[] | null = null;
         let fileTokensFromLoop: Record<Id<"files">, number> = {};
@@ -2123,7 +2155,7 @@ export async function getMessagesByChatId({
 
         while (pagesFetched < MAX_PAGES) {
           const pageResult: {
-            page: UIMessage[];
+            page: SavedHistoryMessage[];
             abliterationHistory?: AbliterationHistoryEntry[];
             fileTokens?: Array<{
               fileId: Id<"files">;
@@ -2152,7 +2184,13 @@ export async function getMessagesByChatId({
           // Regeneration may replace an answer, so it never inherits history.
           if (!regenerate)
             abliterationHistory.push(...(pageResult.abliterationHistory ?? []));
-          fetchedDesc = fetchedDesc.concat(page);
+          savedDesc = savedDesc.concat(page);
+          const savedChrono = [...savedDesc].reverse();
+          fetchedDesc = noteStoppedRequests(
+            savedChrono,
+            !regenerate &&
+              appendNewClientMessages(savedChrono).length > savedChrono.length,
+          ).reverse();
           pagesFetched++;
 
           if (!skipFileTokens) {
@@ -2296,6 +2334,7 @@ export async function getMessagesByChatId({
           const reachedLimit = isDone || pagesFetched >= MAX_PAGES;
 
           if (hitBudget || reachedLimit) {
+            if (hitBudget || !isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2303,6 +2342,7 @@ export async function getMessagesByChatId({
           cursor = nextCursor || null;
           if (!cursor) {
             // No more pages
+            if (!isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2422,6 +2462,7 @@ export async function getMessagesByChatId({
 
             return {
               truncatedMessages: truncatedWithSummary,
+              historyTruncated: true,
               ...savedHistory,
               chat,
               isNewChat,
@@ -2473,6 +2514,7 @@ export async function getMessagesByChatId({
           // No summary injection (ask mode or no summary), return as normal
           return {
             truncatedMessages: truncatedFromLoop,
+            historyTruncated,
             ...savedHistory,
             chat,
             isNewChat,
@@ -2482,6 +2524,8 @@ export async function getMessagesByChatId({
           };
         }
       } catch (error) {
+        // Saved history could not be read; callers must treat scope as incomplete.
+        historyTruncated = true;
         logChatMessagePreparationFailure("chat_history_fetch_failed", "warn", {
           chat_id: chatId,
           user_id: userId,
@@ -2605,6 +2649,8 @@ export async function getMessagesByChatId({
 
   return {
     truncatedMessages,
+    historyTruncated:
+      historyTruncated || truncatedMessages.length < allMessages.length,
     chat,
     isNewChat,
     fileTokens,
@@ -2990,6 +3036,18 @@ export async function getFindingDedupeContext(args: {
       ...args,
     },
   );
+}
+
+export async function getEarlierChatMatch(args: {
+  userId: string;
+  chatId: string;
+  target: string;
+  cwe?: string;
+}) {
+  return getConvexClient().query(api.findings.getEarlierChatMatchForBackend, {
+    serviceKey,
+    ...args,
+  });
 }
 
 export async function createFinding({
@@ -3435,26 +3493,38 @@ export async function logUsageRecord({
       non_model_cost_dollars: nonModelCostDollars,
       cost_source: costSource,
     };
-    try {
-      await client.mutation(api.usageLogs.logUsage, {
-        ...args,
-        ...(modelSelection && { model_selection: modelSelection }),
-      });
-    } catch (error) {
-      // Older backends reject this argument before running the mutation. Keep
-      // the ledger row during a staggered deploy and never replay an unknown outcome.
-      if (
-        !modelSelection ||
-        !(error instanceof Error) ||
-        !error.message.includes(
-          "ArgumentValidationError: Object contains extra field `model_selection` that is not in the validator.",
-        )
-      ) {
+    let sendModelSelection = Boolean(modelSelection);
+    let canRetryWriteRate = Boolean(usageSettlementId?.trim());
+    // Each branch below can run once, so this sends at most three calls.
+    for (;;) {
+      try {
+        await client.mutation(api.usageLogs.logUsage, {
+          ...args,
+          ...(sendModelSelection && { model_selection: modelSelection }),
+        });
+        return { status: "persisted" };
+      } catch (error) {
+        // Older backends reject this argument before running the mutation. Keep
+        // the ledger row during a staggered deploy and never replay an unknown outcome.
+        if (
+          sendModelSelection &&
+          error instanceof Error &&
+          error.message.includes(
+            "ArgumentValidationError: Object contains extra field `model_selection` that is not in the validator.",
+          )
+        ) {
+          sendModelSelection = false;
+          continue;
+        }
+        // The settlement ID makes the replay idempotent for this account.
+        if (canRetryWriteRate && isConvexWriteRateRejection(error)) {
+          canRetryWriteRate = false;
+          await waitForRetryDelay(USAGE_LOG_WRITE_RATE_RETRY_DELAY_MS);
+          continue;
+        }
         throw error;
       }
-      await client.mutation(api.usageLogs.logUsage, args);
     }
-    return { status: "persisted" };
   } catch (error) {
     // Ledger persistence is reporting, not money movement. Callers report
     // this outcome with the cost event without failing the response.

@@ -3621,6 +3621,7 @@ export class DesktopSandboxBridge {
           this.commandOutputStopSource,
         );
       },
+      router.overlappingOutput,
     );
     this.acknowledgedOutputs.set(command.commandId, stream);
     if (cancelAttempts)

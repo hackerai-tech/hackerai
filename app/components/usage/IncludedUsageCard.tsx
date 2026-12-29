@@ -90,6 +90,7 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
   // is discarded instead of replacing the current balance.
   const {
     data: tokenUsage,
+    error: usageError,
     isLoading: isFetchingUsage,
     mutate: refreshTokenUsage,
   } = useSWR(
@@ -113,7 +114,9 @@ const IncludedUsageCard = ({ subscription }: IncludedUsageCardProps) => {
       },
     },
   );
-  const isLoading = isPaid && (authLoading || isFetchingUsage);
+  // SWR also reports a retry after a failed first load as loading. Keep the
+  // error on screen until a request succeeds.
+  const isLoading = isPaid && (authLoading || (isFetchingUsage && !usageError));
 
   // The daily aggregate is a reactive Convex query, so it changes as soon as
   // new usage is recorded. Refresh the balance then too, so the two figures on

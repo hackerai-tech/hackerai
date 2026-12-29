@@ -4,8 +4,6 @@ export const DEEPSEEK_FLASH_LATEST_MODEL_KEY =
 /** Persisted pre-1214 key retained only for history and migration compatibility. */
 export const DEEPSEEK_FLASH_LEGACY_MODEL_KEY =
   "model-deepseek-v4.1-flash-1017-pro";
-/** @deprecated Use DEEPSEEK_FLASH_LEGACY_MODEL_KEY only for compatibility reads. */
-export const DEEPSEEK_1017_MODEL_KEY = DEEPSEEK_FLASH_LEGACY_MODEL_KEY;
 
 /** Returns whether a registry key is the current or legacy paid Flash key. */
 export const isDeepSeekFlashLogicalModelKey = (modelName?: string): boolean =>
@@ -75,10 +73,6 @@ const DEEPSEEK_FLASH_ROUTE_KEYS: ReadonlySet<string> = new Set([
 export const isDeepSeekFlashRoute = (modelName?: string): boolean =>
   typeof modelName === "string" && DEEPSEEK_FLASH_ROUTE_KEYS.has(modelName);
 
-/** @deprecated Use isDeepSeekFlashRoute. */
-export const isDeepSeek1017Route = (modelName?: string): boolean =>
-  isDeepSeekFlashRoute(modelName);
-
 const DEEPSEEK_FLASH_ROUTE_SERVED_MODEL_IDS: ReadonlySet<string> = new Set([
   DEEPSEEK_1017_SLUG,
   DEEPSEEK_1017_CANONICAL_SLUG,
@@ -90,7 +84,3 @@ const DEEPSEEK_FLASH_ROUTE_SERVED_MODEL_IDS: ReadonlySet<string> = new Set([
 export const isDeepSeekFlashRouteServedModelId = (modelId?: string): boolean =>
   typeof modelId === "string" &&
   DEEPSEEK_FLASH_ROUTE_SERVED_MODEL_IDS.has(modelId);
-
-/** @deprecated Use isDeepSeekFlashRouteServedModelId. */
-export const isDeepSeek1017RouteServedModelId = (modelId?: string): boolean =>
-  isDeepSeekFlashRouteServedModelId(modelId);

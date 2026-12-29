@@ -34,10 +34,6 @@ describe("finalizeNewChatRoute", () => {
     ).toBe(false);
 
     expect(window.location.pathname).toBe("/c/previous-chat");
-
-    // The pending Next.js New task navigation remains authoritative.
-    window.history.pushState({}, "", "/");
-    expect(window.location.pathname).toBe("/");
   });
 
   it("still finalizes a manually stopped chat that owns the current route", () => {

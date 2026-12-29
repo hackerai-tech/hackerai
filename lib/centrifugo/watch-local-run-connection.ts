@@ -523,9 +523,11 @@ export function watchLocalRunConnection({
       return;
     }
     const named = new Set(answered.commands.map((each) => each.commandId));
-    // Re-verification alone interrupted no stream: only the reporting
-    // operation's outcome was lost, and its owner already recorded it.
-    const reconcile = recovery.phase !== "reverification";
+    // Only an outage interrupts streams. A re-verification lost just the
+    // reporting operation's outcome, which its owner already recorded. A
+    // completion check can find a record save in flight that the host has not
+    // begun yet: it settles itself.
+    const reconcile = recovery.phase === "outage";
     const hostStayed = !recovery.hostDeparted;
     // The same session cannot account for the rest (a terminal open when the
     // host left, or a command whose output it no longer retains). Each is
@@ -746,6 +748,7 @@ export function watchLocalRunConnection({
         ...(unknownOutcomeOperations > 0 && { unknownOutcomeOperations }),
       }),
     isReady: () => ready,
+    readinessEpoch: () => epoch,
     waitUntilReady,
     confirmReady: (signal?: AbortSignal) => {
       if (terminal !== undefined) return Promise.reject(terminal);

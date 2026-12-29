@@ -397,6 +397,26 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         started_at: 1,
       },
     ],
+    finding_independent_checks: [
+      {
+        _id: "independent-check-user",
+        user_id: userId,
+        chat_id: "chat-1",
+        finding_id: "finding-1",
+        subagent_id: "sa_user",
+        status: "checking",
+        started_at: 1,
+      },
+      {
+        _id: "independent-check-other",
+        user_id: otherUserId,
+        chat_id: "chat-other-id",
+        finding_id: "finding-other",
+        subagent_id: "sa_other",
+        status: "checking",
+        started_at: 1,
+      },
+    ],
     finding_variant_hunts: [
       {
         _id: "variant-hunt-user",
@@ -806,6 +826,10 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
       { _id: "renewal-switch-user", user_id: userId, created_at: 1 },
       { _id: "renewal-switch-other", user_id: otherUserId, created_at: 1 },
     ],
+    top_customer_emails: [
+      { _id: "top-customer-user", user_id: userId, created_at: 1 },
+      { _id: "top-customer-other", user_id: otherUserId, created_at: 1 },
+    ],
     email_opt_outs: [
       { _id: "opt-out-user", user_id: userId, kind: "lifecycle" },
       { _id: "opt-out-other", user_id: otherUserId, kind: "lifecycle" },
@@ -1127,9 +1151,21 @@ describe("userDeletion", () => {
     expect(
       row(tables, "renewal_switch_emails", "renewal-switch-other"),
     ).toBeTruthy();
+    expect(
+      row(tables, "top_customer_emails", "top-customer-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "top_customer_emails", "top-customer-other"),
+    ).toBeTruthy();
     expect(row(tables, "email_opt_outs", "opt-out-user")).toBeUndefined();
     expect(row(tables, "email_opt_outs", "opt-out-other")).toBeTruthy();
     expect(row(tables, "chats", "chat-other")).toBeTruthy();
+    expect(
+      row(tables, "finding_independent_checks", "independent-check-user"),
+    ).toBeUndefined();
+    expect(
+      row(tables, "finding_independent_checks", "independent-check-other"),
+    ).toMatchObject({ user_id: "user_other" });
     expect(
       row(tables, "finding_variant_hunts", "variant-hunt-user"),
     ).toBeUndefined();

@@ -380,23 +380,6 @@ describe("notes recall backend", () => {
     expect(new Set(seen).size).toBe(7);
   });
 
-  it("keeps scoped notes out of the legacy general-notes dump", async () => {
-    await create({ title: "Legacy preference", content: "x" });
-    await create({
-      title: "Alpha only",
-      content: "x",
-      target: "alpha.example",
-    });
-    await create({ title: "Project only", content: "x", chatId: "chat-alpha" });
-    const legacy = await run(notes.getNotesForBackend, db.ctx, {
-      userId: "user-1",
-      subscription: "pro",
-    });
-    expect(legacy.map((note: { title: string }) => note.title)).toEqual([
-      "Legacy preference",
-    ]);
-  });
-
   it("recalls only the asked target plus applicable general context, within budget", async () => {
     await create({
       title: "Prefer read-only probes",
@@ -623,32 +606,10 @@ describe("notes recall backend", () => {
       target: null,
     });
     expect(db.tables.notes[0].search_metadata).toBe("Invoice IDOR auth");
-
-    const authed = {
-      db: db.ctx.db,
-      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-    };
-    const created = await (notes.createUserNote as any).handler(authed, {
-      title: "UI note",
-      content: "x",
-      tags: ["web"],
-    });
-    const uiNote = () =>
-      db.tables.notes.find((note) => note.note_id === created.note_id)!;
-    expect(uiNote().search_metadata).toBe("UI note web");
-    await (notes.updateUserNote as any).handler(authed, {
-      noteId: created.note_id,
-      tags: ["mobile"],
-    });
-    expect(uiNote().search_metadata).toBe("UI note mobile");
   });
 
-  it("hands the pre-edit note to be kept on both edit paths, only for text edits", async () => {
+  it("hands the pre-edit note to be kept only for text edits", async () => {
     const { note_id } = await create({ title: "IDOR", content: "v1" });
-    const authed = {
-      db: db.ctx.db,
-      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-    };
     await run(notes.updateNoteForBackend, db.ctx, {
       userId: "user-1",
       noteId: note_id,
@@ -664,25 +625,12 @@ describe("notes recall backend", () => {
       observedAt: 1,
       recheckAfter: 2,
     });
-    await (notes.updateUserNote as any).handler(authed, {
-      noteId: note_id,
-      tags: ["web"],
-    });
-    await (notes.updateUserNote as any).handler(authed, {
-      noteId: note_id,
-      content: "v3",
-    });
 
     expect(mockPreserved).toEqual([
       expect.objectContaining({
         table: "notes",
         by: "notes:updateNoteForBackend",
         content: "v1",
-      }),
-      expect.objectContaining({
-        table: "notes",
-        by: "notes:updateUserNote",
-        content: "v2",
       }),
     ]);
   });
@@ -695,20 +643,10 @@ describe("notes recall backend", () => {
     ) as { assertUserCanAccessChatHistory: jest.Mock<any> };
     const banned = new Error("Account suspended");
     assertUserCanAccessChatHistory.mockRejectedValue(banned);
-    const authed = {
-      db: db.ctx.db,
-      auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
-    };
     try {
       await expect(
         run(notes.updateNoteForBackend, db.ctx, {
           userId: "user-1",
-          noteId: note_id,
-          content: "replaced",
-        }),
-      ).rejects.toBe(banned);
-      await expect(
-        (notes.updateUserNote as any).handler(authed, {
           noteId: note_id,
           content: "replaced",
         }),
@@ -847,5 +785,99 @@ describe("notes recall backend", () => {
     expect(metadataOnlyUpdate).not.toHaveProperty("original");
     expect(metadataOnlyUpdate.modified.content.length).toBeLessThanOrEqual(281);
     expect(metadataOnlyUpdate.modified.content.endsWith("…")).toBe(true);
+  });
+
+  it("dispatches note recall queries concurrently in a single parallel wave", async () => {
+    await create({
+      title: "Alpha target",
+      content: "alpha endpoint finding",
+      category: "findings",
+      target: "alpha.example",
+    });
+    await create({
+      title: "Beta target",
+      content: "beta endpoint finding",
+      category: "findings",
+      target: "beta.example",
+    });
+    await create({
+      title: "General note",
+      content: "alpha methodology checklist",
+      category: "general",
+    });
+
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let totalQueries = 0;
+    const origQuery = db.ctx.db.query.bind(db.ctx.db);
+    const wrappedDb = {
+      ...db.ctx.db,
+      query(table: string) {
+        const builder = origQuery(table);
+        const wrapTake = (inner: any) => ({
+          ...inner,
+          order(direction: "asc" | "desc") {
+            return wrapTake(inner.order(direction));
+          },
+          async take(n: number) {
+            totalQueries++;
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            const rows = await inner.take(n);
+            inFlight--;
+            return rows;
+          },
+        });
+        return {
+          withIndex: (name: string, build: (q: any) => unknown) =>
+            wrapTake(builder.withIndex(name, build)),
+          withSearchIndex: (name: string, build: (q: any) => unknown) =>
+            wrapTake(builder.withSearchIndex(name, build)),
+        };
+      },
+    };
+
+    const recalled = await run(
+      notes.getNoteRecallCandidatesForBackend,
+      { ...db.ctx, db: wrappedDb },
+      {
+        userId: "user-1",
+        targets: ["alpha.example", "beta.example"],
+        searchText: "alpha methodology",
+      },
+    );
+
+    expect(totalQueries).toBe(5);
+    expect(maxInFlight).toBe(5);
+    expect(recalled).toHaveLength(3);
+  });
+
+  it("deletes every note before the request returns", async () => {
+    for (let i = 0; i < 25; i++) {
+      await create({ title: `Note ${i}`, content: `Body ${i}` });
+    }
+    db.tables.notes.push({
+      ...db.tables.notes[0]!,
+      _id: "notes:other",
+      user_id: "user-2",
+      note_id: "other",
+    });
+
+    await (notes.deleteAllUserNotes as any).handler(
+      {
+        ...db.ctx,
+        db: {
+          ...db.ctx.db,
+          delete: async (id: string) => {
+            db.tables.notes = db.tables.notes.filter((row) => row._id !== id);
+          },
+        },
+        auth: { getUserIdentity: async () => ({ subject: "user-1" }) },
+      },
+      {},
+    );
+
+    expect(db.tables.notes.map((note) => note.note_id)).toEqual(["other"]);
   });
 });

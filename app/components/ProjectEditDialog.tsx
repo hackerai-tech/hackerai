@@ -7,6 +7,7 @@ import type { Doc } from "@/convex/_generated/dataModel";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useUpdateProject } from "@/app/hooks/useProjects";
 import { isTauriEnvironment, pickLocalFolder } from "@/app/hooks/useTauri";
+import { FolderPathText } from "@/app/components/FolderPathText";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -144,12 +145,7 @@ export function ProjectEditDialog({
                       className="size-4 shrink-0 text-muted-foreground"
                       aria-hidden="true"
                     />
-                    <span
-                      className="min-w-0 flex-1 truncate font-mono text-xs"
-                      title={folderPath}
-                    >
-                      {folderPath}
-                    </span>
+                    <FolderPathText path={folderPath} />
                     {isDesktopApp ? (
                       <>
                         <Button

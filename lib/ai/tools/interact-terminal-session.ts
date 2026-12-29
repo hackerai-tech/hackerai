@@ -2,6 +2,7 @@ import { withTerminalCallTiming } from "./utils/terminal-call-timing";
 import { tool } from "ai";
 import type { AnySandbox, ToolContext } from "@/types";
 import {
+  StoppedBeforeRequestError,
   terminalRecordPersistenceFields,
   type PtySession,
 } from "./utils/pty-session-manager";
@@ -174,6 +175,13 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         result: { output: "", error },
       });
 
+      // A command can finish before its record is saved. Until then its output
+      // is read from memory; it has no process left to write to or to kill.
+      const justFinished =
+        sessionId && (action === "view" || action === "wait")
+          ? ptySessionManager.finishedWhileSaving(ptyScopeId, sessionId)
+          : undefined;
+
       const getSessionOrError = (
         actionName: string,
         sid: string | undefined,
@@ -183,7 +191,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             error: errorResult(`action=${actionName} requires \`session\`.`),
           };
         }
-        const found = ptySessionManager.get(ptyScopeId, sid);
+        const found = ptySessionManager.get(ptyScopeId, sid) ?? justFinished;
         if (!found) {
           return {
             error: errorResult(
@@ -660,14 +668,17 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         return {
           result: {
             ...terminalOutputFields(redactedRaw, context.redactSavedLoginText),
-            sessionSnapshot: await cleanPtyForUI(
-              rawText,
-              buildPtyParserLogContext(session.sessionId),
-              context.redactSavedLoginText,
-            ),
-            ...(persistedRaw !== undefined
-              ? { rawSnapshot: persistedRaw }
-              : {}),
+            // A finished command's lines end without a carriage return, which
+            // a drawn screen indents step by step. Like its saved record, it
+            // is shown as plain output.
+            ...(!justFinished && {
+              sessionSnapshot: await cleanPtyForUI(
+                rawText,
+                buildPtyParserLogContext(session.sessionId),
+                context.redactSavedLoginText,
+              ),
+              ...(persistedRaw !== undefined && { rawSnapshot: persistedRaw }),
+            }),
             ...(session.bufferTruncated ? { bufferTruncated: true } : {}),
             ...terminalExitFields(
               (await peekExited(session)) ?? peekSessionExit(session),
@@ -744,10 +755,22 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         kill: handleKill,
       };
 
-      const handler = handlers[action];
+      const waitBeforeRequest = async (): Promise<ActionResult | undefined> => {
+        try {
+          await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+        } catch (error) {
+          if (!(error instanceof StoppedBeforeRequestError)) throw error;
+          return errorResult(
+            `The ${action} was canceled because the run was stopped. Nothing was sent to the terminal.`,
+          );
+        }
+      };
+
+      // Nothing is left to wait for once the command has finished.
+      const handler = justFinished ? handleView : handlers[action];
       // Historical records are evidence only: never adopt their PIDs, replay
       // commands, or perform send/kill without a live handle.
-      if (!ptySessionManager.get(ptyScopeId, sessionId)) {
+      if (!ptySessionManager.get(ptyScopeId, sessionId) && !justFinished) {
         if (
           await ptySessionManager.waitForPendingRecord(ptyScopeId, sessionId)
         ) {
@@ -767,6 +790,8 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             },
           };
         }
+        const stopped = await waitBeforeRequest();
+        if (stopped) return stopped;
         try {
           const { sandbox } = await getSandboxWithFallbackGuard({
             sandboxManager: context.sandboxManager,
@@ -820,10 +845,16 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         }
       }
       if (handler) {
-        const session = ptySessionManager.get(ptyScopeId, sessionId);
+        const session =
+          ptySessionManager.get(ptyScopeId, sessionId) ?? justFinished;
+        if (action === "send" || action === "kill") {
+          const stopped = await waitBeforeRequest();
+          if (stopped) return stopped;
+        }
         const result = await handler();
         if (session) {
-          await ptySessionManager.checkpoint(session);
+          // The save of a command that just finished is already on its way.
+          if (!justFinished) await ptySessionManager.checkpoint(session);
           // The outcome can become unknown during the checkpoint wait: report
           // it now, not on the next call. A running terminal is unchanged.
           // A result that already reports it, or any error such as a refused
@@ -852,11 +883,14 @@ export const createInteractTerminalSession = (context: ToolContext) => {
             ),
           );
           result.result.session = sessionId;
-          if (session.recordPath) result.result.recordPath = session.recordPath;
-          Object.assign(
-            result.result,
-            terminalRecordPersistenceFields(session),
-          );
+          if (!justFinished) {
+            if (session.recordPath)
+              result.result.recordPath = session.recordPath;
+            Object.assign(
+              result.result,
+              terminalRecordPersistenceFields(session),
+            );
+          }
         }
         return result;
       }

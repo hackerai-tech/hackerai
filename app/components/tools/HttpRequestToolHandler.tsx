@@ -1,4 +1,4 @@
-import React, { useMemo } from "react";
+import React, { memo, useMemo } from "react";
 import { UIMessage } from "@ai-sdk/react";
 import ToolBlock from "@/components/ui/tool-block";
 import { Globe } from "lucide-react";
@@ -13,7 +13,7 @@ interface HttpRequestToolHandlerProps {
   status: ChatStatus;
 }
 
-export const HttpRequestToolHandler = ({
+const HttpRequestToolHandlerInner = ({
   message,
   part,
   status,
@@ -51,24 +51,32 @@ export const HttpRequestToolHandler = ({
     return `${method} ${httpInput.url}`;
   }, [httpInput]);
 
+  const httpResultOutput = httpOutput?.output;
+  const httpErrorOutput = httpOutput?.error;
+
   // Memoize streaming output computation (from data-terminal parts)
   const streamingOutput = useMemo(() => {
-    const terminalDataParts = message.parts.filter(
-      (p) =>
+    if (httpResultOutput) return "";
+    let combined = "";
+    for (let i = 0; i < message.parts.length; i++) {
+      const p = message.parts[i];
+      if (
         p.type === "data-terminal" &&
-        (p as any).data?.toolCallId === toolCallId,
-    );
-    return terminalDataParts
-      .map((p) => (p as any).data?.terminal || "")
-      .join("");
-  }, [message.parts, toolCallId]);
+        (p as any).data?.toolCallId === toolCallId
+      ) {
+        const chunk = (p as any).data?.terminal;
+        if (chunk) combined += chunk;
+      }
+    }
+    return combined;
+  }, [httpResultOutput, message.parts, toolCallId]);
 
   // Memoize final output computation
   const finalOutput = useMemo(() => {
-    const resultOutput = httpOutput?.output || "";
-    const errorOutput = httpOutput?.error || errorText || "";
+    const resultOutput = httpResultOutput || "";
+    const errorOutput = httpErrorOutput || errorText || "";
     return resultOutput || streamingOutput || errorOutput || "";
-  }, [httpOutput, streamingOutput, errorText]);
+  }, [httpResultOutput, httpErrorOutput, streamingOutput, errorText]);
 
   const isExecuting = state === "input-available" && status === "streaming";
 
@@ -148,3 +156,12 @@ export const HttpRequestToolHandler = ({
       return null;
   }
 };
+
+export const HttpRequestToolHandler = memo(
+  HttpRequestToolHandlerInner,
+  (prev, next) =>
+    prev.part === next.part &&
+    prev.status === next.status &&
+    (Boolean((next.part?.output as { output?: string } | undefined)?.output) ||
+      prev.message === next.message),
+);

@@ -864,6 +864,7 @@ describe("POST rejection diagnostics", () => {
       reason: ReceiverCleanupReason,
       publicationStarted: boolean,
       publishCompleted: boolean,
+      firstMessageObserved = false,
     ) => {
       recordAttachmentCommandReceiver(error, {
         reason,
@@ -871,9 +872,26 @@ describe("POST rejection diagnostics", () => {
         subscribedObserved: true,
         publicationStarted,
         publishCompleted,
-        firstMessageObserved: false,
+        firstMessageObserved,
       });
       return error;
+    };
+    const publishedDeadline = (firstMessageObserved: boolean) =>
+      withReceiver(
+        new LocalCommandDispatchError(
+          new Error(`Command timeout connectionId=conn-${MARKER}`),
+          true,
+        ),
+        "deadline",
+        true,
+        false,
+        firstMessageObserved,
+      );
+    const publishedDeadlineFields = {
+      reader_failure: "dispatch_error",
+      reader_publication_started: true,
+      reader_receiver_reason: "deadline",
+      reader_publish_completed: false,
     };
 
     it.each([
@@ -892,6 +910,32 @@ describe("POST rejection diagnostics", () => {
           reader_receiver_reason: "disconnected",
           reader_publish_completed: true,
         },
+      ],
+      [
+        "a receiver deadline after a first command message",
+        () => publishedDeadline(true),
+        {
+          ...publishedDeadlineFields,
+          reader_first_message_observed: true,
+        },
+      ],
+      [
+        "a receiver deadline without a first command message",
+        () => publishedDeadline(false),
+        {
+          ...publishedDeadlineFields,
+          reader_first_message_observed: false,
+        },
+      ],
+      [
+        "a receiver deadline whose first-message receipt is unknown",
+        () => publishedDeadline(null as unknown as boolean),
+        publishedDeadlineFields,
+      ],
+      [
+        "a published dispatch failure without receiver evidence",
+        () => new LocalCommandDispatchError(new Error(MARKER), true),
+        { reader_failure: "dispatch_error", reader_publication_started: true },
       ],
       [
         "a dispatch failure before any receiver ran",

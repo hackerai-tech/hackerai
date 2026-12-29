@@ -37,6 +37,11 @@ const refreshMutex = new CrossTabMutex({
 });
 
 const REFRESH_COOLDOWN_MS = 10_000;
+// Once the deployment has dropped this document's Server Action, only a reload
+// or a rollback can bring it back, so a visible window then asks less often.
+// Any other failure can clear by itself and keeps the prompt cadence.
+const PROMPT_STALE_ACTION_ATTEMPTS = 6;
+const STALE_ACTION_RETRY_MS = 60_000;
 const DESKTOP_HIDDEN_RECOVERY_BACKOFF_MS = [
   10_000, 20_000, 40_000, 60_000,
 ] as const;
@@ -89,6 +94,34 @@ function observeAuthKitTokenCall<T>(
   return pending;
 }
 
+/** The token AuthKit holds, and when it arrived in this tab. */
+type HeldToken = { token?: string; since: number };
+
+/** AuthKit's answer to a call, and a time before its request if known. */
+type AuthKitAnswer = { token?: string; requestedAfter?: number };
+
+/**
+ * AuthKit runs one request at a time and shares it between callers. A token
+ * that replaces the held one was therefore requested after that one arrived.
+ * The time of our own call proves less: it may have joined a request that was
+ * sent before the computer went to sleep.
+ */
+async function withRequestTime(
+  answer: Promise<string | undefined>,
+  heldTokenRef: { readonly current: HeldToken },
+): Promise<AuthKitAnswer> {
+  // On page load the first call runs just before React hands over the token
+  // that AuthKit read from the page cookie.
+  await null;
+  const held = heldTokenRef.current;
+  const token = await answer;
+  // With no token to replace, the answer can come from the page cookie or the
+  // server's session, and already be minutes old.
+  return held.token && token !== held.token
+    ? { token, requestedAfter: held.since }
+    : { token };
+}
+
 export function useSharedTokenCleanup(enabled: boolean): void {
   useEffect(() => {
     if (!enabled) return;
@@ -132,6 +165,8 @@ export function useAuthFromAuthKit(
   } = deps.useAuth();
   const { getAccessToken, accessToken, refresh } = deps.useAccessToken();
   const accessTokenRef = useRef<string | undefined>(undefined);
+  const heldTokenRef = useRef<HeldToken>({ since: 0 });
+  const recoveryRequestRef = useRef<Promise<unknown> | null>(null);
   const lastRefreshErrorAt = useRef<number>(0);
   const resolvedOrgIdRef = useRef<string | undefined>(undefined);
   const inFlightOrgIdRef = useRef<string | undefined>(undefined);
@@ -145,10 +180,17 @@ export function useAuthFromAuthKit(
   // session. Only an unexpired token issued for it may reach Convex from any
   // path, including the cached cooldown and exception fallbacks.
   const isUsableToken = useCallback(
-    (token: string | null | undefined): token is string =>
+    (
+      token: string | null | undefined,
+      requestedAfter?: number,
+    ): token is string =>
       !!token &&
       !!userId &&
-      matchesToken(token, { userId, sessionId, organizationId }),
+      matchesToken(
+        token,
+        { userId, sessionId, organizationId },
+        requestedAfter,
+      ),
     [userId, sessionId, organizationId, matchesToken],
   );
   // Diagnostics only: this provider's stable token-decision owner. It is never
@@ -243,6 +285,7 @@ export function useAuthFromAuthKit(
 
   useEffect(() => {
     accessTokenRef.current = accessToken;
+    heldTokenRef.current = { token: accessToken, since: Date.now() };
   }, [accessToken]);
 
   const isAuthenticated = !!user;
@@ -294,6 +337,14 @@ export function useAuthFromAuthKit(
     );
   }, [authContext]);
 
+  // A token AuthKit fetched on its own restarts recovery at once. The answer to
+  // recovery's own request must not: the attempt would cancel itself and ask
+  // again, endlessly on a fast clock, where every answer is a new token.
+  useEffect(() => {
+    if (recoveryRequestRef.current) return;
+    setRecovery((current) => current && { ...current });
+  }, [accessToken]);
+
   // A token-store refresh alone does not restart Convex after it has cleared
   // auth: AuthKit's getAccessToken/refresh callbacks have stable identities.
   // Keep transient failures in loading state until a usable token returns (or
@@ -306,6 +357,7 @@ export function useAuthFromAuthKit(
     let clearPendingStep: (() => void) | undefined;
     let refreshMismatchedToken = false;
     let hiddenDesktopFailureCount = 0;
+    let staleActionCount = 0;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
 
@@ -351,7 +403,7 @@ export function useAuthFromAuthKit(
         // If reconciling the session left it in place, bypass that cache on the
         // next bounded retry.
         enterStep(refreshMismatchedToken ? "refresh" : "get_access_token");
-        const fetched = await observeAuthKitTokenCall(
+        const request = observeAuthKitTokenCall(
           refreshMismatchedToken ? refresh : getAccessToken,
           () =>
             !cancelled &&
@@ -360,13 +412,24 @@ export function useAuthFromAuthKit(
           () => setStale(true),
           tokenDecisions.staleServerActionContext === requestContext,
         );
+        recoveryRequestRef.current = request;
+        const { token: fetched, requestedAfter } = await withRequestTime(
+          request,
+          heldTokenRef,
+        ).finally(() => {
+          if (recoveryRequestRef.current === request)
+            recoveryRequestRef.current = null;
+        });
+        staleActionCount = 0;
         if (cancelled || authContextRef.current !== recovery?.context) {
           settle("context_superseded");
           return;
         }
         // Another account's, session's or organization's token counts as
         // missing, so the session check reconciles AuthKit's committed scope.
-        const token = isUsableToken(fetched) ? fetched : undefined;
+        const token = isUsableToken(fetched, requestedAfter)
+          ? fetched
+          : undefined;
         refreshMismatchedToken = !!fetched && !token;
         if (!token) {
           enterStep("reconcile_session");
@@ -385,7 +448,10 @@ export function useAuthFromAuthKit(
           return;
         }
         settle("null");
-      } catch {
+      } catch (error) {
+        staleActionCount = isStaleServerActionRejection(error)
+          ? staleActionCount + 1
+          : 0;
         // A transport/provider failure is not evidence of sign-out.
         settle(
           cancelled || authContextRef.current !== recovery?.context
@@ -419,35 +485,53 @@ export function useAuthFromAuthKit(
               )
             ];
           hiddenDesktopFailureCount += 1;
+          staleActionCount = 0;
         } else {
           hiddenDesktopFailureCount = 0;
+          if (staleActionCount >= PROMPT_STALE_ACTION_ATTEMPTS)
+            delayMs = STALE_ACTION_RETRY_MS;
         }
         nextAttemptAt = now + delayMs;
         timer = setTimeout(retry, delayMs);
       }
     };
 
+    // Leave the slow cadence, but keep the cooldown since the last failure and
+    // the hidden Desktop steps.
+    const retryPromptly = () => {
+      if (staleActionCount >= PROMPT_STALE_ACTION_ATTEMPTS)
+        nextAttemptAt = lastRefreshErrorAt.current + REFRESH_COOLDOWN_MS;
+      // Keep -1: the extra first attempt may still be pending.
+      staleActionCount = Math.min(staleActionCount, 0);
+      void retry();
+    };
+
     // The SDK may have already recovered in the background during cooldown.
-    if (accessToken && accessToken !== recovery?.failedToken) nextAttemptAt = 0;
+    const heldToken = heldTokenRef.current.token;
+    if (heldToken && heldToken !== recovery?.failedToken) {
+      nextAttemptAt = 0;
+      // This attempt is extra: the prompt ones still cover the first minute.
+      staleActionCount = -1;
+    }
     void retry();
-    window.addEventListener("online", retry);
-    window.addEventListener("focus", retry);
-    window.addEventListener("pageshow", retry);
-    document.addEventListener("visibilitychange", retry);
+    window.addEventListener("online", retryPromptly);
+    window.addEventListener("focus", retryPromptly);
+    window.addEventListener("pageshow", retryPromptly);
+    document.addEventListener("visibilitychange", retryPromptly);
     return () => {
       cancelled = true;
+      recoveryRequestRef.current = null;
       // The SDK call may outlive this effect without a newer token attempt.
       clearPendingStep?.();
       clearTimeout(timer);
-      window.removeEventListener("online", retry);
-      window.removeEventListener("focus", retry);
-      window.removeEventListener("pageshow", retry);
-      document.removeEventListener("visibilitychange", retry);
+      window.removeEventListener("online", retryPromptly);
+      window.removeEventListener("focus", retryPromptly);
+      window.removeEventListener("pageshow", retryPromptly);
+      document.removeEventListener("visibilitychange", retryPromptly);
     };
   }, [
     isRecovering,
     recovery,
-    accessToken,
     getAccessToken,
     refresh,
     isUsableToken,
@@ -482,18 +566,29 @@ export function useAuthFromAuthKit(
         tokenDecisions.context === requestContext;
       const setStale = (stale: boolean) =>
         setConvexAuthStaleServerAction(tokenDecisions, requestContext, stale);
-      const getObservedAccessToken = () =>
-        observeAuthKitTokenCall(getAccessToken, isCurrentRequest, () =>
-          setStale(true),
+      let answer: AuthKitAnswer | undefined;
+      const ask = async (call: typeof getAccessToken) => {
+        answer = await withRequestTime(
+          observeAuthKitTokenCall(call, isCurrentRequest, () => setStale(true)),
+          heldTokenRef,
         );
+        return answer.token;
+      };
+      // Only AuthKit's answer to this very request is judged by its request
+      // time. A cached token, or one from another tab, still must not look
+      // expired.
+      const isUsableAnswer = (token: string) =>
+        isUsableToken(
+          token,
+          token === answer?.token ? answer.requestedAfter : undefined,
+        );
+      const getObservedAccessToken = () => ask(getAccessToken);
       try {
         let token: string | null | undefined;
         let refreshed = false;
         const refreshOnce = () => {
           refreshed = true;
-          return observeAuthKitTokenCall(refresh, isCurrentRequest, () =>
-            setStale(true),
-          );
+          return ask(refresh);
         };
         if (forceRefreshToken) {
           // Cooldown: skip refresh if we recently hit an error (e.g., rate limit)
@@ -552,7 +647,7 @@ export function useAuthFromAuthKit(
           settle("context_superseded", false);
           return null;
         }
-        if (token && !isUsableToken(token)) {
+        if (token && !isUsableAnswer(token)) {
           // Ask the current session cookie for a usable token once.
           if (!refreshed) {
             token = await refreshOnce();
@@ -561,7 +656,7 @@ export function useAuthFromAuthKit(
               return null;
             }
           }
-          if (token && !isUsableToken(token)) {
+          if (token && !isUsableAnswer(token)) {
             // Keep Convex loading while AuthKit recovers a usable token
             // for the committed session.
             startRecovery();

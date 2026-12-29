@@ -24,7 +24,9 @@ const json = (body: unknown, status = 200) =>
 // auth reads; the history read is also canceled with the request.
 export const GET = withServiceQueryRecovery(async (req: NextRequest) => {
   try {
-    const { userId } = await getUserIDAndPro(req);
+    const { userId } = await getUserIDAndPro(req, undefined, undefined, {
+      skipEntitlements: true,
+    });
     if (!(await isFindingHuntsEnabled(userId)))
       return privateConditionalJsonResponse(req, {
         enabled: false,

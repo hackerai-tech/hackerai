@@ -290,7 +290,7 @@ export const TeamWelcomeDialog = ({
           <DialogTitle>Welcome to Team Plan! 🎉</DialogTitle>
           <DialogDescription>
             Thanks for subscribing to the Team plan! You can now add members to
-            your team through Settings → Team tab.
+            your team through Settings → Members.
           </DialogDescription>
         </DialogHeader>
         <DialogFooter>
@@ -450,7 +450,9 @@ export const ManageSeatsDialog = ({
         <div className="space-y-6 py-4">
           {/* Seat Selector */}
           <div className="space-y-2">
-            <label className="text-sm font-medium">Number of seats</label>
+            <label htmlFor="target-seats" className="text-sm font-medium">
+              Number of seats
+            </label>
             <div className="flex items-center gap-3">
               <Button
                 type="button"
@@ -460,10 +462,12 @@ export const ManageSeatsDialog = ({
                   setTargetSeats(Math.max(minSeats, targetSeats - 1))
                 }
                 disabled={targetSeats <= minSeats || confirming}
+                aria-label="Decrease seats"
               >
                 <Minus className="h-4 w-4" />
               </Button>
               <Input
+                id="target-seats"
                 type="number"
                 min={minSeats}
                 max={maxSeats}
@@ -483,6 +487,7 @@ export const ManageSeatsDialog = ({
                   setTargetSeats(Math.min(maxSeats, targetSeats + 1))
                 }
                 disabled={targetSeats >= maxSeats || confirming}
+                aria-label="Increase seats"
               >
                 <Plus className="h-4 w-4" />
               </Button>

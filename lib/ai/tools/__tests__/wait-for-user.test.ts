@@ -45,6 +45,7 @@ const execute = async (
       toolCallId: string,
       markCheck: (check: WaitRevalidationCheck) => void,
     ) => Promise<void>;
+    onReply?: (text: string) => void;
   } = {},
   toolCallId = "tool-1",
 ) => {
@@ -92,11 +93,13 @@ describe("wait_for_user", () => {
 
   it("parks the current run, returns the matching reply, and clears the wait", async () => {
     const abortRun = jest.fn();
-    await expect(execute({}, { abortRun })).resolves.toMatchObject({
+    const onReply = jest.fn();
+    await expect(execute({}, { abortRun, onReply })).resolves.toMatchObject({
       success: true,
       wait_outcome: "message_arrived",
       reply: "Option A",
     });
+    expect(onReply).toHaveBeenCalledWith("Option A", expect.any(Number));
     expect(createToken).toHaveBeenCalledWith({
       idempotencyKey: "agent-user-wait:run-1:tool-1",
       timeout: "3h",
@@ -120,6 +123,47 @@ describe("wait_for_user", () => {
     );
     expect(failureEvents()).toEqual([]);
     expect(abortRun).not.toHaveBeenCalled();
+  });
+
+  it("passes submittedAt (or pre-revalidation receive time) to onReply", async () => {
+    const onReply = jest.fn();
+    forToken.mockResolvedValueOnce({
+      ok: true,
+      output: {
+        chatId: "chat-1",
+        userId: "user-1",
+        runId: "run-1",
+        toolCallId: "tool-1",
+        replyId: "reply-1",
+        text: "Option A",
+        submittedAt: 1_000,
+      },
+    });
+    await execute(
+      {},
+      {
+        onReply,
+        revalidateAfterSuspend: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        },
+      },
+    );
+    expect(onReply).toHaveBeenCalledWith("Option A", 1_000);
+
+    onReply.mockClear();
+    let duringRevalidation = 0;
+    await execute(
+      {},
+      {
+        onReply,
+        revalidateAfterSuspend: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+          duringRevalidation = Date.now();
+        },
+      },
+    );
+    expect(onReply).toHaveBeenCalledWith("Option A", expect.any(Number));
+    expect(onReply.mock.calls[0][1]).toBeLessThanOrEqual(duringRevalidation);
   });
 
   it("refuses a reply for a different run", async () => {
@@ -485,6 +529,23 @@ describe("wait_for_user", () => {
     expect(order).toEqual(["suspend", "wait", "resume"]);
     expect(onWaitSuspend).toHaveBeenCalledTimes(1);
     expect(onWaitResume).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not start the wait before the suspend hook has finished", async () => {
+    let finishHook!: () => void;
+    const onWaitSuspend = jest.fn(
+      () => new Promise<void>((resolve) => (finishHook = resolve)),
+    );
+    const running = execute({}, { onWaitSuspend });
+    while (!onWaitSuspend.mock.calls.length)
+      await new Promise((resolve) => setImmediate(resolve));
+
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(forToken).not.toHaveBeenCalled();
+
+    finishHook();
+    await running;
+    expect(forToken).toHaveBeenCalledTimes(1);
   });
 
   it("does not suspend the E2B lease when beforeSuspend fails", async () => {

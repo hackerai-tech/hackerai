@@ -8,14 +8,17 @@ import { clearFinishedAgentRun } from "@/lib/api/agent-run-cleanup";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import { SavedLoginRun } from "@/lib/saved-logins/runtime";
-import { isSavedTestLoginsEnabled } from "@/lib/saved-logins/shared/policy";
+import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
+import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   getLatestUserTaskText,
-  isNotesRelevantRecallEnabled,
+  NOTES_RELEVANT_RECALL_FLAG,
+  preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
-import { isFindingBountyReportEnabled } from "@/lib/findings/bounty-policy";
-import { isFindingProjectOccurrencesEnabled } from "@/lib/findings/project-occurrences-policy";
+import { FINDING_INDEPENDENT_CHECK_FLAG } from "@/lib/findings/independent-check-policy";
+import { FINDING_BOUNTY_REPORT_FLAG } from "@/lib/findings/bounty-policy";
+import { FINDING_PROJECT_OCCURRENCES_FLAG } from "@/lib/findings/project-occurrences-policy";
 import { canUseSchedules } from "@/lib/schedules/access";
 import {
   scheduledRunModel,
@@ -155,7 +158,10 @@ import {
   describeImageWithAuxiliaryVision,
   getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
-import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
+import {
+  markExpiredApprovalTools,
+  summarizeIncompleteToolParts,
+} from "@/lib/chat/tool-abort-utils";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import {
   hasVisibleAssistantContent,
@@ -271,12 +277,11 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   phLogger,
-  getPostHogBooleanFlagDecisionForUser,
+  getPostHogBooleanFlagDecisionsForUser,
 } from "@/lib/posthog/server";
 import {
   AGENT_RUNTIME_CHECKPOINT_FLAG,
   createAgentRuntimeCheckpoint,
-  resolveAgentRuntimeCheckpointEnabled,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
 import {
@@ -284,11 +289,6 @@ import {
   finishAgentBudgetTurn,
 } from "@/lib/chat/agent-budget-handoff";
 import { createAgentLimitWrapUp } from "@/lib/chat/agent-limit-wrapup";
-import {
-  evaluateFlashRouting,
-  getActiveFlashRoutingAssignment,
-  createFlashRoutingExposureRecorder,
-} from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import type { AgentAutoReviewAssignment } from "@/lib/experiments/agent-auto-review";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
@@ -368,6 +368,7 @@ import {
   optimizeUiStreamForWire,
   stripUiStreamProviderMetadata,
 } from "@/lib/chat/ui-stream-wire-optimizer";
+import { sendAgentUiStreamEnd } from "@/lib/chat/agent-ui-stream-end";
 import {
   createActiveRuntimeBudget,
   createRuntimeSettlementWatchdog,
@@ -445,7 +446,14 @@ import {
   createListAgentsTool,
   createSendMessageToAgentTool,
   createWaitForAgentsTool,
+  type SubagentToolsRuntimeConfig,
 } from "@/lib/ai/tools/subagent-tools";
+import {
+  currentUserRequest,
+  findingCheckUserScope,
+  startFindingCheck,
+} from "@/lib/ai/tools/finding-check";
+import type { StartFindingCheck } from "@/lib/ai/tools/check-finding-independently";
 import {
   createLoadSkillTool,
   createSearchSkillsTool,
@@ -1068,6 +1076,34 @@ const GROUPED_PROVIDER_ALERT_CATEGORIES = new Set([
   "provider_stream_terminated",
 ]);
 
+type StreamErrorIdentity = "same" | "different" | "absent";
+
+/**
+ * Compare a streaming local lookup failure with the UI stream's captured error.
+ * Object identity only: it does not establish delivery or cancellation.
+ */
+const getLookupStreamErrorIdentity = (
+  error: unknown,
+  streamError: unknown,
+  phase: "setup" | "streaming",
+): StreamErrorIdentity | undefined => {
+  try {
+    if (
+      phase !== "streaming" ||
+      !(error instanceof ChatSDKError) ||
+      error.type !== "bad_request" ||
+      error.surface !== "sandbox" ||
+      error.metadata?.localConnectionLookupFailed !== true
+    )
+      return undefined;
+    if (streamError == null) return "absent";
+    return streamError === error ? "same" : "different";
+  } catch {
+    // Unreadable metadata must not suppress the existing failure record.
+    return undefined;
+  }
+};
+
 const recordAgentLongFailureForDashboard = async (
   error: unknown,
   context: {
@@ -1075,6 +1111,7 @@ const recordAgentLongFailureForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   const summary = classifyAgentLongError(error);
@@ -1271,6 +1308,9 @@ const recordAgentLongFailureForDashboard = async (
     provider_request_bytes_before: requestBytesBefore,
     provider_request_bytes_after: requestBytesAfter,
     provider_request_limit_bytes: requestLimitBytes,
+    ...(context.streamErrorIdentity && {
+      stream_error_identity: context.streamErrorIdentity,
+    }),
     ...summaryLogFields,
     ...emptyAfterProcessingMetadata,
   };
@@ -1358,6 +1398,7 @@ const recordAgentLongCaughtErrorForDashboard = async (
     userId: string;
     runId: string;
     phase: "setup" | "streaming";
+    streamErrorIdentity?: StreamErrorIdentity;
   },
 ): Promise<RecordedAgentLongFailure> => {
   if (isHandledUserRateLimitError(error)) {
@@ -1614,6 +1655,8 @@ export type AgentLongPayload = {
   userLocation: Geo;
   /** Actual Trigger.dev execution and generated-file storage region. */
   triggerRegion?: TriggerRunRegion;
+  /** The region geography chose, for analytics only. Absent in old payloads. */
+  requestRegion?: TriggerRunRegion;
   /** Request geography kept separate from Trigger's execution placement. */
   requestRegionClass?: RequestRegionClass;
   isAutoContinue?: boolean;
@@ -1847,6 +1890,9 @@ export const agentLongTask = task({
       genericDelegationEnabled = false,
     } = payload;
     const subagentsEnabled = genericDelegationEnabled;
+    // Only this run can create its subagents. Set before the first reservation,
+    // so a lost reply still counts, and never cleared.
+    let subagentMayExist = false;
 
     // Goal continuations and runs queued before a tier rename can still carry
     // a legacy id; the routes coerce, but those payloads never pass back
@@ -2044,6 +2090,8 @@ export const agentLongTask = task({
     // synthetic error stream so the frontend receives a proper error chunk
     // instead of a silent abort.
     let streamPiped = false;
+    // First error the UI stream's onError captured; provider fallback clears it.
+    let streamError: unknown;
     const cancellationUsage = createAgentCancellationUsage({
       runId: ctx.run.id,
       requestRecovery: (target) =>
@@ -2114,6 +2162,10 @@ export const agentLongTask = task({
       subscription,
       endpoint,
       isAutoContinue: !!isAutoContinue,
+      regions: {
+        workerRegion: triggerRegion,
+        requestRegion: payload.requestRegion,
+      },
       resumeFromFinishReason,
       resumeTrigger,
       getFailureSignalContext: (error) =>
@@ -2180,7 +2232,20 @@ export const agentLongTask = task({
     // Register before async setup and handle a signal already canceled while
     // the task was starting. Abort events are not replayed to late listeners.
     const userStopSignal = stopSignal.controller;
-    let stopLocalConnectionWatch: (() => void) | undefined;
+    const expiredApprovalToolCallIds = new Set<string>();
+    let stopLocalConnectionWatch:
+      | ReturnType<NonNullable<SandboxManager["stopOnLocalDisconnect"]>>
+      | undefined;
+    /** Once the outcome is set, a lost computer only ends the wait for saves. */
+    const endLocalConnectionWatch = () => {
+      const settled = ptySessionManager.lateSaves(chatId);
+      stopLocalConnectionWatch?.(
+        settled && {
+          settled,
+          onLost: () => ptySessionManager.stopWaitingForRecords(chatId),
+        },
+      );
+    };
     const localConnectionLost = () =>
       userStopSignal.signal.reason instanceof LocalConnectionLostError;
     // A lost host or an abandoned browser handoff won the first stop: save
@@ -2483,6 +2548,34 @@ export const agentLongTask = task({
 
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
+      const notesEnabled = userCustomization?.include_notes ?? true;
+      // Evaluated once per task run, in two requests: these flags overlap
+      // message preparation, and the rest wait for a run that gets past it.
+      const earlyRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(notesEnabled ? [NOTES_RELEVANT_RECALL_FLAG] : []),
+              ...(activeGoal ? [] : [AGENT_RUNTIME_CHECKPOINT_FLAG]),
+            ],
+            userId,
+          ),
+      });
+      // Shared by the tools and recall.
+      const notesRecallAssignment = earlyRunFlags.then(
+        (flags) => flags?.[NOTES_RELEVANT_RECALL_FLAG] === true,
+      );
+      const notesRecallScope = {
+        taskText: getLatestUserTaskText(truncatedMessages),
+        projectId: projectContext.projectId,
+      };
+      // Overlaps message preparation instead of delaying the first model call.
+      const preloadedRecall = preloadRelevantNotesSection(
+        notesRecallAssignment,
+        { userId, scope: notesRecallScope },
+      );
+
       let {
         processedMessages,
         selectedModel,
@@ -2491,6 +2584,7 @@ export const agentLongTask = task({
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: messagesForProcessing,
         mode,
@@ -2619,18 +2713,6 @@ export const agentLongTask = task({
       let requestHasImages =
         countFileAttachments(messagesForProcessing).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const flashRoutingAssignment = await evaluateFlashRouting({
-        posthog,
-        userId,
-        mode,
-        subscription,
-        selectedModel,
-        hasImages: requestHasImages,
-        limitRescue: Boolean(limitRescue),
-        modelPolicyActive: Boolean(abliteratedExperiment),
-      });
-      if (flashRoutingAssignment)
-        selectedModel = flashRoutingAssignment.modelKey;
       const findingWorkflowToolsRelevant =
         shouldExposeFindingWorkflowTools(processedMessages);
       const findingRetestAssignment = findingWorkflowToolsRelevant
@@ -2639,17 +2721,44 @@ export const agentLongTask = task({
       const findingHuntAssignment = findingWorkflowToolsRelevant
         ? isFindingHuntsEnabled(userId)
         : Promise.resolve(false);
-      const savedLoginAssignment = isSavedTestLoginsEnabled(userId);
-      const findingBountyReportAssignment =
-        isFindingBountyReportEnabled(userId);
-      const projectFindingsAssignment =
-        isFindingProjectOccurrencesEnabled(userId);
+      const budgetFinishEligible = !activeGoal && !payload.scheduledRun;
+      const lateRunFlags = resolveAgentRunFlag({
+        signal: userStopSignal.signal,
+        loadDecision: () =>
+          getPostHogBooleanFlagDecisionsForUser(
+            [
+              ...(subagentsEnabled &&
+              subscription !== "free" &&
+              !payload.scheduledRun
+                ? [FINDING_INDEPENDENT_CHECK_FLAG]
+                : []),
+              ...(hasSavedLoginRuntimeIsolation()
+                ? [SAVED_TEST_LOGINS_FLAG]
+                : []),
+              FINDING_BOUNTY_REPORT_FLAG,
+              // Outside a project the wider scope reaches nothing, and its tool
+              // wording would point the Agent at reports it cannot open.
+              ...(projectContext.projectId
+                ? [FINDING_PROJECT_OCCURRENCES_FLAG]
+                : []),
+              ...(budgetFinishEligible ? [AGENT_BUDGET_FINISH_FLAG] : []),
+            ],
+            userId,
+          ),
+      });
+      const findingCheckAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_INDEPENDENT_CHECK_FLAG] === true,
+      );
+      const savedLoginAssignment = lateRunFlags.then(
+        (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
+      );
+      const findingBountyReportAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_BOUNTY_REPORT_FLAG] === true,
+      );
+      const projectFindingsAssignment = lateRunFlags.then(
+        (flags) => flags?.[FINDING_PROJECT_OCCURRENCES_FLAG] === true,
+      );
       const scheduleToolsEnabled = canUseSchedules(subscription);
-      const notesEnabled = userCustomization?.include_notes ?? true;
-      // Evaluated once per task run and shared by the tools and recall.
-      const notesRecallAssignment = notesEnabled
-        ? isNotesRelevantRecallEnabled(userId)
-        : Promise.resolve(false);
 
       const estimatedInputTokens = await estimatePreflightInputTokens({
         mode,
@@ -2734,34 +2843,17 @@ export const agentLongTask = task({
       // Claimed goals checkpoint progress and continue across runs, including
       // past step limits. Do not add time- or limit-pressure prompts to
       // initial, resumed, or automatic goal runs.
-      // Start alongside the independent runtime check. A missing flag or slow
-      // decision must preserve the old loop and remain distinct from control.
-      const budgetFinishDecision =
-        activeGoal || payload.scheduledRun
-          ? undefined
-          : resolveAgentRunFlag({
-              signal: userStopSignal.signal,
-              loadDecision: () =>
-                getPostHogBooleanFlagDecisionForUser(
-                  AGENT_BUDGET_FINISH_FLAG,
-                  userId,
-                  undefined,
-                  { sendFeatureFlagEvents: false },
-                ),
-            });
+      // A missing flag or slow decision must preserve the old loop and remain
+      // distinct from control.
+      const budgetFinishDecision = budgetFinishEligible
+        ? lateRunFlags.then(
+            (flags) => flags?.[AGENT_BUDGET_FINISH_FLAG] ?? null,
+          )
+        : undefined;
       const runtimeCheckpoint = createAgentRuntimeCheckpoint({
         enabled:
           !activeGoal &&
-          (await resolveAgentRuntimeCheckpointEnabled({
-            signal: userStopSignal.signal,
-            loadDecision: () =>
-              getPostHogBooleanFlagDecisionForUser(
-                AGENT_RUNTIME_CHECKPOINT_FLAG,
-                userId,
-                undefined,
-                { sendFeatureFlagEvents: false },
-              ),
-          })),
+          (await earlyRunFlags)?.[AGENT_RUNTIME_CHECKPOINT_FLAG] === true,
         maxDurationMs: agentLongMaxDurationMs,
         getElapsedTimeMs: runtimeBudget.getElapsedTimeMs,
         onExposed: (timing) =>
@@ -2852,7 +2944,6 @@ export const agentLongTask = task({
       // transport would only see a FAILED status with no error message.
       let rateLimitInfo: RateLimitInfo;
 
-      let streamError: unknown;
       // The pre-model limit error itself, to tell a declined rescue apart.
       let rateLimitCheckError: unknown;
       let preparationCanceled = false;
@@ -2992,26 +3083,11 @@ export const agentLongTask = task({
                 !abliteratedExperiment,
               signal: userStopSignal.signal,
             });
-            const activeFlashRoutingAssignment =
-              getActiveFlashRoutingAssignment(
-                flashRoutingAssignment,
-                selectedModel,
-                !!paidDailyFreeAllowanceReservation,
-              );
             const activeAbliteratedExperiment =
               !paidDailyFreeAllowanceReservation &&
               abliteratedExperiment?.modelKey === selectedModel
                 ? abliteratedExperiment
                 : undefined;
-            const recordFlashRoutingExposure =
-              createFlashRoutingExposureRecorder({
-                posthog,
-                assignment: activeFlashRoutingAssignment,
-                userId,
-                mode,
-                subscription,
-                requestId: assistantMessageId,
-              });
             const routingExperimentContext:
               ExperimentAnalyticsContext | undefined =
               activeAbliteratedExperiment
@@ -3020,10 +3096,7 @@ export const agentLongTask = task({
                     variant: activeAbliteratedExperiment.variant,
                     requestId: assistantMessageId,
                   }
-                : activeFlashRoutingAssignment && {
-                    ...activeFlashRoutingAssignment,
-                    requestId: assistantMessageId,
-                  };
+                : undefined;
 
             usageRefundTracker.recordDeductions(rateLimitInfo);
             chatLogger?.setRateLimit(
@@ -3392,6 +3465,16 @@ export const agentLongTask = task({
             let approvalSandboxManager: SandboxManager | undefined;
             let suspendE2BLeaseForWait: (() => Promise<void>) | undefined;
             let resumeE2BLeaseAfterWait: (() => void) | undefined;
+            /** Runs before every wait that can suspend this run. */
+            const prepareForSuspension = async () => {
+              await Promise.allSettled([
+                suspendE2BLeaseForWait?.(),
+                ptySessionManager.finishRecordsBeforeSuspend(
+                  chatId,
+                  userStopSignal.signal,
+                ),
+              ]);
+            };
             const resolveApprovalSandboxIdentity = async () => {
               if (!approvalSandboxManager) {
                 throw new Error("Sandbox manager is unavailable for approval");
@@ -3430,9 +3513,7 @@ export const agentLongTask = task({
                       await releaseFreeRunLockOnce();
                     }
                   : undefined,
-              onWaitSuspend: async () => {
-                await suspendE2BLeaseForWait?.();
-              },
+              onWaitSuspend: prepareForSuspension,
               onWaitResume: () => {
                 resumeE2BLeaseAfterWait?.();
               },
@@ -3456,7 +3537,10 @@ export const agentLongTask = task({
                 stopSignal.abort("auto_review_circuit_breaker"),
               onPostWaitAuthorizationDenied: () =>
                 stopSignal.abort("post_wait_authorization_denied"),
-              onApprovalExpired: () => stopSignal.abort("approval_timeout"),
+              onApprovalExpired: (toolCallId) => {
+                expiredApprovalToolCallIds.add(toolCallId);
+                stopSignal.abort("approval_timeout");
+              },
               onApprovalWait: runTimingTracker.recordApprovalWait,
             });
             // A free run releases its concurrency lock while it waits for
@@ -3491,6 +3575,121 @@ export const agentLongTask = task({
             const requestHostCommandApproval = keepFreeRunLock(
               approvalRequesters.requestHostCommandApproval,
             );
+            // What the user adds during this run can narrow a check's scope.
+            const runScopeUpdates: Array<{
+              text: string;
+              orderTime: number;
+              seq: number;
+            }> = [];
+            let runScopeUpdateSeq = 0;
+            const seenHandoffNoteIds = new Set<string>();
+            let steerClaimIncomplete = false;
+            const recordRunScopeUpdate = (text: string, createdAt?: number) => {
+              const orderTime =
+                typeof createdAt === "number" && Number.isFinite(createdAt)
+                  ? createdAt
+                  : Date.now();
+              runScopeUpdates.push({
+                text,
+                orderTime,
+                seq: runScopeUpdateSeq++,
+              });
+            };
+            const recordBrowserHandoffNotes = (
+              notes: ReadonlyArray<{
+                id: string;
+                text: string;
+                createdAt?: number;
+              }>,
+            ) => {
+              for (const note of notes) {
+                if (seenHandoffNoteIds.has(note.id)) continue;
+                seenHandoffNoteIds.add(note.id);
+                recordRunScopeUpdate(note.text, note.createdAt);
+              }
+            };
+            const orderedUserFollowUps = (): string[] =>
+              [...runScopeUpdates]
+                .sort((a, b) => a.orderTime - b.orderTime || a.seq - b.seq)
+                .map((update) => update.text);
+            const delegationConfig = (): SubagentToolsRuntimeConfig & {
+              /** Runs before a child can exist, even if the reservation reply is lost. */
+              onBeforeReserve: () => void;
+            } => {
+              const parentSubagentModel = activeAbliteratedExperiment
+                ? activeAbliteratedExperiment.baselineModel
+                : selectedModel;
+              const parentSubagentSelectedModel: SelectedModel | undefined =
+                subscription === "free" || paidDailyFreeAllowanceReservation
+                  ? undefined
+                  : (selectedModelOverride ?? "auto");
+              return {
+                organizationId,
+                sandboxPreference,
+                localConnectionPin,
+                localConnectionWorkerVersion: localConnectionPin
+                  ? ctx.deployment?.version
+                  : undefined,
+                permissionMode: agentPermissionMode,
+                subscription,
+                parentModel: parentSubagentModel,
+                parentSelectedModel: parentSubagentSelectedModel,
+                billingPolicy:
+                  subagentBillingPolicyFromParent(extraUsageConfig),
+                freeQuotaSubject,
+                freeAllowance,
+                triggerRegion,
+                approvalSessionId,
+                autoReviewAssignment,
+                autoReviewAuthorizationContext:
+                  extractAgentAutoReviewAuthorizationContext(
+                    messagesForProcessing,
+                  ),
+                autoReviewConversationContext:
+                  extractAgentAutoReviewConversationContext(
+                    messagesForProcessing,
+                  ),
+                onBeforeReserve: () => {
+                  subagentMayExist = true;
+                },
+              };
+            };
+            const startCheck =
+              (origin: "automatic" | "on_demand"): StartFindingCheck =>
+              async (toolContext, finding) => {
+                let handoffNotesReadable = true;
+                try {
+                  await readBrowserHandoffNotes();
+                } catch {
+                  // Fail closed if takeover exit notes cannot be read:
+                  // they may narrow the user's authorized scope.
+                  handoffNotesReadable = false;
+                }
+                const followUps = orderedUserFollowUps();
+                return startFindingCheck(toolContext, delegationConfig(), {
+                  ...finding,
+                  origin,
+                  userScope:
+                    !handoffNotesReadable || steerClaimIncomplete
+                      ? undefined
+                      : findingCheckUserScope(
+                          messagesForProcessing,
+                          followUps,
+                          {
+                            historyTruncated: fetched.historyTruncated,
+                          },
+                        ),
+                  currentRequest: currentUserRequest(
+                    messagesForProcessing,
+                    followUps,
+                    {
+                      isAutomaticContinuation: Boolean(
+                        isAutoContinue || isAutomaticContinuation,
+                      ),
+                    },
+                  ),
+                });
+              };
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3566,6 +3765,20 @@ export const agentLongTask = task({
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
+                // A run rescued by the daily free allowance has no budget left
+                // for a check on the paid model; scheduled runs never start
+                // checks, and approval mode stays on demand only. On-demand
+                // checks stay available even when a fresh chat starts without
+                // finding keywords so mid-run steers can invoke them.
+                ...((await findingCheckAssignment) &&
+                  !paidDailyFreeAllowanceReservation &&
+                  !payload.scheduledRun && {
+                    ...((agentPermissionMode === "full_access" ||
+                      agentPermissionMode === "auto_review") && {
+                      checkCreatedFinding: startCheck("automatic"),
+                    }),
+                    checkFindingOnDemand: startCheck("on_demand"),
+                  }),
                 localConnectionPin,
                 ...(scheduleToolsEnabled && {
                   scheduleTools: {
@@ -3605,9 +3818,7 @@ export const agentLongTask = task({
                       subscription === "free"
                         ? releaseFreeRunLockOnce
                         : undefined,
-                    onWaitSuspend: async () => {
-                      await suspendE2BLeaseForWait?.();
-                    },
+                    onWaitSuspend: prepareForSuspension,
                     onWaitResume: () => {
                       resumeE2BLeaseAfterWait?.();
                     },
@@ -3620,46 +3831,17 @@ export const agentLongTask = task({
                           : "wait_for_user",
                       ),
                     revalidateAfterSuspend: revalidateAfterUserWait,
+                    onReply: (text, submittedAt) =>
+                      recordRunScopeUpdate(text, submittedAt),
                   }),
                   ...(subagentsEnabled
                     ? (() => {
-                        const parentSubagentModel = activeAbliteratedExperiment
-                          ? activeAbliteratedExperiment.baselineModel
-                          : selectedModel;
-                        const parentSubagentSelectedModel:
-                          SelectedModel | undefined =
-                          subscription === "free" ||
-                          paidDailyFreeAllowanceReservation
-                            ? undefined
-                            : (selectedModelOverride ?? "auto");
+                        const config = delegationConfig();
                         return {
-                          delegate_task: createDelegateTaskTool(toolContext, {
-                            organizationId,
-                            sandboxPreference,
-                            localConnectionPin,
-                            localConnectionWorkerVersion: localConnectionPin
-                              ? ctx.deployment?.version
-                              : undefined,
-                            permissionMode: agentPermissionMode,
-                            subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
-                            billingPolicy:
-                              subagentBillingPolicyFromParent(extraUsageConfig),
-                            freeQuotaSubject,
-                            freeAllowance,
-                            triggerRegion,
-                            approvalSessionId,
-                            autoReviewAssignment,
-                            autoReviewAuthorizationContext:
-                              extractAgentAutoReviewAuthorizationContext(
-                                messagesForProcessing,
-                              ),
-                            autoReviewConversationContext:
-                              extractAgentAutoReviewConversationContext(
-                                messagesForProcessing,
-                              ),
-                          }),
+                          delegate_task: createDelegateTaskTool(
+                            toolContext,
+                            config,
+                          ),
                           continue_agent: createContinueAgentTool(toolContext, {
                             organizationId,
                             sandboxPreference,
@@ -3669,8 +3851,8 @@ export const agentLongTask = task({
                               : undefined,
                             permissionMode: agentPermissionMode,
                             subscription,
-                            parentModel: parentSubagentModel,
-                            parentSelectedModel: parentSubagentSelectedModel,
+                            parentModel: config.parentModel,
+                            parentSelectedModel: config.parentSelectedModel,
                             billingPolicy:
                               subagentBillingPolicyFromParent(extraUsageConfig),
                             freeQuotaSubject,
@@ -3692,6 +3874,11 @@ export const agentLongTask = task({
             );
             const tools = baseTools;
             const getToolsForModel = getBaseToolsForModel;
+            const readBrowserHandoffNotes = async () => {
+              const notes = await getBrowserHandoffNotes();
+              recordBrowserHandoffNotes(notes);
+              return notes;
+            };
             // Auxiliary vision fetches the same user image URLs the provider
             // would; give it the same copy-on-write renewal.
             const withRenewedUserImageUrls = async (
@@ -3714,6 +3901,7 @@ export const agentLongTask = task({
             resumeE2BLeaseAfterWait = resumeE2BSandboxLeaseAfterWait;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(
               (error) => {
+                ptySessionManager.stopWaitingForRecords(chatId);
                 // A side-table lookup proves construction without invoking
                 // proxy traps, so an unknown argument cannot block the stop.
                 stopSignal.abort(
@@ -3933,10 +4121,7 @@ export const agentLongTask = task({
               subscription,
               shouldIncludeNotes: userCustomization?.include_notes ?? true,
               relevantRecall: (await notesRecallAssignment)
-                ? {
-                    taskText: getLatestUserTaskText(truncatedMessages),
-                    projectId: projectContext.projectId,
-                  }
+                ? notesRecallScope
                 : undefined,
             };
             const trackedProvider = createTrackedProvider();
@@ -3953,7 +4138,10 @@ export const agentLongTask = task({
                 cloudSandboxProvider,
                 selectedModelOverride,
               ),
-              injectNotesIntoMessages(finalMessages, noteInjectionOpts),
+              injectNotesIntoMessages(finalMessages, {
+                ...noteInjectionOpts,
+                preloadedRecall,
+              }),
             ]);
             // Keep system prompt immutable across goal continuation runs so
             // cross-run KV prompt caching and cache_stable_history_v1 stay
@@ -4204,6 +4392,7 @@ export const agentLongTask = task({
                 }
                 runReporting.captureCost(captureUsageCost, {
                   cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                  moderationTiming,
                   usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
                   usageLog: settled.usageLog,
@@ -4326,22 +4515,40 @@ export const agentLongTask = task({
               subagentsEnabled
                 ? {
                     getState: async () => {
+                      if (!subagentMayExist)
+                        return {
+                          activeCount: 0,
+                          unconsumedSubagentIds: [],
+                          deferredActiveCount: 0,
+                          deferredUnconsumedSubagentIds: [],
+                        };
                       const rows = await listSubagentsForParent({
                         userId,
                         chatId,
                         parentTriggerRunId: ctx.run.id,
                       });
+                      const isAutomaticFindingCheck = (
+                        row: (typeof rows)[number],
+                      ) => Boolean(row.finding_check?.key);
+                      const activeRows = rows.filter((row) =>
+                        SUBAGENT_ACTIVE_STATUSES.has(row.status),
+                      );
+                      const unconsumedRows = rows.filter(
+                        (row) =>
+                          !SUBAGENT_ACTIVE_STATUSES.has(row.status) &&
+                          !row.parent_result_consumed_at &&
+                          !row.parent_notified_at,
+                      );
                       return {
-                        activeCount: rows.filter((row) =>
-                          SUBAGENT_ACTIVE_STATUSES.has(row.status),
+                        activeCount: activeRows.length,
+                        unconsumedSubagentIds: unconsumedRows.map(
+                          (row) => row.subagent_id,
+                        ),
+                        deferredActiveCount: activeRows.filter(
+                          isAutomaticFindingCheck,
                         ).length,
-                        unconsumedSubagentIds: rows
-                          .filter(
-                            (row) =>
-                              !SUBAGENT_ACTIVE_STATUSES.has(row.status) &&
-                              !row.parent_result_consumed_at &&
-                              !row.parent_notified_at,
-                          )
+                        deferredUnconsumedSubagentIds: unconsumedRows
+                          .filter(isAutomaticFindingCheck)
                           .map((row) => row.subagent_id),
                       };
                     },
@@ -4471,15 +4678,19 @@ export const agentLongTask = task({
               userId,
               chatId,
               runId: ctx.run.id,
-              onError: (error) =>
+              onError: (error) => {
+                steerClaimIncomplete = true;
                 triggerLogger.warn("[agent-long] steer claim failed", {
                   event: "agent_steer_claim_failed",
                   chatId,
                   runId: ctx.run.id,
                   error_name:
                     error instanceof Error ? error.name : "UnknownError",
-                }),
-              onClaimed: (steers) =>
+                });
+              },
+              onClaimed: (steers) => {
+                for (const steer of steers)
+                  recordRunScopeUpdate(steer.text, steer.createdAt);
                 void captureAgentFollowUp("steer_read", {
                   userId,
                   chatId,
@@ -4488,7 +4699,11 @@ export const agentLongTask = task({
                   steerCount: steers.length,
                   dedupeKey: steers.map((steer) => steer.id).join(","),
                   followUpIds: steers.map((steer) => steer.id),
-                }),
+                });
+              },
+              onClaimSuccess: () => {
+                steerClaimIncomplete = false;
+              },
             });
             const budgetFinishAssignment = await budgetFinishDecision;
             let budgetExposed = false;
@@ -4566,9 +4781,11 @@ export const agentLongTask = task({
               budgetFinish,
               canRecoverBrowserHandoff,
               browserHandoffGoalObjective: activeGoal?.objective,
-              getBrowserHandoffNotes,
+              getBrowserHandoffNotes: readBrowserHandoffNotes,
               waitForBrowserHandoff,
               steerInbox,
+              // The last closeAll in this task's finally waits for them.
+              drainsLateSaves: true,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,
               renewProviderImageUrls: renewFileViewPreviewImageUrls,
               onAgentGuardrail: (observation) =>
@@ -4620,8 +4837,7 @@ export const agentLongTask = task({
                       activeAbliteratedExperiment.generationStepLimit,
                   },
                 }),
-              onProviderRequestStart: (configuredModel, hasImageInputs) => {
-                recordFlashRoutingExposure(configuredModel);
+              onProviderRequestStart: (_configuredModel, hasImageInputs) => {
                 requestHasImages ||= Boolean(hasImageInputs);
                 // A Max tool image switches the text baseline to Flash.
                 // Use its recovery policy for the rest of the run.
@@ -4691,12 +4907,6 @@ export const agentLongTask = task({
               onMemoryActivity: (activity) =>
                 memoryTelemetry.recordActivity(activity),
               onModelChunk: () => {
-                if (
-                  routingExperimentContext &&
-                  routingExperimentContext.firstModelChunkAt === undefined
-                ) {
-                  routingExperimentContext.firstModelChunkAt = Date.now();
-                }
                 runTimingTracker.recordFirstModelChunk();
               },
               onModelStepSelected: (modelName) => {
@@ -5043,7 +5253,7 @@ export const agentLongTask = task({
                 );
               }
               goalFinalMessageId = retryMessageId;
-              stopLocalConnectionWatch?.();
+              endLocalConnectionWatch();
               const manualResume = manualResumeFinishReason();
               if (manualResume) {
                 retryAborted = true;
@@ -5262,8 +5472,11 @@ export const agentLongTask = task({
               const fallbackGenerationTimeMs = Date.now() - retryStartTime;
               for (const message of retryMessages) {
                 if (message.role !== "assistant") continue;
-                const processed = stripAgentLongHeartbeatParts(
-                  summarizationTracker.processMessageForSave(message),
+                const processed = markExpiredApprovalTools(
+                  stripAgentLongHeartbeatParts(
+                    summarizationTracker.processMessageForSave(message),
+                  ),
+                  expiredApprovalToolCallIds,
                 );
                 await saveMessage({
                   chatId,
@@ -6719,7 +6932,7 @@ export const agentLongTask = task({
 
                       // A budget handoff must reach the live stream before its terminal chunk.
                       if (!budgetFinish) primaryProviderErrors.release();
-                      stopLocalConnectionWatch?.();
+                      endLocalConnectionWatch();
                       const finalManualResume = manualResumeFinishReason();
                       if (finalManualResume) {
                         isAborted = true;
@@ -7015,8 +7228,13 @@ export const agentLongTask = task({
                           !state.stoppedDueToAgentRunSpendCap &&
                           !state.stoppedDueToElapsedTimeout;
                         for (const message of finishedMessages) {
-                          const processed = stripAgentLongHeartbeatParts(
-                            summarizationTracker.processMessageForSave(message),
+                          const processed = markExpiredApprovalTools(
+                            stripAgentLongHeartbeatParts(
+                              summarizationTracker.processMessageForSave(
+                                message,
+                              ),
+                            ),
+                            expiredApprovalToolCallIds,
                           );
                           if (
                             (!processed.parts ||
@@ -7328,13 +7546,19 @@ export const agentLongTask = task({
       const caughtErrorUserCorrectable =
         caughtHandledUserRateLimit ||
         isUserCorrectableAgentLongErrorCategory(caughtErrorSummary.category);
+      const phase = streamPiped ? "streaming" : "setup";
       const recordedFailure = await recordAgentLongCaughtErrorForDashboard(
         error,
         {
           chatId,
           userId,
           runId: ctx.run.id,
-          phase: streamPiped ? "streaming" : "setup",
+          phase,
+          streamErrorIdentity: getLookupStreamErrorIdentity(
+            error,
+            streamError,
+            phase,
+          ),
         },
       ).catch((metadataError): RecordedAgentLongFailure => {
         metadata
@@ -7479,7 +7703,7 @@ export const agentLongTask = task({
         // A product stop can also leave a canceled call to look up.
         cancellationUsage.drainRecoveryRequests(),
       ]);
-      stopLocalConnectionWatch?.();
+      endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();
       await releaseFreeRunLockBestEffort("outer_finally");
@@ -7495,6 +7719,8 @@ export const agentLongTask = task({
         ).catch(() => undefined);
       }
       await ptySessionManager.closeAll(chatId).catch(() => undefined);
+      // A save that failed after the answer ended is reported only now.
+      await phLogger.flush().catch(() => undefined);
       await cleanupBrowserSessions();
       await finishE2BIdleLeaseRelease?.().catch((error) => {
         triggerLogger.warn("[agent-long] E2B idle lease release failed", {
@@ -7542,6 +7768,10 @@ export const agentLongTask = task({
           usageExhausted: goalUsageExhausted,
         });
       }
+      // Last: once the browser reads this it can start the next run, which
+      // cancels a run that still owns the chat.
+      if (streamPiped && !triggerSignal.aborted)
+        await sendAgentUiStreamEnd((chunk) => agentUiStream.append(chunk));
     }
 
     return { chatId, assistantMessageId };

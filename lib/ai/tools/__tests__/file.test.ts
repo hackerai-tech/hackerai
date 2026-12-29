@@ -68,7 +68,7 @@ function makeContext(
     chatId: "chat-1",
     fileAccumulator: {} as never,
     backgroundProcessTracker: {} as never,
-    ptySessionManager: {} as never,
+    ptySessionManager: { waitForLateSaves: async () => {} } as never,
     mode: "agent",
     modelName: "openai/gpt-5",
     subscription: "pro",
@@ -636,16 +636,6 @@ describe("dedicated file_edit executor", () => {
 
 describe("file tool large text safety", () => {
   test.each([
-    {
-      createTool: createFile,
-      action: "write",
-      expected: "text is required for write action",
-    },
-    {
-      createTool: createFile,
-      action: "append",
-      expected: "text is required for append action",
-    },
     {
       createTool: createFile,
       action: "edit",
@@ -2424,16 +2414,16 @@ describe("file tool image view", () => {
   });
 
   test("preserves complete originalContent for borderline reads where only line-number framing triggers truncation", async () => {
-    const { TOOL_DEFAULT_MAX_TOKENS, safeCountTokens } =
+    const { FILE_READ_PAGE_MAX_TOKENS, safeCountTokens } =
       require("@/lib/token-utils") as typeof import("@/lib/token-utils");
 
     const PAGE_NOTICE = /To continue, read range \[\d+, \d+\]\.\]$/;
-    // Many short lines: raw text fits inside TOOL_DEFAULT_MAX_TOKENS (4096),
-    // but adding "     N|" line prefixes pushes the numbered output over 4096.
-    const borderlineLines = Array.from({ length: 1_200 }, (_, i) => `v${i}`);
+    // Many short lines: raw text fits inside one page,
+    // but adding "     N|" line prefixes pushes the numbered output over it.
+    const borderlineLines = Array.from({ length: 2_500 }, (_, i) => `v${i}`);
     const borderlineBody = borderlineLines.join("\n");
     expect(safeCountTokens(borderlineBody)).toBeLessThanOrEqual(
-      TOOL_DEFAULT_MAX_TOKENS,
+      FILE_READ_PAGE_MAX_TOKENS,
     );
 
     const makeReadResult = async (body: string) => {
@@ -2461,13 +2451,13 @@ describe("file tool image view", () => {
     expect(borderlineResult.content).toMatch(PAGE_NOTICE);
     expect(borderlineResult.originalContent).toBe(borderlineBody);
 
-    // When raw text itself exceeds TOOL_DEFAULT_MAX_TOKENS, omit originalContent.
+    // When raw text itself exceeds FILE_READ_PAGE_MAX_TOKENS, omit originalContent.
     const oversizedBody = Array.from(
-      { length: 2_500 },
+      { length: 4_000 },
       (_, i) => `entry_${i}_payload_token_word`,
     ).join("\n");
     expect(safeCountTokens(oversizedBody)).toBeGreaterThan(
-      TOOL_DEFAULT_MAX_TOKENS,
+      FILE_READ_PAGE_MAX_TOKENS,
     );
     const oversizedResult = await makeReadResult(oversizedBody);
     expect(oversizedResult.content).toMatch(PAGE_NOTICE);

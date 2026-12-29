@@ -306,6 +306,32 @@ describe("operation channels", () => {
     expect(handle).toHaveBeenCalledTimes(2);
   });
 
+  it("lets sequenced command output overlap but keeps unsequenced output one at a time", async () => {
+    const sent = async (id: string, fields: Record<string, unknown>) => {
+      const publish = subs[subs.length - 1].publish;
+      publish.mockClear();
+      publish.mockReturnValue(new Promise(() => {}));
+      for (const sequence of [0, 1])
+        void router.publish({
+          type: "stdout",
+          commandId: id,
+          data: `${sequence}`,
+          ...fields,
+          sequence,
+        });
+      await jest.advanceTimersByTimeAsync(0);
+      return publish.mock.calls.map(([frame]) => frame.data);
+    };
+    await router.dispatch(request("sequenced"), jest.fn());
+    router.retainCommandOutput("sequenced");
+    expect(await sent("sequenced", { outputProtocol: "ack-v1" })).toEqual([
+      "0",
+      "1",
+    ]);
+    await router.dispatch(request("legacy"), jest.fn());
+    expect(await sent("legacy", {})).toEqual(["0"]);
+  });
+
   it.each([true, false])(
     "fails only the overflowing operation, stops its producer and suppresses success (isolated=%s)",
     async (isolated) => {
@@ -993,5 +1019,97 @@ describe("operation channels", () => {
     expect(handle).not.toHaveBeenCalled();
     expect(client.removeSubscription).toHaveBeenCalledWith(sub);
     expect(jest.getTimerCount()).toBe(0);
+  });
+
+  it("snapshots retained plain file responses without a redundant JSON.parse", async () => {
+    await router.dispatch(
+      { ...request("snap", "file_read"), fileResponseAck: true },
+      jest.fn(),
+    );
+    subs[0].presence.mockResolvedValue({
+      clients: { receiver: { user: "user-1" } },
+    });
+
+    const parseSpy = jest.spyOn(JSON, "parse");
+    try {
+      const nestedMeta = { entries: ["a", undefined, Number.NaN] };
+      const reply: Record<string, unknown> = {
+        type: "file_read_result",
+        requestId: "snap",
+        content: "hello café 😀",
+        omitted: undefined,
+        meta: nestedMeta,
+      };
+      await router.publish(reply);
+
+      // OperationChannelRouter.publish avoids its own JSON.parse pass
+      // (CentrifugoPublishQueue performs its own framing call downstream).
+      expect(parseSpy).toHaveBeenCalledTimes(1);
+
+      // Mutating caller objects after publish must not affect retained replay payload.
+      reply.content = "mutated";
+      nestedMeta.entries[0] = "changed";
+
+      const initialPublishes = subs[0].publish.mock.calls.length;
+      await jest.advanceTimersByTimeAsync(1000);
+      expect(subs[0].publish.mock.calls.length).toBeGreaterThan(
+        initialPublishes,
+      );
+      expect(subs[0].publish).toHaveBeenLastCalledWith({
+        type: "file_read_result",
+        requestId: "snap",
+        content: "hello café 😀",
+        meta: { entries: ["a", null, null] },
+      });
+    } finally {
+      parseSpy.mockRestore();
+    }
+  });
+
+  it("preserves nested toJSON(key) semantics including undefined omissions in retained snapshots", async () => {
+    await router.dispatch(
+      { ...request("snap-tojson", "file_read"), fileResponseAck: true },
+      jest.fn(),
+    );
+    subs[0].presence.mockResolvedValue({
+      clients: { receiver: { user: "user-1" } },
+    });
+
+    await router.publish({
+      type: "file_read_result",
+      requestId: "snap-tojson",
+      meta: {
+        toJSON(key: string) {
+          return key;
+        },
+      },
+      dropped: {
+        toJSON() {
+          return undefined;
+        },
+      },
+      items: [
+        {
+          toJSON(key: string) {
+            return `idx-${key}`;
+          },
+        },
+        {
+          toJSON() {
+            return undefined;
+          },
+        },
+      ],
+    });
+
+    const initialPublishes = subs[0].publish.mock.calls.length;
+    await jest.advanceTimersByTimeAsync(1000);
+    expect(subs[0].publish.mock.calls.length).toBeGreaterThan(initialPublishes);
+    expect(subs[0].publish).toHaveBeenLastCalledWith({
+      type: "file_read_result",
+      requestId: "snap-tojson",
+      meta: "meta",
+      items: ["idx-0", null],
+    });
   });
 });

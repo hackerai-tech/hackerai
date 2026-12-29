@@ -40,11 +40,23 @@ export type SandboxHealthCheckToken = {
   readonly generation: number;
 };
 
+/** Record saves still open on the user's computer when a run's outcome is set. */
+export type LateLocalSaves = {
+  settled: Promise<void>;
+  /** The computer was lost meanwhile. This no longer changes the outcome. */
+  onLost: () => void;
+};
+
 export interface SandboxManager {
-  /** End this run when its local connection is lost; a successor requires a new run. */
+  /**
+   * End this run when its local connection is lost; a successor requires a new
+   * run. Call the returned function once the run's outcome is set: a loss no
+   * longer changes it, and nothing more is sent to the computer once the
+   * `lateSaves`, if any, have settled.
+   */
   stopOnLocalDisconnect?(
     onLost: (error: LocalConnectionLostError) => void,
-  ): () => void;
+  ): (lateSaves?: LateLocalSaves) => void;
   /**
    * Before a run completes, freshly verify its watched local connection.
    * Resolves when no connection is watched; rejects with the run's
@@ -54,6 +66,10 @@ export interface SandboxManager {
   /** Content-free summary of the watched local host's recovered outages. */
   getLocalRecoverySummary?(): LocalRunRecoverySummary | undefined;
   getSandbox(): Promise<{ sandbox: AnySandbox }>;
+  /** Start the run's cloud connect before a tool needs it; at most once. */
+  connectEarly?(): void;
+  /** At run end, let the workspace pause if no tool took the early connect. */
+  releaseEarlyConnection?(): Promise<void>;
   setSandbox(sandbox: AnySandbox): void;
   resetSandbox?(reason?: string): Promise<void>;
   /** Quarantine an unresponsive local connection and keep retry acquisition bound to that explicit selection. */
@@ -807,8 +823,6 @@ export interface ToolContext {
   autoReviewEvidenceEnabled?: boolean;
   /** Aggregates active wall time for cost attribution in Trigger-hosted Agent runs. */
   measureAgentActiveTime?: AgentActiveTimeMeasurer;
-  /** Terminal and file-read limits for this run; absent keeps the defaults. */
-  outputLimits?: import("@/lib/experiments/agent-output-limits").RunToolOutputLimits;
   /** Observes resource metrics already fetched by E2B health checks. */
   onSandboxResourceMetrics?: SandboxResourceMetricsObserver;
   /** Optional Hermes-style image descriptor for text-only active models. */

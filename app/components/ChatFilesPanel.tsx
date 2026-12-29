@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import dynamic from "next/dynamic";
 import { useAction } from "convex/react";
 import { api } from "@/convex/_generated/api";
@@ -333,7 +333,7 @@ function FileTree({
   );
 }
 
-export function ChatFilesPanel({
+export const ChatFilesPanel = memo(function ChatFilesPanel({
   messages,
   onOpenFile,
   loading = false,
@@ -348,11 +348,14 @@ export function ChatFilesPanel({
   const selected = files.find((file) => file.id === selectedId);
   const root = useMemo(() => {
     const root: TreeNode = { folders: new Map(), files: [] };
-    for (const file of [...files].reverse()) {
+    const normalizedQuery = query.toLowerCase();
+    for (let i = files.length - 1; i >= 0; i--) {
+      const file = files[i]!;
       if (
+        normalizedQuery &&
         !`${file.path} ${file.source} ${file.action}`
           .toLowerCase()
-          .includes(query.toLowerCase())
+          .includes(normalizedQuery)
       )
         continue;
       let node = root;
@@ -422,4 +425,4 @@ export function ChatFilesPanel({
       )}
     </div>
   );
-}
+});

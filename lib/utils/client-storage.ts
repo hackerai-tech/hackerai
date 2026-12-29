@@ -997,6 +997,17 @@ export const removeDraft = (id: string): void => {
   writeDraftStore({ ...store, drafts: nextDrafts });
 };
 
+/** Drops the drafts of saved tasks and keeps the one for a task not started yet. */
+export const removeSavedTaskDrafts = (): void => {
+  const store = readDraftStore();
+  const drafts = store.drafts.filter(
+    ({ id }) => id === "new" || id === NULL_THREAD_DRAFT_ID,
+  );
+  if (drafts.length !== store.drafts.length) {
+    writeDraftStore({ ...store, drafts });
+  }
+};
+
 export const clearAllDrafts = (): void => {
   if (!isBrowser()) return;
   draftStoreMemory = { raw: null, store: { drafts: [] } };

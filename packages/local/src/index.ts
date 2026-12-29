@@ -13,6 +13,7 @@
  */
 
 import { OperationChannelRouter } from "./operation-channels";
+import { BoundedStringTail } from "./bounded-string-tail";
 import { ConvexError, ConvexHttpClient } from "./convex-http-client";
 import {
   Centrifuge,
@@ -62,6 +63,7 @@ import { commandIdentityFromEnvironment } from "./command-identity";
 import {
   AcknowledgedCommandOutput,
   type CommandOutputChunk,
+  splitCommandOutput,
 } from "./acknowledged-command-output";
 import {
   SESSION_CHALLENGE,
@@ -1040,10 +1042,15 @@ export class LocalSandboxClient {
         if (settlement.reason === "buffer_limit" && proc)
           this.terminateProcessTree(proc);
       },
+      router.overlappingOutput,
     );
     this.acknowledgedOutputs.set(commandId, stream);
     try {
-      await this.runCommand(msg, async (chunk) => stream.append(chunk));
+      await this.runCommand(msg, async (chunk) => {
+        if (chunk.data === undefined) return stream.append(chunk);
+        for (const data of splitCommandOutput(chunk.data))
+          stream.append({ ...chunk, data });
+      });
       // The process has ended; its output may still be in flight. A relay
       // drop replays the retained frames, never the command.
       await stream.delivered;
@@ -1299,7 +1306,9 @@ export class LocalSandboxClient {
         }, commandTimeout);
       }
 
-      let accumulatedStderr = "";
+      const stderrTail = shouldShow
+        ? new BoundedStringTail(64 * 1024)
+        : undefined;
       // Pipe reads can end inside a multibyte UTF-8 character; decode each
       // stream incrementally so split characters are not replaced with U+FFFD.
       const stdoutDecoder = new StringDecoder("utf8");
@@ -1320,7 +1329,7 @@ export class LocalSandboxClient {
       const publishStderr = (chunk: string) => {
         if (!chunk) return;
         // Retain only a bounded diagnostic tail for the local exit display.
-        accumulatedStderr = (accumulatedStderr + chunk).slice(-64 * 1024);
+        stderrTail?.append(chunk);
         emit({ type: "stderr", data: chunk }).catch((err: unknown) => {
           if (err instanceof RelayOutputOverflowError) return;
           console.error(
@@ -1398,9 +1407,10 @@ export class LocalSandboxClient {
               ),
             );
           }
-          if (exitCode !== 0 && accumulatedStderr.trim()) {
-            const indented = accumulatedStderr
-              .trim()
+          const trimmedStderr =
+            exitCode !== 0 ? (stderrTail?.toString().trim() ?? "") : "";
+          if (trimmedStderr) {
+            const indented = trimmedStderr
               .split("\n")
               .map((l) => `  ${l}`)
               .join("\n");

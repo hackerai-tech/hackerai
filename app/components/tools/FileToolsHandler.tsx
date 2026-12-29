@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import { UIMessage } from "@ai-sdk/react";
 import ToolBlock from "@/components/ui/tool-block";
 import {
@@ -55,14 +55,18 @@ interface FileToolsHandlerProps {
   status: ChatStatus;
 }
 
-export const FileToolsHandler = ({
+const FileToolsHandlerInner = ({
   message,
   part,
   status,
 }: FileToolsHandlerProps) => {
   // Extract diff data from data-diff parts in the message (streamed separately from tool result)
   const diffDataFromStream = useMemo(() => {
-    if (part.type !== "tool-search_replace") return null;
+    if (
+      part.type !== "tool-search_replace" ||
+      part.state !== "output-available"
+    )
+      return null;
 
     const diffPart = message.parts.find(
       (p): p is DiffDataPart =>
@@ -71,7 +75,7 @@ export const FileToolsHandler = ({
     );
 
     return diffPart?.data || null;
-  }, [message.parts, part.type, part.toolCallId]);
+  }, [message.parts, part.type, part.state, part.toolCallId]);
 
   // Compute sidebar content based on tool type and state
   const sidebarContent = useMemo((): SidebarFile | null => {
@@ -569,3 +573,13 @@ export const FileToolsHandler = ({
       return null;
   }
 };
+
+export const FileToolsHandler = memo(
+  FileToolsHandlerInner,
+  (prev, next) =>
+    prev.part === next.part &&
+    prev.status === next.status &&
+    (next.part.type !== "tool-search_replace" ||
+      next.part.state !== "output-available" ||
+      prev.message === next.message),
+);

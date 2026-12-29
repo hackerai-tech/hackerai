@@ -23,7 +23,7 @@ let runtime: typeof import("../runtime");
 import { SavedLoginStateError } from "../browser-state";
 import { decryptSavedLogin, encryptSavedLogin } from "../crypto";
 import { SAVED_LOGIN_REDACTION } from "../shared/redactor";
-import type { SavedLoginBrowser } from "../shared/run-hooks";
+import type { SavedLoginBrowser, SavedLoginWatch } from "../shared/run-hooks";
 
 const ORIGIN = "https://app.example.test";
 const COOKIE = "synthetic-cookie-value-41ac";
@@ -484,6 +484,7 @@ describe("loading the chat's logins", () => {
       closeSession: async (_sandbox, name) => {
         closed.push(name);
       },
+      watchSession: () => {},
     };
     return {
       browser,
@@ -525,6 +526,147 @@ describe("loading the chat's logins", () => {
     expect(
       events().filter(([name]) => name === "saved_login_loaded"),
     ).toHaveLength(3);
+  });
+
+  it.each([
+    ["the site signed it out", () => row("a", "alice")],
+    [
+      "its cookies expired",
+      (expired: boolean) =>
+        row(
+          "a",
+          "alice",
+          expired
+            ? {
+                envelope: encryptSavedLogin(
+                  { userId: "user_1", name: "alice", origins: [ORIGIN] },
+                  JSON.stringify({
+                    cookies: [{ ...STORED.cookies[0], expires: 1 }],
+                    origins: [],
+                  }),
+                ),
+              }
+            : {},
+        ),
+    ],
+  ])(
+    "asks for a new sign-in when a reload finds that %s",
+    async (_case, stored) => {
+      let expired = false;
+      const convex = fakeConvex({
+        "savedLogins:getForWorker": () => stored(expired),
+        "savedLogins:recordUseForWorker": () => null,
+      });
+      const run = new runtime.SavedLoginRun<string>(
+        { ...scope, savedLoginIds: ["a"] },
+        convex.client,
+      );
+      const fake = fakeBrowser(`${ORIGIN}/account`, true);
+      fake.bind(run);
+      const first = await run.load(fake.browser, "first");
+      expect(first).toMatch(/never report.*signed-out page.*finding/is);
+      expired = true;
+      fake.browser.checkSession = async () => ({
+        url: `${ORIGIN}/login`,
+        marker: false,
+      });
+      const context = await run.load(
+        fake.browser,
+        "next",
+        new Set(["saved-alice"]),
+      );
+      expect(convex.calls.at(-1)?.args).toMatchObject({
+        savedLoginId: "a",
+        status: "logged_out",
+      });
+      expect(events().at(-1)).toEqual([
+        "saved_login_expired",
+        { userId: "user_1" },
+      ]);
+      expect(context).toContain("the site asked to sign in again");
+      expect(context).toMatch(/never report.*signed-out page.*finding/is);
+      expectNoValueLogged();
+    },
+  );
+
+  it.each([429, 503, 403])(
+    "keeps a loaded login active as unknown when initial check page returns HTTP %s",
+    async (httpStatus) => {
+      const convex = fakeConvex({
+        "savedLogins:getForWorker": () =>
+          row("a", "alice", {
+            identity_marker: "Signed in as Alice",
+          }),
+        "savedLogins:recordUseForWorker": () => null,
+      });
+      const run = new runtime.SavedLoginRun<string>(
+        { ...scope, savedLoginIds: ["a"] },
+        convex.client,
+      );
+      const fake = fakeBrowser(`${ORIGIN}/account`, false);
+      fake.browser.checkSession = async () => ({
+        url: `${ORIGIN}/account`,
+        marker: false,
+        status: httpStatus,
+      });
+      fake.bind(run);
+      const context = await run.load(fake.browser, "sandbox-1");
+      expect(convex.calls.at(-1)?.args).toMatchObject({
+        savedLoginId: "a",
+        status: "unknown",
+      });
+      expect(fake.closed).toHaveLength(0);
+      expect(context).toContain("saved-alice");
+      expect(context).not.toContain("the site asked to sign in again");
+      expectNoValueLogged();
+    },
+  );
+
+  it("watches the sign-in cookies that reach the check page", async () => {
+    const watched: SavedLoginWatch[] = [];
+    const cookies = [
+      cookie("sid", COOKIE, "app.example.test"),
+      cookie("sso", COOKIE, ".example.test"),
+      { ...cookie("theme", "dark", "app.example.test"), httpOnly: false },
+      { ...cookie("refresh", COOKIE, "app.example.test"), path: "/auth" },
+      cookie("other", COOKIE, "login.example.test"),
+    ];
+    const origins = [ORIGIN, "https://login.example.test"];
+    const convex = fakeConvex({
+      "savedLogins:getForWorker": () =>
+        row("a", "alice", {
+          origins,
+          envelope: encryptSavedLogin(
+            { userId: "user_1", name: "alice", origins },
+            JSON.stringify({ cookies, origins: [] }),
+          ),
+        }),
+      "savedLogins:recordUseForWorker": () => null,
+    });
+    const run = new runtime.SavedLoginRun<string>(
+      { ...scope, savedLoginIds: ["a"] },
+      convex.client,
+    );
+    const fake = fakeBrowser(`${ORIGIN}/account`, true);
+    fake.browser.watchSession = (_name, watch) => void watched.push(watch);
+    const checkSession = jest.spyOn(fake.browser, "checkSession");
+    fake.bind(run);
+    await run.load(fake.browser, "sandbox");
+    expect(watched).toEqual([
+      {
+        url: `${ORIGIN}/account`,
+        marker: "Signed in",
+        cookies: ["sid", "sso"],
+        cookiesOnly: true,
+        onExpired: expect.any(Function),
+      },
+    ]);
+    // The load check tells whether the browser lists them before any action.
+    expect(checkSession.mock.calls[0].slice(2)).toEqual([
+      `${ORIGIN}/account`,
+      "Signed in",
+      ["sid", "sso"],
+    ]);
   });
 
   it("loads each login into its own session and tells the model who is signed in", async () => {

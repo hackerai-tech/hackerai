@@ -118,10 +118,6 @@ import {
 } from "../../lib/ai/tools/utils/cloud-sandbox";
 import { resolveCloudWorkspaceRegion } from "../../lib/ai/tools/utils/cloud-workspace-routing";
 import {
-  workspaceRegionView,
-  selectWorkspaceRegion,
-} from "../../lib/ai/tools/utils/cloud-workspace-selection";
-import {
   readCloudWorkspaceState,
   claimCloudWorkspaceCleanup,
   cloudWorkspaceStateKey,
@@ -404,9 +400,9 @@ it("preserves ambiguous same-region and cross-region inventories without connect
 
 it("pins the exact workspace chosen by the owner even if another appears later", async () => {
   inventory = [item("one", "us", false), item("two", "eu")];
-  const view = await workspaceRegionView(owner);
+  const view = await workspaceOptions(owner, true);
   if (view.status !== "selection_required") throw Error("expected choices");
-  await selectWorkspaceRegion(owner, "eu-central-1", view.token);
+  await chooseWorkspace(owner, "two", view.token);
   inventory.unshift(item("new-eu", "eu"));
   expect((await acquire()).sandbox.sandboxId).toBe("two");
   expect(Sandbox.create).not.toHaveBeenCalled();

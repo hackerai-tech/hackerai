@@ -41,9 +41,6 @@ jest.mock("../_generated/api", () => ({
       cleanupChatSummaryTelemetryBatch:
         "internal.chats.cleanupChatSummaryTelemetryBatch",
     },
-    messages: {
-      verifyChatOwnership: "internal.messages.verifyChatOwnership",
-    },
     s3Cleanup: {
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
     },

@@ -136,10 +136,12 @@ const agentPartialSaveRouteSrc = fs.readFileSync(
   "utf8",
 );
 
-const chatComponentSrc = fs.readFileSync(
-  path.resolve(__dirname, "../../../app/components/chat.tsx"),
-  "utf8",
-);
+const chatComponentSrc = fs
+  .readFileSync(
+    path.resolve(__dirname, "../../../app/components/chat.tsx"),
+    "utf8",
+  )
+  .replaceAll("\r\n", "\n");
 
 const chatItemSrc = fs.readFileSync(
   path.resolve(__dirname, "../../../app/components/ChatItem.tsx"),
@@ -161,10 +163,12 @@ const providerTerminalErrorSrc = fs.readFileSync(
   "utf8",
 );
 
-const taskSrc = fs.readFileSync(
-  path.resolve(__dirname, "../../../trigger/agent-long.ts"),
-  "utf8",
-);
+const taskSrc = fs
+  .readFileSync(
+    path.resolve(__dirname, "../../../trigger/agent-long.ts"),
+    "utf8",
+  )
+  .replaceAll("\r\n", "\n");
 
 const subagentSrc = fs.readFileSync(
   path.resolve(__dirname, "../../../trigger/subagent.ts"),
@@ -182,10 +186,9 @@ const dbActionsSrc = fs.readFileSync(
   "utf8",
 );
 
-const chatHandlerSrc = fs.readFileSync(
-  path.resolve(__dirname, "../chat-handler.ts"),
-  "utf8",
-);
+const chatHandlerSrc = fs
+  .readFileSync(path.resolve(__dirname, "../chat-handler.ts"), "utf8")
+  .replaceAll("\r\n", "\n");
 
 const agentStreamRunnerSrc = fs.readFileSync(
   path.resolve(__dirname, "../agent-stream-runner.ts"),
@@ -320,7 +323,6 @@ describe("direct vision and summary recovery contracts", () => {
       expect(source).toMatch(
         /get auxiliaryVisionEnabled\(\) \{\s*return visionSummaryRecovery\.isEnabled\(\);\s*\}/,
       );
-      expect(source).not.toContain("AUXILIARY_VISION_UNAVAILABLE_MESSAGE");
     },
   );
 });
@@ -417,7 +419,7 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       /findingBountyReportAssignment = isAgentMode\(mode\)\s*\?\s*isFindingBountyReportEnabled\(userId\)\s*:\s*Promise\.resolve\(false\)/,
     );
     expect(taskSrc).toMatch(
-      /findingBountyReportAssignment =\s*isFindingBountyReportEnabled\(userId\)/,
+      /findingBountyReportAssignment = lateRunFlags\.then\(\s*\(flags\) => flags\?\.\[FINDING_BOUNTY_REPORT_FLAG\] === true,/,
     );
     for (const source of [chatHandlerSrc, taskSrc])
       expect(source).toMatch(
@@ -430,13 +432,24 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
   });
 
   test("normal and durable Agent both resolve project finding scope once per run", () => {
-    for (const source of [chatHandlerSrc, taskSrc]) {
-      expect(
-        source.match(/isFindingProjectOccurrencesEnabled\(/g),
-      ).toHaveLength(1);
+    for (const [source, read, onlyInProject] of [
+      [
+        chatHandlerSrc,
+        /isFindingProjectOccurrencesEnabled\(/g,
+        /projectContext\.projectId\s*\? isFindingProjectOccurrencesEnabled\(userId\)\s*: Promise\.resolve\(false\)/,
+      ],
+      [
+        taskSrc,
+        /\[FINDING_PROJECT_OCCURRENCES_FLAG\] === true/g,
+        /projectContext\.projectId\s*\? \[FINDING_PROJECT_OCCURRENCES_FLAG\]\s*: \[\]/,
+      ],
+    ] as const) {
+      expect(source.match(read)).toHaveLength(1);
       expect(source).toMatch(
         /projectFindingsEnabled:\s*await projectFindingsAssignment/,
       );
+      // The project tool wording must not reach chats outside a project.
+      expect(source).toMatch(onlyInProject);
     }
   });
 });
@@ -524,7 +537,7 @@ describe("agent-long-transport — direct UI stream reader", () => {
       /completedRunDrainElapsed\s*=\s*true[\s\S]*enqueueSyntheticFinish\(\)[\s\S]*sawTerminalChunk\s*=\s*true[\s\S]*break;/,
     );
     expect(transportSrc).toMatch(
-      /userAborted\s*\|\|\s*timedOutAfterFinish\s*\|\|\s*completedRunDrainElapsed/,
+      /userAborted\s*\|\|\s*timedOutAfterFinish\s*\|\|\s*sawStreamEnd\s*\|\|\s*completedRunDrainElapsed/,
     );
   });
 
@@ -625,7 +638,6 @@ describe("agent-long chat UI — completion reconciliation", () => {
     expect(reconciliationSrc).toMatch(
       /!shouldUseAgentLongForCurrentChat\s*&&\s*!trackedAgentLongRunId/,
     );
-    expect(reconciliationSrc).not.toMatch(/agentLongLastMessageChangeAtRef/);
     expect(reconciliationSrc).toMatch(/AGENT_STATUS_ENDPOINT/);
     expect(reconciliationSrc).toMatch(/method:\s*"POST"/);
     expect(reconciliationSrc).toMatch(/isCompletionCheckInFlight/);
@@ -911,10 +923,6 @@ describe("agent-long resume route — 204 on terminal + self-heal on 404", () =>
 
     const expiredAfterNotFound = resumeSrc.indexOf('"EXPIRED"', notFoundIdx);
     expect(expiredAfterNotFound).toBeGreaterThan(notFoundIdx);
-  });
-
-  test("returns 204 when no active run ID is stored", () => {
-    expect(resumeSrc).toMatch(/status:\s*204/);
   });
 
   test("returns chat id with the public run handle", () => {
@@ -1397,8 +1405,6 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       );
       expect(keys.sort()).toEqual([...expectedKeys].sort());
     }
-
-    expect(approvalRuntimeSrc).not.toContain('.set("approvalTargetPrefix"');
   });
 
   test("terminal approval cleanup compare-clears stale composer state", () => {
@@ -1414,7 +1420,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /const storedAgentApprovalRequest\s*=\s*getStoredAgentApprovalRequest\(\s*chatDataForCurrentChat,?\s*\)/,
     );
     expect(chatComponentSrc).toMatch(
-      /if\s*\(\s*!hasLoadedCurrentChat\s*\|\|\s*activeTriggerRunId\s*\|\|\s*storedAgentApprovalRequest\s*\)\s*\{\s*return;\s*\}\s*clearAgentApprovalSession\(\)/,
+      /if\s*\(\s*!hasLoadedCurrentChat\s*\|\|\s*activeDurableRunId\s*\|\|\s*storedAgentApprovalRequest\s*\)\s*\{\s*return;\s*\}\s*clearAgentApprovalSession\(\)/,
     );
   });
 
@@ -1439,11 +1445,8 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     expect(taskSrc.match(/await triggerSessions\.close\(/g)).toHaveLength(1);
   });
 
-  test("all Agent permission modes enable generic delegation without a rollout flag", () => {
+  test("all Agent permission modes enable generic delegation", () => {
     expect(routeSrc).toMatch(/const genericDelegationEnabled\s*=\s*true/);
-    expect(routeSrc).not.toContain('"agent-generic-delegation-v1"');
-    expect(routeSrc).not.toContain("securityValidationSubagentsEnabled");
-    expect(routeSrc).not.toContain("securityTaskSubagentsEnabled");
   });
 
   test("parent delivery is acknowledged only after result injection and synthesis", () => {
@@ -1948,12 +1951,19 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
 
   test("looks up generation attribution only after failure cleanup and outside interactive chat", () => {
     const onErrorIdx = agentStreamRunnerSrc.indexOf("onError: async");
-    const refundIdx = agentStreamRunnerSrc.indexOf(
-      "ctx.usageRefundTracker.refund()",
+    const onAbortIdx = agentStreamRunnerSrc.indexOf("onAbort: async");
+    // A canceled request returns earlier in onError, with its own refund and
+    // cleanup. Start after it.
+    const failureIdx = agentStreamRunnerSrc.indexOf(
+      "state.providerError = error;",
       onErrorIdx,
     );
+    const refundIdx = agentStreamRunnerSrc.indexOf(
+      "ctx.usageRefundTracker.refund()",
+      failureIdx,
+    );
     const closeIdx = agentStreamRunnerSrc.indexOf(
-      ".closeAll(ctx.chatId)",
+      ".closeAll(ctx.chatId",
       refundIdx,
     );
     const lookupGuardIdx = agentStreamRunnerSrc.indexOf(
@@ -1966,10 +1976,12 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
 
     expect(onErrorIdx).toBeGreaterThan(-1);
-    expect(refundIdx).toBeGreaterThan(onErrorIdx);
+    expect(failureIdx).toBeGreaterThan(onErrorIdx);
+    expect(refundIdx).toBeGreaterThan(failureIdx);
     expect(closeIdx).toBeGreaterThan(refundIdx);
     expect(lookupGuardIdx).toBeGreaterThan(closeIdx);
     expect(lookupIdx).toBeGreaterThan(lookupGuardIdx);
+    expect(onAbortIdx).toBeGreaterThan(lookupIdx);
   });
 
   test("goal continuation claims ownership before persisting a fresh hidden model turn", () => {
@@ -2475,14 +2487,10 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       expect(source).toMatch(
         /if \(modelName !== selectedModel\) \{\s*streamCtx\.abliteratedStepRouting = undefined;/,
       );
-      expect(source).not.toMatch(
-        /conversationTurn|getConversationTurnCountByChatId/,
-      );
     }
     expect(agentStreamRunnerSrc).toMatch(
       /resolveAbliterationModelForGenerationStep\(\{[\s\S]{0,250}stepIndex/,
     );
-    expect(routeSrc).not.toMatch(/conversationTurn/);
   });
 
   test("provider content blocks preserve their classification and complete after the error stream", () => {

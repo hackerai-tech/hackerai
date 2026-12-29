@@ -817,7 +817,11 @@ type StatusCommandRejection = {
   deliveredExitProgress?: StatusProgressLabel;
   writeProgressDelivery?: StatusDeliveryElapsedLabel;
   statusScript?: StatusScriptSelection;
+  waitStdout?: StatusWaitStdout;
 };
+
+/** Whether the rejected handle's own stdout buffer held anything at all. */
+type StatusWaitStdout = "empty" | "nonempty";
 
 /** Which daemon-script selection the final attempt's command was built from. */
 type StatusScriptSelection = "staged_shm" | "staged_tmp" | "inline";
@@ -1213,6 +1217,20 @@ export async function getPrivateStreamPort(
           timeoutOrigin === "rpc_deadline" && progress !== undefined
             ? statusScriptSelection(stagedPath)
             : undefined;
+        let waitStdout: StatusWaitStdout | undefined;
+        try {
+          // Only when that deadline passed with no progress on this handle.
+          if (
+            timeoutOrigin === "rpc_deadline" &&
+            progressLabel === "none_delivered"
+          ) {
+            const stdout: unknown = handle.stdout;
+            if (typeof stdout === "string")
+              waitStdout = stdout === "" ? "empty" : "nonempty";
+          }
+        } catch {
+          /* An unreadable buffer omits only this hint. */
+        }
         report({
           error,
           phase: "wait",
@@ -1225,6 +1243,7 @@ export async function getPrivateStreamPort(
           ...(deliveredExitProgress !== undefined && { deliveredExitProgress }),
           ...(writeProgressDelivery !== undefined && { writeProgressDelivery }),
           ...(statusScript !== undefined && { statusScript }),
+          ...(waitStdout !== undefined && { waitStdout }),
         });
         throw error;
       }
@@ -1686,6 +1705,11 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // check reporting the sandbox gone mid-request); unclassified for any other
   // TimeoutError. A hint about the SDK's error family, not a cause.
   capture_sdk_wait_timeout_origin_v1?: StatusWaitTimeoutOrigin;
+  // Same rpc_deadline wait rejection beside none_delivered only: whether that
+  // handle's SDK stdout buffer held anything when wait rejected. Never its text
+  // or size. Empty is not proof the helper wrote nothing, and nonempty is not
+  // proof of a complete reply. Absent is unmeasured.
+  capture_sdk_wait_stdout_v1?: StatusWaitStdout;
   // Opted-in GET start rejection, SDK TimeoutError only: the same closed hint
   // for a status start request that returned no process handle. Not a cause,
   // and no proof the command did or did not start.
@@ -2948,6 +2972,7 @@ export async function captureBrowserFrame(
         BrowserCaptureFailureContext,
         | "capture_sdk_wait_progress_v1"
         | "capture_sdk_wait_timeout_origin_v1"
+        | "capture_sdk_wait_stdout_v1"
         | "capture_sdk_start_timeout_origin_v1"
         | "capture_sdk_write_progress_delivery_v1"
         | "capture_status_script_v1"
@@ -2967,6 +2992,7 @@ export async function captureBrowserFrame(
             timeoutOrigin,
             writeProgressDelivery,
             statusScript,
+            waitStdout,
           } = statusRejection;
           sdkProgress = {
             ...(progress !== undefined && {
@@ -2976,6 +3002,10 @@ export async function captureBrowserFrame(
               timeoutOrigin !== undefined && {
                 capture_sdk_wait_timeout_origin_v1: timeoutOrigin,
               }),
+            // Set only for a none_delivered rpc_deadline wait rejection.
+            ...(waitStdout !== undefined && {
+              capture_sdk_wait_stdout_v1: waitStdout,
+            }),
             ...(phase === "start" &&
               timeoutOrigin !== undefined && {
                 capture_sdk_start_timeout_origin_v1: timeoutOrigin,

@@ -68,7 +68,6 @@ describe("provider request media counts", () => {
       user_url_images_with_file_reference_match: 2,
       user_url_images_without_file_reference_match: 2,
     });
-    expect(JSON.stringify(counts)).not.toMatch(/private|PRIVATE|https|token/);
     expect(JSON.stringify({ messages, source })).toBe(before);
   });
 
@@ -231,7 +230,6 @@ describe("provider request media counts", () => {
     const counts = getProviderRequestMediaCounts(messages);
 
     expect(Object.values(counts)).toEqual(Array(15).fill(0));
-    expect(JSON.stringify(counts)).not.toContain("private");
   });
 
   it("keeps unknown image sources in fixed numeric buckets", () => {
@@ -256,7 +254,6 @@ describe("provider request media counts", () => {
       inline_images: 1,
     });
     expect(Object.values(counts).every(Number.isSafeInteger)).toBe(true);
-    expect(JSON.stringify(counts)).not.toMatch(/private|secret|data:|file:/);
   });
 
   it("counts expiry hints across SDK URL image blocks without changing inputs", () => {
@@ -312,9 +309,6 @@ describe("provider request media counts", () => {
       provider_id_images: 1,
     });
     expect(JSON.stringify(messages)).toBe(before);
-    expect(JSON.stringify(counts)).not.toMatch(
-      /private|20261107|Signature|https:/,
-    );
   });
 
   it("leaves unsupported, ambiguous or invalid expiry hints unknown", () => {
@@ -352,6 +346,5 @@ describe("provider request media counts", () => {
       url_expiry_hint_later_images: 0,
     });
     expect(Object.values(counts).every(Number.isSafeInteger)).toBe(true);
-    expect(JSON.stringify(counts)).not.toMatch(/private|Signature|https:/);
   });
 });

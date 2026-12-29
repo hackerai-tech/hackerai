@@ -31,6 +31,7 @@ const names = new Set([
   "getAgentLongErrorRunStatus",
   "classifyAgentLongError",
   "GROUPED_PROVIDER_ALERT_CATEGORIES",
+  "getLookupStreamErrorIdentity",
   "recordAgentLongFailureForDashboard",
 ]);
 const declarations = source.statements.filter(
@@ -45,7 +46,7 @@ if (declarations.length !== names.size) {
 }
 const code = ts.transpileModule(
   `${declarations.map((node) => node.getText(source)).join("\n")}
-   return recordAgentLongFailureForDashboard;`,
+   return { recordAgentLongFailureForDashboard, getLookupStreamErrorIdentity };`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText;
 
@@ -53,6 +54,7 @@ async function recordFailure(
   error: ChatSDKError,
   phase = "setup",
   reconnectRequired = false,
+  streamError?: unknown,
 ) {
   const metadata = {
     set: jest.fn().mockReturnThis(),
@@ -70,14 +72,19 @@ async function recordFailure(
     addAgentLongTags,
     recordGroupedSpikeAlert,
   };
-  const record = new Function(...Object.keys(dependencies), code)(
+  const actual = new Function(...Object.keys(dependencies), code)(
     ...Object.values(dependencies),
   );
-  const result = await record(error, {
+  const result = await actual.recordAgentLongFailureForDashboard(error, {
     userId: "user-opaque",
     chatId: "chat-opaque",
     runId: "run-opaque",
     phase,
+    streamErrorIdentity: actual.getLookupStreamErrorIdentity(
+      error,
+      streamError,
+      phase,
+    ),
   });
   expect(result).toEqual({ userCorrectable: reconnectRequired });
   expect(metadata.set).toHaveBeenCalledWith(
@@ -226,3 +233,68 @@ it("keeps connection lookup failures actionable as platform failures", async () 
   );
   expect(metadata.set).toHaveBeenCalledWith("errorCategory", "chat_error");
 });
+
+const lookupFailure = (
+  metadata: Record<string, unknown> = {},
+  code: ConstructorParameters<typeof ChatSDKError>[0] = "bad_request:sandbox",
+) =>
+  new ChatSDKError(code, "Connection lookup failed", {
+    localConnectionLookupFailed: true,
+    detail: "PRIVATE_LOOKUP_CANARY",
+    ...metadata,
+  });
+const caughtLookup = lookupFailure();
+
+it.each([
+  ["same", caughtLookup],
+  ["different", lookupFailure()], // equal contents, separate object
+  ["absent", undefined],
+])(
+  "logs a streaming lookup failure as %s relative to the captured stream error",
+  async (identity, streamError) => {
+    const { triggerLogger } = await recordFailure(
+      caughtLookup,
+      "streaming",
+      false,
+      streamError,
+    );
+    expect(triggerLogger.error).toHaveBeenCalledWith(
+      "[agent-long] run failed",
+      expect.objectContaining({ stream_error_identity: identity }),
+    );
+    expect(JSON.stringify(triggerLogger.error.mock.calls)).not.toContain(
+      "PRIVATE_LOOKUP_CANARY",
+    );
+  },
+);
+
+const unreadableLookup = lookupFailure();
+Object.defineProperty(
+  unreadableLookup.metadata,
+  "localConnectionLookupFailed",
+  {
+    get() {
+      throw new Error("PRIVATE getter");
+    },
+  },
+);
+
+it.each([
+  ["setup failure", caughtLookup, "setup"],
+  [
+    "unmarked error",
+    lookupFailure({ localConnectionLookupFailed: "true" }),
+    "streaming",
+  ],
+  ["other surface", lookupFailure({}, "bad_request:api"), "streaming"],
+  ["other type", lookupFailure({}, "forbidden:sandbox"), "streaming"],
+  ["unreadable marker", unreadableLookup, "streaming"],
+])(
+  "keeps the failure record without stream identity for %s",
+  async (_name, error, phase) => {
+    const { triggerLogger } = await recordFailure(error, phase, false, error);
+    expect(triggerLogger.error.mock.calls[0][1]).not.toHaveProperty(
+      "stream_error_identity",
+    );
+  },
+);

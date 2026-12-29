@@ -1,10 +1,99 @@
+import { OverlappingPublishes } from "./acknowledged-command-output";
 import {
   CentrifugoPublishQueue,
+  fragmentCentrifugoMessage,
   isCentrifugoPublishTimeout,
   RelayOutputOverflowError,
 } from "./centrifugo-transport";
 
 const TEXT_ENCODER = new TextEncoder();
+
+function snapshotJsonValue(
+  value: unknown,
+  seen?: Set<object>,
+  propertyKey = "",
+): unknown {
+  if (
+    value === null ||
+    typeof value === "string" ||
+    typeof value === "boolean"
+  ) {
+    return value;
+  }
+  if (typeof value === "number") {
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof value === "bigint") {
+    throw new TypeError("Do not know how to serialize a BigInt");
+  }
+  if (typeof value !== "object") {
+    return undefined;
+  }
+  const maybeToJson = (value as { toJSON?: unknown }).toJSON;
+  if (typeof maybeToJson === "function") {
+    if (propertyKey === "") {
+      const serialized = JSON.stringify(value);
+      return serialized === undefined ? undefined : JSON.parse(serialized);
+    }
+    const wrapper: Record<string, unknown> = {};
+    Object.defineProperty(wrapper, propertyKey, {
+      value,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+    const parsed = JSON.parse(JSON.stringify(wrapper)) as Record<
+      string,
+      unknown
+    >;
+    return Object.prototype.hasOwnProperty.call(parsed, propertyKey)
+      ? parsed[propertyKey]
+      : undefined;
+  }
+  const activeSeen = seen ?? new Set<object>();
+  if (activeSeen.has(value)) {
+    throw new TypeError("Converting circular structure to JSON");
+  }
+  if (Array.isArray(value)) {
+    activeSeen.add(value);
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const cloned = snapshotJsonValue(value[i], activeSeen, String(i));
+      out[i] = cloned === undefined ? null : cloned;
+    }
+    activeSeen.delete(value);
+    return out;
+  }
+  const proto = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) {
+    const serialized = JSON.stringify(value);
+    return serialized === undefined ? undefined : JSON.parse(serialized);
+  }
+  activeSeen.add(value);
+  const out: Record<string, unknown> = {};
+  const keys = Object.keys(value as Record<string, unknown>);
+  for (let i = 0; i < keys.length; i++) {
+    const key = keys[i];
+    const cloned = snapshotJsonValue(
+      (value as Record<string, unknown>)[key],
+      activeSeen,
+      key,
+    );
+    if (cloned === undefined) continue;
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, {
+        value: cloned,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    } else {
+      out[key] = cloned;
+    }
+  }
+  activeSeen.delete(value);
+  return out;
+}
 // Step up slowly inside the 35s default file_stat/remove/list deadline (polls at
 // ~1s, 6s, 11s, 21s, 31s) before backing off to 20s and 30s for longer reads/writes.
 const FILE_RESPONSE_ABSENT_BACKOFF_MS = [
@@ -145,6 +234,7 @@ interface ChannelSubscription {
 
 type Route<S extends ChannelSubscription> = {
   subscription: S;
+  publishFragment: (fragment: unknown) => Promise<void>;
   queue: CentrifugoPublishQueue;
   timer: ReturnType<typeof setTimeout>;
   retainCommandOutput?: boolean;
@@ -174,6 +264,8 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
   private legacy = new Map<string, LegacyRoute>();
   private stopped = false;
   private retainedFileBytes = 0;
+  /** Shared by the acknowledged output of every command on this connection. */
+  readonly overlappingOutput = new OverlappingPublishes();
 
   constructor(
     private client: {
@@ -265,39 +357,41 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
     // The queue replaces a non-Error rejection, dropping its code, so the
     // category of the last rejected readiness publish is recorded beforehand.
     let publishRejection: OperationReadinessRejectionCode = "unavailable";
-    const route: Route<S> = {
-      subscription,
-      queue: new CentrifugoPublishQueue(async (fragment) => {
-        // An exit can close this route while a cancellation ACK is queued
-        // behind it. Treat queued late replies like publish() treats replies
-        // arriving after close: discard them, never fall back to a shared
-        // channel. Actual subscription.publish failures still propagate.
+    const publishFragment = async (fragment: unknown) => {
+      // An exit can close this route while a cancellation ACK is queued
+      // behind it. Treat queued late replies like publish() treats replies
+      // arriving after close: discard them, never fall back to a shared
+      // channel. Actual subscription.publish failures still propagate.
+      if (this.stopped || this.routes.get(key) !== route) return;
+      try {
+        await subscription.publish(fragment);
+      } catch (error) {
+        const type = (fragment as Message).type;
+        if (type === "operation_ready" && this.onReadinessFailure)
+          publishRejection = readinessRejectionCode(error);
+        // Readiness and terminal controls are idempotent by operation ID. Never replay output
+        // chunks, fragments, or execution requests after uncertain delivery.
+        if (
+          !isCentrifugoPublishTimeout(error) ||
+          (type !== "exit" &&
+            type !== "command_cancel_result" &&
+            type !== "operation_ready")
+        )
+          throw error;
         if (this.stopped || this.routes.get(key) !== route) return;
         try {
           await subscription.publish(fragment);
-        } catch (error) {
-          const type = (fragment as Message).type;
+        } catch (retryError) {
           if (type === "operation_ready" && this.onReadinessFailure)
-            publishRejection = readinessRejectionCode(error);
-          // Readiness and terminal controls are idempotent by operation ID. Never replay output
-          // chunks, fragments, or execution requests after uncertain delivery.
-          if (
-            !isCentrifugoPublishTimeout(error) ||
-            (type !== "exit" &&
-              type !== "command_cancel_result" &&
-              type !== "operation_ready")
-          )
-            throw error;
-          if (this.stopped || this.routes.get(key) !== route) return;
-          try {
-            await subscription.publish(fragment);
-          } catch (retryError) {
-            if (type === "operation_ready" && this.onReadinessFailure)
-              publishRejection = readinessRejectionCode(retryError);
-            throw retryError;
-          }
+            publishRejection = readinessRejectionCode(retryError);
+          throw retryError;
         }
-      }),
+      }
+    };
+    const route: Route<S> = {
+      subscription,
+      publishFragment,
+      queue: new CentrifugoPublishQueue(publishFragment),
       timer: setTimeout(() => this.close(key), this.deadline(message, op)),
       retainFileResponse:
         op.kind === "file" && message.fileResponseAck === true,
@@ -442,14 +536,15 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       // Freeze the first completed outcome. Publication failure must never turn
       // a successful filesystem mutation into a different file_error response.
       if (route.fileResponse) return;
-      const serialized = JSON.stringify(message);
+      const snapshot = snapshotJsonValue(message) as Message;
+      const serialized = JSON.stringify(snapshot);
       const bytes = TEXT_ENCODER.encode(serialized).byteLength;
       if (bytes + this.retainedFileBytes > 4 * 1024 * 1024) {
         this.failOutput(message, publishLegacy);
         throw new RelayOutputOverflowError();
       }
       route.fileResponse = {
-        message: JSON.parse(serialized),
+        message: snapshot,
         bytes,
         attempts: 0,
         absentPolls: 0,
@@ -459,7 +554,13 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
       return;
     }
     try {
-      if (route) {
+      if (route?.retainCommandOutput && message.outputProtocol === "ack-v1") {
+        // The sender bounds how many of these are in flight, and the receiver
+        // checks their sequence, so they need not wait for each other here.
+        await Promise.all(
+          fragmentCentrifugoMessage(message).map(route.publishFragment),
+        );
+      } else if (route) {
         await route.queue.publish(message);
         if (END_TYPES.has(String(message.type)) && !route.retainCommandOutput)
           this.close(key);

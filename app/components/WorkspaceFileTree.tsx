@@ -1,7 +1,9 @@
 "use client";
 
 import {
+  memo,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -21,6 +23,7 @@ import type {
   WorkspaceEntry,
   WorkspaceListing,
 } from "@/lib/sandbox/workspace-files";
+import { includesIgnoringCase } from "@/lib/utils/text-match";
 import {
   workspaceImageTypes,
   workspaceTextExtensions,
@@ -67,7 +70,11 @@ type TreeProps = {
   busy: boolean;
 };
 
-export function WorkspaceFileTree(props: TreeProps) {
+const EMPTY_ENTRIES: WorkspaceEntry[] = [];
+
+export const WorkspaceFileTree = memo(function WorkspaceFileTree(
+  props: TreeProps,
+) {
   return (
     <nav aria-label="Workspace file tree">
       <Directory
@@ -78,20 +85,22 @@ export function WorkspaceFileTree(props: TreeProps) {
       />
     </nav>
   );
-}
+});
+
+type DirectoryProps = Omit<TreeProps, "initial"> & {
+  path: string;
+  name: string;
+  initial?: WorkspaceListing;
+};
 
 /** Each expanded folder owns its request and pagination; collapsing it cancels
  * outstanding reads. Refresh remounts the tree so no stale descendants survive. */
-function Directory({
+const Directory = memo(function Directory({
   path,
   name,
   initial,
   ...props
-}: Omit<TreeProps, "initial"> & {
-  path: string;
-  name: string;
-  initial?: WorkspaceListing;
-}) {
+}: DirectoryProps) {
   const [open, setOpen] = useState(!path);
   const [data, setData] = useState(initial);
   const [loading, setLoading] = useState(false);
@@ -129,14 +138,16 @@ function Directory({
     } else if (!data) void fetchPage(0);
     setOpen(!open);
   };
-  const entries =
-    data?.entries.filter(
+  const entries = useMemo(() => {
+    const raw = data?.entries;
+    if (!raw || raw.length === 0) return EMPTY_ENTRIES;
+    if (!props.filter) return raw;
+    return raw.filter(
       (entry) =>
         entry.kind === "directory" ||
-        entry.name
-          .toLocaleLowerCase()
-          .includes(props.filter.toLocaleLowerCase()),
-    ) ?? [];
+        includesIgnoringCase(entry.name, props.filter),
+    );
+  }, [data?.entries, props.filter]);
   return (
     <div>
       <button
@@ -264,4 +275,4 @@ function Directory({
       )}
     </div>
   );
-}
+});

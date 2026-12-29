@@ -1,4 +1,5 @@
 import * as os from "os";
+import { commandProcessEnv } from "./command-environment";
 import type { CommandIdentity } from "./command-identity";
 
 // ---------------------------------------------------------------------------
@@ -131,7 +132,8 @@ export class ProcessRunner {
     const shell = os.platform() === "darwin" ? "/bin/zsh" : "/bin/bash";
 
     const env: Record<string, string> = {
-      ...(process.env as Record<string, string>),
+      ...((commandProcessEnv(process.env, undefined, undefined) ??
+        process.env) as Record<string, string>),
       TERM: "xterm-256color",
     };
 

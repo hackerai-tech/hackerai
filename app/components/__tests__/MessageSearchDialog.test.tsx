@@ -357,7 +357,7 @@ describe("MessageSearchDialog", () => {
     await waitFor(() => {
       expect(query).toHaveBeenLastCalledWith("messages.searchMessages", {
         searchQuery: "billing",
-        paginationOpts: { numItems: 10, cursor: "next-page" },
+        paginationOpts: { numItems: 50, cursor: "next-page" },
       });
       expect(
         screen.getByText("Couldn't load more results. Try searching again."),
@@ -365,6 +365,61 @@ describe("MessageSearchDialog", () => {
     });
     expect(screen.getByText("first result")).toBeVisible();
     consoleError.mockRestore();
+  });
+
+  it("loads subsequent search result pages in batches of 50 while keeping initial page at 20", async () => {
+    let intersectionCallback: IntersectionObserverCallback | undefined;
+    global.IntersectionObserver = jest.fn(
+      (callback: IntersectionObserverCallback) => {
+        intersectionCallback = callback;
+        return {
+          disconnect: jest.fn(),
+          observe: jest.fn(),
+          unobserve: jest.fn(),
+        } as unknown as IntersectionObserver;
+      },
+    ) as unknown as typeof IntersectionObserver;
+
+    const query = useConvex().query as jest.Mock;
+    query
+      .mockResolvedValueOnce({
+        page: [makeSearchResult("page-1", "first batch result")],
+        isDone: false,
+        continueCursor: "20",
+      })
+      .mockResolvedValueOnce({
+        page: [makeSearchResult("page-2", "second batch result")],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    render(<MessageSearchDialog isOpen={true} onClose={jest.fn()} />);
+    fireEvent.change(screen.getByPlaceholderText("Search messages..."), {
+      target: { value: "billing" },
+    });
+    await runDebounce();
+    await waitFor(() =>
+      expect(screen.getByText("first batch result")).toBeVisible(),
+    );
+    expect(query).toHaveBeenNthCalledWith(1, "messages.searchMessages", {
+      searchQuery: "billing",
+      paginationOpts: { numItems: 20, cursor: null },
+    });
+
+    await act(async () => {
+      intersectionCallback?.(
+        [{ isIntersecting: true } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      );
+    });
+
+    await waitFor(() =>
+      expect(screen.getByText("second batch result")).toBeVisible(),
+    );
+    expect(query).toHaveBeenNthCalledWith(2, "messages.searchMessages", {
+      searchQuery: "billing",
+      paginationOpts: { numItems: 50, cursor: "20" },
+    });
   });
 
   it("reuses layout chat list data without opening a duplicate useChats subscription", () => {
@@ -391,6 +446,31 @@ describe("MessageSearchDialog", () => {
     expect(screen.getByText("Shared layout task")).toBeVisible();
     expect(mockUseChats).toHaveBeenCalledWith(false);
     expect(mockUseChats).not.toHaveBeenCalledWith(true);
+  });
+
+  it("waits for the task list before saying there are no tasks", () => {
+    const dialog = (status: "LoadingFirstPage" | "Exhausted") => (
+      <ChatLayoutListsProvider
+        chatListData={
+          {
+            results: [],
+            status,
+            loadMore: jest.fn(),
+            isLoading: status === "LoadingFirstPage",
+          } as any
+        }
+      >
+        <MessageSearchDialog isOpen={true} onClose={jest.fn()} />
+      </ChatLayoutListsProvider>
+    );
+
+    const { rerender } = render(dialog("LoadingFirstPage"));
+    expect(screen.queryByText("No tasks yet")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading tasks…");
+
+    rerender(dialog("Exhausted"));
+    expect(screen.getByText("No tasks yet")).toBeVisible();
+    expect(screen.queryByText("Loading tasks…")).not.toBeInTheDocument();
   });
 
   it("attaches the chat pagination observer when a closed dialog opens with a shared CanLoadMore list", async () => {

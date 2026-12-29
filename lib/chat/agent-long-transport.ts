@@ -17,6 +17,7 @@ import {
   retrieveTriggerRunStatus,
 } from "./trigger-browser-realtime";
 import { createContentSequenceGuard } from "./agent-long-content-sequence-guard";
+import { AGENT_UI_STREAM_END_PART_TYPE } from "./agent-ui-stream-end";
 
 /**
  * `fetch` adapter for Trigger-backed Agent mode used by the chat transport.
@@ -183,6 +184,8 @@ const TERMINAL_RUN_STATUSES = new Set([
 // this guarantees useChat eventually exits streaming state.
 const STREAM_TIMEOUT_MS = 5 * 60 * 1000;
 const STREAM_IDLE_TIMEOUT_SECONDS = STREAM_TIMEOUT_MS / 1000;
+// Only for a stream without its end chunk: a run on an older worker, or one
+// that lost its connection after `finish`.
 const POST_FINISH_DRAIN_TIMEOUT_MS = 2_000;
 const COMPLETED_RUN_DRAIN_TIMEOUT_MS = 5_000;
 // The task emits a hidden heartbeat every 25 seconds. Pause periodic status
@@ -260,7 +263,7 @@ const buildSSEResponseFromRun = (
   const encoder = new TextEncoder();
   const chatId = options?.chatId ?? handle.chatId;
   const statusEndpoint = options?.statusEndpoint ?? AGENT_STATUS_ENDPOINT;
-  let cancelRealtimeSubscriptions: (() => Promise<void> | void) | undefined;
+  let cancelRealtimeSubscriptions: (() => Promise<void>) | undefined;
   let closeConsumerStream: (() => void) | undefined;
   let consumerCanceled = false;
   let unregisterRealtimeCancel: (() => void) | undefined;
@@ -280,6 +283,12 @@ const buildSSEResponseFromRun = (
       let readAbortController: AbortController | undefined;
       let statusMonitorInterval: ReturnType<typeof setInterval> | undefined;
       let statusPollInterval: ReturnType<typeof setInterval> | undefined;
+      let completedRunDrainTimer: ReturnType<typeof setTimeout> | undefined;
+      let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
+      const abortSentinel = Symbol("aborted");
+      const completedRunDrainTimeout = Symbol("completed-run-drain-timeout");
+      type Interrupt = typeof abortSentinel | typeof completedRunDrainTimeout;
+      let wakeRead: ((reason: Interrupt) => void) | undefined;
       let streamIterator: AsyncIterator<unknown> | undefined;
       let livenessEntry: { lastChunkAt: number } | undefined;
       let userAborted = false;
@@ -344,6 +353,7 @@ const buildSSEResponseFromRun = (
       const sendAbortAndClose = () => {
         if (closed) return;
         closed = true;
+        wakeRead?.(abortSentinel);
         options?.onRunClosed?.(runId);
         if (!isControllerErrored()) {
           try {
@@ -407,8 +417,6 @@ const buildSSEResponseFromRun = (
         enqueueAgentRunCorrelationPart();
         enqueueAgentApprovalSessionPart();
 
-        const completedRunDrainTimeout = Symbol("completed-run-drain-timeout");
-        let completedRunDrainTimer: ReturnType<typeof setTimeout> | undefined;
         let resolveCompletedRunDrain:
           ((value: typeof completedRunDrainTimeout) => void) | undefined;
         const completedRunDrainPromise = new Promise<
@@ -420,6 +428,7 @@ const buildSSEResponseFromRun = (
         let sawTerminalChunk = false;
         let sawFinishChunk = false;
         let timedOutAfterFinish = false;
+        let sawStreamEnd = false;
         let completedRunDrainElapsed = false;
         let firstEventReceived = false;
         let lastEventReceivedAt = Date.now();
@@ -555,7 +564,6 @@ const buildSSEResponseFromRun = (
         };
         const deltaBuffers = new Map<string, DeltaBatch>();
         let batchedDeltaCount = 0;
-        let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
         const toolInputDedup = createToolInputDedupFilter();
         const contentSequenceGuard = createContentSequenceGuard();
 
@@ -578,49 +586,43 @@ const buildSSEResponseFromRun = (
           batchedDeltaCount = 0;
         };
 
-        // Race stream.next() against the consumer's abort signal so Stop
-        // closes the local stream in one tick, even when the LLM is mid-step
-        // and no chunks are flowing.
-        const abortSentinel = Symbol("aborted");
-        const postFinishDrainTimeout = Symbol("post-finish-drain-timeout");
-        const abortPromise = new Promise<typeof abortSentinel>((resolve) => {
-          if (!signal) return; // never resolves — Promise.race ignores it
-          signal.addEventListener("abort", () => resolve(abortSentinel), {
-            once: true,
-          });
+        // Racing every chunk against a pending promise retains a reaction per
+        // read until the run ends. Only the current read needs a wake-up.
+        void completedRunDrainPromise.then((reason) => {
+          if (closed || sawFinishChunk) return;
+          completedRunDrainElapsed = true;
+          wakeRead?.(reason);
         });
 
         const iter = uiStream[Symbol.asyncIterator]();
         streamIterator = iter;
-        const readNextChunk = () => {
-          if (!sawFinishChunk) {
-            return Promise.race([
-              iter.next(),
-              abortPromise,
-              completedRunDrainPromise,
-            ]);
+        const postFinishDrainTimeout = Symbol("post-finish-drain-timeout");
+        type ReadResult =
+          IteratorResult<unknown> | Interrupt | typeof postFinishDrainTimeout;
+        const readNextChunk = async (): Promise<ReadResult> => {
+          // A notification can also arrive between a read settling and the
+          // loop requesting the next chunk.
+          if (closed) return abortSentinel;
+          if (completedRunDrainElapsed && !sawFinishChunk)
+            return completedRunDrainTimeout;
+
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            return await new Promise<ReadResult>((resolve, reject) => {
+              wakeRead = resolve;
+              if (sawFinishChunk) {
+                timer = setTimeout(
+                  () => resolve(postFinishDrainTimeout),
+                  POST_FINISH_DRAIN_TIMEOUT_MS,
+                );
+              }
+              // Handle rejection even if a timeout or cancellation wins.
+              iter.next().then(resolve, reject);
+            });
+          } finally {
+            wakeRead = undefined;
+            if (timer !== undefined) clearTimeout(timer);
           }
-
-          let timeoutId: ReturnType<typeof setTimeout> | undefined;
-          const timeoutPromise = new Promise<typeof postFinishDrainTimeout>(
-            (resolve) => {
-              timeoutId = setTimeout(
-                () => resolve(postFinishDrainTimeout),
-                POST_FINISH_DRAIN_TIMEOUT_MS,
-              );
-            },
-          );
-
-          return Promise.race([
-            iter.next(),
-            abortPromise,
-            timeoutPromise,
-            completedRunDrainPromise,
-          ]).finally(() => {
-            if (timeoutId !== undefined) {
-              clearTimeout(timeoutId);
-            }
-          });
         };
 
         while (true) {
@@ -634,7 +636,6 @@ const buildSSEResponseFromRun = (
             break;
           }
           if (next === completedRunDrainTimeout) {
-            completedRunDrainElapsed = true;
             flushDeltaBuffers();
             enqueueSyntheticFinish();
             sawTerminalChunk = true;
@@ -673,6 +674,13 @@ const buildSSEResponseFromRun = (
           const chunkType = (chunk as { type?: string }).type;
           const chunkId = (chunk as { id?: string }).id;
           const chunkDelta = (chunk as { delta?: string }).delta;
+
+          if (chunkType === AGENT_UI_STREAM_END_PART_TYPE) {
+            // Without a `finish`, the run status still decides the ending.
+            if (!sawFinishChunk) continue;
+            sawStreamEnd = true;
+            break;
+          }
 
           if (
             contentSequenceGuard.shouldDrop(
@@ -726,7 +734,8 @@ const buildSSEResponseFromRun = (
           }
           if (chunkType === "finish") {
             // The task writes a few data chunks after `finish`
-            // (message-metadata, auto-continue).
+            // (message-metadata, auto-continue) and, once it has cleaned up,
+            // the end chunk.
             // Drain that short tail so the browser receives them.
             clearCompletedRunDrainTimer();
             sawTerminalChunk = true;
@@ -745,10 +754,16 @@ const buildSSEResponseFromRun = (
         // Flush any deltas that didn't trigger a count- or timer-based flush.
         flushDeltaBuffers();
 
-        if (userAborted || timedOutAfterFinish || completedRunDrainElapsed) {
-          // Release the trigger.dev subscription so it doesn't keep
-          // streaming chunks into a dead controller.
-          await cancelRealtimeSubscriptions?.();
+        if (
+          !consumerCanceled &&
+          (userAborted ||
+            timedOutAfterFinish ||
+            sawStreamEnd ||
+            completedRunDrainElapsed)
+        ) {
+          // A generator can queue return() behind an outstanding next().
+          // Start teardown without holding the terminal frame open on it.
+          void cancelRealtimeSubscriptions?.().catch(() => undefined);
         }
 
         if (!sawTerminalChunk) {
@@ -775,6 +790,10 @@ const buildSSEResponseFromRun = (
           sendAbortAndClose();
         }
       } finally {
+        wakeRead = undefined;
+        if (completedRunDrainTimer !== undefined)
+          clearTimeout(completedRunDrainTimer);
+        if (deltaFlushTimer !== null) clearTimeout(deltaFlushTimer);
         signal?.removeEventListener("abort", onAbort);
         if (statusMonitorInterval !== undefined) {
           clearInterval(statusMonitorInterval);

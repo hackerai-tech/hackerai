@@ -134,7 +134,7 @@ import {
   assertFreeAgentGates,
   assertChatModeAccess,
   buildExtraUsageConfig,
-  estimatePreflightInputTokens,
+  estimatePreflightInputDetails,
   getContentFilterRetryModel,
   getRetryFallbackModel,
   isAutoModelSelectionForRetry,
@@ -204,11 +204,6 @@ import { phLogger } from "@/lib/posthog/server";
 import type { ExperimentAnalyticsContext } from "@/lib/analytics/experiment-context";
 import { readAnalyticsRequestContext } from "@/lib/analytics/request-context";
 import { buildAgentStepLimitTelemetry } from "@/lib/analytics/agent-step-limit-telemetry";
-import {
-  evaluateFlashRouting,
-  getActiveFlashRoutingAssignment,
-  createFlashRoutingExposureRecorder,
-} from "@/lib/experiments/flash-routing";
 import { isEligibleForDirectGlmVision } from "@/lib/chat/auxiliary-vision-eligibility";
 import {
   attemptPaidDailyFreeAllowanceRescue,
@@ -434,15 +429,23 @@ export const createChatHandler = () => {
           coerceSelectedModel(rawSelectedModel ?? null),
           subscription,
         );
-      await assertUserCanMakeCostIncurringRequest(userId, {
-        retryNetworkFailure: true,
-        signal: req.signal,
-      });
-      await assertTermsAccepted({
-        userId,
-        accountCreatedAt,
-        signal: req.signal,
-      });
+      const [suspensionResult, termsResult] = await Promise.allSettled([
+        assertUserCanMakeCostIncurringRequest(userId, {
+          retryNetworkFailure: true,
+          signal: req.signal,
+        }),
+        assertTermsAccepted({
+          userId,
+          accountCreatedAt,
+          signal: req.signal,
+        }),
+      ]);
+      if (suspensionResult.status === "rejected") {
+        throw suspensionResult.reason;
+      }
+      if (termsResult.status === "rejected") {
+        throw termsResult.reason;
+      }
       await enforceRegionalSubscriptionFirst({
         userId,
         subscription,
@@ -592,15 +595,39 @@ export const createChatHandler = () => {
           subscription,
           selectedModelOverride,
         });
-      await handleInitialChatAndUserMessage({
-        chatId,
-        userId,
-        messages: stripLocalDesktopSourcePaths(truncatedMessages),
-        regenerate,
-        chat,
-        isHidden: isAutoContinue ? true : undefined,
-        projectId: projectContext.projectId,
-      });
+      const uploadBasePath = isAgentMode(mode)
+        ? getUploadBasePath(sandboxPreference)
+        : undefined;
+
+      // For paid chats, no free-tier pre-flight gates block processChatMessages,
+      // so start chat persistence now to overlap Convex I/O with message/file
+      // and moderation processing. Attach a no-op catch so an early rejection
+      // cannot trigger an unhandledRejection before we await it below.
+      const initialChatWritePromise =
+        subscription !== "free"
+          ? handleInitialChatAndUserMessage({
+              chatId,
+              userId,
+              messages: stripLocalDesktopSourcePaths(truncatedMessages),
+              regenerate,
+              chat,
+              isHidden: isAutoContinue ? true : undefined,
+              projectId: projectContext.projectId,
+            })
+          : null;
+      initialChatWritePromise?.catch(() => undefined);
+
+      if (subscription === "free") {
+        await handleInitialChatAndUserMessage({
+          chatId,
+          userId,
+          messages: stripLocalDesktopSourcePaths(truncatedMessages),
+          regenerate,
+          chat,
+          isHidden: isAutoContinue ? true : undefined,
+          projectId: projectContext.projectId,
+        });
+      }
 
       // The recurring weekly window or capped-refill stage is frozen for this
       // request's check and settlement.
@@ -645,10 +672,6 @@ export const createChatHandler = () => {
             )
           : null;
 
-      const uploadBasePath = isAgentMode(mode)
-        ? getUploadBasePath(sandboxPreference)
-        : undefined;
-
       let {
         processedMessages,
         selectedModel,
@@ -656,6 +679,7 @@ export const createChatHandler = () => {
         platformAuthorized,
         moderationChecked,
         allowsFreeAbliteration,
+        moderationTiming,
       } = await processChatMessages({
         messages: truncatedMessages,
         mode,
@@ -670,6 +694,10 @@ export const createChatHandler = () => {
         chatId,
         requestId,
       });
+
+      if (initialChatWritePromise) {
+        await initialChatWritePromise;
+      }
 
       // Empty after processing → providers reject the request before the route can stream.
       if (!processedMessages || processedMessages.length === 0) {
@@ -748,18 +776,6 @@ export const createChatHandler = () => {
       let requestHasImages =
         countFileAttachments(fetched.truncatedMessages).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const flashRoutingAssignment = await evaluateFlashRouting({
-        posthog,
-        userId,
-        mode,
-        subscription,
-        selectedModel,
-        hasImages: requestHasImages,
-        limitRescue: Boolean(limitRescue),
-        modelPolicyActive: Boolean(abliteratedExperiment),
-      });
-      if (flashRoutingAssignment)
-        selectedModel = flashRoutingAssignment.modelKey;
       const findingWorkflowToolsRelevant =
         isAgentMode(mode) &&
         shouldExposeFindingWorkflowTools(processedMessages);
@@ -774,16 +790,25 @@ export const createChatHandler = () => {
       const findingBountyReportAssignment = isAgentMode(mode)
         ? isFindingBountyReportEnabled(userId)
         : Promise.resolve(false);
-      const projectFindingsAssignment = isAgentMode(mode)
-        ? isFindingProjectOccurrencesEnabled(userId)
-        : Promise.resolve(false);
+      // Outside a project the wider scope reaches nothing, and its tool wording
+      // would point the Agent at reports it cannot open.
+      const projectFindingsAssignment =
+        isAgentMode(mode) && projectContext.projectId
+          ? isFindingProjectOccurrencesEnabled(userId)
+          : Promise.resolve(false);
       const scheduleToolsEnabled =
         isAgentMode(mode) && canUseSchedules(subscription);
       const notesEnabled =
         (subscription !== "free" || isAgentMode(mode)) &&
         (userCustomization?.include_notes ?? true);
 
-      const estimatedInputTokens = await estimatePreflightInputTokens({
+      const cloudSandboxSelection = {
+        provider: "e2b",
+        reason: "e2b_only",
+      } as const;
+
+      const preflightModel = selectedModel;
+      const preflightEstimate = await estimatePreflightInputDetails({
         mode,
         subscription,
         userId,
@@ -791,14 +816,12 @@ export const createChatHandler = () => {
         selectedModelOverride,
         userCustomization,
         truncatedMessages,
+        cloudSandboxProvider: cloudSandboxSelection.provider,
       });
+      const estimatedInputTokens = preflightEstimate.estimatedInputTokens;
 
       // PostHog client for analytics.
       posthog ??= PostHogClient();
-      const cloudSandboxSelection = {
-        provider: "e2b",
-        reason: "e2b_only",
-      } as const;
 
       const fileCounts = countFileAttachments(truncatedMessages);
       const chatLogContext = {
@@ -844,24 +867,11 @@ export const createChatHandler = () => {
         rateLimitInfo = rescue.rateLimitInfo;
       }
 
-      const activeFlashRoutingAssignment = getActiveFlashRoutingAssignment(
-        flashRoutingAssignment,
-        selectedModel,
-        !!paidDailyFreeAllowanceReservation,
-      );
       const activeAbliteratedExperiment =
         !paidDailyFreeAllowanceReservation &&
         abliteratedExperiment?.modelKey === selectedModel
           ? abliteratedExperiment
           : undefined;
-      const recordFlashRoutingExposure = createFlashRoutingExposureRecorder({
-        posthog,
-        assignment: activeFlashRoutingAssignment,
-        userId,
-        mode,
-        subscription,
-        requestId: assistantMessageId,
-      });
       const routingExperimentContext: ExperimentAnalyticsContext | undefined =
         activeAbliteratedExperiment
           ? {
@@ -869,11 +879,7 @@ export const createChatHandler = () => {
               variant: activeAbliteratedExperiment.variant,
               requestId: assistantMessageId,
             }
-          : activeFlashRoutingAssignment && {
-              ...activeFlashRoutingAssignment,
-              requestId: assistantMessageId,
-              startedAt: Date.now(),
-            };
+          : undefined;
 
       usageRefundTracker.recordDeductions(rateLimitInfo);
 
@@ -1273,20 +1279,28 @@ export const createChatHandler = () => {
 
             const trackedProvider = createTrackedProvider();
 
-            let currentSystemPrompt = await systemPrompt(
-              userId,
-              mode,
-              subscription,
-              selectedModel,
-              userCustomization,
-              sandboxContext,
-              "full_access",
-              false,
-              cloudSandboxSelection.provider,
-              selectedModelOverride,
-            );
+            const canReusePreflightPrompt =
+              sandboxContext === null &&
+              selectedModel === preflightModel &&
+              preflightEstimate.systemPromptText !== null;
+            let currentSystemPrompt = canReusePreflightPrompt
+              ? preflightEstimate.systemPromptText!
+              : await systemPrompt(
+                  userId,
+                  mode,
+                  subscription,
+                  selectedModel,
+                  userCustomization,
+                  sandboxContext,
+                  "full_access",
+                  false,
+                  cloudSandboxSelection.provider,
+                  selectedModelOverride,
+                );
 
-            const systemPromptTokens = safeCountTokens(currentSystemPrompt);
+            const systemPromptTokens = canReusePreflightPrompt
+              ? preflightEstimate.systemPromptTokens
+              : safeCountTokens(currentSystemPrompt);
 
             const contextUsageOn = isContextUsageEnabled(subscription, mode);
             const ctxSystemTokens = contextUsageOn ? systemPromptTokens : 0;
@@ -1528,6 +1542,7 @@ export const createChatHandler = () => {
                     }
                     captureUsageCost({
                       cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                      moderationTiming,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
                       usageSettlementId: usageTracker.usageSettlementId,
@@ -1631,8 +1646,7 @@ export const createChatHandler = () => {
                       activeAbliteratedExperiment.generationStepLimit,
                   },
                 }),
-              onProviderRequestStart: (configuredModel, hasImageInputs) => {
-                recordFlashRoutingExposure(configuredModel);
+              onProviderRequestStart: (_configuredModel, hasImageInputs) => {
                 requestHasImages ||= Boolean(hasImageInputs);
                 if (
                   selectedModelOverride === "hackerai-max" &&
@@ -1671,12 +1685,6 @@ export const createChatHandler = () => {
               agentModelContextEnabled,
               streamStartTime,
               onModelChunk: () => {
-                if (
-                  routingExperimentContext &&
-                  routingExperimentContext.firstModelChunkAt === undefined
-                ) {
-                  routingExperimentContext.firstModelChunkAt = Date.now();
-                }
                 chatLogger?.markFirstChunk();
               },
               onModelStepSelected: (modelName) => {

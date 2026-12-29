@@ -7,10 +7,12 @@ const mockCreateFinding = jest.fn<any>();
 const mockListReports = jest.fn<any>();
 const mockGetReport = jest.fn<any>();
 const mockUpdateFinding = jest.fn<any>();
+const mockEarlierChatMatch = jest.fn<any>(async () => "none");
 const mockEvent = jest.fn();
 
 jest.mock("@/lib/db/actions", () => ({
   createFinding: mockCreateFinding,
+  getEarlierChatMatch: mockEarlierChatMatch,
   listReports: mockListReports,
   getReport: mockGetReport,
   updateFinding: mockUpdateFinding,
@@ -56,6 +58,7 @@ describe("create_vulnerability_report execution", () => {
       cvss_score: 7.1,
     };
     mockCreateFinding.mockResolvedValue(compact);
+    mockEarlierChatMatch.mockResolvedValueOnce("same_site");
     const { createCreateVulnerabilityReport } = await import("../findings");
     const tool = createCreateVulnerabilityReport({
       userID: "user-1",
@@ -75,10 +78,110 @@ describe("create_vulnerability_report execution", () => {
     });
     expect(mockEvent).toHaveBeenCalledWith("finding_created", {
       userId: "user-1",
+      earlier_chat_match: "same_site",
     });
     expect(JSON.stringify(mockEvent.mock.calls)).not.toMatch(
       /Confirmed IDOR|app\.example|HTTP 200|curl/,
     );
+  });
+
+  it.each([
+    ["fails", () => Promise.reject(new Error("backend unavailable"))],
+    ["never answers", () => new Promise(() => {})],
+  ])(
+    "returns the saved finding when the earlier-chat lookup %s",
+    async (_case, lookup) => {
+      jest.useFakeTimers();
+      try {
+        mockCreateFinding.mockResolvedValue({ success: true });
+        mockEarlierChatMatch.mockImplementationOnce(lookup);
+        const { createCreateVulnerabilityReport } = await import("../findings");
+        const saved = (
+          createCreateVulnerabilityReport({
+            userID: "user-1",
+            chatId: "chat-1",
+            assistantMessageId: "message-1",
+          } as any) as any
+        ).execute(input, { toolCallId: "tool-lookup" });
+        await jest.advanceTimersByTimeAsync(1_000);
+
+        await expect(saved).resolves.toEqual({ success: true });
+        expect(mockEvent).toHaveBeenCalledWith("finding_created", {
+          userId: "user-1",
+          earlier_chat_match: "unknown",
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  describe("the independent check of a new finding", () => {
+    const saved = {
+      success: true,
+      finding_id: "finding-1",
+      title: input.title,
+      target: input.target,
+      severity: "high",
+      cvss_score: 7.1,
+    };
+    const create = async (check?: any) => {
+      const { createCreateVulnerabilityReport } = await import("../findings");
+      const context = {
+        userID: "user-1",
+        chatId: "chat-1",
+        assistantMessageId: "message-1",
+      } as any;
+      const tool = createCreateVulnerabilityReport(
+        context,
+        undefined,
+        check,
+      ) as any;
+      return tool.execute(input, { toolCallId: "tool-1" });
+    };
+
+    it("starts after the save and tells the Agent which child to wait for", async () => {
+      mockCreateFinding.mockResolvedValue(saved);
+      const check = jest.fn<any>().mockResolvedValue({
+        started: true,
+        agentId: "agent-1",
+      });
+      await expect(create(check)).resolves.toEqual({
+        ...saved,
+        independent_check: {
+          agent_id: "agent-1",
+          message: expect.stringContaining("do not change"),
+        },
+      });
+      expect(check).toHaveBeenCalledWith(expect.anything(), {
+        findingId: "finding-1",
+        toolCallId: "tool-1",
+      });
+    });
+
+    it.each([
+      ["is refused", async () => ({ started: false, reason: "run_limit" })],
+      [
+        "fails",
+        async () => {
+          throw new Error("down");
+        },
+      ],
+    ])("keeps the saved report unchanged when it %s", async (_name, check) => {
+      mockCreateFinding.mockResolvedValue(saved);
+      await expect(create(check)).resolves.toEqual(saved);
+    });
+
+    it.each([
+      ["a repeated occurrence", { ...saved, occurrence_recorded: true }],
+      ["a medium finding", { ...saved, severity: "medium" }],
+      ["a rejected duplicate", { success: false, error: "duplicate" }],
+    ])("does not start for %s", async (_name, result) => {
+      mockCreateFinding.mockResolvedValue(result);
+      const check = jest.fn<any>();
+      await create(check);
+      expect(check).not.toHaveBeenCalled();
+    });
   });
 
   it("reports deterministic duplicate rejection without retrying", async () => {

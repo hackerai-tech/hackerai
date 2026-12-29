@@ -64,6 +64,7 @@ import {
   deriveChatTimelineRows,
   findMessageTimelineAnchorIndex,
   getChatTimelineRowType,
+  getMessageTimelineRowId,
   stabilizeChatTimelineRows,
   type ChatTimelineRow,
   type StableChatTimelineRowsState,
@@ -260,6 +261,19 @@ interface MessagesProps {
 const EMPTY_PENDING_STEERS: Array<{ id: string; text: string }> = [];
 const EMPTY_STABLE_TIMELINE_ROWS_STATE = createStableChatTimelineRowsState();
 const TIMELINE_MAINTAIN_VISIBLE_CONTENT_POSITION = { data: true, size: true };
+// While a message has reserved space, LegendList draws every row below it, so a
+// long Agent answer gets slower with each step.
+const MAX_ROWS_BELOW_RESERVED_SPACE = 100;
+// A longer answer that fills the screen gets these list settings instead.
+const LONG_ANSWER_ROWS = {
+  // A row that changes from a tall text to a tool call must be measured before
+  // it shows or the view jumps. An approval prompt is cleared when its row
+  // leaves the page.
+  alwaysRender: { bottom: 40 },
+  // Safari scrolls a frame ahead of the list, so the default 250px leaves blank
+  // rows during a fast fling.
+  drawDistance: 1500,
+};
 const TIMELINE_STYLE = { height: "100%", minHeight: 0 };
 const TIMELINE_CONTENT_CONTAINER_STYLE = {
   paddingTop: 16,
@@ -598,6 +612,10 @@ export const Messages = memo(function Messages({
   const timelineInstanceRef = useRef<LegendListRef | null>(null);
   const positionedAnchorMessageIdRef = useRef<string | null>(null);
   const anchorPositionFrameRef = useRef<number | null>(null);
+  // The message whose answer fills the screen, so its reserved space is 0.
+  const [filledAnchorMessageId, setFilledAnchorMessageId] = useState<
+    string | null
+  >(null);
   const handleTimelineRef = useCallback((instance: LegendListRef | null) => {
     timelineInstanceRef.current = instance;
     setTimelineInstance(instance);
@@ -715,6 +733,7 @@ export const Messages = memo(function Messages({
       if (scrollElement) {
         scrollElement.dataset.timelineAnchoredEndSpace = String(size > 0);
       }
+      setFilledAnchorMessageId(size === 0 ? anchorMessageId : null);
 
       if (
         !anchorMessageId ||
@@ -738,21 +757,41 @@ export const Messages = memo(function Messages({
     [anchorMessageId],
   );
 
-  const anchoredEndSpace = useMemo(() => {
+  const timelineRowsDrawn = useMemo(() => {
+    // An unsent edit or feedback note lives in its row. Keep that row mounted,
+    // or scrolling it out of view would discard what was typed.
+    const keys = [editingMessageId, feedbackInputMessageId].flatMap(
+      (messageId) => (messageId ? [getMessageTimelineRowId(messageId)] : []),
+    );
+    const alwaysRender = keys.length > 0 ? { keys } : undefined;
     const anchorIndex = findMessageTimelineAnchorIndex(
       timelineRows,
       anchorMessageId,
     );
-    return anchorIndex === undefined
-      ? undefined
-      : {
-          anchorIndex,
-          anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
-          onReady: handleAnchorReady,
-          onSizeChanged: handleAnchorSizeChanged,
-        };
+    if (anchorIndex === undefined) return { alwaysRender };
+    if (
+      filledAnchorMessageId === anchorMessageId &&
+      timelineRows.length - 1 - anchorIndex > MAX_ROWS_BELOW_RESERVED_SPACE
+    ) {
+      return {
+        ...LONG_ANSWER_ROWS,
+        alwaysRender: { ...LONG_ANSWER_ROWS.alwaysRender, ...alwaysRender },
+      };
+    }
+    return {
+      alwaysRender,
+      anchoredEndSpace: {
+        anchorIndex,
+        anchorOffset: CHAT_TIMELINE_ANCHOR_OFFSET,
+        onReady: handleAnchorReady,
+        onSizeChanged: handleAnchorSizeChanged,
+      },
+    };
   }, [
     anchorMessageId,
+    editingMessageId,
+    feedbackInputMessageId,
+    filledAnchorMessageId,
     handleAnchorReady,
     handleAnchorSizeChanged,
     timelineRows,
@@ -760,10 +799,17 @@ export const Messages = memo(function Messages({
 
   const { enabled: desktopWorkflow } = useDesktopWorkflow();
   const [foundId, setFoundId] = useState<string | null>(null);
+  const timelineRowsRef = useRef(timelineRows);
+  useLayoutEffect(() => {
+    timelineRowsRef.current = timelineRows;
+  }, [timelineRows]);
   const revealSourceMessage = useCallback(
     (messageId: string) => {
       setFoundId(null);
-      const index = findMessageTimelineAnchorIndex(timelineRows, messageId);
+      const index = findMessageTimelineAnchorIndex(
+        timelineRowsRef.current,
+        messageId,
+      );
       if (index === undefined || !timelineInstance) return false;
       window.dispatchEvent(new Event(STICKY_BOTTOM_ESCAPE_EVENT));
       void timelineInstance.scrollToIndex({
@@ -773,7 +819,7 @@ export const Messages = memo(function Messages({
       });
       return true;
     },
-    [timelineRows, timelineInstance],
+    [timelineInstance],
   );
   const sourceMessageId = useSourceMessageNavigation({
     chatId,
@@ -1041,12 +1087,15 @@ export const Messages = memo(function Messages({
     ],
   );
 
-  const timelineHeader =
-    paginationStatus === "LoadingMore" ? (
-      <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
-        <Loading size={6} />
-      </div>
-    ) : null;
+  const timelineHeader = useMemo(
+    () =>
+      paginationStatus === "LoadingMore" ? (
+        <div className="mx-auto flex w-full max-w-[768px] justify-center pb-4">
+          <Loading size={6} />
+        </div>
+      ) : null,
+    [paginationStatus],
+  );
 
   // A manual-resume stop before the turn saved an assistant message has no
   // last-message notice to attach to, so its Resume notice renders here.
@@ -1160,7 +1209,7 @@ export const Messages = memo(function Messages({
           estimatedItemSize={48}
           recycleItems={false}
           initialScrollAtEnd
-          anchoredEndSpace={anchoredEndSpace}
+          {...timelineRowsDrawn}
           contentInsetEndAdjustment={contentInsetEndAdjustment}
           maintainVisibleContentPosition={
             TIMELINE_MAINTAIN_VISIBLE_CONTENT_POSITION

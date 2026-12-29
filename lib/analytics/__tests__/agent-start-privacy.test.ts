@@ -2,6 +2,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import {
   AGENT_PARTIAL_SAVE_BODY_BUCKETS,
   AGENT_PARTIAL_SAVE_HTTP413_DIAGNOSTIC_EVENT,
+  AGENT_PARTIAL_SAVE_OVERSIZE_SOURCES,
   AGENT_START_BODY_MAX_UTF8_BYTES,
   AGENT_START_HTTP413_DIAGNOSTIC_EVENT,
   sanitizeAgentHttp413DiagnosticEvent,
@@ -282,6 +283,16 @@ describe("sanitizeAgentHttp413DiagnosticEvent for Agent partial save", () => {
     ).toMatchObject({ request_body_utf8_bucket: bucket });
   });
 
+  it.each(AGENT_PARTIAL_SAVE_OVERSIZE_SOURCES)(
+    "keeps the optional %s oversize source",
+    (source) => {
+      const input = { ...partialSave, request_body_oversize_source: source };
+      expect(
+        sanitizePartialSave({ ...transport, ...input })?.properties,
+      ).toEqual({ ...transport, ...input });
+    },
+  );
+
   it("keeps absent headers and an unavailable build", () => {
     expect(
       sanitizePartialSave({
@@ -310,6 +321,29 @@ describe("sanitizeAgentHttp413DiagnosticEvent for Agent partial save", () => {
     ["a missing bucket", { request_body_utf8_bucket: undefined }],
     ["an exact size as the bucket", { request_body_utf8_bucket: 4_718_592 }],
     ["an unknown bucket", { request_body_utf8_bucket: "gt_16_mib" }],
+    [
+      "raw text as the oversize source",
+      { request_body_oversize_source: "PRIVATE_TOOL" },
+    ],
+    [
+      "an exact size as the oversize source",
+      { request_body_oversize_source: 4_718_592 },
+    ],
+    ["a null oversize source", { request_body_oversize_source: null }],
+    [
+      "an oversize source for a body within the cap",
+      {
+        request_body_utf8_bucket: "lte_4_mib",
+        request_body_oversize_source: "envelope",
+      },
+    ],
+    [
+      "an oversize source for an unmeasured body",
+      {
+        request_body_utf8_bucket: "unknown",
+        request_body_oversize_source: "single_part",
+      },
+    ],
     [
       "the Vercel code copied as text",
       { vercel_error_state: "FUNCTION_PAYLOAD_TOO_LARGE" },

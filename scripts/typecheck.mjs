@@ -12,10 +12,14 @@ const nativeCompiler = resolve(
 
 const projects = ["tsconfig.json", "packages/local/tsconfig.json"];
 
+// Concurrent worktrees share a machine. Trade some local wall time for
+// lower peak memory and CPU use, keeping CI's dedicated runner parallel.
+const localFlags = process.env.CI ? [] : ["--singleThreaded"];
+
 for (const project of projects) {
   const result = spawnSync(
     process.execPath,
-    [nativeCompiler, "--project", project, "--noEmit"],
+    [nativeCompiler, "--project", project, "--noEmit", ...localFlags],
     { cwd: root, stdio: "inherit" },
   );
   if (result.error) console.error(result.error.message);

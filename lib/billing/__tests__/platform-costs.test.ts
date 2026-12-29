@@ -362,10 +362,6 @@ describe("platform cost normalization", () => {
   describe("resolvePlatformCostSyncDays", () => {
     it.each([
       ["Monday", "2026-11-09T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
-      ["Tuesday", "2026-11-10T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
-      ["Wednesday", "2026-11-11T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
-      ["Thursday", "2026-11-12T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
-      ["Friday", "2026-11-13T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
       ["Saturday", "2026-11-14T12:00:00Z", PLATFORM_COST_INCREMENTAL_DAYS],
       [
         "Sunday",

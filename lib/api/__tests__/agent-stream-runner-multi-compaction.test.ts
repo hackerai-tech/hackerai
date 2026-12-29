@@ -78,6 +78,19 @@ const mockPruneModelMessages = jest.fn();
 const mockLoadHistory = jest.fn();
 const mockSaveHistory = jest.fn();
 const mockNotesUpdate = jest.fn();
+const actualModelHistory = jest.requireActual<
+  typeof import("@/lib/chat/model-history")
+>("@/lib/chat/model-history");
+const mockSourceMessageDigests = jest.fn(
+  actualModelHistory.sourceMessageDigests,
+);
+jest.mock("@/lib/chat/model-history", () => ({
+  ...jest.requireActual("@/lib/chat/model-history"),
+  sourceMessageDigests: (...args: unknown[]) =>
+    mockSourceMessageDigests(
+      ...(args as Parameters<typeof actualModelHistory.sourceMessageDigests>),
+    ),
+}));
 jest.mock("@/lib/db/model-history", () => ({
   ModelHistoryTimeoutError: jest.requireActual("@/lib/db/model-history")
     .ModelHistoryTimeoutError,
@@ -5939,6 +5952,69 @@ describe("createAgentStream repeated compaction", () => {
     expect(next.messages[3]).toEqual(screenshot(1));
   });
 
+  it("reads network settings alongside notes and steers, but only after the handoff and budget gates", async () => {
+    const started: string[] = [];
+    const release: Record<string, () => void> = {};
+    const held =
+      <T>(name: string, value: T) =>
+      () =>
+        new Promise<T>((resolve) => {
+          started.push(name);
+          release[name] = () => resolve(value);
+        });
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        waitForBrowserHandoff: held("handoff", true),
+        checkBudgetBeforeStep: held("budget", undefined),
+        getBrowserHandoffNotes: held("notes", [
+          { id: "note", text: "I signed in." },
+        ]),
+        steerInbox: createAgentSteerInbox({
+          claim: held("steers", [{ id: "steer", text: "Use staging" }]),
+        }),
+        cloudNetworkPrompt: jest
+          .fn()
+          .mockResolvedValueOnce("\nSaved access: Internet access")
+          .mockImplementation(held("network", "\nSaved access: No internet")),
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer: jest.fn(),
+        },
+      }) as any,
+      initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      }),
+    )) as any;
+    const pending = stream.prepareStep({
+      steps: [],
+      messages: [{ role: "user", content: "Inspect" }],
+    });
+    await settle();
+    expect(started).toEqual(["handoff"]);
+    release.handoff();
+    await settle();
+    expect(started).toEqual(["handoff", "budget"]);
+    release.budget();
+    await settle();
+    // Steers wait for the notes read; the network read waits for neither.
+    expect(started.slice(2).sort()).toEqual(["network", "notes"]);
+    release.notes();
+    await settle();
+    expect(started.slice(4)).toEqual(["steers"]);
+    release.steers();
+    release.network();
+    const prepared = await pending;
+    expect(prepared.system).toContain("Saved access: No internet");
+    expect(
+      prepared.messages.map((message: ModelMessage) => message.content),
+    ).toEqual(["Inspect", "I signed in.", "Use staging"]);
+  });
+
   it("does not continue without handoff context when its lookup fails", async () => {
     const unavailable = new Error("Handoff context temporarily unavailable");
     const getBrowserHandoffNotes = jest
@@ -5947,6 +6023,8 @@ describe("createAgentStream repeated compaction", () => {
       .mockResolvedValueOnce([
         { id: "handoff", text: "Use my selected account." },
       ]);
+    const claim = jest.fn(async () => [{ id: "steer", text: "Use staging" }]);
+    let networkUnavailable = false;
     const state = initAgentStreamState([uiMessage("initial", "Inspect")], {
       usedTokens: 1000,
       maxTokens: 128000,
@@ -5955,8 +6033,17 @@ describe("createAgentStream repeated compaction", () => {
       "test-model",
       createTestStreamContext({
         getBrowserHandoffNotes,
+        steerInbox: createAgentSteerInbox({ claim }),
+        cloudNetworkPrompt: async () => {
+          if (networkUnavailable) throw new Error("Settings unavailable");
+          return "";
+        },
         usageTracker: {},
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer: jest.fn(),
+        },
       }) as any,
       state,
     )) as any;
@@ -5964,11 +6051,62 @@ describe("createAgentStream repeated compaction", () => {
       steps: [],
       messages: [{ role: "user", content: "Inspect" }],
     };
+    networkUnavailable = true;
     await expect(stream.prepareStep(step)).rejects.toBe(unavailable);
+    // Jest fails this test if the abandoned settings read is reported as an
+    // unhandled rejection, which Node does on the next event loop turn.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(claim).not.toHaveBeenCalled();
+    networkUnavailable = false;
     const retried = await stream.prepareStep(step);
     expect(JSON.stringify(retried.messages)).toContain(
       "Use my selected account.",
     );
+    expect(JSON.stringify(retried.messages)).toContain("Use staging");
+  });
+
+  it("does not continue on old network settings when their read fails, and keeps the claimed steer for the retry", async () => {
+    const unavailable = new Error("Settings unavailable");
+    const claim = jest
+      .fn()
+      .mockResolvedValueOnce([{ id: "steer", text: "Use staging" }])
+      .mockResolvedValue([]);
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        getBrowserHandoffNotes: async () => [
+          { id: "handoff", text: "Use my selected account." },
+        ],
+        steerInbox: createAgentSteerInbox({ claim }),
+        cloudNetworkPrompt: jest
+          .fn()
+          .mockResolvedValueOnce("\nSaved access: Internet access")
+          .mockRejectedValueOnce(unavailable)
+          .mockResolvedValue("\nSaved access: No internet"),
+        usageTracker: {},
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+          recordSteer: jest.fn(),
+        },
+      }) as any,
+      initAgentStreamState([uiMessage("initial", "Inspect")], {
+        usedTokens: 1000,
+        maxTokens: 128000,
+      }),
+    )) as any;
+    const step = {
+      steps: [],
+      messages: [{ role: "user", content: "Inspect" }],
+    };
+    await expect(stream.prepareStep(step)).rejects.toBe(unavailable);
+    expect(claim).toHaveBeenCalledTimes(1);
+    const retried = await stream.prepareStep(step);
+    expect(retried.system).toContain("Saved access: No internet");
+    expect(retried.system).not.toContain("Saved access: Internet access");
+    expect(
+      retried.messages.map((message: ModelMessage) => message.content),
+    ).toEqual(["Inspect", "Use my selected account.", "Use staging"]);
   });
 
   it("refreshes cloud network settings after compacted history without retaining the previous access mode", async () => {
@@ -6009,6 +6147,41 @@ describe("createAgentStream repeated compaction", () => {
     });
     expect(later.system).toContain("Allowed destinations only; example.test");
     expect(later.system).not.toContain("Saved access: No internet");
+  });
+
+  it("replaces the frozen history prompt when network settings change", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    const cloudNetworkPrompt = jest
+      .fn()
+      .mockResolvedValueOnce("\nSaved access: Internet access")
+      .mockResolvedValue("\nSaved access: No internet");
+    const state = initAgentStreamState([uiMessage("initial", "Continue")], {
+      usedTokens: 1000,
+      maxTokens: 128000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        cloudNetworkPrompt,
+        trackedProvider: {
+          languageModel: () => ({
+            modelId: "deepseek/deepseek-v4.1-flash-1017",
+          }),
+        },
+        usageTracker: {},
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+      }) as any,
+      state,
+    )) as any;
+    expect(state.cacheHistoryTelemetry?.assignment).toBe("treatment");
+    expect(stream.system).toContain("Saved access: Internet access");
+    const next = await stream.prepareStep({
+      steps: [],
+      stepNumber: 0,
+      messages: stream.messages,
+    });
+    expect(next.system).toContain("Saved access: No internet");
+    expect(next.system).not.toContain("Saved access: Internet access");
   });
 
   it("rechecks shared capacity before each generation and fails closed after another run exhausts it", async () => {
@@ -6864,6 +7037,149 @@ describe("createAgentStream repeated compaction", () => {
       expect(savedSnapshot.identity).toBe(expectedIdentity);
     },
   );
+
+  it("defers sourceMessageDigests until onFinish and avoids duplicate per-step structuredClone calls", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    mockSaveHistory.mockClear();
+    mockSourceMessageDigests.mockClear();
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Audit endpoint")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    mockSourceMessageDigests.mockClear();
+    const cloneSpy = jest.spyOn(globalThis, "structuredClone");
+    try {
+      const step0Messages = [...stream.messages];
+      const prep0 = await stream.prepareStep({
+        stepNumber: 0,
+        steps: [],
+        messages: step0Messages,
+      });
+      // Mutating the SDK-returned array after prepareStep must not corrupt replay state.
+      (prep0.messages as ModelMessage[])[0] = {
+        role: "user",
+        content: "mutated-by-sdk",
+      };
+      const step0Response: ModelMessage[] = [
+        { role: "assistant", content: "Step 0 tool call" },
+        { role: "user", content: "Step 0 result" },
+      ];
+      await stream.onStepFinish({
+        response: { modelId: "x-ai/grok-4.6", messages: step0Response },
+      });
+
+      const step1Messages = [...step0Messages, ...step0Response];
+      await stream.prepareStep({
+        stepNumber: 1,
+        steps: [{}],
+        messages: step1Messages,
+      });
+      const step1Response: ModelMessage[] = [
+        ...step0Response,
+        { role: "assistant", content: "Step 1 tool call" },
+        { role: "user", content: "Step 1 result" },
+      ];
+      await stream.onStepFinish({
+        response: { modelId: "x-ai/grok-4.6", messages: step1Response },
+      });
+
+      const step2Messages = [...step0Messages, ...step1Response];
+      const prep2 = await stream.prepareStep({
+        stepNumber: 2,
+        steps: [{}, {}],
+        messages: step2Messages,
+      });
+      const finalResponse: ModelMessage[] = [
+        ...step1Response,
+        { role: "assistant", content: "Final answer" },
+      ];
+      await stream.onStepFinish({
+        response: { modelId: "x-ai/grok-4.6", messages: finalResponse },
+      });
+
+      // No full-history digest hashing during intermediate steps.
+      expect(mockSourceMessageDigests).not.toHaveBeenCalled();
+      // One snapshot clone per prepareStep (3 total), not 3 per step (9 total).
+      expect(cloneSpy).toHaveBeenCalledTimes(3);
+
+      await stream.onFinish({
+        finishReason: "stop",
+        usage: {},
+        response: { modelId: "x-ai/grok-4.6", messages: finalResponse },
+      });
+
+      expect(mockSourceMessageDigests).toHaveBeenCalledTimes(1);
+      expect(mockSaveHistory).toHaveBeenCalledTimes(1);
+      const savedSnapshot = mockSaveHistory.mock.calls[0][4];
+      expect(savedSnapshot.source).toEqual(
+        actualModelHistory.sourceMessageDigests([
+          ...step0Messages,
+          ...finalResponse,
+        ]),
+      );
+      expect(savedSnapshot.messages).toEqual([
+        ...(prep2.messages as ModelMessage[]),
+        { role: "assistant", content: "Final answer" },
+      ]);
+    } finally {
+      cloneSpy.mockRestore();
+    }
+  });
+
+  it("skips sourceMessageDigests completely when a multi-step run does not finish with stop", async () => {
+    mockHistoryFlag.mockResolvedValue(true);
+    mockSaveHistory.mockClear();
+    mockSourceMessageDigests.mockClear();
+    const state = initAgentStreamState(
+      [uiMessage("initial", "Audit endpoint")],
+      { usedTokens: 100, maxTokens: 128_000 },
+    );
+    const stream = (await createAgentStream(
+      GROK_4_6_BEDROCK_MODEL_KEY,
+      createTestStreamContext({
+        trackedProvider: {
+          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
+        },
+        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: () => 0,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    mockSourceMessageDigests.mockClear();
+    await stream.prepareStep({
+      stepNumber: 0,
+      steps: [],
+      messages: stream.messages,
+    });
+    const response = {
+      modelId: "x-ai/grok-4.6",
+      messages: [{ role: "assistant", content: "Truncated" }],
+    };
+    await stream.onStepFinish({ response });
+    await stream.onFinish({ finishReason: "length", usage: {}, response });
+
+    expect(mockSourceMessageDigests).not.toHaveBeenCalled();
+    expect(mockSaveHistory).not.toHaveBeenCalled();
+  });
 
   it("repairs legacy oversized Inference batches in initial and later requests and records counts", async () => {
     const calls = Array.from({ length: 148 }, (_, i) => ({
@@ -10016,6 +10332,153 @@ describe("createAgentStream repeated compaction", () => {
       expect.stringContaining("subagent_result_consumption_ack_failed"),
     );
     warn.mockRestore();
+  });
+
+  it("defers automatic finding checks during ordinary steps but forces wait_for_agents on wrap-up or budget finish steps", async () => {
+    const completionState = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    const onBlocked = jest.fn();
+    const usageTracker = {
+      setAuthoritativeModelCostForStep: jest.fn(),
+      computeCostDollars: jest.fn(() => 0),
+    };
+    const state = initAgentStreamState([uiMessage("initial", "Pentest")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { wait_for_agents: {}, get_terminal_files: {} },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+        },
+        usageTracker,
+        limitWrapUp: {
+          prepare: ({ completedSteps, maxSteps }: any) =>
+            completedSteps + 1 >= maxSteps
+              ? "Wrap up now and give your final answer."
+              : undefined,
+          recordExposure: jest.fn(),
+        },
+        subagentCompletionGate: {
+          getState: jest.fn(async () => completionState),
+          markInjected: jest.fn(async () => undefined),
+          markConsumed: jest.fn(async () => undefined),
+          onBlocked,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const ordinaryStep = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [
+        {
+          toolResults: [
+            { toolName: "create_vulnerability_report", output: {} },
+          ],
+        },
+      ],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(ordinaryStep.toolChoice).toBeUndefined();
+    expect(
+      ordinaryStep.messages.some(
+        (message: { content?: unknown }) =>
+          typeof message.content === "string" &&
+          message.content.includes("cannot finish this response"),
+      ),
+    ).toBe(false);
+    expect(onBlocked).not.toHaveBeenCalled();
+
+    const maxSteps = state.configuredMaxSteps;
+    const finalWrapUpStep = await stream.prepareStep({
+      stepNumber: maxSteps - 1,
+      steps: [],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(finalWrapUpStep.toolChoice).toEqual({
+      type: "tool",
+      toolName: "wait_for_agents",
+    });
+    expect(finalWrapUpStep.messages.at(-1)?.content).toContain(
+      "cannot finish this response",
+    );
+    expect(onBlocked).toHaveBeenCalledWith(completionState);
+  });
+
+  it("defers automatic checks on ordinary steps but cancels budget finish to wait when budget finish triggers", async () => {
+    const completionState = {
+      activeCount: 1,
+      unconsumedSubagentIds: [],
+      deferredActiveCount: 1,
+      deferredUnconsumedSubagentIds: [],
+    };
+    const onBlocked = jest.fn();
+    const state = initAgentStreamState([uiMessage("initial", "Pentest")], {
+      usedTokens: 1_000,
+      maxTokens: 128_000,
+    });
+    const stream = (await createAgentStream(
+      "test-model",
+      createTestStreamContext({
+        tools: { wait_for_agents: {}, get_terminal_files: {} },
+        summarizationTracker: {
+          hasSummarized: false,
+          summarizationCount: 0,
+        },
+        usageTracker: {
+          setAuthoritativeModelCostForStep: jest.fn(),
+          computeCostDollars: jest.fn(() => 0),
+        },
+        limitWrapUp: {
+          prepare: () => undefined,
+          recordExposure: jest.fn(),
+        },
+        budgetFinish: {
+          onExposed: jest.fn(),
+        },
+        budgetMonitor: {
+          getStopHeadroom: () => ({
+            remainingPoints: 100,
+            nextStepCostPoints: 90,
+            recentStepCostPoints: 90,
+          }),
+          estimateModelRequestPoints: () => ({
+            inputPoints: 20,
+            outputPointsPerToken: 0.01,
+          }),
+        },
+        subagentCompletionGate: {
+          getState: jest.fn(async () => completionState),
+          markInjected: jest.fn(async () => undefined),
+          markConsumed: jest.fn(async () => undefined),
+          onBlocked,
+        },
+      }) as any,
+      state,
+    )) as any;
+
+    const budgetStep = await stream.prepareStep({
+      stepNumber: 0,
+      steps: [],
+      messages: [{ role: "user", content: "Pentest" }],
+    });
+    expect(budgetStep.toolChoice).toEqual({
+      type: "tool",
+      toolName: "wait_for_agents",
+    });
+    expect(budgetStep.activeTools).toBeUndefined();
+    expect(budgetStep.messages.at(-1)?.content).toContain(
+      "cannot finish this response",
+    );
+    expect(onBlocked).toHaveBeenCalledWith(completionState);
   });
 
   it.each([

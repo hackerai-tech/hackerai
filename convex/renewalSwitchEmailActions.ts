@@ -1,10 +1,11 @@
 "use node";
 
-import type Stripe from "stripe";
 import { v } from "convex/values";
 
 import { internal } from "./_generated/api";
 import { internalAction } from "./lib/serviceFunctions";
+import { isLatestPaymentBlockedByStripe } from "../lib/billing/blocked-payment";
+import { findOpenRenewal } from "../lib/billing/open-renewal";
 import { RENEWAL_SWITCH_FLAG_KEY } from "../lib/billing/renewal-switch-flag";
 import { checkoutRecoveryAnalytics } from "../lib/experiments/checkout-recovery-email";
 import {
@@ -30,51 +31,26 @@ const canceled = (error: string): LifecycleEmailOutcome => ({
 });
 
 /** The renewal's prices while it is still unpaid, or why there is no email. */
-async function findOpenRenewal(claim: {
+async function findSwitchableRenewal(claim: {
   customerId: string;
   subscriptionId: string;
   invoiceId: string;
 }): Promise<OpenRenewal | LifecycleEmailOutcome> {
   try {
     const stripe = lifecycleEmailStripe();
-    const [customer, subscription, payments, prices] = await Promise.all([
-      stripe.customers.retrieve(claim.customerId),
-      stripe.subscriptions.retrieve(claim.subscriptionId, {
-        expand: ["latest_invoice"],
-      }),
-      stripe.invoicePayments.list({
-        invoice: claim.invoiceId,
-        limit: 100,
-        expand: ["data.payment.payment_intent"],
-      }),
+    const [renewal, prices, paymentBlocked] = await Promise.all([
+      findOpenRenewal(stripe, claim),
       stripe.prices.list({
         lookup_keys: ["pro-plus-monthly-plan"],
         active: true,
         limit: 1,
       }),
+      isLatestPaymentBlockedByStripe(stripe, claim.customerId),
     ]);
-    if (customer.deleted) return canceled("customer_deleted");
-    if (customer.metadata?.blocked === "true")
-      return canceled("customer_blocked");
-    if (subscription.status !== "past_due" && subscription.status !== "unpaid")
-      return canceled("not_past_due");
-    if (
-      subscription.cancel_at_period_end ||
-      subscription.cancel_at ||
-      subscription.schedule
-    )
-      return canceled("change_scheduled");
-    const invoice = subscription.latest_invoice as Stripe.Invoice | null;
-    if (
-      invoice?.id !== claim.invoiceId ||
-      invoice.status !== "open" ||
-      invoice.amount_paid !== 0 ||
-      invoice.amount_remaining <= 0
-    )
-      return canceled("renewal_not_open");
-    // A bank payment can take days to settle. It is not a failure yet.
-    if (payments.data.some(isPaymentInProgress))
-      return canceled("payment_processing");
+    if ("status" in renewal) return renewal;
+    const { invoice } = renewal;
+    // The billing notice hides the switch here too.
+    if (paymentBlocked) return canceled("payment_blocked");
     const price = prices.data[0];
     if (!price?.unit_amount || price.currency !== invoice.currency)
       return canceled("pro_plus_price_unavailable");
@@ -86,19 +62,6 @@ async function findOpenRenewal(claim: {
   } catch {
     return { status: "retry", error: "stripe_lookup_failed" };
   }
-}
-
-function isPaymentInProgress({
-  status,
-  payment,
-}: Stripe.InvoicePayment): boolean {
-  if (status === "paid") return true;
-  const intent = payment.payment_intent;
-  return (
-    !!intent &&
-    typeof intent === "object" &&
-    ["processing", "requires_capture", "succeeded"].includes(intent.status)
-  );
 }
 
 /** Send one email queued by renewalSwitchEmails.enqueue. */
@@ -121,7 +84,7 @@ export const deliver = internalAction({
       if (enabled === "unavailable")
         return { status: "retry", error: "flag_unavailable" };
       if (!enabled) return canceled("flag_off");
-      const renewal = await findOpenRenewal(claim);
+      const renewal = await findSwitchableRenewal(claim);
       if ("status" in renewal) return renewal;
       const recipient = await lookupLifecycleEmail(claim.userId);
       if ("status" in recipient) return recipient;

@@ -1036,6 +1036,50 @@ it.each<[string, Record<string, unknown>]>([
   expect(fields).not.toHaveProperty("capture_status_script_v1");
 });
 
+it("reserves the status script slot before reporting retained stdout", async () => {
+  const context = {
+    ...statusScriptContext,
+    capture_sdk_wait_progress_v1: "none_delivered:gte7s",
+    capture_sdk_wait_stdout_v1: "empty",
+  } as const;
+  const base = await failedOpenGet(context, "", false);
+  expect(base).toMatchObject(context);
+  const remaining = 72 - Object.keys(base).length;
+  for (const extra of [0, 1, 2]) {
+    jest.mocked(phLogger.info).mockClear();
+    const filler = Object.fromEntries(
+      Array.from({ length: remaining + extra }, (_, i) => ["field_" + i, i]),
+    );
+    const fields = await failedOpenGet({ ...filler, ...context }, "", false);
+    expect(Object.keys(fields)).toHaveLength(72);
+    expect(fields).toMatchObject({ ...filler, request_id: previewRequestId });
+    expect("capture_status_script_v1" in fields).toBe(extra < 2);
+    expect("capture_sdk_wait_stdout_v1" in fields).toBe(extra === 0);
+  }
+});
+
+it.each<[string, Record<string, unknown>]>([
+  ["an unknown value", { capture_sdk_wait_stdout_v1: "PRIVATE" }],
+  [
+    "a progress marker",
+    { capture_sdk_wait_progress_v1: "write_attempted:gte7s" },
+  ],
+  ["another origin", { capture_sdk_wait_timeout_origin_v1: "rpc_canceled" }],
+  ["a start rejection", { capture_sdk_command_phase: "start" }],
+])("omits the stdout hint for %s", async (_case, overrides) => {
+  const fields = await failedOpenGet(
+    {
+      ...statusScriptContext,
+      capture_sdk_wait_progress_v1: "none_delivered:gte7s",
+      capture_sdk_wait_stdout_v1: "nonempty",
+      ...overrides,
+    },
+    "",
+    false,
+  );
+  expect(fields).not.toHaveProperty("capture_sdk_wait_stdout_v1");
+});
+
 it("logs the status script selection in the final spare slot only", async () => {
   const filler = (count: number) =>
     Object.fromEntries(

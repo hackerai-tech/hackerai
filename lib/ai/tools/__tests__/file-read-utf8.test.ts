@@ -95,7 +95,7 @@ function makeContext(sandbox: unknown): ToolContext {
     chatId: "chat-1",
     fileAccumulator: {} as never,
     backgroundProcessTracker: {} as never,
-    ptySessionManager: {} as never,
+    ptySessionManager: { waitForLateSaves: async () => {} } as never,
     mode: "agent",
     modelName: "openai/gpt-5",
     subscription: "pro",

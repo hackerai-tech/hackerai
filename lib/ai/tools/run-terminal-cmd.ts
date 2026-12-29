@@ -10,7 +10,6 @@ import type {
 } from "@/types";
 import { createTerminalHandler } from "@/lib/utils/terminal-executor";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
-import { CURRENT_TOOL_OUTPUT_LIMITS } from "@/lib/experiments/agent-output-limits";
 import {
   SAVED_TERMINAL_OUTPUT_MAX_TOKENS,
   TIMEOUT_MESSAGE,
@@ -59,6 +58,7 @@ import {
 import {
   DEFAULT_PTY_COLS,
   DEFAULT_PTY_ROWS,
+  StoppedBeforeRequestError,
   terminalRecordPersistenceFields,
   type PtySession,
 } from "./utils/pty-session-manager";
@@ -202,7 +202,11 @@ export const createRunTerminalCmd = (context: ToolContext) => {
     sandboxInstance: terminalSandboxInstance(sandbox),
     artifactPaths: BackgroundProcessTracker.extractOutputFiles(command),
   });
-  const recoveryFields = (session: PtySession | null) =>
+  /** Without a wait for the record, its state is unknown: say nothing of it. */
+  const recoveryFields = (
+    session: PtySession | null,
+    waitedForRecord = true,
+  ) =>
     session
       ? {
           ...terminalExecutionProvenance(
@@ -210,9 +214,11 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             session.workingDirectory,
           ),
           session: session.sessionId,
-          ...(session.recordPath ? { recordPath: session.recordPath } : {}),
+          ...(waitedForRecord && session.recordPath
+            ? { recordPath: session.recordPath }
+            : {}),
           ...(session.outputPath ? { outputPath: session.outputPath } : {}),
-          ...terminalRecordPersistenceFields(session),
+          ...(waitedForRecord ? terminalRecordPersistenceFields(session) : {}),
         }
       : {};
   const measureTerminalWait = <T>(operation: () => Promise<T>): Promise<T> =>
@@ -401,6 +407,21 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           );
       };
       const drainEmitQueue = () => emitQueue;
+
+      // An earlier result may have left its save open. See waitForLateSaves.
+      try {
+        await ptySessionManager.waitForLateSaves(ptyScopeId, abortSignal);
+      } catch (error) {
+        if (!(error instanceof StoppedBeforeRequestError)) throw error;
+        return {
+          result: {
+            output: "",
+            exitCode: 130,
+            error: "Command execution aborted by user",
+          },
+        };
+      }
+
       // Calculate effective stream timeout (capped at MAX_TIMEOUT_SECONDS)
       // This controls how long we wait for output, not how long the command runs
       const effectiveStreamTimeout = Math.min(
@@ -1182,10 +1203,6 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               result: { ...detached.result, ...provenance },
             };
           }
-          const terminalMaxTokens = (
-            (await context.outputLimits?.resolve()) ??
-            CURRENT_TOOL_OUTPUT_LIMITS
-          ).terminalTokens;
           return new Promise<TerminalCommandResult>((resolve, reject) => {
             let resolved = false;
             let execution: any = null;
@@ -1205,11 +1222,14 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             let resumableTimeoutObserved = false;
             let commandDispatchAttempted = false;
 
-            const forgetUnexposedCommandSession = async () => {
+            const forgetUnexposedCommandSession = async (options?: {
+              waitForRecord: boolean;
+            }) => {
               if (!commandSession || commandSessionExposed) return;
               await ptySessionManager.forget(
                 ptyScopeId,
                 commandSession.sessionId,
+                options,
               );
             };
 
@@ -1373,9 +1393,6 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             handler = createTerminalHandler(
               (output: string) => createTerminalWriter(output),
               {
-                maxTokens: terminalMaxTokens,
-                onLargeOutput: () =>
-                  context.outputLimits?.recordLargeOutput("terminal"),
                 timeoutSeconds: effectiveStreamTimeout,
                 onTimeout: async () => {
                   if (resolved) {
@@ -1731,7 +1748,15 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 if (!resolved) {
                   resolved = true;
                   abortSignal?.removeEventListener("abort", onAbort);
-                  await forgetUnexposedCommandSession();
+                  // The user's computer is far away and nothing reads the
+                  // record before this result, so its save may finish later.
+                  // Cut output still waits: its result names saved files. So
+                  // does -1, a runner error (or timeout) and not an exit.
+                  const waitForRecord =
+                    !isCentrifugoSandbox(sandboxInstance) ||
+                    handler?.wasTruncated() ||
+                    exec.exitCode === -1;
+                  await forgetUnexposedCommandSession({ waitForRecord });
                   const sandboxOutput = [exec.stdout, exec.stderr]
                     .filter(Boolean)
                     .join("\n");
@@ -1765,7 +1790,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                         if (commandSession) commandSession.outputPath = path;
                       },
                     });
-                    if (commandSession)
+                    if (commandSession && waitForRecord)
                       await ptySessionManager.checkpoint(commandSession);
                   }
                   const finalResult = handler
@@ -1794,7 +1819,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                           output: `Detached background process started with PID: ${processId ?? "unknown"}. No reusable terminal session was created; do not pass this PID to interact_terminal_session.\n`,
                         }
                       : {
-                          ...recoveryFields(commandSession),
+                          ...recoveryFields(commandSession, waitForRecord),
                           status:
                             (exec.exitCode ?? 0) === 0 ? "completed" : "failed",
                           processStarted: true,

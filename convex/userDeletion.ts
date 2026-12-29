@@ -32,6 +32,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "finding_occurrences",
     "finding_dedupe_aliases",
     "finding_agent_retest_runs",
+    "finding_independent_checks",
     "finding_variant_hunts",
     "finding_bounty_reports",
     "finding_retest_recipes",
@@ -67,6 +68,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "browser_handoffs",
     "checkout_recovery_emails",
     "renewal_switch_emails",
+    "top_customer_emails",
     "email_opt_outs",
     // Account deletion is refused while a hold is active, so these rows
     // describe holds that have already ended.
@@ -102,8 +104,8 @@ export const USER_DELETION_TABLE_POLICY = {
     "billing_operations",
     "processed_webhooks",
     "processed_checkout_sessions",
-    // Reports contain only cohort-level patterns from runs with at least three
-    // users. Per-user profiles and their direct user IDs are deleted above.
+    // Runs and reports can cover a single user. Deletion removes membership
+    // and per-user profiles, but retains the run and its synthesized report.
     "research_runs",
     "research_reports",
     // Proof of agreement to the Terms (version and time only), kept to
@@ -566,6 +568,11 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "finding_agent_retest_runs", "by_user_and_started", (q) =>
     q.eq("user_id", userId),
   );
+  const findingIndependentChecksBatch = await collectByIndexBatch<
+    Doc<"finding_independent_checks">
+  >(ctx, budget, "finding_independent_checks", "by_user_and_chat", (q) =>
+    q.eq("user_id", userId),
+  );
   const findingVariantHuntsBatch = await collectByIndexBatch<
     Doc<"finding_variant_hunts">
   >(ctx, budget, "finding_variant_hunts", "by_user_and_started", (q) =>
@@ -641,6 +648,11 @@ async function cleanupUserDataForUser(
   const renewalSwitchEmailsBatch = await collectByIndexBatch<
     Doc<"renewal_switch_emails">
   >(ctx, budget, "renewal_switch_emails", "by_user_and_created", (q) =>
+    q.eq("user_id", userId),
+  );
+  const topCustomerEmailsBatch = await collectByIndexBatch<
+    Doc<"top_customer_emails">
+  >(ctx, budget, "top_customer_emails", "by_user_and_created", (q) =>
     q.eq("user_id", userId),
   );
   const emailOptOutsBatch = await collectByIndexBatch<Doc<"email_opt_outs">>(
@@ -771,6 +783,7 @@ async function cleanupUserDataForUser(
     findingOccurrencesBatch,
     findingDedupeAliasesBatch,
     findingAgentRetestsBatch,
+    findingIndependentChecksBatch,
     findingVariantHuntsBatch,
     findingBountyReportsBatch,
     findingRetestRecipesBatch,
@@ -966,6 +979,13 @@ async function cleanupUserDataForUser(
   await deleteDocs(
     ctx,
     stats,
+    "finding_independent_checks",
+    findingIndependentChecksBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
     "finding_variant_hunts",
     findingVariantHuntsBatch.docs,
     mode,
@@ -1108,6 +1128,13 @@ async function cleanupUserDataForUser(
     stats,
     "renewal_switch_emails",
     renewalSwitchEmailsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "top_customer_emails",
+    topCustomerEmailsBatch.docs,
     mode,
   );
   await deleteDocs(ctx, stats, "email_opt_outs", emailOptOutsBatch.docs, mode);

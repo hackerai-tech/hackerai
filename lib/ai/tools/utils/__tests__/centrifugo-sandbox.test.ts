@@ -64,6 +64,7 @@ import {
   LocalCommandRelayUnsubscribedError,
   NativePathResolutionError,
   isLocalCommandRelayUnsubscribedError,
+  isDesktopCurlLoaderFailure,
   isDesktopStopUnconfirmed,
   getLocalFileRequestFailure,
 } from "../local-sandbox-errors";
@@ -5524,9 +5525,6 @@ describe("CentrifugoSandbox", () => {
           "connection",
         );
         expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
-          "local_relay_command_traffic",
-        );
-        expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
           "private-output",
         );
         expect(JSON.stringify(logSpy.mock.calls)).not.toContain(
@@ -8248,6 +8246,37 @@ describe("CentrifugoSandbox", () => {
     );
 
     it.each([
+      ["1:1\n", true, true],
+      ["1:0\r\n", true, false],
+      ["0:1\n", false, true],
+      ["0:0\n", false, false],
+    ])(
+      "forwards the redirect bit only with a complete POSIX 200 marker %j",
+      async (tail, observed, redirected) => {
+        const { observer, outcome } = await uploadWithFrames(
+          { isDesktop: true },
+          [
+            { type: "stdout", data: "__HACKERAI_PUT__:200:" },
+            { type: "stdout", data: tail },
+            { type: "exit", exitCode: 0 },
+          ],
+        );
+        expect(outcome).toBe("resolved");
+        expect(observer.mock.calls).toEqual([
+          ["posix_curl", "200", observed, redirected],
+        ]);
+      },
+    );
+
+    it.each([
+      "__HACKERAI_PUT__:200:1:2\n",
+      "__HACKERAI_PUT__:200:1:12\n",
+      "__HACKERAI_PUT__:200:1:\n",
+      "__HACKERAI_PUT__:200::1\n",
+      "__HACKERAI_PUT__:200:1:1:1\n",
+      "__HACKERAI_PUT__:200:1:1\nPRIVATE",
+      "__HACKERAI_PUT__:other_2xx:1:1\n",
+      "__HACKERAI_PUT__:3xx:1\n",
       "__HACKERAI_PUT__:200:2\n",
       "__HACKERAI_PUT__:other_2xx:1\n",
       "__HACKERAI_PUT__:200:1\nPRIVATE",
@@ -8299,6 +8328,99 @@ describe("CentrifugoSandbox", () => {
         warn.mockRestore();
       }
     });
+
+    const LOADER =
+      "curl: symbol lookup error: /opt/PRIVATE dir/libcurl.so.4: undefined symbol: PRIVATE_symbol";
+    const exit127 = { type: "exit", exitCode: 127 };
+    const stderr = (data: string) => ({ type: "stderr", data });
+
+    it.each<[string, boolean, object, object[]]>([
+      ["one line", true, {}, [stderr(`${LOADER}\n`), exit127]],
+      [
+        "a line split across frames",
+        true,
+        {},
+        [stderr(LOADER.slice(0, 20)), stderr(LOADER.slice(20)), exit127],
+      ],
+      [
+        "a versioned symbol",
+        true,
+        {},
+        [stderr(`${LOADER}, version OPENSSL_3.2.0\n`), exit127],
+      ],
+      [
+        "a non-Desktop host",
+        false,
+        { isDesktop: false },
+        [stderr(LOADER), exit127],
+      ],
+      [
+        "an unknown host",
+        false,
+        { isDesktop: undefined },
+        [stderr(LOADER), exit127],
+      ],
+      ["Windows", false, { osInfo: windows }, [stderr(LOADER), exit127]],
+      [
+        "another exit",
+        false,
+        {},
+        [stderr(LOADER), { type: "exit", exitCode: 126 }],
+      ],
+      [
+        "a runner error frame",
+        false,
+        {},
+        [stderr(LOADER), { type: "error", message: LOADER }],
+      ],
+      [
+        "the line on stdout",
+        false,
+        {},
+        [{ type: "stdout", data: LOADER }, exit127],
+      ],
+      ["an earlier line", false, {}, [stderr(`x\n${LOADER}\n`), exit127]],
+      ["a later line", false, {}, [stderr(`${LOADER}\nx\n`), exit127]],
+      [
+        "an unfinished line",
+        false,
+        {},
+        [stderr(LOADER.slice(0, LOADER.lastIndexOf(" "))), exit127],
+      ],
+      [
+        "another program",
+        false,
+        {},
+        [stderr(LOADER.replace("curl:", "cat:")), exit127],
+      ],
+      [
+        "another library",
+        false,
+        {},
+        [stderr(LOADER.replace("libcurl", "libssl")), exit127],
+      ],
+      [
+        "a missing curl",
+        false,
+        {},
+        [stderr("/bin/sh: line 9: curl: command not found\n"), exit127],
+      ],
+    ])(
+      "marks a broken curl library only from its own delivered 127 (%s)",
+      async (_case, marked, connection, frames) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const { outcome } = await uploadWithFrames(
+            { isDesktop: true, ...connection },
+            frames,
+          );
+          expect(outcome).toBeInstanceOf(Error);
+          expect(isDesktopCurlLoaderFailure(outcome)).toBe(marked);
+        } finally {
+          warn.mockRestore();
+        }
+      },
+    );
 
     function createReceiptSandbox(
       osInfo: typeof linux,
@@ -11027,6 +11149,254 @@ describe("CentrifugoSandbox", () => {
     );
   });
 
+  describe("download setup questions", () => {
+    const URL = "https://example.com/report.pdf";
+    const DEST = "/tmp/hackerai-upload/report.pdf";
+    /** One relay round trip; every command takes exactly this long. */
+    const ROUND_MS = 1_500;
+    const PATH_QUESTION = `/usr/bin/cygpath -w -- '${DEST}'`;
+    const CURL_QUESTION = "command -v curl || true";
+    const OPTIONS_QUESTION = "curl --help all 2>&1";
+    const CURL_OPTIONS =
+      "--retry-connrefused --retry-all-errors --ssl-no-revoke";
+    const COMPUTERS = {
+      macOS: { platform: "darwin", shell: "" },
+      Linux: { platform: "linux", shell: "" },
+      "Windows cmd": { platform: "win32", shell: "$BASH_VERSION\r\n" },
+      "Windows Git Bash": { platform: "win32", shell: "5.2.37(1)-release\n" },
+    };
+    type Reply = { stdout: string; stderr: string; exitCode: number };
+    const ok = (stdout = ""): Reply => ({ stdout, stderr: "", exitCode: 0 });
+    const isTransfer = (command: string) =>
+      /curl -fsSL|wget -q| -File /.test(command);
+
+    /** A computer nothing is known about yet; `installed` can change later. */
+    function freshComputer(
+      name: keyof typeof COMPUTERS,
+      installed: { curl?: string; wget?: true; powershell?: true },
+    ) {
+      const { platform, shell } = COMPUTERS[name];
+      const sandbox = createSandbox({
+        osInfo: { platform, arch: "x64", release: "test", hostname: "test" },
+      } as any);
+      const sent: { command: string; at: number }[] = [];
+      const answer = (command: string): Reply => {
+        if (command === "echo $BASH_VERSION") return ok(shell);
+        if (command === CURL_QUESTION)
+          return ok(installed.curl === undefined ? "" : "/usr/bin/curl\n");
+        if (command === "where curl 2>nul")
+          return installed.curl === undefined
+            ? { stdout: "", stderr: "INFO: Could not find files", exitCode: 1 }
+            : ok("C:\\Windows\\System32\\curl.exe\r\n");
+        // A shell names the missing program, so this reply mentions curl too.
+        if (command === OPTIONS_QUESTION)
+          return installed.curl === undefined
+            ? { ...ok("bash: curl: command not found\n"), exitCode: 127 }
+            : ok(installed.curl);
+        if (command === "command -v wget || true")
+          return ok(installed.wget ? "/usr/bin/wget\n" : "");
+        if (command.includes("hackerai-powershell-ready"))
+          return installed.powershell
+            ? ok("hackerai-powershell-ready")
+            : { stdout: "", stderr: "not found", exitCode: 127 };
+        return gitBashMountResult(command) ?? ok();
+      };
+      sandbox.commands.run = jest.fn(async (command: string) => {
+        sent.push({ command, at: Date.now() });
+        await new Promise((resolve) => setTimeout(resolve, ROUND_MS));
+        return answer(command);
+      });
+      const download = async () => {
+        const startedAt = Date.now();
+        const from = sent.length;
+        const settled = sandbox.files.downloadFromUrl(URL, DEST).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        await jest.advanceTimersByTimeAsync(60_000);
+        const error = await settled;
+        const transfer = sent.slice(from).find((c) => isTransfer(c.command));
+        return {
+          error,
+          transfer: transfer?.command,
+          rounds: transfer && (transfer.at - startedAt) / ROUND_MS,
+        };
+      };
+      return { sandbox, download };
+    }
+
+    it.each([
+      ["macOS", 1, 0],
+      ["Linux", 1, 0],
+      ["Windows cmd", 2, 0],
+      // The path belongs to one destination, so it is asked every time.
+      ["Windows Git Bash", 2, 1],
+    ] as const)(
+      "starts a %s download after %i round(s), then %i once answers are known",
+      async (name, first, later) => {
+        const { download } = freshComputer(name, { curl: CURL_OPTIONS });
+        for (const rounds of [first, later]) {
+          const result = await download();
+          expect(result).toMatchObject({ error: undefined, rounds });
+          expect(result.transfer).toContain(
+            "--retry-all-errors --retry-connrefused",
+          );
+          expect(result.transfer!.includes("--ssl-no-revoke")).toBe(
+            name.startsWith("Windows"),
+          );
+        }
+      },
+    );
+
+    it.each([
+      ["Linux", { wget: true }, "wget -q"],
+      ["Windows Git Bash", { powershell: true }, "powershell.exe -NoLogo"],
+      ["Windows cmd", { powershell: true }, "powershell -NoLogo"],
+      // Prints its whole help for "all", without the newer options.
+      ["Linux", { curl: "--retry <num>" }, "curl -fsSL --retry 3"],
+    ] as const)(
+      "falls back on %s with %j",
+      async (name, installed, transfer) => {
+        const { download } = freshComputer(name, installed);
+        const result = await download();
+        expect(result.error).toBeUndefined();
+        expect(result.transfer).toContain(transfer);
+        expect(result.transfer).not.toMatch(/--retry-(all-errors|connref)/);
+      },
+    );
+
+    it("does not remember options answered by a curl that was missing", async () => {
+      const installed: Parameters<typeof freshComputer>[1] = {};
+      const { download } = freshComputer("Windows Git Bash", installed);
+      expect((await download()).error).toMatchObject({
+        message: expect.stringContaining("No supported Windows"),
+      });
+      installed.curl = CURL_OPTIONS;
+      expect((await download()).transfer).toContain("--ssl-no-revoke");
+    });
+
+    /** Git Bash with a known shell; the test ends each question itself. */
+    function openQuestions(signal?: AbortSignal) {
+      const { sandbox } = freshComputer("Windows Git Bash", {});
+      (sandbox as any).shellKind = "bash";
+      const open = new Map<
+        string,
+        { resolve: (reply: Reply) => void; reject: (error: unknown) => void }
+      >();
+      const sent: string[] = [];
+      sandbox.commands.run = jest.fn((command: string, options?: any) => {
+        sent.push(command);
+        expect(options?.signal).toBe(signal);
+        return new Promise<Reply>((resolve, reject) =>
+          open.set(command, { resolve, reject }),
+        );
+      });
+      const settled = jest.fn();
+      const result = sandbox.files
+        .downloadFromUrl(URL, DEST, { signal })
+        .catch((error: unknown) => error)
+        .finally(settled);
+      return { sandbox, sent, open, settled, result };
+    }
+    const QUESTIONS = [PATH_QUESTION, CURL_QUESTION, OPTIONS_QUESTION];
+
+    it.each([
+      [PATH_QUESTION, "shell_context"],
+      [CURL_QUESTION, "http_client"],
+    ])(
+      "reports the first failed step after every question ends: %s",
+      async (firstFailure, phase) => {
+        const { sent, open, settled, result } = openQuestions();
+        await jest.advanceTimersByTimeAsync(0);
+        expect([...sent].sort()).toEqual([...QUESTIONS].sort());
+
+        // Later steps fail first, and the reported step fails last but one.
+        const errors = new Map(
+          QUESTIONS.map((question) => [question, new Error(question)]),
+        );
+        const failing = QUESTIONS.slice(QUESTIONS.indexOf(firstFailure), 2);
+        for (const question of failing.reverse())
+          open.get(question)!.reject(errors.get(question));
+        if (!failing.includes(PATH_QUESTION))
+          open.get(PATH_QUESTION)!.resolve(ok("C:\\temp\\report.pdf\n"));
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(settled).not.toHaveBeenCalled();
+
+        open.get(OPTIONS_QUESTION)!.resolve(ok(CURL_OPTIONS));
+        const failure = await result;
+        expect(failure).toBe(errors.get(firstFailure));
+        expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+          attachment_download_phase: phase,
+          attachment_download_attempt: 0,
+        });
+        expect(sent).toHaveLength(3);
+      },
+    );
+
+    it.each([
+      ["nothing", undefined],
+      [PATH_QUESTION, "shell_context"],
+      [CURL_QUESTION, "http_client"],
+      [OPTIONS_QUESTION, "curl_capabilities"],
+    ])(
+      "waits for every question to stop, with %s unconfirmed",
+      async (unconfirmed, phase) => {
+        const controller = new AbortController();
+        const { sent, open, settled, result } = openQuestions(
+          controller.signal,
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        controller.abort();
+        const last = phase ? unconfirmed : OPTIONS_QUESTION;
+        for (const question of QUESTIONS)
+          if (question !== last)
+            open.get(question)!.resolve({ ...ok(), exitCode: 130 });
+        await jest.advanceTimersByTimeAsync(10_000);
+        expect(settled).not.toHaveBeenCalled();
+
+        if (phase)
+          open.get(last)!.reject(new Error("cancellation not acknowledged"));
+        else open.get(last)!.resolve({ ...ok(), exitCode: 130 });
+        const failure = await result;
+        if (phase) {
+          // The staging caller must not mistake this for a clean Stop.
+          expect(failure).toBeInstanceOf(AttachmentCommandCleanupError);
+          expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+            attachment_download_phase: phase,
+          });
+        } else expect(failure).toBe(controller.signal.reason);
+        expect(sent).toHaveLength(3);
+      },
+    );
+
+    it.each([
+      [CURL_QUESTION, "http_client"],
+      [OPTIONS_QUESTION, "curl_capabilities"],
+    ])(
+      "reports Desktop's own unconfirmed Stop, from %s, before an ordinary path error",
+      async (refusedQuestion, phase) => {
+        const { sandbox, open, result } = openQuestions();
+        await jest.advanceTimersByTimeAsync(0);
+        // Desktop refuses new commands with this result until it is reopened.
+        const refused = { ...ok(), exitCode: -1 };
+        (sandbox as any).commandReceipts.set(refused, {
+          desktopStopUnconfirmed: true,
+        });
+        open.get(PATH_QUESTION)!.reject(new Error("path failed"));
+        for (const question of [CURL_QUESTION, OPTIONS_QUESTION])
+          open
+            .get(question)!
+            .resolve(question === refusedQuestion ? refused : ok("curl"));
+        const failure = await result;
+        expect(isDesktopStopUnconfirmed(failure)).toBe(true);
+        expect(getAttachmentDownloadFailureContext(failure)).toMatchObject({
+          attachment_download_phase: phase,
+        });
+        expect((sandbox as any).curlCaps).toBeNull();
+      },
+    );
+  });
+
   describe("Windows file download shell-context stage diagnostics", () => {
     const SHELL_PROBE = "echo $BASH_VERSION";
     const URL = "https://private.example/object?X-Amz-Signature=PRIVATE_TOKEN";
@@ -11047,6 +11417,9 @@ describe("CentrifugoSandbox", () => {
         attachment_download_shell_context_detect_result: detect,
       }),
     });
+    // Asked together once the shell is known, in no particular order.
+    const askedAfterShell = (dest: string) =>
+      [cygpath(dest), "command -v curl || true", "curl --help all 2>&1"].sort();
     // No cached shell, mount or HTTP client: every setup call is actually run.
     function windowsSandbox(
       run: (command: string) => Promise<unknown> | unknown,
@@ -11075,7 +11448,7 @@ describe("CentrifugoSandbox", () => {
       ["native_path_conversion", "exits", undefined],
       ["native_path_conversion", "exits_sentinel", undefined],
     ] as const)(
-      "records the actual %s call when its command %s, without later setup",
+      "records the actual %s call when its command %s, without a transfer",
       async (expectedStage, outcome, detect) => {
         const original = Object.freeze(new Error("PRIVATE_SETUP_REJECTION"));
         const failing =
@@ -11090,7 +11463,8 @@ describe("CentrifugoSandbox", () => {
             };
           }
           if (command === SHELL_PROBE) return bash;
-          throw new Error("unexpected later command");
+          // The curl questions fail too; the path failure is still reported.
+          throw new Error("PRIVATE_LATER_STEP_REJECTION");
         });
         const failure = await sandbox.files
           .downloadFromUrl(URL, DEST)
@@ -11107,11 +11481,10 @@ describe("CentrifugoSandbox", () => {
           expect(checkpointFailureOrigin(failure)).toBe(
             "windows_path_missing_utility",
           );
-        // Shell and path setup keep their order; no HTTP client or transfer runs.
-        expect(commands).toEqual(
-          expectedStage === "detect_shell"
-            ? [SHELL_PROBE]
-            : [SHELL_PROBE, cygpath(DEST)],
+        // Nothing is asked before the shell is known, and no transfer runs.
+        expect(commands[0]).toBe(SHELL_PROBE);
+        expect(commands.slice(1).sort()).toEqual(
+          expectedStage === "detect_shell" ? [] : askedAfterShell(DEST),
         );
         const context = getAttachmentDownloadFailureContext(failure);
         expect(context).toMatchObject({
@@ -11216,12 +11589,8 @@ describe("CentrifugoSandbox", () => {
       expect(
         await sandbox.files.downloadFromUrl(URL, DEST).catch((e) => e),
       ).toBe(reused);
-      expect(commands).toEqual([
-        SHELL_PROBE,
-        SHELL_PROBE,
-        cygpath(DEST),
-        "command -v curl || true",
-      ]);
+      expect(commands.slice(0, 2)).toEqual([SHELL_PROBE, SHELL_PROBE]);
+      expect(commands.slice(2).sort()).toEqual(askedAfterShell(DEST));
       expect(getAttachmentDownloadFailureContext(reused)).toMatchObject({
         attachment_download_phase: "http_client",
         attachment_download_attempt: 0,
@@ -11253,11 +11622,10 @@ describe("CentrifugoSandbox", () => {
       await jest.advanceTimersByTimeAsync(0);
       // The second call entered path conversion while the first still awaits
       // its shell probe; the first then fails with its own stage.
-      expect(commands).toEqual([
-        SHELL_PROBE,
-        SHELL_PROBE,
-        cygpath("/tmp/hackerai-upload/second.pdf"),
-      ]);
+      expect(commands.slice(0, 2)).toEqual([SHELL_PROBE, SHELL_PROBE]);
+      expect(commands.slice(2).sort()).toEqual(
+        askedAfterShell("/tmp/hackerai-upload/second.pdf"),
+      );
       rejectShell(shellFailure);
       expect(await first).toBe(shellFailure);
       rejectPath(pathFailure);
@@ -13177,11 +13545,20 @@ describe("CentrifugoSandbox", () => {
       };
       return { sandbox, rejections, nextReceiver };
     }
+    /** Leaves curl detection as the only question this download asks. */
+    const rememberCurlOptions = (sandbox: CentrifugoSandbox) => {
+      (sandbox as any).curlCaps = {
+        retryAllErrors: true,
+        retryConnrefused: true,
+        sslNoRevoke: false,
+      };
+    };
     // Attempt 1 never subscribes; attempt 2 publishes and reaches its deadline.
     async function exhaustSetupProbe(
       sandbox: CentrifugoSandbox,
       nextReceiver: ReturnType<typeof receiverSandbox>["nextReceiver"],
     ) {
+      rememberCurlOptions(sandbox);
       const failure = sandbox.files
         .downloadFromUrl(PRIVATE_URL, PRIVATE_PATH)
         .catch((error: unknown) => error);
@@ -13515,18 +13892,15 @@ describe("CentrifugoSandbox", () => {
       const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
       try {
         const { sandbox, rejections, nextReceiver } = receiverSandbox();
+        rememberCurlOptions(sandbox);
         const download = sandbox.files.downloadFromUrl(
           PRIVATE_URL,
           PRIVATE_PATH,
         );
         await nextReceiver();
         await jest.advanceTimersByTimeAsync(35_500);
-        // Curl path, curl capabilities, then the download itself.
-        for (const stdout of [
-          "/usr/bin/curl\n",
-          "--retry-all-errors --retry-connrefused\n",
-          "",
-        ]) {
+        // Curl path, then the download itself.
+        for (const stdout of ["/usr/bin/curl\n", ""]) {
           const { sub } = await nextReceiver();
           sub.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
@@ -13562,6 +13936,7 @@ describe("CentrifugoSandbox", () => {
             return "mock-jwt-token";
           });
         const { sandbox, rejections, nextReceiver } = receiverSandbox();
+        rememberCurlOptions(sandbox);
         const failure = sandbox.files
           .downloadFromUrl(PRIVATE_URL, PRIVATE_PATH)
           .catch((error: unknown) => error);
@@ -13595,6 +13970,7 @@ describe("CentrifugoSandbox", () => {
 
     it("preserves a setup Stop reason without marking an attempt or receiver", async () => {
       const { sandbox, nextReceiver } = receiverSandbox();
+      rememberCurlOptions(sandbox);
       const controller = new AbortController();
       const reason = Object.freeze(new Error("PRIVATE_STOP"));
       const failure = sandbox.files
@@ -14562,7 +14938,8 @@ describe("CentrifugoSandbox", () => {
         "No supported Windows attachment transfer client is available",
       );
       expect(sandbox.files.write).not.toHaveBeenCalled();
-      expect(run).toHaveBeenCalledTimes(4);
+      // Two curl questions, then each PowerShell candidate once.
+      expect(run).toHaveBeenCalledTimes(5);
     });
 
     it("retries a transient DNS failure but does not repeat a resolver thread failure", async () => {
@@ -14646,8 +15023,7 @@ describe("CentrifugoSandbox", () => {
         "/tmp/hackerai-upload/image.png",
       );
 
-      expect(run).toHaveBeenNthCalledWith(
-        1,
+      expect(run).toHaveBeenCalledWith(
         "where curl 2>nul",
         {
           displayName: "",
@@ -14925,19 +15301,16 @@ describe("CentrifugoSandbox", () => {
           hostname: "devbox",
         },
       });
-      const run = jest
-        .fn()
-        .mockResolvedValueOnce({
-          stdout: "/snap/bin/curl\n",
-          stderr: "",
-          exitCode: 0,
-        })
-        .mockResolvedValueOnce({
-          stdout: "/usr/bin/wget\n",
-          stderr: "",
-          exitCode: 0,
-        })
-        .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 });
+      const replies: Record<string, string> = {
+        "command -v curl || true": "/snap/bin/curl\n",
+        "curl --help all 2>&1": "--retry-all-errors --retry-connrefused\n",
+        "command -v wget || true": "/usr/bin/wget\n",
+      };
+      const run = jest.fn(async (command: string) => ({
+        stdout: replies[command] ?? "",
+        stderr: "",
+        exitCode: 0,
+      }));
       (sandbox as any).commands.run = run;
 
       try {
@@ -14946,8 +15319,7 @@ describe("CentrifugoSandbox", () => {
           "/tmp/hackerai-upload/image.png",
         );
 
-        expect(run).toHaveBeenNthCalledWith(
-          1,
+        expect(run).toHaveBeenCalledWith(
           "command -v curl || true",
           {
             displayName: "",
@@ -14957,8 +15329,7 @@ describe("CentrifugoSandbox", () => {
           "sandbox_setup",
           "curl_detection",
         );
-        expect(run).toHaveBeenNthCalledWith(
-          2,
+        expect(run).toHaveBeenCalledWith(
           "command -v wget || true",
           {
             displayName: "",
@@ -14968,8 +15339,7 @@ describe("CentrifugoSandbox", () => {
           "sandbox_setup",
           "wget_detection",
         );
-        expect(run).toHaveBeenNthCalledWith(
-          3,
+        expect(run).toHaveBeenLastCalledWith(
           expect.stringContaining("wget -q --tries=3 --waitretry=1"),
           expect.objectContaining({
             displayName: "Downloading: image.png",
@@ -15190,20 +15560,15 @@ describe("CentrifugoSandbox", () => {
           hostname: "devbox",
         },
       });
-      const run = jest
-        .fn()
-        .mockResolvedValueOnce({
-          stdout: "/snap/bin/curl\n",
-          stderr: "",
-          exitCode: 0,
-        })
-        .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 })
-        .mockResolvedValueOnce({
-          stdout: "--retry-all-errors --retry-connrefused\n",
-          stderr: "",
-          exitCode: 0,
-        })
-        .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 });
+      const replies: Record<string, string> = {
+        "command -v curl || true": "/snap/bin/curl\n",
+        "curl --help all 2>&1": "--retry-all-errors --retry-connrefused\n",
+      };
+      const run = jest.fn(async (command: string) => ({
+        stdout: replies[command] ?? "",
+        stderr: "",
+        exitCode: 0,
+      }));
       (sandbox as any).commands.run = run;
 
       await sandbox.files.downloadFromUrl(
@@ -15211,8 +15576,7 @@ describe("CentrifugoSandbox", () => {
         "/tmp/hackerai-upload/image.png",
       );
 
-      expect(run).toHaveBeenNthCalledWith(
-        4,
+      expect(run).toHaveBeenLastCalledWith(
         expect.stringContaining("curl -fsSL"),
         expect.objectContaining({
           displayName: "Downloading: image.png",
@@ -15705,6 +16069,136 @@ describe("CentrifugoSandbox", () => {
         const { error, event } = await failUpload(refused, options);
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      const unresolved =
+        "curl: (6) Could not resolve host: storage.example.com\r\n";
+      const resolveEvent = { ...curlEvent, exit_code: 6 };
+
+      it.each<[string, boolean, string, string]>([
+        ["Git Bash, upload host", false, unresolved, "upload_host"],
+        ["cmd, upload host", true, unresolved, "upload_host"],
+        [
+          "Git Bash, another host",
+          false,
+          "curl: (6) Could not resolve host: proxy.private.example\r\n",
+          "other_host",
+        ],
+        [
+          "cmd, another host",
+          true,
+          "curl: (6) Could not resolve host: proxy.private.example\r\n",
+          "other_host",
+        ],
+        ["multiple lines", false, unresolved + unresolved, "unclassified"],
+        [
+          "unparseable",
+          true,
+          `private stderr C:\\private\\report-secret.txt ${url}`,
+          "unclassified",
+        ],
+      ])(
+        "reports only the Desktop Windows curl 6 hint (%s)",
+        async (_, cmd, stderr, hint) => {
+          const options = { cmd, exitCode: 6 };
+          const { error, serialized, event } = await failUpload(
+            stderr,
+            options,
+          );
+          const local = await failUpload(stderr, {
+            ...options,
+            desktop: false,
+          });
+          expect(event).toEqual({
+            ...resolveEvent,
+            desktop_upload_resolve_hint_v1: hint,
+          });
+          expect(local.event).toEqual({
+            ...resolveEvent,
+            sandbox_type: "local",
+          });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 6,
+          });
+          expect(serialized).not.toMatch(
+            /private|secret|example|proxy|Amz|Could not/,
+          );
+        },
+      );
+
+      it.each([
+        [
+          "POSIX",
+          { platform: "linux" },
+          { ...resolveEvent, platform: "posix" },
+        ],
+        [
+          "PowerShell",
+          { client: "powershell" },
+          { ...commandFailed, http_client: "powershell", exit_code: 6 },
+        ],
+        ["exit 56", { exitCode: 56 }, { ...resolveEvent, exit_code: 56 }],
+      ])("adds no resolve hint for %s", async (_, options, expected) => {
+        const { error, event } = await failUpload(unresolved, {
+          exitCode: 6,
+          ...options,
+        });
+        expect(event).toEqual(expected);
+        expect(error).toMatchObject({ exitCode: expected.exit_code });
+      });
+
+      it("takes the resolve hint from the PUT and still runs the separate probe", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const { sandbox } = createWindowsBashSandbox();
+        (sandbox as any).connectionInfo.isDesktop = true;
+        const host = "qa-bucket.s3.us-east-1.amazonaws.com";
+        (sandbox as any).commands.run = jest.fn(async (command: string) =>
+          command.includes("--head")
+            ? {
+                stdout: "private invalid probe output",
+                stderr: "curl: (6) Could not resolve host: other.example\n",
+                exitCode: 6,
+              }
+            : {
+                stdout: "",
+                stderr: `curl: (6) Could not resolve host: ${host}\r\n`,
+                exitCode: 6,
+              },
+        );
+        try {
+          await expect(
+            sandbox.files.uploadToUrl(
+              "C:/private/file.txt",
+              `https://${host}/private-key?X-Amz-Signature=secret`,
+              "text/plain",
+            ),
+          ).rejects.toMatchObject({ exitCode: 6 });
+          const serialized = warn.mock.calls.map(([, value]) => String(value));
+          expect(serialized.map((value) => JSON.parse(value))).toEqual([
+            { ...resolveEvent, desktop_upload_resolve_hint_v1: "upload_host" },
+            {
+              level: "warn",
+              event: "sandbox_file_upload_network_diagnostic",
+              diagnostic_version: 1,
+              sandbox_type: "desktop",
+              platform: "windows",
+              shell: "windows-bash",
+              upload_exit_code: 6,
+              command_exit_code: 6,
+              probe_status: "invalid_response",
+              curl_version: null,
+              tls_backend: null,
+              probes: [],
+            },
+          ]);
+          expect(serialized.join()).not.toMatch(
+            /private|secret|example|qa-bucket|amazonaws|Could not/,
+          );
+        } finally {
+          warn.mockRestore();
+        }
       });
 
       const forbidden = "curl: (22) The requested URL returned error: 403\r\n";
@@ -16809,24 +17303,23 @@ describe("CentrifugoSandbox", () => {
           hostname: "devbox",
         },
       });
-      const run = jest
-        .fn()
-        .mockRejectedValueOnce(
-          new Error(
+      let detections = 0;
+      const run = jest.fn(async (command: string) => {
+        if (command === "command -v curl || true" && ++detections === 1)
+          throw new Error(
             "Command timeout after 35000ms [connected: 75ms, subscribed: 75ms, published: 104ms, firstMsg: no] connectionId=conn-1",
-          ),
-        )
-        .mockResolvedValueOnce({
-          stdout: "/usr/bin/curl\n",
+          );
+        return {
+          stdout:
+            command === "command -v curl || true"
+              ? "/usr/bin/curl\n"
+              : command === "curl --help all 2>&1"
+                ? "--retry-all-errors --retry-connrefused\n"
+                : "",
           stderr: "",
           exitCode: 0,
-        })
-        .mockResolvedValueOnce({
-          stdout: "--retry-all-errors --retry-connrefused\n",
-          stderr: "",
-          exitCode: 0,
-        })
-        .mockResolvedValueOnce({ stdout: "", stderr: "", exitCode: 0 });
+        };
+      });
       (sandbox as any).commands.run = run;
 
       try {
@@ -16839,30 +17332,20 @@ describe("CentrifugoSandbox", () => {
         await promise;
 
         expect(run).toHaveBeenCalledTimes(4);
-        expect(run).toHaveBeenNthCalledWith(
-          1,
-          "command -v curl || true",
-          {
-            displayName: "",
-            timeoutMs: 30000,
-          },
-          undefined,
-          "sandbox_setup",
-          "curl_detection",
+        expect(
+          run.mock.calls.filter(
+            ([command]) => command === "command -v curl || true",
+          ),
+        ).toEqual(
+          Array(2).fill([
+            "command -v curl || true",
+            { displayName: "", timeoutMs: 30000 },
+            undefined,
+            "sandbox_setup",
+            "curl_detection",
+          ]),
         );
-        expect(run).toHaveBeenNthCalledWith(
-          2,
-          "command -v curl || true",
-          {
-            displayName: "",
-            timeoutMs: 30000,
-          },
-          undefined,
-          "sandbox_setup",
-          "curl_detection",
-        );
-        expect(run).toHaveBeenNthCalledWith(
-          4,
+        expect(run).toHaveBeenLastCalledWith(
           expect.stringContaining("curl -fsSL"),
           {
             displayName: "Downloading: image.png",
@@ -17679,7 +18162,6 @@ describe("CentrifugoSandbox", () => {
           "Git Bash when available, otherwise cmd.exe /C",
         );
         expect(context).toContain(WINDOWS_COMMAND_SHELL_GUIDANCE);
-        expect(context).not.toContain("Commands are invoked via cmd.exe /C");
       },
     );
 

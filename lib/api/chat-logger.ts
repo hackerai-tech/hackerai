@@ -5,7 +5,9 @@ import {
 } from "@/lib/experiments/agent-model-context";
 import {
   agentRunEventUuid,
+  agentRunRegionProperties,
   modelRecoveryAnalyticsProperties,
+  type AgentRunRegions,
 } from "@/lib/analytics/agent-run-reporting";
 import {
   localRecoveryAnalyticsProperties,
@@ -16,10 +18,6 @@ import {
   resumeAnalyticsProperties,
   type AgentResumeTrigger,
 } from "@/lib/chat/manual-agent-resume";
-import {
-  FREE_ASK_DEEPSEEK_1214_KEY,
-  FREE_ASK_MODEL_OUTCOME_EVENT,
-} from "@/lib/experiments/free-ask-deepseek-1214";
 import { parseCloudAcquisitionStage } from "@/lib/ai/tools/utils/cloud-acquisition-budget";
 /**
  * Chat Handler Wide Event Logger
@@ -50,6 +48,7 @@ import type {
 } from "@/types";
 import { isSubscriptionTier } from "@/types";
 import type { ChatSDKError } from "@/lib/errors";
+import type { ModerationTiming } from "@/lib/moderation";
 import type { PostHog } from "posthog-node";
 import { after } from "next/server";
 import { phLogger } from "@/lib/posthog/server";
@@ -1624,6 +1623,8 @@ type AgentCompletionAnalyticsArgs = {
   projectId?: string;
   /** Added by run reporting: general-delegation tools were available. */
   generalDelegationAvailable?: boolean;
+  /** Added by run reporting. */
+  regions?: AgentRunRegions;
 };
 
 export function captureAgentRun({
@@ -1698,6 +1699,7 @@ export function captureAgentRun({
   resumeTrigger,
   projectId,
   generalDelegationAvailable,
+  regions,
 }: Omit<
   AgentCompletionAnalyticsArgs,
   | "endpoint"
@@ -1866,6 +1868,7 @@ export function captureAgentRun({
       chat_id: chatId,
       ...(projectId && { project_id: projectId }),
       ...(generalDelegationAvailable && { subagent_available: true }),
+      ...agentRunRegionProperties(regions),
       outcome,
       ...(outcome === "aborted" &&
         abortSource && { abort_source: abortSource }),
@@ -2055,59 +2058,6 @@ export function captureAgentCompletionAnalytics(
     args.hasResponseContent &&
     !args.stepLimitTelemetry?.stepLimitReached &&
     args.finishReason === "stop";
-  if (args.experiment?.key === FREE_ASK_DEEPSEEK_1214_KEY) {
-    try {
-      posthog?.capture({
-        distinctId: userId,
-        event: FREE_ASK_MODEL_OUTCOME_EVENT,
-        properties: {
-          ...getExperimentAnalyticsProperties(args.experiment),
-          ...args.usageMeasurement,
-          chat_id: args.chatId,
-          message_id: args.responseMessageId ?? args.experiment.requestId,
-          mode,
-          subscription_tier: subscription,
-          outcome,
-          has_response_content: args.hasResponseContent,
-          natural_completion: naturalCompletion,
-          natural_completion_version: 2,
-          duration_ms:
-            args.experiment.startedAt === undefined
-              ? undefined
-              : Math.max(0, Date.now() - args.experiment.startedAt),
-          time_to_first_chunk_ms:
-            args.experiment.startedAt !== undefined &&
-            args.experiment.firstModelChunkAt !== undefined
-              ? Math.max(
-                  0,
-                  args.experiment.firstModelChunkAt - args.experiment.startedAt,
-                )
-              : undefined,
-          request_to_first_model_chunk_ms: args.requestToFirstModelChunkMs,
-          active_model_stream_duration_ms: args.activeModelStreamDurationMs,
-          selected_model: args.selectedModel,
-          configured_model: args.configuredModelId,
-          response_model: args.responseModel,
-          fallback_served: args.fallbackServed,
-          finish_reason: args.finishReason,
-          abort_source: args.abortSource,
-          provider_error_category: args.providerErrorCategory,
-          provider_error_status_code: args.providerErrorStatusCode,
-          provider_recovery_attempts: args.providerRecoveryAttempts,
-          provider_recovery_succeeded: args.providerRecoverySucceeded,
-          handled_tool_failure_count: args.handledToolFailureCount,
-          step_limit_reached:
-            args.stepLimitTelemetry?.stepLimitReached ?? false,
-          sandbox_type: sandboxInfo?.type,
-          sandbox_provider: sandboxInfo?.provider,
-          $insert_id: `${args.experiment.requestId}:free-ask-1214-outcome`,
-          $process_person_profile: false,
-        },
-      });
-    } catch {
-      // Outcome reporting must not interrupt persistence or billing.
-    }
-  }
   // A successful response with content is activation evidence; metered cost
   // alone also occurs on failed requests. Keep this separate from
   // task-completion claims. One rule qualifies both events below.
@@ -2292,6 +2242,7 @@ export function captureAgentCompletionAnalytics(
     resumeTrigger: args.resumeTrigger,
     projectId: args.projectId,
     generalDelegationAvailable: args.generalDelegationAvailable,
+    regions: args.regions,
   });
 }
 
@@ -2327,6 +2278,7 @@ export function captureUsageCost({
   canceledUsageRecovery,
   usageLog,
   subagent,
+  moderationTiming,
 }: {
   cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
   usageMeasurement?: ReturnType<
@@ -2365,6 +2317,8 @@ export function captureUsageCost({
   usageLog?: UsageLogPersistence | "not_applicable";
   /** Child execution costs are separate records; never add them to the parent. */
   subagent?: { id: string; parentTriggerRunId: string };
+  /** The moderation call this request waited for before its first model call. */
+  moderationTiming?: ModerationTiming;
 }) {
   if (!posthog) return;
   const settlementId = usageSettlementId ?? usageSettlement?.id;
@@ -2470,6 +2424,10 @@ export function captureUsageCost({
       cache_read_tokens: usage.cacheReadTokens ?? 0,
       cache_write_tokens: usage.cacheWriteTokens ?? 0,
       cost_source: usage.costSource,
+      ...(moderationTiming && {
+        moderation_wait_ms: moderationTiming.waitMs,
+        moderation_failed: moderationTiming.failed,
+      }),
       ...(analyticsRequestContext?.posthogSessionId && {
         $session_id: analyticsRequestContext.posthogSessionId,
       }),

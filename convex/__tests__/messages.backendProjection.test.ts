@@ -41,7 +41,6 @@ jest.mock("convex/values", () => {
 });
 jest.mock("../_generated/api", () => ({
   internal: {
-    messages: { verifyChatOwnership: "internal.messages.verifyChatOwnership" },
     s3Cleanup: {
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
     },
@@ -159,6 +158,38 @@ function createPaginatedHistoryCtx(
 describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+  });
+
+  it("reports the messages a Stop ended, but not a reply that finished on its own", async () => {
+    const row = (seq: number, role: "user" | "assistant", extra: object) => ({
+      _id: `doc-${seq}` as Id<"messages">,
+      _creationTime: seq * 1_000,
+      id: `msg-${seq}`,
+      chat_id: CHAT_ID,
+      user_id: USER_ID,
+      role,
+      parts: [{ type: "text", text: `Turn ${seq}` }],
+      ...extra,
+    });
+    const { ctx } = createPaginatedHistoryCtx([
+      row(4, "user", {}),
+      row(3, "user", { user_stopped: true }),
+      row(2, "assistant", { user_stopped: true }),
+      row(1, "assistant", { user_stopped: true, finish_reason: "stop" }),
+    ]);
+    const { getMessagesPageForBackend } = await import("../messages");
+
+    const { page } = await getMessagesPageForBackend.handler(ctx, {
+      serviceKey: SERVICE_KEY,
+      chatId: CHAT_ID,
+      userId: USER_ID,
+      paginationOpts: { numItems: 24, cursor: null },
+    });
+
+    expect(page.filter((m) => m.user_stopped).map((m) => m.id)).toEqual([
+      "msg-3",
+      "msg-2",
+    ]);
   });
 
   it("stops at stopAtMessageId, bounds the index scan, skips pre-compaction files, and cuts bytes by >85%", async () => {

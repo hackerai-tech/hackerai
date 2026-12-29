@@ -40,6 +40,14 @@ const FAILED_COMMAND_CLEANUP_RETRY_MAX_MS = 30_000;
 const MAX_FAILED_COMMAND_CLEANUP_ATTEMPTS = 6;
 const RECORD_CHECKPOINT_INTERVAL_MS = 10_000;
 const RECORD_CHECKPOINT_WAIT_MS = 2_000;
+/** How long a slow save may hold back a request to the user. */
+const RECORD_SUSPEND_WAIT_MS = 4_000;
+/**
+ * How long a save left open behind its result may hold back the next request.
+ * The computer gives up on an unanswered subscription after 5 s, reconnects
+ * and proves itself again: about 6 to 7 s in all.
+ */
+const LATE_SAVE_WAIT_MS = 10_000;
 export const START_CHECKPOINT_DELAY_MS = 3_000;
 
 type RecordCheckpointIssueReason =
@@ -133,12 +141,25 @@ export interface CreateSessionOpts {
   };
 }
 
+/** Stop came before the request was sent, so nothing ran. */
+export class StoppedBeforeRequestError extends Error {
+  constructor() {
+    super("The request was not sent because the run was stopped.");
+    this.name = "StoppedBeforeRequestError";
+  }
+}
+
 type RecordWork = {
   sessionId: string;
   pending: Set<Promise<void>>;
   checkpoints: Set<Promise<void>>;
   checkpointWaiters: Set<() => void>;
   retention: Set<AbortController>;
+  /** Aborted once the computer is gone: these writes can only time out. */
+  computerGone: AbortController;
+  /** The removed command whose last save is still open, for a later read. */
+  finished?: PtySession;
+  finishedAt?: number;
 };
 
 interface InternalSession extends PtySession {
@@ -239,22 +260,117 @@ export class PtySessionManager {
     chatId: string,
     sessionId: string,
   ): Promise<boolean> {
-    const groups = [...(this.recordWork.get(chatId) ?? [])].filter(
-      (work) => work.sessionId === sessionId,
+    return this.waitForCheckpoints(
+      [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.sessionId === sessionId,
+      ),
+      RECORD_CHECKPOINT_WAIT_MS,
     );
+  }
+
+  /**
+   * The user's computer is gone for the rest of this run, so an open record
+   * write ends only at its transport deadline, about a minute later. Let
+   * closeAll stop waiting for them. They are neither canceled nor sent again.
+   */
+  stopWaitingForRecords(chatId: string): void {
+    for (const work of [
+      ...(this.recordWork.get(chatId) ?? []),
+      ...[...(this.chats.get(chatId)?.values() ?? [])].map(
+        (session) => session.recordWork,
+      ),
+    ])
+      work.computerGone.abort();
+  }
+
+  /**
+   * A command that finished and was removed while its last save is still open.
+   * Its record cannot be read yet, but its output and exit are still here.
+   */
+  finishedWhileSaving(
+    chatId: string,
+    sessionId: string,
+  ): PtySession | undefined {
+    return [...(this.recordWork.get(chatId) ?? [])].find(
+      (work) => work.sessionId === sessionId && work.checkpoints.size > 0,
+    )?.finished;
+  }
+
+  /**
+   * Let saves that were left open behind their results settle. Call it before
+   * anything new is sent to the computer. If the network drops while that
+   * computer is still unsubscribing from the finished command, it drops its
+   * whole connection 5 s later, and with it a request sent in the meantime:
+   * it never runs, and its outcome is unknown. A settled save shows that the
+   * computer answers again.
+   *
+   * Throws StoppedBeforeRequestError after Stop, so that no caller can send
+   * its request by forgetting to check.
+   */
+  async waitForLateSaves(chatId: string, signal?: AbortSignal): Promise<void> {
+    const limit = Date.now() + LATE_SAVE_WAIT_MS;
+    const deadline = (work: RecordWork) =>
+      Math.min(limit, (work.finishedAt ?? 0) + LATE_SAVE_WAIT_MS);
+    // A parallel command can open its save while earlier ones are landing.
+    for (;;) {
+      if (signal?.aborted) throw new StoppedBeforeRequestError();
+      const now = Date.now();
+      const late = [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.checkpoints.size > 0 && deadline(work) > now,
+      );
+      if (!late.length) return;
+      await this.waitForCheckpoints(
+        late,
+        Math.max(...late.map(deadline)) - now,
+        signal,
+      );
+    }
+  }
+
+  /**
+   * Let the open record writes land before the run suspends. A suspension
+   * cuts their connections, which leaves a finished command without a record
+   * or recorded as "running". Stop ends the wait; closeAll still drains.
+   */
+  async finishRecordsBeforeSuspend(
+    chatId: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const deadline = Date.now() + RECORD_SUSPEND_WAIT_MS;
+    // A parallel command can open its save while earlier ones are landing.
+    for (;;) {
+      const open = [...(this.recordWork.get(chatId) ?? [])].filter(
+        (work) => work.checkpoints.size > 0,
+      );
+      if (!open.length) return;
+      if (await this.waitForCheckpoints(open, deadline - Date.now(), signal))
+        return;
+    }
+  }
+
+  /** Resolves true if a write is still open at the deadline or on abort. */
+  private async waitForCheckpoints(
+    groups: RecordWork[],
+    timeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     const pending = () => groups.some((work) => work.checkpoints.size > 0);
     if (!pending()) return false;
+    if (signal?.aborted) return true;
     return new Promise<boolean>((resolve) => {
       const finish = (stillPending: boolean) => {
         clearTimeout(timer);
+        signal?.removeEventListener("abort", giveUp);
         for (const work of groups) work.checkpointWaiters.delete(notify);
         resolve(stillPending);
       };
+      const giveUp = () => finish(true);
       const notify = () => {
         // Coalesced writes stay owned by the same group until its final save.
         if (!pending()) finish(false);
       };
-      const timer = setTimeout(() => finish(true), RECORD_CHECKPOINT_WAIT_MS);
+      const timer = setTimeout(giveUp, timeoutMs);
+      signal?.addEventListener("abort", giveUp, { once: true });
       for (const work of groups) work.checkpointWaiters.add(notify);
       // Timeout removes observers even if the underlying transport never settles.
       notify();
@@ -347,6 +463,7 @@ export class PtySessionManager {
           checkpoints: new Set(),
           checkpointWaiters: new Set(),
           retention: new Set(),
+          computerGone: new AbortController(),
         },
         recordQueue: Promise.resolve(),
         recordWriting: false,
@@ -553,7 +670,17 @@ export class PtySessionManager {
     await this.killAndRemove(session, "close");
   }
 
-  async closeAll(chatId: string): Promise<void> {
+  /**
+   * Close every terminal and wait for its record writes.
+   *
+   * `waitForLateSaves: false` leaves saves behind an already returned result
+   * open. They stay owned here, so only a caller that has a later closeAll
+   * before its process can stop may pass it.
+   */
+  async closeAll(
+    chatId: string,
+    options?: { waitForLateSaves?: boolean },
+  ): Promise<void> {
     const sessions = Array.from(this.chats.get(chatId)?.values() ?? []);
     const pending = [...(this.pendingCreates.get(chatId) ?? [])];
     const groups = new Set([
@@ -578,14 +705,41 @@ export class PtySessionManager {
     const results = await Promise.allSettled(
       sessions.map((s) => this.killAndRemove(s, "closeAll")),
     );
-    // The short checkpoint wait bounds a tool call, not receiver lifetime.
-    // Await actual transports, including coalesced final writes, under their
-    // existing deadlines. Already dispatched native work is never replayed.
-    for (const work of groups) {
-      while (work.pending.size) await Promise.allSettled([...work.pending]);
-    }
+    await this.drainRecordWork(
+      options?.waitForLateSaves === false
+        ? [...groups].filter((work) => !work.finished)
+        : groups,
+    );
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
+  }
+
+  /**
+   * Resolves once the saves left open behind their results have landed or the
+   * computer is gone. Undefined if none is open.
+   */
+  lateSaves(chatId: string): Promise<void> | undefined {
+    const late = [...(this.recordWork.get(chatId) ?? [])].filter(
+      (work) => work.finished,
+    );
+    return late.length ? this.drainRecordWork(late) : undefined;
+  }
+
+  /**
+   * The short checkpoint wait bounds a tool call, not receiver lifetime.
+   * Await actual transports, including coalesced final writes, under their
+   * existing deadlines. Already dispatched native work is never replayed.
+   * Only a computer that is gone ends the wait early, even midway.
+   */
+  private async drainRecordWork(groups: Iterable<RecordWork>): Promise<void> {
+    for (const work of groups) {
+      const { signal } = work.computerGone;
+      const gone = new Promise<void>((resolve) =>
+        signal.addEventListener("abort", () => resolve(), { once: true }),
+      );
+      while (work.pending.size && !signal.aborted)
+        await Promise.race([Promise.allSettled([...work.pending]), gone]);
+    }
   }
 
   /** At most three observations per session; a wait deadline is not a failed write. */
@@ -716,15 +870,30 @@ export class PtySessionManager {
    * Remove a completed, unexposed session without sending a redundant kill.
    * Used for ordinary non-interactive commands that finish inside the initial
    * run_terminal_cmd wait window.
+   *
+   * `waitForRecord: false` returns while the final save is still open. It stays
+   * owned here: closeAll, finishRecordsBeforeSuspend and waitForLateSaves wait
+   * for it, and until it lands finishedWhileSaving answers a later read.
    */
   async forget(
     chatId: string,
     sessionId: string,
-    options?: { skipCheckpoint?: boolean },
+    options?: { skipCheckpoint?: boolean; waitForRecord?: boolean },
   ): Promise<void> {
     const session = this.chats.get(chatId)?.get(sessionId);
     if (!session) return;
-    if (!options?.skipCheckpoint) await this.checkpoint(session);
+    if (!options?.skipCheckpoint) {
+      // create() records an exit one microtask after the handle reports it.
+      // Snapshot after that, or a finished command is saved as "running", and
+      // removing the session below would drop the write that corrects it.
+      await Promise.resolve();
+      const saved = this.checkpoint(session);
+      if (options?.waitForRecord !== false) await saved;
+      else {
+        session.recordWork.finished = session;
+        session.recordWork.finishedAt = Date.now();
+      }
+    }
     this.removeSession(session);
   }
 
@@ -796,7 +965,8 @@ export class PtySessionManager {
   }
 
   private enforceRing(session: InternalSession): void {
-    let total = session.buffer.reduce((n, c) => n + c.byteLength, 0);
+    // Reading advances the cursor. Only eviction removes bytes from the ring.
+    let total = session.receivedBytes - session.droppedBytes;
     while (total > MAX_BUFFER_BYTES && session.buffer.length > 0) {
       const first = session.buffer[0];
       const dropCount = Math.min(first.byteLength, total - MAX_BUFFER_BYTES);

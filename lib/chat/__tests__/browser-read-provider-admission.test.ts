@@ -1781,6 +1781,7 @@ describe("Agent final usage settlement with an active goal", () => {
       freeAllowance: undefined,
       runReporting: { captureCost: jest.fn() },
       captureUsageCost: noop,
+      moderationTiming: undefined,
       usageSettlementState: null,
       getUsageSettlementMidRunCount: () => 0,
       localConnectionLost: () => false,

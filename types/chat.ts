@@ -305,6 +305,7 @@ export interface SidebarTerminal {
   executionPhase?:
     | "reviewing"
     | "awaiting_approval"
+    | "approval_expired"
     | "executing"
     | "completed"
     | "failed"
@@ -346,6 +347,7 @@ export interface SidebarWebSearch {
   query: string;
   results: WebSearchResult[];
   isSearching: boolean;
+  failure?: "failed" | "stopped";
   toolCallId: string;
 }
 

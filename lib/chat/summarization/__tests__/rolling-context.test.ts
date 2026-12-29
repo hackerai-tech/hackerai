@@ -203,4 +203,107 @@ describe("buildCompactedRollingBase", () => {
 
     expect(result.effective).toBe(false);
   });
+
+  it("lazily walks getRecentCompleteModelTail without compacting discarded prefix messages or double-encoding oversized outputs", () => {
+    const actualGptTokenizer =
+      require("gpt-tokenizer") as typeof import("gpt-tokenizer");
+    const encodeCalls: string[] = [];
+    const countCalls: string[] = [];
+    let isolatedGetTail!: typeof import("../helpers").getRecentCompleteModelTail;
+    let isolatedCompact!: typeof import("../helpers").compactModelMessagesForSummarization;
+
+    jest.isolateModules(() => {
+      jest.doMock("gpt-tokenizer", () => ({
+        ...actualGptTokenizer,
+        encodeGenerator: (text: string, opts?: unknown) => {
+          encodeCalls.push(text);
+          return actualGptTokenizer.encodeGenerator(text, opts as never);
+        },
+        countTokens: (text: string, opts?: unknown) => {
+          countCalls.push(text);
+          return actualGptTokenizer.countTokens(text, opts as never);
+        },
+      }));
+      const helpers = require("../helpers") as typeof import("../helpers");
+      isolatedGetTail = helpers.getRecentCompleteModelTail;
+      isolatedCompact = helpers.compactModelMessagesForSummarization;
+    });
+
+    try {
+      const messages: ModelMessage[] = [];
+      for (let i = 0; i < 40; i++) {
+        messages.push(
+          ...toolPair(`old-${i}`, `prefix-${i} ` + "old ".repeat(2_000)),
+        );
+      }
+      const [recentCall, recentResult] = toolPair("recent", "short result");
+      messages.push(recentCall, recentResult);
+
+      const tail = isolatedGetTail(messages, 500);
+      expect(tail).toEqual([recentCall, recentResult]);
+      // Only the recent suffix and the boundary message that breaks the budget
+      // should ever be encoded, never all 40 discarded old tool outputs.
+      expect(encodeCalls.length).toBeLessThanOrEqual(2);
+
+      // Single-pass BPE on oversized tool output compaction (1 encodeGenerator, 0 full-string countTokens).
+      encodeCalls.length = 0;
+      countCalls.length = 0;
+      const oversizedOutput = "token ".repeat(6_000);
+      const compacted = isolatedCompact(toolPair("big", oversizedOutput), 100);
+      expect(compacted).toHaveLength(2);
+      const bigEncodes = encodeCalls.filter(
+        (t) => t === oversizedOutput,
+      ).length;
+      const bigCounts = countCalls.filter((t) => t === oversizedOutput).length;
+      expect(bigEncodes).toBe(1);
+      expect(bigCounts).toBe(0);
+    } finally {
+      jest.dontMock("gpt-tokenizer");
+    }
+  });
+
+  it("uses cached per-message estimation instead of re-tokenizing the full tail array once byte length exceeds maxTokens", () => {
+    const actualGptTokenizer =
+      require("gpt-tokenizer") as typeof import("gpt-tokenizer");
+    const countCalls: string[] = [];
+    let isolatedGetTail!: typeof import("../helpers").getRecentCompleteModelTail;
+    let isolatedEstimate!: typeof import("../helpers").estimateSummaryInputTokens;
+
+    jest.isolateModules(() => {
+      jest.doMock("gpt-tokenizer", () => ({
+        ...actualGptTokenizer,
+        countTokens: (text: string, opts?: unknown) => {
+          countCalls.push(text);
+          return actualGptTokenizer.countTokens(text, opts as never);
+        },
+      }));
+      const helpers = require("../helpers") as typeof import("../helpers");
+      isolatedGetTail = helpers.getRecentCompleteModelTail;
+      isolatedEstimate = helpers.estimateSummaryInputTokens;
+    });
+
+    try {
+      // 16 distinct messages: ~180 bytes each (~2,900 bytes total), ~35 tokens each (~560 tokens total).
+      // With maxTokens = 700, byte length exceeds 700 after ~4 messages while all 16 still fit the token budget.
+      const messages = Array.from({ length: 16 }, (_, idx) =>
+        user(`entry-${idx} ` + "alpha beta gamma delta ".repeat(6)),
+      );
+
+      const tail = isolatedGetTail(messages, 700);
+      expect(tail).toEqual(messages);
+      expect(isolatedEstimate(tail)).toBeLessThanOrEqual(700);
+
+      // With cached per-message estimation, no single countTokens call ever receives
+      // the full multi-message JSON array; every call is bounded to a single message piece.
+      const maxSingleMessageLen = Math.max(
+        ...messages.map((m) => JSON.stringify(m).length + 8),
+      );
+      expect(countCalls.length).toBeGreaterThan(0);
+      expect(Math.max(...countCalls.map((c) => c.length))).toBeLessThanOrEqual(
+        maxSingleMessageLen,
+      );
+    } finally {
+      jest.dontMock("gpt-tokenizer");
+    }
+  });
 });

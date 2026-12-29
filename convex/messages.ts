@@ -12,7 +12,7 @@ import {
   getAbliterationHistoryEntry,
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
-import { query, mutation, internalQuery } from "./lib/serviceFunctions";
+import { query, mutation } from "./lib/serviceFunctions";
 import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
   v,
@@ -158,18 +158,23 @@ export const getSavedFilesByChatId = query({
       .query("messages")
       .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
       .order("desc")
+      .filter((q) =>
+        q.and(
+          q.eq(q.field("role"), "assistant"),
+          q.eq(q.field("user_id"), identity.subject),
+          q.neq(q.field("is_hidden"), true),
+          q.neq(q.field("file_ids"), undefined),
+        ),
+      )
       .paginate(
-        withMessagePageReadLimit({
+        historyPageLimits({
           ...args.paginationOpts,
           numItems: Math.min(args.paginationOpts.numItems, 14),
         }),
       );
+    // A present file_ids field can still be an empty array.
     const messages = result.page.filter(
-      (message) =>
-        message.role === "assistant" &&
-        message.user_id === identity.subject &&
-        message.is_hidden !== true &&
-        (message.file_ids?.length ?? 0) > 0,
+      (message) => (message.file_ids?.length ?? 0) > 0,
     );
     const fileIds = [...new Set(messages.flatMap((m) => m.file_ids ?? []))];
     const files = await Promise.all(fileIds.map((id) => ctx.db.get(id)));
@@ -272,6 +277,18 @@ const getJsonSize = (value: unknown): number => {
 const CONVEX_DOCUMENT_MAX_BYTES = 1024 * 1024;
 const MESSAGE_DOCUMENT_TARGET_BYTES = 960 * 1024;
 const MIN_SEARCH_CONTENT_CHARS = 256;
+// Exact byte overhead added by inserting a top-level `content` field into a
+// Convex document that does not already define `content` (`"content"` key +
+// terminator, derived lazily from convex/values so tests mocking only `v` can
+// still import this module).
+let cachedContentFieldOverheadBytes: number | undefined;
+const getContentFieldOverheadBytes = (): number => {
+  if (cachedContentFieldOverheadBytes === undefined) {
+    cachedContentFieldOverheadBytes =
+      getConvexSize({ content: "" }) - getConvexSize({}) - getConvexSize("");
+  }
+  return cachedContentFieldOverheadBytes;
+};
 
 const getMessageDocumentSize = (document: Record<string, unknown>): number =>
   getDocumentSize(document as Record<string, Value>);
@@ -334,12 +351,25 @@ const sliceValidUnicodePrefix = (value: string, end: number): string => {
   return sliced;
 };
 
-const fitSearchContentToDocument = (
+export const fitSearchContentToDocument = (
   baseDocument: Record<string, unknown>,
   content: string,
+  baseSizeBytes?: number,
 ): { content?: string; fullSizeBytes: number; indexedSizeBytes?: number } => {
-  const fullDocument = { ...baseDocument, content };
-  const fullSizeBytes = getMessageDocumentSize(fullDocument);
+  // Convex document size is strictly additive over top-level fields. Reuse
+  // the caller's already-computed base document size when `baseDocument` has
+  // no `content` field instead of re-walking and UTF-8-encoding `parts` again.
+  const resolvedBaseSizeBytes =
+    baseSizeBytes !== undefined && baseDocument.content === undefined
+      ? baseSizeBytes
+      : getMessageDocumentSize({ ...baseDocument, content: undefined });
+  const contentFieldOverheadBytes = getContentFieldOverheadBytes();
+  const sizeWithContent = (candidate: string) =>
+    resolvedBaseSizeBytes +
+    contentFieldOverheadBytes +
+    getConvexSize(candidate);
+
+  const fullSizeBytes = sizeWithContent(content);
   if (fullSizeBytes <= MESSAGE_DOCUMENT_TARGET_BYTES) {
     return { content, fullSizeBytes, indexedSizeBytes: fullSizeBytes };
   }
@@ -352,10 +382,7 @@ const fitSearchContentToDocument = (
   while (low <= high) {
     const midpoint = Math.floor((low + high) / 2);
     const candidate = sliceValidUnicodePrefix(content, midpoint);
-    const candidateSize = getMessageDocumentSize({
-      ...baseDocument,
-      content: candidate,
-    });
+    const candidateSize = sizeWithContent(candidate);
 
     if (candidateSize <= MESSAGE_DOCUMENT_TARGET_BYTES) {
       best = candidate;
@@ -432,6 +459,22 @@ class MessageFileValidationError extends Error {
     );
   }
 }
+
+type MissingFileScope = "partial" | "all";
+
+// Only classifies unambiguous results: several distinct files, every read
+// succeeded, and each surviving row belongs to the caller.
+const getMissingFileScope = (
+  fileIds: Id<"files">[],
+  files: (Doc<"files"> | null)[],
+  hasFailedReads: boolean,
+  userId: string,
+): MissingFileScope | undefined => {
+  if (hasFailedReads || new Set(fileIds).size < 2) return undefined;
+  const survivingFiles = files.filter((file) => file !== null);
+  if (survivingFiles.some((file) => file.user_id !== userId)) return undefined;
+  return survivingFiles.length > 0 ? "partial" : "all";
+};
 
 /**
  * Helper function to check if deleted messages invalidate the chat summary
@@ -637,18 +680,6 @@ const clearChatSummaries = async (ctx: any, chatId: string) => {
   }
 };
 
-export const verifyChatOwnership = internalQuery({
-  args: {
-    chatId: v.string(),
-    userId: v.string(),
-  },
-  returns: v.boolean(),
-  handler: async (ctx, args) => {
-    await loadOwnedChat(ctx, args.chatId, args.userId);
-    return true;
-  },
-});
-
 async function findOwnedChat(
   ctx: { db: GenericDatabaseReader<DataModel> },
   chatId: string,
@@ -780,6 +811,7 @@ export const saveMessage = mutation({
         return "stale_run" as const;
     }
     let failureStage = "start";
+    let missingFileScope: MissingFileScope | undefined;
     let messageOwnershipMismatch: "chat" | "user" | "chat_and_user" | undefined;
     let chatForInsert: Doc<"chats"> | null = null;
 
@@ -806,6 +838,17 @@ export const saveMessage = mutation({
         for (let i = 0; i < fileIds.length; i++) {
           const file = files[i];
           if (!file) {
+            if (
+              args.role === "user" &&
+              failureStage === "validate_new_message_file_ownership"
+            ) {
+              missingFileScope = getMissingFileScope(
+                fileIds,
+                files,
+                failedReads.size > 0,
+                args.userId,
+              );
+            }
             throw new MessageFileValidationError(
               failedReads.has(i) ? "file_lookup_failed" : "file_missing",
             );
@@ -946,12 +989,14 @@ export const saveMessage = mutation({
             parts: partsForSave,
             content: undefined,
           };
-          if (getMessageDocumentSize(base) > MESSAGE_DOCUMENT_TARGET_BYTES)
+          const baseDocumentSizeBytes = getMessageDocumentSize(base);
+          if (baseDocumentSizeBytes > MESSAGE_DOCUMENT_TARGET_BYTES)
             throw new Error("Recovered Agent message is too large to save");
           patch.parts = partsForSave;
           patch.content = fitSearchContentToDocument(
             base,
             extractTextFromParts(partsForSave),
+            baseDocumentSizeBytes,
           ).content;
         }
 
@@ -1105,7 +1150,11 @@ export const saveMessage = mutation({
 
       const indexedContent =
         content.length > 0
-          ? fitSearchContentToDocument(messageDocumentBase, content)
+          ? fitSearchContentToDocument(
+              messageDocumentBase,
+              content,
+              baseDocumentSizeBytes,
+            )
           : null;
 
       if (
@@ -1273,6 +1322,10 @@ export const saveMessage = mutation({
           }),
           ...(fileValidationReason && {
             file_validation_reason: fileValidationReason,
+          }),
+          // Keep the scope out of the public error below.
+          ...(missingFileScope && {
+            missing_file_scope_v1: missingFileScope,
           }),
           service: "convex",
           timestamp: new Date().toISOString(),
@@ -1557,10 +1610,7 @@ export const getMessagesByChatId = query({
           generation_started_at: message.generation_started_at,
           goal: message.goal,
           generation_time_ms: message.generation_time_ms,
-          ...(message.user_stopped === true &&
-          (message.role !== "assistant" || !message.finish_reason)
-            ? { user_stopped: true }
-            : {}),
+          ...(endedByUserStop(message) ? { user_stopped: true } : {}),
           fileDetails,
         });
       }
@@ -1683,7 +1733,11 @@ export const saveAssistantMessage = mutation({
       // Match backend saves: canonical parts remain intact while the duplicated
       // search text uses only the space left in the complete document.
       const indexedContent = content
-        ? fitSearchContentToDocument(messageDocumentBase, content)
+        ? fitSearchContentToDocument(
+            messageDocumentBase,
+            content,
+            baseDocumentSizeBytes,
+          )
         : null;
       await ctx.db.insert("messages", {
         ...messageDocumentBase,
@@ -1770,6 +1824,30 @@ async function readTrailingResponseChain(
 }
 
 /**
+ * Delete files a message no longer uses. A copied message only references the
+ * original task's files, so those stay.
+ */
+async function deleteMessageFiles(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  fileIds: Id<"files">[] = message.file_ids ?? [],
+): Promise<void> {
+  if (message.source_message_id) return;
+  for (const fileId of fileIds) {
+    try {
+      const file = await ctx.db.get(fileId);
+      if (file) {
+        await scheduleUntrackedFileObjectDeletion(ctx, file);
+        await fileCountAggregate.deleteIfExists(ctx, file);
+        await ctx.db.delete(file._id);
+      }
+    } catch (error) {
+      console.error(`Failed to delete file ${fileId}:`, error);
+    }
+  }
+}
+
+/**
  * Shared deletion for a verified trailing chain: model-history and summary
  * invalidation, then file, feedback and message cleanup.
  */
@@ -1798,21 +1876,11 @@ async function deleteTrailingResponseChain(
 
   // Delete files and messages
   for (const msg of messagesToDelete) {
-    if (msg.file_ids && msg.file_ids.length > 0) {
-      for (const fileId of msg.file_ids) {
-        if (protectedFileIds.has(fileId)) continue;
-        try {
-          const file = await ctx.db.get(fileId);
-          if (file) {
-            await scheduleUntrackedFileObjectDeletion(ctx, file);
-            await fileCountAggregate.deleteIfExists(ctx, file);
-            await ctx.db.delete(file._id);
-          }
-        } catch (error) {
-          console.error(`Failed to delete file ${fileId}:`, error);
-        }
-      }
-    }
+    await deleteMessageFiles(
+      ctx,
+      msg,
+      msg.file_ids?.filter((fileId) => !protectedFileIds.has(fileId)),
+    );
     if (msg.feedback_id) {
       try {
         await ctx.db.delete(msg.feedback_id);
@@ -2182,6 +2250,15 @@ export const getLastAssistantMessage = query({
   },
 });
 
+/** A saved finish reason means the reply ended on its own, not by this Stop. */
+const endedByUserStop = (message: {
+  role: string;
+  finish_reason?: string;
+  user_stopped?: boolean;
+}): boolean =>
+  message.user_stopped === true &&
+  (message.role !== "assistant" || !message.finish_reason);
+
 const isBackendVisibleMessage = (message: {
   is_hidden?: boolean;
   is_browser_handoff?: boolean;
@@ -2338,17 +2415,27 @@ export const getNextActionsContextForBackend = query({
       .order("desc")
       .take(1);
     const unfilteredLatest = newestRaw[0] ?? null;
+    // Convex charges again for a document the query already read, and the newest
+    // answer can be large, so start after it.
+    const withFiveOlder = async (newest: Doc<"messages">) => [
+      newest,
+      ...(await ctx.db
+        .query("messages")
+        .withIndex("by_chat_id", (q) =>
+          q
+            .eq("chat_id", args.chatId)
+            .lt("_creationTime", newest._creationTime),
+        )
+        .order("desc")
+        .take(5)),
+    ];
     let recentSixRaw: Doc<"messages">[] | null = null;
     let visibleLatest: Doc<"messages"> | null =
       unfilteredLatest && isBackendVisibleMessage(unfilteredLatest)
         ? unfilteredLatest
         : null;
     if (unfilteredLatest && !visibleLatest) {
-      recentSixRaw = await ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
-        .order("desc")
-        .take(6);
+      recentSixRaw = await withFiveOlder(unfilteredLatest);
       visibleLatest = recentSixRaw.find(isBackendVisibleMessage) ?? null;
     }
 
@@ -2457,13 +2544,7 @@ export const getNextActionsContextForBackend = query({
       };
     }
 
-    const recentRaw =
-      recentSixRaw ??
-      (await ctx.db
-        .query("messages")
-        .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
-        .order("desc")
-        .take(6));
+    const recentRaw = recentSixRaw ?? (await withFiveOlder(visibleLatest));
     const visibleRecent = recentRaw.filter(isBackendVisibleMessage);
     const sources = buildPredictionSources(
       visibleRecent.map((message) => ({
@@ -2580,6 +2661,7 @@ export const getMessagesPageForBackend = query({
           v.literal("system"),
         ),
         parts: v.array(v.any()),
+        user_stopped: v.optional(v.boolean()),
       }),
     ),
     abliterationHistory: v.array(
@@ -2674,6 +2756,7 @@ export const getMessagesPageForBackend = query({
           message.role,
           stripUnownedFileParts(message.parts, ownedFileIds),
         ),
+        ...(endedByUserStop(message) ? { user_stopped: true } : {}),
       })),
       abliterationHistory: allVisiblePage
         .filter((message) => message.role === "assistant")
@@ -2784,18 +2867,23 @@ export const searchMessages = query({
       const chatResults =
         chatSearch.status === "fulfilled" ? chatSearch.value : [];
 
-      if (messageResults.length === 0 && chatResults.length === 0) {
+      // Filter out hidden messages from search results
+      const visibleMessageResults = messageResults.filter(
+        (msg) => msg.is_hidden !== true,
+      );
+
+      if (visibleMessageResults.length === 0 && chatResults.length === 0) {
+        // An empty page tells the user that nothing matches, which is unknown
+        // when an index could not be searched.
+        if (failedIndexes.length > 0) {
+          throw new Error("Message search did not complete");
+        }
         return {
           page: [],
           isDone: true,
           continueCursor: "",
         };
       }
-
-      // Filter out hidden messages from search results
-      const visibleMessageResults = messageResults.filter(
-        (msg) => msg.is_hidden !== true,
-      );
 
       // Create a map to track which chats have message matches
       const messageChatIds = new Set(
@@ -2959,11 +3047,7 @@ export const searchMessages = query({
             ? { name: error.name, message: error.message }
             : String(error),
       });
-      return {
-        page: [],
-        isDone: true,
-        continueCursor: "",
-      };
+      throw error;
     }
   },
 });
@@ -3297,20 +3381,7 @@ export const regenerateWithNewContent = mutation({
         filesToDelete = currentFileIds;
       }
 
-      // Delete removed files
-      for (const fileId of filesToDelete) {
-        try {
-          const file = await ctx.db.get(fileId);
-          if (file) {
-            await scheduleUntrackedFileObjectDeletion(ctx, file);
-            // Delete from aggregate
-            await fileCountAggregate.deleteIfExists(ctx, file);
-            await ctx.db.delete(file._id);
-          }
-        } catch (error) {
-          console.error(`Failed to delete file ${fileId}:`, error);
-        }
-      }
+      await deleteMessageFiles(ctx, message, filesToDelete);
 
       // Build new parts: text + remaining file parts
       const newParts: any[] = [];
@@ -3354,21 +3425,7 @@ export const regenerateWithNewContent = mutation({
       ]);
 
       for (const msg of messages) {
-        if (msg.file_ids && msg.file_ids.length > 0) {
-          for (const fileId of msg.file_ids) {
-            try {
-              const file = await ctx.db.get(fileId);
-              if (file) {
-                await scheduleUntrackedFileObjectDeletion(ctx, file);
-                // Delete from aggregate
-                await fileCountAggregate.deleteIfExists(ctx, file);
-                await ctx.db.delete(file._id);
-              }
-            } catch (error) {
-              console.error(`Failed to delete file ${fileId}:`, error);
-            }
-          }
-        }
+        await deleteMessageFiles(ctx, msg);
 
         if (msg.feedback_id) {
           try {

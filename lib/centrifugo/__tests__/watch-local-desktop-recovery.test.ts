@@ -493,6 +493,7 @@ test("a host-only relay drop recovers the same session: the run continues, outpu
       ({ channel, host }) => channel === receiverChannel && !host,
     ).length;
   expect(receiverSubscribes()).toBe(1);
+  const epoch = run.watch.readinessEpoch();
 
   // Only the host's transport fails. It finishes the command meanwhile and
   // retains the output it cannot deliver.
@@ -528,6 +529,10 @@ test("a host-only relay drop recovers the same session: the run continues, outpu
       .some(({ data }) => data.commandId === commandId),
   ).toBe(true);
   expect(relay.published("desktop_session_proof")).toHaveLength(2);
+
+  // Ready again, yet checks started before the drop are still recognized.
+  expect(run.watch.isReady()).toBe(true);
+  expect(run.watch.readinessEpoch()).not.toBe(epoch);
 
   // Readiness reopened: the waiting command is published once and runs once.
   await until(() => run.host.executions.length === 2);
@@ -1226,10 +1231,11 @@ describe("a published execution whose outcome becomes unknown", () => {
       ["command -v curl", "/usr/bin/curl\n"],
       ["curl --help all", ""],
     ]) {
-      const index = run.host.executions.length;
-      await until(() => run.host.executions.length > index);
-      const commandId = run.host.executions[index];
-      expect(commandText(commandId)).toContain(probe);
+      // The curl probes run side by side, so find each by its command.
+      const asked = () =>
+        run.host.executions.find((id) => commandText(id).includes(probe));
+      await until(() => asked() !== undefined);
+      const commandId = asked()!;
       run.host.output(commandId).append({ type: "stdout", data: stdout });
       run.host.output(commandId).append({ type: "exit", exitCode: 0 });
     }
@@ -1396,6 +1402,39 @@ describe("completion confirmation after the model finished", () => {
       expect.objectContaining({ kind: "pty", cause: "kill_unconfirmed" }),
     ]);
     expect(relay.published("pty_create")).toHaveLength(1);
+  });
+
+  test("a record save the host has not begun yet survives the check and still lands", async () => {
+    const run = await startRun();
+    // The host opens a command's own channel before it runs the command.
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    const dispatch = OperationChannelRouter.prototype.dispatch;
+    jest
+      .spyOn(OperationChannelRouter.prototype, "dispatch")
+      .mockImplementation(async function (this: any, data, handle) {
+        if ((data as Frame).type === "command") await opened;
+        return dispatch.call(this, data, handle);
+      });
+    const save = track(
+      run.sandbox.commands.run("save record").then(() => undefined),
+    );
+    await until(() => commandsPublished() === 1);
+
+    const confirmed = track(run.watch.confirmReady());
+    await until(() => confirmed.done);
+    expect(confirmed.error).toBeUndefined();
+    expect(save).toEqual({ done: false, error: undefined });
+
+    open();
+    await until(() => run.host.executions.length === 1);
+    run.host
+      .output(run.host.executions[0])
+      .append({ type: "exit", exitCode: 0 });
+    await until(() => save.done);
+    expect(save.error).toBeUndefined();
+    expect(run.sandbox.getUnknownOperations()).toEqual([]);
+    expect(run.watch.recoverySummary()).toEqual({ recoveredOutages: 0 });
   });
 
   test("a healthy host is confirmed by a fresh proof, never the cached readiness", async () => {

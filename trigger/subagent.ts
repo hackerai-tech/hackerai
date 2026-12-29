@@ -128,6 +128,7 @@ import {
   consumePendingSubagentMessages,
   finishSubagent,
   getSubagent,
+  getSubagentAuthSnapshot,
   getSubagentMessages,
   markSubagentFinalizing,
   recordSubagentRecovery,
@@ -209,6 +210,7 @@ import {
   type ActiveRuntimeBudget,
 } from "@/lib/chat/active-runtime-budget";
 import { createAgentApprovalSessionWaits } from "@/lib/chat/agent-approval-session-waits";
+import { markExpiredApprovalTools } from "@/lib/chat/tool-abort-utils";
 import {
   AgentAutoReviewEntitlementRevalidationUnavailableError,
   buildAgentApprovalRequesters,
@@ -662,6 +664,7 @@ export const subagentTask = task({
 
     const activeAbort = new AbortController();
     const approvalSessionWaits = createAgentApprovalSessionWaits();
+    const expiredApprovalToolCallIds = new Set<string>();
     let activeTimedOut = false;
     let spendCapExceeded = false;
     let freeMonthlyCostLimitExceeded = false;
@@ -782,7 +785,7 @@ export const subagentTask = task({
           subagentId: row.subagent_id,
           childTriggerRunId: ctx.run.id,
           parentTriggerRunId: row.parent_trigger_run_id,
-          loadChild: getSubagent,
+          loadChild: getSubagentAuthSnapshot,
           retrieveParent: async (parentTriggerRunId) =>
             await runs.retrieve(
               parentTriggerRunId,
@@ -1274,7 +1277,7 @@ export const subagentTask = task({
                 subagentId: row.subagent_id,
                 childTriggerRunId: ctx.run.id,
                 parentTriggerRunId: row.parent_trigger_run_id,
-                loadChild: getSubagent,
+                loadChild: getSubagentAuthSnapshot,
                 retrieveParent: async (parentTriggerRunId) =>
                   await runs.retrieve(
                     parentTriggerRunId,
@@ -1390,6 +1393,11 @@ export const subagentTask = task({
                   await approvalEnsureSandbox(),
                 );
               },
+              onWaitSuspend: () =>
+                ptySessionManager.finishRecordsBeforeSuspend(
+                  row.subagent_id,
+                  activeAbort.signal,
+                ),
               revalidateAfterSuspend: async (
                 input: AgentToolApprovalInputRecord,
               ) => {
@@ -1446,7 +1454,10 @@ export const subagentTask = task({
               },
               onAutoReviewCircuitBreaker: () => activeAbort.abort(),
               onPostWaitAuthorizationDenied: () => activeAbort.abort(),
-              onApprovalExpired: () => activeAbort.abort(),
+              onApprovalExpired: (toolCallId) => {
+                expiredApprovalToolCallIds.add(toolCallId);
+                activeAbort.abort();
+              },
             });
             const { requestToolApproval, requestHostCommandApproval } =
               approvalRequesters;
@@ -2142,7 +2153,12 @@ export const subagentTask = task({
                     await persistAssistantMessages(
                       row.subagent_id,
                       row.user_id,
-                      messages,
+                      messages.map((message) =>
+                        markExpiredApprovalTools(
+                          message,
+                          expiredApprovalToolCallIds,
+                        ),
+                      ),
                       (row.continuation_count ?? 0) * 10_000 +
                         generationAttempt * 100,
                     );

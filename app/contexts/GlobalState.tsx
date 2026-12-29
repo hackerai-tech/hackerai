@@ -9,6 +9,7 @@ import React, {
   useLayoutEffect,
   useMemo,
   useRef,
+  useSyncExternalStore,
   ReactNode,
 } from "react";
 import { useAccessToken, useAuth } from "@workos-inc/authkit-nextjs/components";
@@ -297,7 +298,7 @@ interface GlobalStateType {
   optimisticChatId: string | null;
   setOptimisticChatId: (chatId: string | null) => void;
   activeProjectId: string | null;
-  setActiveProjectId: (projectId: string | null) => void;
+  setActiveProjectId: React.Dispatch<React.SetStateAction<string | null>>;
 
   // Todos state
   todos: Todo[];
@@ -426,6 +427,11 @@ type GlobalStateBaseType = Omit<
   keyof SidebarContentContextType | "optimisticChatId"
 >;
 
+export type SidebarToolMatchSnapshot = {
+  sidebarOpen: boolean;
+  sidebarContent: SidebarContent | null;
+};
+
 type GlobalStateActionsType = Pick<
   GlobalStateType,
   | "closeSidebar"
@@ -443,7 +449,9 @@ type GlobalStateActionsType = Pick<
   | "setSidebarContent"
   | "setSidebarOpen"
   | "updateSidebarContent"
->;
+> & {
+  getSidebarSnapshot: () => SidebarToolMatchSnapshot;
+};
 
 const GlobalStateContext = createContext<GlobalStateBaseType | undefined>(
   undefined,
@@ -451,8 +459,25 @@ const GlobalStateContext = createContext<GlobalStateBaseType | undefined>(
 const GlobalStateActionsContext = createContext<
   GlobalStateActionsType | undefined
 >(undefined);
+export interface SidebarVisibilityContextType {
+  sidebarOpen: boolean;
+  sidebarExplicitCloseCount: number;
+  isGoalSidebar: boolean;
+}
+
+type SidebarToolMatchStore = {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => SidebarToolMatchSnapshot;
+};
+
 const SidebarContentContext = createContext<
   SidebarContentContextType | undefined
+>(undefined);
+const SidebarVisibilityContext = createContext<
+  SidebarVisibilityContextType | undefined
+>(undefined);
+const SidebarToolMatchStoreContext = createContext<
+  SidebarToolMatchStore | undefined
 >(undefined);
 const OptimisticChatIdContext = createContext<string | null | undefined>(
   undefined,
@@ -2395,10 +2420,18 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   const updateSidebarContent = useCallback(
     (updates: Partial<SidebarContent>) => {
       setSidebarContent((current) => {
-        if (current) {
-          return { ...current, ...updates } as SidebarContent;
+        if (!current) return current;
+        const keys = Object.keys(updates) as Array<keyof SidebarContent>;
+        let changed = false;
+        for (let i = 0; i < keys.length; i++) {
+          const key = keys[i];
+          if (!Object.is(current[key], updates[key])) {
+            changed = true;
+            break;
+          }
         }
-        return current;
+        if (!changed) return current;
+        return { ...current, ...updates } as SidebarContent;
       });
     },
     [],
@@ -2463,11 +2496,21 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     [],
   );
 
+  const sidebarMatchSnapshotRef = useRef<SidebarToolMatchSnapshot>({
+    sidebarOpen,
+    sidebarContent,
+  });
+  const getSidebarSnapshot = useCallback(
+    () => sidebarMatchSnapshotRef.current,
+    [],
+  );
+
   const actionsValue = useMemo<GlobalStateActionsType>(
     () => ({
       closeSidebar,
       consumeBrowserTakeoverRequest,
       getChatNavigationRevision,
+      getSidebarSnapshot,
       initializeChat,
       initializeNewChat,
       markChatNavigationStarted,
@@ -2485,6 +2528,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       closeSidebar,
       consumeBrowserTakeoverRequest,
       getChatNavigationRevision,
+      getSidebarSnapshot,
       initializeChat,
       initializeNewChat,
       markChatNavigationStarted,
@@ -2499,6 +2543,41 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       updateSidebarContent,
     ],
   );
+
+  const isGoalSidebar = Boolean(
+    sidebarContent &&
+    "kind" in sidebarContent &&
+    sidebarContent.kind === "goal",
+  );
+
+  const sidebarVisibilityValue = useMemo<SidebarVisibilityContextType>(
+    () => ({
+      sidebarOpen,
+      sidebarExplicitCloseCount,
+      isGoalSidebar,
+    }),
+    [sidebarOpen, sidebarExplicitCloseCount, isGoalSidebar],
+  );
+
+  const sidebarMatchListenersRef = useRef(new Set<() => void>());
+  const sidebarToolMatchStore = useMemo<SidebarToolMatchStore>(
+    () => ({
+      subscribe: (listener: () => void) => {
+        sidebarMatchListenersRef.current.add(listener);
+        return () => {
+          sidebarMatchListenersRef.current.delete(listener);
+        };
+      },
+      getSnapshot: () => sidebarMatchSnapshotRef.current,
+    }),
+    [],
+  );
+  useLayoutEffect(() => {
+    sidebarMatchSnapshotRef.current = { sidebarOpen, sidebarContent };
+    for (const listener of sidebarMatchListenersRef.current) {
+      listener();
+    }
+  }, [sidebarOpen, sidebarContent]);
 
   const sidebarContentValue = useMemo<SidebarContentContextType>(
     () => ({
@@ -2693,11 +2772,15 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
   return (
     <GlobalStateActionsContext.Provider value={actionsValue}>
       <OptimisticChatIdContext.Provider value={optimisticChatId}>
-        <SidebarContentContext.Provider value={sidebarContentValue}>
-          <GlobalStateContext.Provider value={value}>
-            {children}
-          </GlobalStateContext.Provider>
-        </SidebarContentContext.Provider>
+        <SidebarToolMatchStoreContext.Provider value={sidebarToolMatchStore}>
+          <SidebarVisibilityContext.Provider value={sidebarVisibilityValue}>
+            <SidebarContentContext.Provider value={sidebarContentValue}>
+              <GlobalStateContext.Provider value={value}>
+                {children}
+              </GlobalStateContext.Provider>
+            </SidebarContentContext.Provider>
+          </SidebarVisibilityContext.Provider>
+        </SidebarToolMatchStoreContext.Provider>
       </OptimisticChatIdContext.Provider>
     </GlobalStateActionsContext.Provider>
   );
@@ -2736,6 +2819,62 @@ export const useOptimisticChatId = (): string | null => {
     );
   }
   return context;
+};
+
+export const useSidebarVisibility = (): SidebarVisibilityContextType => {
+  const context = useContext(SidebarVisibilityContext);
+  if (context === undefined) {
+    throw new Error(
+      "useSidebarVisibility must be used within a GlobalStateProvider",
+    );
+  }
+  return context;
+};
+
+export const useIsSidebarToolActive = (
+  toolCallId: string,
+  typeGuard: (content: SidebarContent) => boolean,
+  disabled = false,
+): boolean => {
+  const store = useContext(SidebarToolMatchStoreContext);
+  if (store === undefined) {
+    throw new Error(
+      "useIsSidebarToolActive must be used within a GlobalStateProvider",
+    );
+  }
+  const getSelection = useCallback(() => {
+    if (disabled) return false;
+    const { sidebarOpen, sidebarContent } = store.getSnapshot();
+    return (
+      sidebarOpen &&
+      sidebarContent != null &&
+      "toolCallId" in sidebarContent &&
+      (sidebarContent as { toolCallId?: string }).toolCallId === toolCallId &&
+      typeGuard(sidebarContent)
+    );
+  }, [disabled, store, toolCallId, typeGuard]);
+  return useSyncExternalStore(store.subscribe, getSelection, () => false);
+};
+
+export type GlobalStateCoreType = GlobalStateBaseType & {
+  optimisticChatId: string | null;
+};
+
+export const useGlobalStateCore = (): GlobalStateCoreType => {
+  const base = useContext(GlobalStateContext);
+  const optimisticChatId = useContext(OptimisticChatIdContext);
+  if (base === undefined || optimisticChatId === undefined) {
+    throw new Error(
+      "useGlobalStateCore must be used within a GlobalStateProvider",
+    );
+  }
+  return useMemo(
+    () => ({
+      ...base,
+      optimisticChatId,
+    }),
+    [base, optimisticChatId],
+  );
 };
 
 export const useGlobalState = (): GlobalStateType => {

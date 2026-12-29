@@ -24,6 +24,7 @@ import {
   type AgentResumeTrigger,
 } from "@/lib/chat/manual-agent-resume";
 import { BROWSER_HANDOFF_ABANDONED_FINISH_REASON } from "@/lib/ai/browser-handoff/constants";
+import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 
 type RunEvent =
   | "hackerai-agent_run"
@@ -35,6 +36,21 @@ type FailureKind = "error" | "canceled" | "usage_limit" | "elapsed_timeout";
 /** Shared by normal completion and fallback capture, including retransmission. */
 export const agentRunEventUuid = (runId: string, event: RunEvent) =>
   uuidv5(`hackerai:agent-run:v1:${runId}:${event}`, uuidv5.URL);
+
+export type AgentRunRegions = {
+  /** Where the worker ran. */
+  workerRegion: TriggerRunRegion;
+  /** What geography chose. Unknown for schedules and older payloads. */
+  requestRegion?: TriggerRunRegion;
+};
+
+export const agentRunRegionProperties = (
+  regions: AgentRunRegions | undefined,
+) =>
+  regions && {
+    worker_region: regions.workerRegion,
+    ...(regions.requestRegion && { request_region: regions.requestRegion }),
+  };
 
 function field(value: unknown, key: string): unknown {
   try {
@@ -317,6 +333,7 @@ export function createAgentRunReporting(context: {
   subscription: string;
   endpoint: string;
   isAutoContinue?: boolean;
+  regions?: AgentRunRegions;
   /** The saved manual-resume stop this user-initiated run resumes. */
   resumeFromFinishReason?: string;
   /** Whether the user or the server started that resume. */
@@ -604,9 +621,11 @@ export function createAgentRunReporting(context: {
           localStop ||
           modelRecoveryHistory ||
           localRecovery ||
-          resumeFromFinishReason
+          resumeFromFinishReason ||
+          context.regions
           ? {
               ...args,
+              ...(context.regions && { regions: context.regions }),
               ...(agentModelContextVariant && {
                 agentModelContextVariant,
                 agentModelContextFlag,
@@ -816,6 +835,7 @@ export function createAgentRunReporting(context: {
                   snapshot.usageMeasurement?.usage_canceled_call_source
                     ? snapshot.usageMeasurement
                     : {}),
+                  ...agentRunRegionProperties(context.regions),
                   ...(generalDelegationAvailable && {
                     subagent_available: true,
                   }),
