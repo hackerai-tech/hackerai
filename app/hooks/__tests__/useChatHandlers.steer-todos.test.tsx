@@ -709,6 +709,39 @@ describe("useChatHandlers steer todo handoff", () => {
     expect(mockClearInput).not.toHaveBeenCalled();
   });
 
+  it("keeps the command and explains a dropped connection", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    mockInput = "/goal pause";
+    jest
+      .mocked(global.fetch)
+      .mockRejectedValue(new TypeError("Failed to fetch"));
+    const { result } = renderHook(() =>
+      useChatHandlers({
+        chatId: "chat-1",
+        messages,
+        sendMessage: mockSendMessage,
+        stop: mockStop,
+        regenerate: jest.fn(),
+        setMessages: mockSetMessages,
+        isExistingChat: true,
+        status: "ready",
+        goalState: "running",
+        isSendingNowRef: { current: false },
+        hasManuallyStoppedRef: { current: false },
+      }),
+    );
+    await act(async () => {
+      expect(
+        await result.current.handleSubmit({ preventDefault: jest.fn() } as any),
+      ).toBe(false);
+    });
+    expect(errorToast).toHaveBeenCalledWith(
+      "Goal control failed. Your draft is saved. Check your connection and try again.",
+    );
+    errorToast.mockRestore();
+    expect(mockClearInput).not.toHaveBeenCalled();
+  });
+
   it("targets the persisted continuation when the local stream still identifies its predecessor", async () => {
     mockInput = "/goal pause";
     jest.mocked(global.fetch).mockImplementation(

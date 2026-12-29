@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/tooltip";
 import { Textarea } from "@/components/ui/textarea";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { goalRequestErrorMessage } from "@/lib/goals/request-error";
 import {
   ChevronDown,
   MessageCircleQuestionMark,
@@ -223,7 +224,12 @@ export function AgentGoalPanel({
       captureAuthenticatedEvent("agent_goal_user_control", { action });
       return true;
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : "Goal control failed");
+      toast.error(
+        goalRequestErrorMessage(
+          e,
+          `Could not ${action} the goal. Check your connection and try again.`,
+        ),
+      );
       return false;
     } finally {
       setControlling(false);

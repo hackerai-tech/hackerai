@@ -1,4 +1,5 @@
 import { parseGoalCommand, goalResumeMessage } from "@/lib/goals/commands";
+import { goalRequestErrorMessage } from "@/lib/goals/request-error";
 import {
   useCallback,
   useRef,
@@ -1215,7 +1216,10 @@ export const useChatHandlers = ({
           return true;
         } catch (error) {
           toast.error(
-            error instanceof Error ? error.message : "Goal control failed",
+            goalRequestErrorMessage(
+              error,
+              "Goal control failed. Your draft is saved. Check your connection and try again.",
+            ),
           );
           return false;
         }
@@ -1533,7 +1537,10 @@ export const useChatHandlers = ({
         );
       } catch (error) {
         toast.error(
-          error instanceof Error ? error.message : "Goal could not pause",
+          goalRequestErrorMessage(
+            error,
+            "Could not pause the goal. Your draft is saved. Check your connection and try again.",
+          ),
         );
         return false;
       }
