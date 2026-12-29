@@ -1,4 +1,7 @@
-import { AcknowledgedCommandOutput } from "../acknowledged-command-output";
+import {
+  AcknowledgedCommandOutput,
+  OverlappingPublishes,
+} from "../acknowledged-command-output";
 
 describe("acknowledged command output", () => {
   beforeEach(() => jest.useFakeTimers());
@@ -727,7 +730,8 @@ describe("receipt settlement evidence", () => {
         acknowledgedFrames: 0,
         terminalAcknowledged: false,
         terminalType: "exit",
-        publishAttempts: 1,
+        // Left running, the sender follows the hung output with the exit.
+        publishAttempts: reason === "deadline_exceeded" ? 2 : 1,
         replayAttempts: 0,
       });
       expect(jest.getTimerCount()).toBe(0);
@@ -791,6 +795,202 @@ describe("receipt settlement evidence", () => {
     );
     failed.stop();
     await expect(failed.delivered).rejects.toThrow("completion is unknown");
+  });
+});
+
+describe("overlapping publishes", () => {
+  beforeEach(() => jest.useFakeTimers());
+  afterEach(() => jest.useRealTimers());
+
+  /** A receiver behind a relay: it takes frames only in order, like the Agent. */
+  const connect = (
+    /** How long the relay takes to answer, and to deliver, this publish. */
+    latency: (publishIndex: number) => { reply: number; deliver?: number },
+    overlapping?: OverlappingPublishes,
+  ) => {
+    const received = { output: "", exited: false, resumes: 0 };
+    const relay = {
+      published: 0,
+      inFlight: 0,
+      slowest: 0,
+      /** Frames sent since the last resume before the one they follow arrived. */
+      sentAhead: 0,
+    };
+    let last = -1;
+    const sender: AcknowledgedCommandOutput = new AcknowledgedCommandOutput(
+      "command",
+      Date.now() + 120_000,
+      async (frame) => {
+        const { reply, deliver = reply } = latency(relay.published++);
+        relay.inFlight++;
+        if (frame.sequence > last + 1) relay.sentAhead++;
+        relay.slowest = Math.max(relay.slowest, reply);
+        setTimeout(() => {
+          if (frame.sequence > last + 1) {
+            received.resumes++;
+            relay.sentAhead = 0;
+            sender.resume(last);
+            return;
+          }
+          if (frame.sequence === last + 1) {
+            last = frame.sequence;
+            received.output += frame.data ?? "";
+            received.exited ||= frame.type === "exit";
+          }
+          sender.acknowledge(last);
+        }, deliver);
+        await new Promise((resolve) => setTimeout(resolve, reply));
+        relay.inFlight--;
+      },
+      () => true,
+      undefined,
+      overlapping,
+    );
+    return { sender, received, relay };
+  };
+
+  const appendOutput = (sender: AcknowledgedCommandOutput, kib: number) => {
+    const chunks = Array.from({ length: kib / 4 }, (_, i) =>
+      `${i};`.padEnd(4096, "x"),
+    );
+    for (const data of chunks) sender.append({ type: "stdout", data });
+    sender.append({ type: "exit", exitCode: 0 });
+    return chunks.join("");
+  };
+
+  it("does not spend a relay round trip on every 16 KiB of a large output", async () => {
+    const { sender, received } = connect(() => ({ reply: 100 }));
+    const output = appendOutput(sender, 1024);
+    // One at a time, these 65 frames need 6.5 s.
+    await jest.advanceTimersByTimeAsync(1_000);
+    await expect(sender.delivered).resolves.toBeUndefined();
+    expect(received).toEqual({ output, exited: true, resumes: 0 });
+  });
+
+  it("sends a short command's exit without waiting for the relay to accept its output", async () => {
+    const { sender, received } = connect(() => ({ reply: 100 }));
+    sender.append({ type: "stdout", data: "done\n" });
+    await jest.advanceTimersByTimeAsync(5);
+    sender.append({ type: "exit", exitCode: 0 });
+    await jest.advanceTimersByTimeAsync(100);
+    expect(received).toMatchObject({ output: "done\n", exited: true });
+  });
+
+  it("keeps collecting small output while a publish is in flight", async () => {
+    const { sender, relay } = connect(() => ({ reply: 100 }));
+    for (let i = 0; i < 1000; i++) {
+      sender.append({ type: "stdout", data: `line ${i}\n` });
+      await jest.advanceTimersByTimeAsync(1);
+    }
+    // One message per round trip, not up to one per line.
+    expect(relay.published).toBeLessThanOrEqual(11);
+    sender.stop();
+    await expect(sender.delivered).rejects.toThrow();
+  });
+
+  it("stays clear of the relay's 5 s publish timeout on a slow link", async () => {
+    let linkFreeAt = 0;
+    const { sender, received, relay } = connect(() => {
+      // Each 16 KiB frame occupies this link for half a second.
+      linkFreeAt = Math.max(linkFreeAt, Date.now()) + 500;
+      return { reply: linkFreeAt - Date.now() };
+    });
+    const output = appendOutput(sender, 1024);
+    await jest.advanceTimersByTimeAsync(60_000);
+    await expect(sender.delivered).resolves.toBeUndefined();
+    expect(received).toEqual({ output, exited: true, resumes: 0 });
+    expect(relay.slowest).toBeLessThan(2_500);
+  });
+
+  it("shares the overlap between busy commands so their echo cannot flood the client", async () => {
+    const overlapping = new OverlappingPublishes();
+    const commands = Array.from({ length: 6 }, () =>
+      connect(() => ({ reply: 100 }), overlapping),
+    );
+    const outputs = commands.map(({ sender }) => appendOutput(sender, 1024));
+    let peak = 0;
+    for (let i = 0; i < 400; i++) {
+      await jest.advanceTimersByTimeAsync(10);
+      const inFlight = commands.map(({ relay }) => relay.inFlight);
+      peak = Math.max(
+        peak,
+        inFlight.reduce((sum, count) => sum + count, 0),
+      );
+    }
+    // One for each command, as before, plus the 16 they share.
+    expect(peak).toBeLessThanOrEqual(6 + 16);
+    expect(peak).toBeGreaterThan(6);
+    for (const [i, { sender, received }] of commands.entries()) {
+      await expect(sender.delivered).resolves.toBeUndefined();
+      expect(received).toMatchObject({ output: outputs[i], exited: true });
+    }
+  });
+
+  it("replays at once when a resume arrives before the publishes it overtakes fail", async () => {
+    const sent: number[] = [];
+    const failures: Array<() => void> = [];
+    const sender = new AcknowledgedCommandOutput(
+      "command",
+      Date.now() + 120_000,
+      (frame) => {
+        sent.push(frame.sequence);
+        return new Promise((_, reject) =>
+          failures.push(() => reject(new Error("disconnected"))),
+        );
+      },
+      () => true,
+    );
+    sender.append({ type: "stdout", data: "output" });
+    sender.append({ type: "exit", exitCode: 0 });
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual([0, 1]);
+    sender.resume(-1);
+    for (const fail of failures) fail();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sent).toEqual([0, 1, 0]);
+    sender.stop();
+    await expect(sender.delivered).rejects.toThrow();
+  });
+
+  it("continues after a failed and a hung publish that were both delivered", async () => {
+    const sent: number[] = [];
+    const sender: AcknowledgedCommandOutput = new AcknowledgedCommandOutput(
+      "command",
+      Date.now() + 120_000,
+      async (frame) => {
+        sent.push(frame.sequence);
+        const publish = sent.length;
+        const replyMs = publish === 1 ? 50 : publish === 2 ? 5_000 : 0;
+        await new Promise((resolve) => setTimeout(resolve, replyMs));
+        if (publish === 1) throw new Error("reply lost");
+      },
+      () => true,
+    );
+    // Two full frames go out; the exit waits behind them.
+    for (let i = 0; i < 2; i++)
+      sender.append({ type: "stdout", data: "x".repeat(16 * 1024) });
+    sender.append({ type: "exit", exitCode: 0 });
+    await jest.advanceTimersByTimeAsync(100);
+    expect(sent).toEqual([0, 1]);
+    sender.acknowledge(1);
+    await jest.advanceTimersByTimeAsync(5_000);
+    expect(sent).toEqual([0, 1, 2]);
+    sender.acknowledge(2);
+    await expect(sender.delivered).resolves.toBeUndefined();
+  });
+
+  it("stops sending ahead once the relay reorders frames, and loses nothing", async () => {
+    const { sender, received, relay } = connect((index) => ({
+      reply: 100,
+      // The HTTP fallback can deliver a later publish first.
+      deliver: index === 6 ? 90 : 50,
+    }));
+    const output = appendOutput(sender, 1024);
+    await jest.advanceTimersByTimeAsync(30_000);
+    await expect(sender.delivered).resolves.toBeUndefined();
+    expect(received).toMatchObject({ output, exited: true });
+    expect(received.resumes).toBeGreaterThan(0);
+    expect(relay.sentAhead).toBe(0);
   });
 });
 
