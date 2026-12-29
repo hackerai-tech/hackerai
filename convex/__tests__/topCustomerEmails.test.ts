@@ -256,6 +256,29 @@ test("an email that may have been sent is neither resent nor followed by another
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
+test.each([
+  [89, "canceled"],
+  [91, "sent"],
+])(
+  "%i days after the last email was sent, the next one is %s",
+  async (days, status) => {
+    const DAY = 24 * HOUR;
+    const { paymentFailed, cancel, row, attempt } = await harness({
+      profits: [["2027-02-01", 150]],
+    });
+    await paymentFailed();
+    jest.setSystemTime(NOW + DAY);
+    await attempt("payment_failed");
+    expect(row("payment_failed")).toMatchObject({ status: "sent" });
+
+    // Both cases are more than 90 days after the first email was queued.
+    jest.setSystemTime(NOW + DAY + days * DAY + 2 * HOUR);
+    await cancel();
+    await attempt("canceled");
+    expect(row("canceled")).toMatchObject({ status });
+  },
+);
+
 test("a renewal paid in the meantime is not emailed", async () => {
   const { paymentFailed, row, attempt } = await harness();
   await paymentFailed();

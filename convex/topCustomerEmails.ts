@@ -74,18 +74,18 @@ async function emailBlocker(
   const accountBlocker = await lifecycleEmailBlocker(ctx, row.user_id);
   if (accountBlocker) return accountBlocker;
 
-  // An email that may have been sent counts, so nobody is asked twice.
-  const recent = await ctx.db
+  // An email that may have been sent counts, so nobody is asked twice. It is
+  // timed from the send, which can be a day or two after it was queued.
+  const emails = await ctx.db
     .query("top_customer_emails")
-    .withIndex("by_user_and_created", (q) =>
-      q.eq("user_id", row.user_id).gte("created_at", now - COOLDOWN_MS),
-    )
+    .withIndex("by_user_and_created", (q) => q.eq("user_id", row.user_id))
     .collect();
   if (
-    recent.some(
+    emails.some(
       (other) =>
         other._id !== row._id &&
-        ["sending", "sent", "uncertain"].includes(other.status),
+        ["sending", "sent", "uncertain"].includes(other.status) &&
+        other.updated_at >= now - COOLDOWN_MS,
     )
   )
     return "recently_emailed";
