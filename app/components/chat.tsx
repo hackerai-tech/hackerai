@@ -3293,6 +3293,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     handleContinue,
     hasPendingSummarySteer,
     sendNowReleaseVersion,
+    submittedFollowUp,
   } = useChatHandlers({
     chatId,
     messages,
@@ -3497,6 +3498,27 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       ) : null,
     [chatId, pendingFollowUpItems, sendNowLabel, sendQueuedNow],
   );
+  // Reveal a follow-up this tab just submitted once its row is listed, so a
+  // long turn cannot leave it under the floating composer. Only once per
+  // submission: remote rows, streaming and edits never move the view.
+  const revealedFollowUpRef = useRef<string | null>(null);
+  const followUpToReveal =
+    submittedFollowUp?.chatId === chatId &&
+    pendingFollowUpItems.some((item) => item.id === submittedFollowUp.id)
+      ? submittedFollowUp.id
+      : null;
+  useEffect(() => {
+    if (!followUpToReveal || revealedFollowUpRef.current === followUpToReveal)
+      return;
+    // Two frames: the list lays out its footer after this commit.
+    let frame = requestAnimationFrame(() => {
+      frame = requestAnimationFrame(() => {
+        revealedFollowUpRef.current = followUpToReveal;
+        scrollToBottom({ instant: true, force: true });
+      });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [followUpToReveal, scrollToBottom]);
 
   // The server continued a run whose computer came back. Attach to it here,
   // as a reload would; its resume message is hidden, so nothing is added.

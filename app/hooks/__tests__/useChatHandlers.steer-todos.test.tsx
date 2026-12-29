@@ -1418,6 +1418,28 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(mockClearInput).toHaveBeenCalledTimes(1);
     });
 
+    it("marks each accepted steer or queued follow-up for one reveal", async () => {
+      const { result } = renderSummarySteer(false);
+      expect(result.current.submittedFollowUp).toBeNull();
+
+      expect(await submit(result)).toBe(true);
+      const [{ id: steerId }] = mockCreateAgentSteer.mock.calls[0];
+      const steered = result.current.submittedFollowUp;
+      expect(steered).toEqual({ chatId: "chat-1", id: steerId });
+
+      expect(await submit(result, { metaKey: true })).toBe(true);
+      expect(result.current.submittedFollowUp).toEqual({
+        chatId: "chat-1",
+        id: "queued-1",
+      });
+
+      // A refused submission marks nothing new.
+      mockQueueMessage.mockReturnValueOnce(undefined);
+      const queued = result.current.submittedFollowUp;
+      expect(await submit(result, { metaKey: true })).toBe(false);
+      expect(result.current.submittedFollowUp).toBe(queued);
+    });
+
     it("records the approval mode a steer was sent under", async () => {
       // If the run ends unread, the steer is queued and must not later start
       // with more permission than the user chose.
