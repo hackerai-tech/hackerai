@@ -82,6 +82,8 @@ interface MessageItemProps {
   isMobile?: boolean;
   feedbackInputMessageId: string | null;
   tempChatFileDetails?: Map<string, FileDetails[]>;
+  /** Saved file cards to show instead of every stored file; links unaffected. */
+  fileCards?: FileDetails[];
   finishReason?: string;
   continueDisabledReason?: string;
   /** The stopped run's own computer is connected again. */
@@ -159,6 +161,7 @@ function areMessageItemPropsEqual(
   )
     return false;
   if (prev.tempChatFileDetails !== next.tempChatFileDetails) return false;
+  if (prev.fileCards !== next.fileCards) return false;
 
   // Compare message by reference first, then by parts length for streaming
   if (prev.message !== next.message) {
@@ -222,6 +225,7 @@ export const MessageItem = memo(function MessageItem({
   isMobile,
   feedbackInputMessageId,
   tempChatFileDetails,
+  fileCards,
   finishReason,
   continueDisabledReason,
   stoppedComputerReconnected,
@@ -366,10 +370,15 @@ export const MessageItem = memo(function MessageItem({
     );
   }, [isUser, message.fileDetails, message.id, tempChatFileDetails]);
 
+  // Inline sandbox links resolve against this message's effectiveFileDetails;
+  // a turn-level card projection may show fewer cards than it authorizes.
+  const cardFileDetails = isUser
+    ? undefined
+    : (fileCards ?? effectiveFileDetails);
   const savedFiles = useMemo(() => {
-    if (isUser || !effectiveFileDetails) return [];
-    return effectiveFileDetails.filter((f) => f.url || f.fileId || f.s3Key);
-  }, [isUser, effectiveFileDetails]);
+    if (!cardFileDetails) return [];
+    return cardFileDetails.filter((f) => f.url || f.fileId || f.s3Key);
+  }, [cardFileDetails]);
   const showsFileParts = !isUser && hasFileContent && nonFileParts.length === 0;
   const showsSavedFiles =
     !isUser &&
@@ -738,9 +747,7 @@ export const MessageItem = memo(function MessageItem({
                 />
                 {/* View all files button */}
                 <button
-                  onClick={() =>
-                    onShowAllFiles(message, effectiveFileDetails || [])
-                  }
+                  onClick={() => onShowAllFiles(message, cardFileDetails || [])}
                   className="h-[55px] ps-4 pe-1.5 w-full max-w-80 min-w-64 flex items-center gap-1.5 rounded-[12px] border-[0.5px] border-border bg-background hover:bg-secondary transition-colors"
                   type="button"
                   aria-label="View all files"

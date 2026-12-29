@@ -2973,13 +2973,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     );
   }
 
-  /** Only reuse the shell already selected by the failed upload. Git Bash
-   * accepts drive paths with forward slashes and its own POSIX mount paths. */
+  /** Only reuse the shell already selected by the failed upload. Convert rooted
+   * drive paths just as other Git Bash filesystem operations do. */
   windowsUploadSnapshotSource(rawPath: string): string | null {
     if (this.shellKind !== "bash") return null;
     const path = this.resolveWorkingPath(rawPath);
-    return /^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(path)
-      ? path.replaceAll("\\", "/")
+    return /^(?:[A-Za-z]:[\\/]|\/(?![\\/]))/.test(path)
+      ? CentrifugoSandbox.toBashPath(path)
       : null;
   }
 

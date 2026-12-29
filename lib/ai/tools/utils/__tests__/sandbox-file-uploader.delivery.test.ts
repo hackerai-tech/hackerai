@@ -103,10 +103,16 @@ function validSignature(request: IncomingMessage): boolean {
 }
 
 const windows = process.platform === "win32";
-const describeDelivery = describe.each(
-  windows ? ["system curl", "Git curl"] : ["POSIX curl"],
-);
-describeDelivery(
+const gitBash = windows ? findGitBash() : null;
+// Recent Git for Windows installs may use system curl exclusively.
+const gitCurl =
+  gitBash &&
+  ["mingw64", "clangarm64", "ucrt64", "usr"]
+    .map((prefix) => join(dirname(dirname(gitBash)), prefix, "bin", "curl.exe"))
+    .find((path) => existsSync(path));
+describe.each(
+  windows ? ["system curl", ...(gitCurl ? ["Git curl"] : [])] : ["POSIX curl"],
+)(
   "Desktop delivery through a real shell and SigV4 verifier (%s)",
   (clientName) => {
     let directory: string;
@@ -216,12 +222,13 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
     });
 
     function adapter(isDesktop = true, path = process.env.PATH) {
-      const shell = windows ? findGitBash() : "/bin/sh";
+      const shell = windows ? gitBash : "/bin/sh";
       if (!shell) throw new Error("Git Bash required for Windows acceptance");
-      const curl =
-        clientName === "system curl"
-          ? windowsSystemExecutable("curl.exe").replaceAll("\\", "/")
-          : "$(if [ -x /clangarm64/bin/curl.exe ]; then echo /clangarm64/bin/curl.exe; else echo /mingw64/bin/curl.exe; fi)";
+      const curl = (
+        clientName === "Git curl" && gitCurl
+          ? gitCurl
+          : windowsSystemExecutable("curl.exe")
+      ).replaceAll("\\", "/");
       const sandbox = new CentrifugoSandbox(
         "fixture",
         {
@@ -251,7 +258,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       }));
       jest.spyOn(sandbox.commands, "run").mockImplementation((command) => {
         const program = windows
-          ? `export TMPDIR="$(/usr/bin/cygpath -u "$TEMP")"\n` +
+          ? `export TMPDIR="$(/usr/bin/cygpath -u "$FIXTURE_TMP")"\n` +
             `curl() { "${curl}" "$@"; }\n${command}`
           : command;
         const spec = buildShellSpawn(shell, "-c", program);
@@ -267,7 +274,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
                 PATH: path,
                 TMPDIR: temporaryDirectory,
                 ...(windows && {
-                  TEMP: temporaryDirectory,
+                  FIXTURE_TMP: temporaryDirectory,
                   MSYS2_ARG_CONV_EXCL: "*",
                 }),
               },
@@ -303,6 +310,10 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
         onSizeRefresh: (refresh) => {
           refreshes.push(refresh);
         },
+      }).catch((error) => {
+        throw new Error(JSON.stringify({ statuses, refreshes }), {
+          cause: error,
+        });
       });
       // The copy holds the bytes present when the retry began.
       const snapshot = Buffer.from("line 1\nmore output\n");

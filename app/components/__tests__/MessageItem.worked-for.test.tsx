@@ -1,32 +1,52 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { MessageItem } from "../MessageItem";
+import {
+  deriveChatTimelineRows,
+  type MessageTimelineRow,
+} from "../message-timeline-rows";
 import type { ChatMessage, ChatMode, ChatStatus } from "@/types";
 
 jest.mock("../MessagePartHandler", () => ({
   MessagePartHandler: ({
+    message,
     part,
     partIndex,
     keepLatestReasoningOpenDuringStreaming,
     deferReasoningCollapseUntilParent,
+    sharedFileDetails,
   }: {
+    message: ChatMessage;
     part: any;
     partIndex: number;
     keepLatestReasoningOpenDuringStreaming?: boolean;
     deferReasoningCollapseUntilParent?: boolean;
-  }) => (
-    <div
-      data-testid={`part-${part.type}`}
-      data-part-index={partIndex}
-      data-keep-latest-reasoning-open={String(
-        !!keepLatestReasoningOpenDuringStreaming,
-      )}
-      data-defer-reasoning-collapse={String(
-        !!deferReasoningCollapseUntilParent,
-      )}
-    >
-      {part.text ?? part.input ?? part.type}
-    </div>
-  ),
+    sharedFileDetails?: ChatMessage["fileDetails"];
+  }) => {
+    // The same resolution the real text part runs for its sandbox links.
+    const { resolveSandboxAttachments } = jest.requireActual<
+      typeof import("@/lib/chat/sandbox-attachment-links")
+    >("@/lib/chat/sandbox-attachment-links");
+    const resolvedLinks = [
+      ...resolveSandboxAttachments(message.parts, sharedFileDetails),
+    ]
+      .map(([path, file]) => `${path}=${file.fileId}`)
+      .join(",");
+    return (
+      <div
+        data-testid={`part-${part.type}`}
+        data-part-index={partIndex}
+        data-keep-latest-reasoning-open={String(
+          !!keepLatestReasoningOpenDuringStreaming,
+        )}
+        data-defer-reasoning-collapse={String(
+          !!deferReasoningCollapseUntilParent,
+        )}
+        data-resolved-links={resolvedLinks}
+      >
+        {part.text ?? part.input ?? part.type}
+      </div>
+    );
+  },
 }));
 
 jest.mock("../MessageActions", () => ({
@@ -116,17 +136,20 @@ const createUserMessage = (text: string) =>
 const renderMessageItem = ({
   mode,
   message = assistantMessage,
+  fileCards,
   status = "ready",
   workPresentation = "inline",
 }: {
   mode: ChatMode;
   message?: ChatMessage;
+  fileCards?: ChatMessage["fileDetails"];
   status?: ChatStatus;
   workPresentation?: "inline" | "timeline-shell";
 }) =>
   render(
     <MessageItem
       message={message}
+      fileCards={fileCards}
       index={0}
       messagesLength={1}
       lastAssistantMessageIndex={0}
@@ -930,6 +953,93 @@ describe("MessageItem saved hunt results", () => {
       expect(reportCards()).toHaveLength(0);
       fireEvent.click(screen.getByRole("button", { name: /worked for 2s/i }));
       expect(reportCards()).toHaveLength(1);
+    });
+  });
+});
+
+describe("MessageItem generated files across a resumed Agent turn", () => {
+  const path = "/home/user/report.txt";
+  const report = {
+    fileId: "file-report",
+    name: "report.txt",
+    mediaType: "text/plain",
+  };
+  const agentReply = (id: string, fileDetails?: (typeof report)[]) =>
+    ({
+      id,
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-get_terminal_files",
+          toolCallId: `deliver-${id}`,
+          state: "output-available",
+          input: "deliver",
+          output: {
+            deliveryReceipts: [
+              {
+                fileId: report.fileId,
+                sourcePath: path,
+                storageStatus: "stored",
+              },
+            ],
+          },
+        },
+        { type: "text", text: `Saved [report.txt](sandbox:${path}).` },
+      ],
+      metadata: { mode: "agent", generationTimeMs: 1_500 },
+      ...(fileDetails && { fileDetails }),
+    }) as unknown as ChatMessage;
+
+  // Renders each assistant answer card as Messages does, from derived rows.
+  const renderTurn = (resumed: ChatMessage) => {
+    const messages = [
+      createUserMessage("Write a report"),
+      agentReply("checkpoint", [report]),
+      resumed,
+    ];
+    const rows = deriveChatTimelineRows({
+      messages,
+      status: "ready",
+      lastAssistantMessageIndex: 2,
+      expandedAgentMessageIds: new Set(),
+    }).filter(
+      (row): row is MessageTimelineRow =>
+        row.kind === "message" && row.message.role === "assistant",
+    );
+    for (const row of rows) {
+      renderMessageItem({
+        mode: "agent",
+        message: row.message,
+        fileCards: row.fileCards,
+        workPresentation: row.workPresentation,
+      });
+    }
+    const [checkpointCard, resumedCard] =
+      screen.getAllByTestId("assistant-message");
+    return {
+      checkpointLinks: within(checkpointCard)
+        .getByTestId("part-text")
+        .getAttribute("data-resolved-links"),
+      resumedLinks: within(resumedCard)
+        .getByTestId("part-text")
+        .getAttribute("data-resolved-links"),
+      fileCards: screen.queryAllByTestId("file-part").length,
+    };
+  };
+
+  it("resolves the resumed answer's own link while showing the file card once", () => {
+    expect(renderTurn(agentReply("resumed", [report]))).toEqual({
+      checkpointLinks: `${path}=${report.fileId}`,
+      resumedLinks: `${path}=${report.fileId}`,
+      fileCards: 1,
+    });
+  });
+
+  it("never authorizes the resumed link from the earlier checkpoint's metadata", () => {
+    expect(renderTurn(agentReply("resumed"))).toEqual({
+      checkpointLinks: `${path}=${report.fileId}`,
+      resumedLinks: "",
+      fileCards: 1,
     });
   });
 });

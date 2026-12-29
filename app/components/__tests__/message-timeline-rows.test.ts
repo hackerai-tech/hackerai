@@ -1157,8 +1157,13 @@ describe("deriveChatTimelineRows", () => {
         (row): row is MessageTimelineRow =>
           row.kind === "message" && row.message.id === id,
       );
-    const fileIdsFor = (rows: ChatTimelineRow[], id: string) =>
-      messageRowFor(rows, id)?.message.fileDetails?.map((file) => file.fileId);
+    // Mirrors MessageItem: projected cards win over the stored metadata.
+    const fileIdsFor = (rows: ChatTimelineRow[], id: string) => {
+      const row = messageRowFor(rows, id);
+      return (row?.fileCards ?? row?.message.fileDetails)?.map(
+        (file) => file.fileId,
+      );
+    };
 
     it("shows a stored file once per turn while preserving stored data and activity metadata", () => {
       const userMessage = userTurn("user-1", {
@@ -1241,13 +1246,14 @@ describe("deriveChatTimelineRows", () => {
       };
 
       const firstRows = deriveChatTimelineRows(options);
-      const streamingCard = messageRowFor(firstRows, "streaming")?.message;
+      const streamingCard = messageRowFor(firstRows, "streaming");
 
       expect(fileIdsFor(firstRows, "checkpoint")).toEqual(["file-a"]);
       // Keep an empty array so MessageItem cannot fall back to another
       // source and reintroduce the duplicate card.
-      expect(streamingCard?.fileDetails).toEqual([]);
-      expect(streamingCard?.parts).toBe(streaming.parts);
+      expect(streamingCard?.fileCards).toEqual([]);
+      // The stored message, whose metadata authorizes its own inline links.
+      expect(streamingCard?.message).toBe(streaming);
 
       const first = stabilizeChatTimelineRows(
         firstRows,
@@ -1356,14 +1362,13 @@ describe("deriveChatTimelineRows", () => {
         ).toContainEqual({ type: "text", text: answer });
 
         // The generated file is shown once, on the stopped run's card.
+        expect(cardFor(rows, "msg-stopped")?.fileCards).toBeUndefined();
         expect(
           cardFor(rows, "msg-stopped")?.message.fileDetails?.map(
             (file) => file.fileId,
           ),
         ).toEqual(["file-report"]);
-        expect(cardFor(rows, "msg-continuation")?.message.fileDetails).toEqual(
-          [],
-        );
+        expect(cardFor(rows, "msg-continuation")?.fileCards).toEqual([]);
       }
       expect(messages).toEqual(stored);
     });

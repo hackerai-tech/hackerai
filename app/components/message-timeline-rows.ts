@@ -1,4 +1,5 @@
 import type { ChatMessage, ChatStatus } from "@/types";
+import type { FileDetails } from "@/types/file";
 import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import { mayContainSandboxAttachmentLink } from "@/lib/chat/sandbox-attachment-links";
 import {
@@ -32,6 +33,12 @@ type BaseTimelineRow = {
 };
 
 export type MessageTimelineRow = BaseTimelineRow & {
+  /**
+   * Generated file cards to show when some of the message's stored files were
+   * already shown earlier in the turn. Only card rendering uses this; inline
+   * sandbox links keep resolving against the message's own fileDetails.
+   */
+  fileCards?: FileDetails[];
   scheduledResultRunId?: string;
   kind: "message";
   workPresentation: "inline" | "timeline-shell";
@@ -599,23 +606,24 @@ function isActivityUnchangedAgainstSnapshot(
   return true;
 }
 
-type FileCardProjection = { keptKey: string; message: ChatMessage };
+type FileCardProjection = { keptKey: string; fileCards: FileDetails[] };
 
-// Reusing the projected message while its source and kept files are unchanged
+// Reusing the projected cards while their source and kept files are unchanged
 // keeps row identity stable, so settled rows are not re-rendered per derive.
-const fileCardProjections = new WeakMap<ChatMessage, FileCardProjection>();
+const fileCardProjections = new WeakMap<FileDetails[], FileCardProjection>();
 
 /**
  * Saved Agent checkpoints and the response that resumes them can both store
  * the same generated file. Shows each stored file ID once per user turn by
- * dropping repeats from later message cards. Stored messages are not changed.
+ * dropping repeats from later message cards. Returns undefined when every
+ * stored file is still shown. Only the cards change: the message keeps its
+ * own fileDetails, which authorize its inline sandbox links.
  */
 function projectGeneratedFileCards(
-  message: ChatMessage,
+  fileDetails: ChatMessage["fileDetails"],
   shownFileIds: Set<string>,
-): ChatMessage {
-  const fileDetails = message.fileDetails;
-  if (!fileDetails || fileDetails.length === 0) return message;
+): FileDetails[] | undefined {
+  if (!fileDetails || fileDetails.length === 0) return undefined;
 
   const keptIndexes: number[] = [];
   fileDetails.forEach((file, index) => {
@@ -623,20 +631,17 @@ function projectGeneratedFileCards(
     shownFileIds.add(file.fileId);
     keptIndexes.push(index);
   });
-  if (keptIndexes.length === fileDetails.length) return message;
+  if (keptIndexes.length === fileDetails.length) return undefined;
 
   const keptKey = keptIndexes.join(",");
-  const cached = fileCardProjections.get(message);
-  if (cached?.keptKey === keptKey) return cached.message;
+  const cached = fileCardProjections.get(fileDetails);
+  if (cached?.keptKey === keptKey) return cached.fileCards;
 
   // An empty array is intentional: MessageItem treats a missing value as a
-  // cue to use temporary file details, which could restore the duplicate.
-  const projected: ChatMessage = {
-    ...message,
-    fileDetails: keptIndexes.map((index) => fileDetails[index]),
-  };
-  fileCardProjections.set(message, { keptKey, message: projected });
-  return projected;
+  // cue to use the message's or temporary file details, restoring the duplicate.
+  const fileCards = keptIndexes.map((index) => fileDetails[index]);
+  fileCardProjections.set(fileDetails, { keptKey, fileCards });
+  return fileCards;
 }
 
 type MessageParts = ChatMessage["parts"];
@@ -811,10 +816,11 @@ export function deriveChatTimelineRows({
       trailingTextParts,
       messages[messageIndex + 1],
     );
-    const cardMessage = projectGeneratedFileCards(
-      answerRepeated
-        ? withoutTrailingAnswer(message, trailingTextParts)
-        : message,
+    const cardMessage = answerRepeated
+      ? withoutTrailingAnswer(message, trailingTextParts)
+      : message;
+    const fileCards = projectGeneratedFileCards(
+      message.fileDetails,
       shownFileIds,
     );
 
@@ -822,7 +828,7 @@ export function deriveChatTimelineRows({
       answerRepeated &&
       fileParts.length === 0 &&
       savedResults.length === 0 &&
-      !cardMessage.fileDetails?.length;
+      !(fileCards ?? message.fileDetails)?.length;
     // The dispatcher supplies the user message ID (scheduledRunMessageId).
     // Only the immediately following saved Agent answer belongs to that run.
     // Never derive analytics identifiers from message text or tool output.
@@ -848,6 +854,7 @@ export function deriveChatTimelineRows({
         kind: "message",
         id: getMessageTimelineRowId(message.id),
         message: cardMessage,
+        ...(fileCards && { fileCards }),
         ...(scheduledResultRunId && { scheduledResultRunId }),
         messageIndex,
         workPresentation: "inline",
@@ -952,6 +959,7 @@ export function deriveChatTimelineRows({
       kind: "message",
       id: getMessageTimelineRowId(message.id),
       message: cardMessage,
+      ...(fileCards && { fileCards }),
       ...(scheduledResultRunId && { scheduledResultRunId }),
       messageIndex,
       workPresentation: "timeline-shell",
@@ -1032,6 +1040,7 @@ function isChatTimelineRowUnchanged(
   if (previous.kind === "message" && next.kind === "message") {
     if (
       previous.message !== next.message ||
+      previous.fileCards !== next.fileCards ||
       previous.scheduledResultRunId !== next.scheduledResultRunId ||
       previous.workPresentation !== next.workPresentation
     ) {

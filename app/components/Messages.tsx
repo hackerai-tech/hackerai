@@ -962,6 +962,7 @@ export const Messages = memo(function Messages({
               isMobile={isMobile}
               feedbackInputMessageId={feedbackInputMessageId}
               tempChatFileDetails={tempChatFileDetails}
+              fileCards={row.fileCards}
               finishReason={finishReason}
               continueDisabledReason={continueDisabledReason}
               stoppedComputerReconnected={stoppedComputerReconnected}

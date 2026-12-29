@@ -2118,6 +2118,28 @@ describe("CentrifugoSandbox", () => {
   );
 
   describe("Desktop capability recovery before first use", () => {
+    it("only snapshots a rooted Windows file through an already selected Git Bash", () => {
+      const sandbox = createDesktopSandbox();
+      const file = "C:\\work dir\\scan.log";
+      expect(sandbox.windowsUploadSnapshotSource(file)).toBeNull();
+      (sandbox as any).shellKind = "cmd";
+      expect(sandbox.windowsUploadSnapshotSource(file)).toBeNull();
+      (sandbox as any).shellKind = "bash";
+      expect(sandbox.windowsUploadSnapshotSource(file)).toBe(
+        "/c/work dir/scan.log",
+      );
+      expect(sandbox.windowsUploadSnapshotSource("/tmp/log")).toBe("/tmp/log");
+      for (const path of [
+        "relative",
+        "C:log",
+        "\\\\host\\share",
+        "//host/share",
+        "/\\host/share",
+      ]) {
+        expect(sandbox.windowsUploadSnapshotSource(path)).toBeNull();
+      }
+    });
+
     const windowsTest = process.platform === "win32" ? it : it.skip;
     windowsTest(
       "finds a real Windows file through native /tmp metadata",
