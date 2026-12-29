@@ -120,6 +120,8 @@ describe.each(
     let endpoint: string;
     let accepted: Buffer[];
     let statuses: number[];
+    let copyResult:
+      { exitCode: number; stdout: string; stderr: string } | undefined;
     let contentTypes: unknown[];
     let server: ReturnType<typeof createServer>;
     let warnings: jest.SpyInstance;
@@ -135,6 +137,7 @@ describe.each(
       mkdirSync(temporaryDirectory);
       accepted = [];
       statuses = [];
+      copyResult = undefined;
       contentTypes = [];
       warnings = jest
         .spyOn(console, "warn")
@@ -279,12 +282,18 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
                 }),
               },
             },
-            (error, stdout, stderr) =>
-              resolve({
+            (error, stdout, stderr) => {
+              const result = {
                 stdout,
                 stderr,
                 exitCode: error ? Number(error.code) || 1 : 0,
-              }),
+              };
+              // Capture only the isolated fixture's copy command. Its output
+              // distinguishes a failed copy from an unreadable shell receipt.
+              if (command.includes("__HACKERAI_UPLOAD_SNAPSHOT__:"))
+                copyResult = result;
+              resolve(result);
+            },
           ),
         );
       });
@@ -311,7 +320,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           refreshes.push(refresh);
         },
       }).catch((error) => {
-        throw new Error(JSON.stringify({ statuses, refreshes }), {
+        throw new Error(JSON.stringify({ statuses, refreshes, copyResult }), {
           cause: error,
         });
       });
