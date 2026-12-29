@@ -3691,12 +3691,14 @@ describe("useChatHandlers steer todo handoff", () => {
     ["after leaving for another task", "chat-2", false, 1],
     ["after leaving, also when the run could not stop", "chat-2", true, 1],
     ["never in the same task", "chat-1", false, 0],
+    ["only as a stop error in the same task", "chat-1", true, 0],
   ])(
     "says a stop-and-send was not sent %s",
     async (_name, nextChatId, stopFails, notices) => {
       const infoToast = jest.spyOn(toast, "info").mockReturnValue(0);
       const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
       const consoleError = jest.spyOn(console, "error").mockImplementation();
+      const sends = notices || stopFails ? 0 : 1;
       mockQueueBehavior = "stop-and-send";
       mockInput = "Change direction";
       let finishStop!: () => void;
@@ -3734,17 +3736,17 @@ describe("useChatHandlers steer todo handoff", () => {
       rerender({ chatId: nextChatId });
       await act(async () => {
         finishStop();
-        expect(await submission).toBe(notices === 0);
+        expect(await submission).toBe(sends === 1);
       });
 
-      expect(mockSendMessage).toHaveBeenCalledTimes(notices ? 0 : 1);
+      expect(mockSendMessage).toHaveBeenCalledTimes(sends);
       expect(infoToast).toHaveBeenCalledTimes(notices);
       if (notices)
         expect(infoToast).toHaveBeenCalledWith("Your message was not sent", {
           description:
             "You left the task before it could be sent. Your draft is saved there.",
         });
-      expect(errorToast).not.toHaveBeenCalled();
+      expect(errorToast).toHaveBeenCalledTimes(stopFails && !notices ? 1 : 0);
       infoToast.mockRestore();
       errorToast.mockRestore();
       consoleError.mockRestore();
