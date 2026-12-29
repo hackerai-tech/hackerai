@@ -2976,7 +2976,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   /** Only reuse the shell already selected by the failed upload. Convert rooted
    * drive paths just as other Git Bash filesystem operations do. */
   windowsUploadSnapshotSource(rawPath: string): string | null {
-    if (this.shellKind !== "bash") return null;
+    // A drive-relative name uses that drive's own current directory.
+    if (this.shellKind !== "bash" || /^[A-Za-z]:(?![\\/])/.test(rawPath))
+      return null;
     const path = this.resolveWorkingPath(rawPath);
     return /^(?:[A-Za-z]:[\\/]|\/(?![\\/]))/.test(path)
       ? CentrifugoSandbox.toBashPath(path)

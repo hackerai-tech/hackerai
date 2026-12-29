@@ -2129,6 +2129,12 @@ describe("CentrifugoSandbox", () => {
         "/c/work dir/scan.log",
       );
       expect(sandbox.windowsUploadSnapshotSource("/tmp/log")).toBe("/tmp/log");
+      const scoped = createDesktopSandbox("D:\\project");
+      (scoped as any).shellKind = "bash";
+      expect(scoped.windowsUploadSnapshotSource("logs/scan.log")).toBe(
+        "/d/project/logs/scan.log",
+      );
+      expect(scoped.windowsUploadSnapshotSource("C:log")).toBeNull();
       for (const path of [
         "relative",
         "C:log",
