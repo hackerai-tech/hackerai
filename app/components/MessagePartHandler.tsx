@@ -330,6 +330,7 @@ export function areMessagePartHandlerPropsEqual(
 
   if (
     prevProps.part?.type === "data-shared-finding" ||
+    prevProps.part?.type === "data-summarization" ||
     prevProps.part?.type === RETEST_REMINDER_PART_TYPE
   ) {
     return deepEqual(prevProps.part.data, nextProps.part.data);
