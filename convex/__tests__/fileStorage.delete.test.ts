@@ -231,6 +231,20 @@ describe("fileStorage - deleteFile", () => {
     });
   });
 
+  it("keeps a file that a sent message uses", async () => {
+    mockFile.is_attached = true;
+    mockFile.s3_key = "users/test-user-123/test-file.pdf";
+    const { deleteFile } = await import("../fileStorage");
+
+    await expect(
+      deleteFile.handler(mockCtx, { fileId: testFileId }),
+    ).resolves.toBeNull();
+
+    expect(mockCtx.scheduler.runAfter).not.toHaveBeenCalled();
+    expect(mockFileCountAggregate.deleteIfExists).not.toHaveBeenCalled();
+    expect(mockCtx.db.delete).not.toHaveBeenCalled();
+  });
+
   describe("S3 File Deletion", () => {
     it("should schedule S3 deletion for S3 files", async () => {
       mockFile.s3_key = "users/test-user-123/test-file.pdf";

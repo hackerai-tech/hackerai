@@ -117,6 +117,9 @@ async function getStatus(
           .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
           .first();
   if (remaining && remaining.user_id !== userId) throw new Error("Forbidden");
+  // deleteFile keeps a file that a message uses, so nothing is left to wait for.
+  if (remaining && "is_attached" in remaining && remaining.is_attached)
+    return "complete";
   return remaining ? "pending" : "complete";
 }
 
