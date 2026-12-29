@@ -80,6 +80,7 @@ const mockOverlayListeners = new Set<() => void>();
 const originalMatchMedia = window.matchMedia;
 
 let mockUseRealChatHandlers = false;
+let mockSubmittedFollowUp: { chatId: string; id: string } | undefined;
 let mockSavedGoal: Record<string, unknown> | null | undefined;
 let mockBrowserHandoffSession: { state: string } | null = null;
 let mockLocalConnections:
@@ -267,6 +268,11 @@ jest.mock("../../hooks/useChats", () => ({
   }),
 }));
 
+let mockEditableFollowUps = false;
+jest.mock("../../hooks/useEditableFollowUps", () => ({
+  useEditableFollowUps: () => mockEditableFollowUps,
+}));
+
 jest.mock("../../hooks/useChatHandlers", () => ({
   useChatHandlers: (args: typeof mockChatHandlerArgs) => {
     mockChatHandlerArgs = args;
@@ -279,6 +285,7 @@ jest.mock("../../hooks/useChatHandlers", () => ({
     }
     return {
       handleSubmit: mockHandleSubmit,
+      submittedFollowUp: mockSubmittedFollowUp,
       handleStop: jest.fn(),
       handleRegenerate: jest.fn(),
       handleRetry: jest.fn(),
@@ -693,6 +700,8 @@ describe("Chat Component Integration", () => {
     mockIsAtBottom = true;
     mockLocalConnections = undefined;
     mockUseRealChatHandlers = false;
+    mockSubmittedFollowUp = undefined;
+    mockEditableFollowUps = false;
     mockSavedGoal = null;
     mockBrowserHandoffSession = null;
     window.localStorage.clear();
@@ -3967,6 +3976,51 @@ describe("Chat Component Integration", () => {
         await act(async () => rerender(view()));
         await act(async () => jest.advanceTimersByTimeAsync(100));
       };
+
+      it("reveals a local follow-up once without pulling the reader back during streaming or editing", async () => {
+        mockEditableFollowUps = true;
+        const stream = (text: string) =>
+          mockUseChat.mockReturnValue({
+            ...mockUseChat(),
+            status: "streaming",
+            messages: [
+              {
+                id: "reply",
+                role: "assistant",
+                parts: [{ type: "text", text }],
+              },
+            ],
+          });
+        stream("Progress");
+        const remote = { ...queued, id: "another-tab" };
+        showQueue([remote]);
+        const { rerender } = render(view());
+        const update = async () => {
+          rerender(view());
+          await act(async () => jest.advanceTimersByTimeAsync(50));
+        };
+        mockScrollToBottom.mockClear();
+        mockSubmittedFollowUp = { chatId, id: queued.id };
+        await update();
+        expect(mockScrollToBottom).not.toHaveBeenCalled();
+
+        showQueue([remote, queued]);
+        await update();
+        expect(mockScrollToBottom).toHaveBeenCalledTimes(1);
+        expect(mockScrollToBottom).toHaveBeenCalledWith({
+          instant: true,
+          force: true,
+        });
+
+        mockIsAtBottom = false;
+        stream("More progress");
+        await update();
+        showQueue([remote, { ...queued, editId: "editing" }]);
+        await update();
+        showQueue([remote, { ...queued, text: "Updated" }]);
+        await update();
+        expect(mockScrollToBottom).toHaveBeenCalledTimes(1);
+      });
 
       it("is sent at once after a run that needed this browser", async () => {
         await finishRun("session-1");
