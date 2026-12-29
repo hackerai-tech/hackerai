@@ -1,3 +1,4 @@
+import { OverlappingPublishes } from "./acknowledged-command-output";
 import {
   CentrifugoPublishQueue,
   fragmentCentrifugoMessage,
@@ -263,6 +264,8 @@ export class OperationChannelRouter<S extends ChannelSubscription> {
   private legacy = new Map<string, LegacyRoute>();
   private stopped = false;
   private retainedFileBytes = 0;
+  /** Shared by the acknowledged output of every command on this connection. */
+  readonly overlappingOutput = new OverlappingPublishes();
 
   constructor(
     private client: {

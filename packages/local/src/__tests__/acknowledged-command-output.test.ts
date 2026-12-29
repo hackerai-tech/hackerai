@@ -1,4 +1,7 @@
-import { AcknowledgedCommandOutput } from "../acknowledged-command-output";
+import {
+  AcknowledgedCommandOutput,
+  OverlappingPublishes,
+} from "../acknowledged-command-output";
 
 describe("acknowledged command output", () => {
   beforeEach(() => jest.useFakeTimers());
@@ -803,9 +806,16 @@ describe("overlapping publishes", () => {
   const connect = (
     /** How long the relay takes to answer, and to deliver, this publish. */
     latency: (publishIndex: number) => { reply: number; deliver?: number },
+    overlapping?: OverlappingPublishes,
   ) => {
     const received = { output: "", exited: false, resumes: 0 };
-    const relay = { published: 0, inFlight: 0, peakInFlight: 0, slowest: 0 };
+    const relay = {
+      published: 0,
+      inFlight: 0,
+      slowest: 0,
+      /** Frames sent since the last resume before the one they follow arrived. */
+      sentAhead: 0,
+    };
     let last = -1;
     const sender: AcknowledgedCommandOutput = new AcknowledgedCommandOutput(
       "command",
@@ -813,12 +823,12 @@ describe("overlapping publishes", () => {
       async (frame) => {
         const { reply, deliver = reply } = latency(relay.published++);
         relay.inFlight++;
-        relay.peakInFlight = Math.max(relay.peakInFlight, relay.inFlight);
+        if (frame.sequence > last + 1) relay.sentAhead++;
         relay.slowest = Math.max(relay.slowest, reply);
         setTimeout(() => {
           if (frame.sequence > last + 1) {
             received.resumes++;
-            relay.peakInFlight = 0;
+            relay.sentAhead = 0;
             sender.resume(last);
             return;
           }
@@ -833,6 +843,8 @@ describe("overlapping publishes", () => {
         relay.inFlight--;
       },
       () => true,
+      undefined,
+      overlapping,
     );
     return { sender, received, relay };
   };
@@ -890,6 +902,30 @@ describe("overlapping publishes", () => {
     expect(relay.slowest).toBeLessThan(2_500);
   });
 
+  it("shares the overlap between busy commands so their echo cannot flood the client", async () => {
+    const overlapping = new OverlappingPublishes();
+    const commands = Array.from({ length: 6 }, () =>
+      connect(() => ({ reply: 100 }), overlapping),
+    );
+    const outputs = commands.map(({ sender }) => appendOutput(sender, 1024));
+    let peak = 0;
+    for (let i = 0; i < 400; i++) {
+      await jest.advanceTimersByTimeAsync(10);
+      const inFlight = commands.map(({ relay }) => relay.inFlight);
+      peak = Math.max(
+        peak,
+        inFlight.reduce((sum, count) => sum + count, 0),
+      );
+    }
+    // One for each command, as before, plus the 16 they share.
+    expect(peak).toBeLessThanOrEqual(6 + 16);
+    expect(peak).toBeGreaterThan(6);
+    for (const [i, { sender, received }] of commands.entries()) {
+      await expect(sender.delivered).resolves.toBeUndefined();
+      expect(received).toMatchObject({ output: outputs[i], exited: true });
+    }
+  });
+
   it("replays at once when a resume arrives before the publishes it overtakes fail", async () => {
     const sent: number[] = [];
     const failures: Array<() => void> = [];
@@ -943,7 +979,7 @@ describe("overlapping publishes", () => {
     await expect(sender.delivered).resolves.toBeUndefined();
   });
 
-  it("publishes one at a time again once the relay reorders frames, and loses nothing", async () => {
+  it("stops sending ahead once the relay reorders frames, and loses nothing", async () => {
     const { sender, received, relay } = connect((index) => ({
       reply: 100,
       // The HTTP fallback can deliver a later publish first.
@@ -954,8 +990,7 @@ describe("overlapping publishes", () => {
     await expect(sender.delivered).resolves.toBeUndefined();
     expect(received).toMatchObject({ output, exited: true });
     expect(received.resumes).toBeGreaterThan(0);
-    // Counted from the last gap on.
-    expect(relay.peakInFlight).toBe(1);
+    expect(relay.sentAhead).toBe(0);
   });
 });
 

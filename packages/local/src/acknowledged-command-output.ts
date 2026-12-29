@@ -48,9 +48,8 @@ const INITIAL_REPLAY_DELAY_MS = 1_000;
 const MAX_REPLAY_DELAY_MS = 10_000;
 const MAX_TIMEOUT_DELAY_MS = 2_147_483_647;
 const MAX_WINDOW_FRAMES = 32;
-/** About 256 KiB, so a few busy commands fit the relay's 1 MiB client queue. */
-const MAX_CONCURRENT_PUBLISHES = 16;
-/** A slower publish means the link is filling up; the relay gives up at 5 s. */
+const MAX_FRAME_BYTES = 16 * 1024;
+/** A slower publish means the link is filling up; the client gives up at 5 s. */
 const FAST_PUBLISH_MS = 1_000;
 
 type PendingFrame = {
@@ -62,6 +61,48 @@ type PendingFrame = {
   attempts: number;
   backoffAttempts: number;
 };
+
+/**
+ * Extra publishes that every command on one relay connection shares. Each
+ * command may always have one in flight. The relay also sends each frame back
+ * to this client and disconnects it when 1 MiB of unread data has queued.
+ */
+export class OverlappingPublishes {
+  private used = 0;
+
+  constructor(readonly limit = 16) {}
+
+  take(): boolean {
+    if (this.used >= this.limit) return false;
+    this.used++;
+    return true;
+  }
+
+  release(): void {
+    this.used--;
+  }
+}
+
+/**
+ * Halves long output until each piece fits one frame, keeping characters whole.
+ * A process can hand over 64 KiB at once; sent as one frame, that is four relay
+ * messages which must all arrive before the client's publish timeout.
+ */
+export function splitCommandOutput(data: string): string[] {
+  // One UTF-16 unit is at most three UTF-8 bytes, so most chunks skip encoding.
+  if (
+    data.length * 3 <= MAX_FRAME_BYTES ||
+    TEXT_ENCODER.encode(data).byteLength <= MAX_FRAME_BYTES
+  )
+    return [data];
+  let middle = data.length >> 1;
+  const code = data.charCodeAt(middle);
+  if (code >= 0xdc00 && code <= 0xdfff) middle++;
+  return [
+    ...splitCommandOutput(data.slice(0, middle)),
+    ...splitCommandOutput(data.slice(middle)),
+  ];
+}
 
 export class AcknowledgedCommandOutput {
   private pending = new Map<number, PendingFrame>();
@@ -82,7 +123,7 @@ export class AcknowledgedCommandOutput {
   private publishing = new Map<number, number>();
   /** Adapts to the link. Two lets a short command's exit follow its output. */
   private publishLimit = 2;
-  private maxPublishLimit = MAX_CONCURRENT_PUBLISHES;
+  private overlapAllowed = true;
   private terminalSequence: number | undefined;
   private pumping = false;
   private pumpNeeded = false;
@@ -106,6 +147,7 @@ export class AcknowledgedCommandOutput {
     private onSettled?: (
       settlement: Readonly<AcknowledgedCommandSettlement>,
     ) => void,
+    private overlapping = new OverlappingPublishes(),
   ) {
     this.delivered = new Promise((resolve, reject) => {
       this.resolve = resolve;
@@ -150,7 +192,7 @@ export class AcknowledgedCommandOutput {
       (chunk.type === "stdout" || chunk.type === "stderr") &&
       tail?.frame.type === chunk.type &&
       tail.attempts === 0 &&
-      tail.bytes + bytes <= 16 * 1024;
+      tail.bytes + bytes <= MAX_FRAME_BYTES;
     if (
       (!canCombine && this.pending.size >= 4096) ||
       this.bytes + bytes > 8 * 1024 * 1024
@@ -228,7 +270,7 @@ export class AcknowledgedCommandOutput {
   /** After a loss, a gap or a failure, finish this command the cautious way. */
   private publishOneAtATime(): void {
     this.publishLimit = 1;
-    this.maxPublishLimit = 1;
+    this.overlapAllowed = false;
   }
 
   private applyAcknowledgement(sequence: number): boolean {
@@ -405,9 +447,24 @@ export class AcknowledgedCommandOutput {
     void this.pump();
   }
 
+  /** Whether this frame may be published now, given what is in flight. */
+  private canPublish(sequence: number, entry: PendingFrame): boolean {
+    if (this.publishing.size === 0) return true;
+    // The receiver is waiting for the oldest frame: its retry never waits.
+    if (sequence === this.acknowledged + 1 && entry.attempts > 0) return true;
+    // More output can still join the newest frame. Hold it while another is in
+    // flight, so a chatty command does not become many messages.
+    const canGrow =
+      entry.attempts === 0 &&
+      sequence === this.nextSequence - 1 &&
+      this.terminalSequence === undefined;
+    return !canGrow && this.publishing.size < this.publishLimit;
+  }
+
   private async publishFrame(
     sequence: number,
     entry: PendingFrame,
+    overlaps: boolean,
   ): Promise<void> {
     const startedAt = Date.now();
     this.highestSent = Math.max(this.highestSent, sequence);
@@ -418,10 +475,11 @@ export class AcknowledgedCommandOutput {
     try {
       await this.publish(entry.frame);
       const step = Date.now() - startedAt < FAST_PUBLISH_MS ? 1 : -1;
-      this.publishLimit = Math.min(
-        this.maxPublishLimit,
-        Math.max(1, this.publishLimit + step),
-      );
+      if (this.overlapAllowed)
+        this.publishLimit = Math.min(
+          this.overlapping.limit + 1,
+          Math.max(1, this.publishLimit + step),
+        );
     } catch {
       if (!this.closed) this.publishFailures++;
       this.publishOneAtATime();
@@ -431,6 +489,7 @@ export class AcknowledgedCommandOutput {
         this.publishFailed = true;
     } finally {
       this.publishing.delete(sequence);
+      if (overlaps) this.overlapping.release();
       const settledAt = Date.now();
       entry.sentAt = settledAt;
       if (entry.backoffAttempts > 0) {
@@ -481,21 +540,17 @@ export class AcknowledgedCommandOutput {
             break;
           if (this.publishing.has(sequence) || Date.now() < entry.nextRetryAt)
             continue;
-          // More output can still join the newest frame. Hold it while another
-          // is in flight, so a chatty command does not become many messages.
-          const canGrow =
-            entry.attempts === 0 &&
-            sequence === this.nextSequence - 1 &&
-            this.terminalSequence === undefined;
-          if (this.publishing.size >= (canGrow ? 1 : this.publishLimit)) break;
+          if (!this.canPublish(sequence, entry)) break;
+          const overlaps = this.publishing.size > 0;
+          if (overlaps && !this.overlapping.take()) break;
           if (!watchdogArmed) {
             watchdogArmed = true;
             // Keep the deadline watchdog armed while a publish is awaited.
             this.scheduleTimer(false);
           }
-          void this.publishFrame(sequence, entry);
+          void this.publishFrame(sequence, entry, overlaps);
         }
-        // After a failure the retry timer takes over, whatever is in flight.
+        // After a failure, leave the next step to the retry timer.
         if (this.publishing.size > 0 && !this.publishFailed && !this.closed) {
           await new Promise<void>((resolve) => {
             this.wakePump = resolve;
