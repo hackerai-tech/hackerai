@@ -998,6 +998,13 @@ const compactNonCompletedPartForStorage = (
   if (toolPart.type?.startsWith(TOOL_TYPE_PREFIX)) {
     return {
       ...toolPart,
+      // Failed tools can carry their entire result in errorText without an
+      // output. Bound it before the prefix eviction can discard file receipts.
+      ...(toolPart.state === "output-error" &&
+        "errorText" in part &&
+        typeof part.errorText === "string" && {
+          errorText: truncateStorageString(part.errorText),
+        }),
       input: compactToolPartInputForStorage(
         toolPart.type.slice(TOOL_TYPE_PREFIX.length),
         toolPart.input,

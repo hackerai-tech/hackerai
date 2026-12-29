@@ -807,11 +807,6 @@ async function waitForSettledFileSize(
   return { size: current, settled: false };
 }
 
-/** Windows connections may run cmd.exe; only POSIX shells take a snapshot. */
-function canCreateUploadSnapshot(sandbox: AnySandbox): boolean {
-  return !(isCentrifugoSandbox(sandbox) && sandbox.isWindows());
-}
-
 /**
  * Copy a changing file into a new private temporary directory, keeping its
  * name for the transfer's display, and report the copy's size. Signing and
@@ -1122,8 +1117,12 @@ export async function uploadSandboxFileToConvex(args: {
             let retrySize = settled.size;
             let snapshotOutcome: ChangedSizeRefresh["size_refresh_snapshot"] =
               "unavailable";
-            if (canCreateUploadSnapshot(sandbox)) {
-              snapshot = await createUploadSnapshot(sandbox, fullPath);
+            const snapshotSource =
+              isCentrifugoSandbox(sandbox) && sandbox.isWindows()
+                ? sandbox.windowsUploadSnapshotSource(fullPath)
+                : fullPath;
+            if (snapshotSource) {
+              snapshot = await createUploadSnapshot(sandbox, snapshotSource);
               snapshotOutcome = snapshot ? "created" : "failed";
               if (snapshot) {
                 transferPath = snapshot.path;

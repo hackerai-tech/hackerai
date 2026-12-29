@@ -22,6 +22,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
+import {
+  buildShellSpawn,
+  findGitBash,
+  windowsSystemExecutable,
+} from "@/packages/local/src/utils";
 import { CentrifugoSandbox } from "../centrifugo-sandbox";
 import { uploadSandboxFileToConvex } from "../sandbox-file-uploader";
 
@@ -97,10 +102,13 @@ function validSignature(request: IncomingMessage): boolean {
   );
 }
 
-const posixDescribe = process.platform === "win32" ? describe.skip : describe;
-posixDescribe(
-  "Desktop delivery through a real shell and SigV4 verifier",
-  () => {
+const windows = process.platform === "win32";
+const describeDelivery = describe.each(
+  windows ? ["system curl", "Git curl"] : ["POSIX curl"],
+);
+describeDelivery(
+  "Desktop delivery through a real shell and SigV4 verifier (%s)",
+  (clientName) => {
     let directory: string;
     let temporaryDirectory: string;
     let endpoint: string;
@@ -208,6 +216,12 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
     });
 
     function adapter(isDesktop = true, path = process.env.PATH) {
+      const shell = windows ? findGitBash() : "/bin/sh";
+      if (!shell) throw new Error("Git Bash required for Windows acceptance");
+      const curl =
+        clientName === "system curl"
+          ? windowsSystemExecutable("curl.exe").replaceAll("\\", "/")
+          : "$(if [ -x /clangarm64/bin/curl.exe ]; then echo /clangarm64/bin/curl.exe; else echo /mingw64/bin/curl.exe; fi)";
       const sandbox = new CentrifugoSandbox(
         "fixture",
         {
@@ -216,7 +230,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           isDesktop,
           capabilities: { commands: true, files: true },
           osInfo: {
-            platform: "darwin",
+            platform: windows ? "win32" : "darwin",
             arch: "arm64",
             release: "fixture",
             hostname: "fixture",
@@ -235,32 +249,88 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
         kind: "file",
         sizeBytes: statSync(path).size,
       }));
-      jest.spyOn(sandbox.commands, "run").mockImplementation(
-        (command) =>
-          new Promise((resolve) =>
-            execFile(
-              "/bin/sh",
-              ["-c", command],
-              {
-                cwd: directory,
-                timeout: 5000,
-                env: {
-                  ...process.env,
-                  PATH: path,
-                  TMPDIR: temporaryDirectory,
-                },
-              },
-              (error, stdout, stderr) =>
-                resolve({
-                  stdout,
-                  stderr,
-                  exitCode: error ? Number(error.code) || 1 : 0,
+      jest.spyOn(sandbox.commands, "run").mockImplementation((command) => {
+        const program = windows
+          ? `export TMPDIR="$(/usr/bin/cygpath -u "$TEMP")"\n` +
+            `curl() { "${curl}" "$@"; }\n${command}`
+          : command;
+        const spec = buildShellSpawn(shell, "-c", program);
+        return new Promise((resolve) =>
+          execFile(
+            shell,
+            spec.args,
+            {
+              cwd: directory,
+              timeout: 5000,
+              env: {
+                ...process.env,
+                PATH: path,
+                TMPDIR: temporaryDirectory,
+                ...(windows && {
+                  TEMP: temporaryDirectory,
+                  MSYS2_ARG_CONV_EXCL: "*",
                 }),
-            ),
+              },
+            },
+            (error, stdout, stderr) =>
+              resolve({
+                stdout,
+                stderr,
+                exitCode: error ? Number(error.code) || 1 : 0,
+              }),
           ),
-      );
+        );
+      });
       return sandbox;
     }
+
+    it("delivers a stable snapshot when the source keeps growing after the re-sign", async () => {
+      const path = join(directory, "scan.log");
+      writeFileSync(path, "line 1\n");
+      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+      // A background writer appends between every signature and transfer, so
+      // re-signing the live path can never match what curl then reads.
+      jest.mocked(generateS3UploadUrl).mockImplementation(async (...args) => {
+        const result = await sign(...args);
+        appendFileSync(path, "more output\n");
+        return result;
+      });
+      const refreshes: unknown[] = [];
+      const saved = await uploadSandboxFileToConvex({
+        sandbox: adapter(),
+        userId: "fixture",
+        fullPath: path,
+        onSizeRefresh: (refresh) => {
+          refreshes.push(refresh);
+        },
+      });
+      // The copy holds the bytes present when the retry began.
+      const snapshot = Buffer.from("line 1\nmore output\n");
+      expect(statuses).toEqual(windows ? [403, 200] : [403, 403, 200]);
+      expect(accepted).toEqual([snapshot]);
+      expect(saved.sizeBytes).toBe(snapshot.length);
+      expect(getConvexClient().action).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ name: "scan.log", size: snapshot.length }),
+      );
+      expect(refreshes).toEqual([
+        {
+          sandbox_type: expect.any(String),
+          size_refresh_result: "grew",
+          size_refresh_retry: "succeeded",
+          size_refresh_settled: true,
+          size_refresh_snapshot: "created",
+        },
+      ]);
+      // The private copy is removed and the source is left to its writer.
+      expect(readdirSync(temporaryDirectory)).toEqual([]);
+      expect(readFileSync(path, "utf8")).toBe(
+        "line 1\nmore output\nmore output\n",
+      );
+    }, 30_000);
+
+    // The remaining cases exercise POSIX fallback commands and path semantics.
+    if (windows) return;
 
     it("accepts ordinary bytes and independently rejects a signed-length mismatch", async () => {
       const path = join(directory, "ordinary.txt");
@@ -361,51 +431,6 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       expect(getConvexClient().action).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ size: updated.length }),
-      );
-    });
-
-    it("delivers a stable snapshot when the source keeps growing after the re-sign", async () => {
-      const path = join(directory, "scan.log");
-      writeFileSync(path, "line 1\n");
-      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
-      // A background writer appends between every signature and transfer, so
-      // re-signing the live path can never match what curl then reads.
-      jest.mocked(generateS3UploadUrl).mockImplementation(async (...args) => {
-        const result = await sign(...args);
-        appendFileSync(path, "more output\n");
-        return result;
-      });
-      const refreshes: unknown[] = [];
-      const saved = await uploadSandboxFileToConvex({
-        sandbox: adapter(),
-        userId: "fixture",
-        fullPath: path,
-        onSizeRefresh: (refresh) => {
-          refreshes.push(refresh);
-        },
-      });
-      // The copy holds the bytes present when the retry began.
-      const snapshot = Buffer.from("line 1\nmore output\n");
-      expect(statuses).toEqual([403, 403, 200]);
-      expect(accepted).toEqual([snapshot]);
-      expect(saved.sizeBytes).toBe(snapshot.length);
-      expect(getConvexClient().action).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ name: "scan.log", size: snapshot.length }),
-      );
-      expect(refreshes).toEqual([
-        {
-          sandbox_type: expect.any(String),
-          size_refresh_result: "grew",
-          size_refresh_retry: "succeeded",
-          size_refresh_settled: true,
-          size_refresh_snapshot: "created",
-        },
-      ]);
-      // The private copy is removed and the source is left to its writer.
-      expect(readdirSync(temporaryDirectory)).toEqual([]);
-      expect(readFileSync(path, "utf8")).toBe(
-        "line 1\nmore output\nmore output\n",
       );
     });
 

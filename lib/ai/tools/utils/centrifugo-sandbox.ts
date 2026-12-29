@@ -2973,6 +2973,16 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     );
   }
 
+  /** Only reuse the shell already selected by the failed upload. Git Bash
+   * accepts drive paths with forward slashes and its own POSIX mount paths. */
+  windowsUploadSnapshotSource(rawPath: string): string | null {
+    if (this.shellKind !== "bash") return null;
+    const path = this.resolveWorkingPath(rawPath);
+    return /^(?:[A-Za-z]:[\\/]|\/(?!\/))/.test(path)
+      ? path.replaceAll("\\", "/")
+      : null;
+  }
+
   /** Resolve POSIX mount paths using the same Windows shell that created them. */
   private async toNativePath(
     path: string,
