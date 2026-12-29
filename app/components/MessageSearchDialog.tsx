@@ -36,6 +36,7 @@ import { useSharedChatList } from "../contexts/ChatLayoutLists";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { useChats } from "../hooks/useChats";
+import { SlowLoadingNotice } from "./SlowLoadingNotice";
 import {
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
@@ -561,7 +562,11 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
             className="h-full overflow-y-auto"
           >
             {!trimmedDebouncedQuery ? (
-              chats.length === 0 ? (
+              chatsQuery.status === "LoadingFirstPage" ? (
+                <div className="flex justify-center py-8">
+                  <SlowLoadingNotice label="Loading tasks…" />
+                </div>
+              ) : chats.length === 0 ? (
                 <div className="flex items-center justify-center py-12 text-muted-foreground">
                   <div className="text-center">
                     <MessageCircle

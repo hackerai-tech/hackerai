@@ -448,6 +448,31 @@ describe("MessageSearchDialog", () => {
     expect(mockUseChats).not.toHaveBeenCalledWith(true);
   });
 
+  it("waits for the task list before saying there are no tasks", () => {
+    const dialog = (status: "LoadingFirstPage" | "Exhausted") => (
+      <ChatLayoutListsProvider
+        chatListData={
+          {
+            results: [],
+            status,
+            loadMore: jest.fn(),
+            isLoading: status === "LoadingFirstPage",
+          } as any
+        }
+      >
+        <MessageSearchDialog isOpen={true} onClose={jest.fn()} />
+      </ChatLayoutListsProvider>
+    );
+
+    const { rerender } = render(dialog("LoadingFirstPage"));
+    expect(screen.queryByText("No tasks yet")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("Loading tasks…");
+
+    rerender(dialog("Exhausted"));
+    expect(screen.getByText("No tasks yet")).toBeVisible();
+    expect(screen.queryByText("Loading tasks…")).not.toBeInTheDocument();
+  });
+
   it("attaches the chat pagination observer when a closed dialog opens with a shared CanLoadMore list", async () => {
     const observe = jest.fn();
     let intersectionCallback: IntersectionObserverCallback | undefined;
