@@ -107,6 +107,9 @@ jest.mock("@/app/api/workos", () => ({
 }));
 
 jest.mock("@/lib/db/convex-client", () => ({
+  isConvexOutcomeUnknownError: jest.requireActual<
+    typeof import("@/lib/db/convex-client")
+  >("@/lib/db/convex-client").isConvexOutcomeUnknownError,
   getConvexClient: () => ({
     mutation: mockConvexMutation,
     query: mockConvexQuery,
@@ -1748,6 +1751,65 @@ describe("POST /api/subscription/webhook", () => {
       },
     );
   });
+
+  it.each([
+    ["rate rejection", new Error('{"code":"TooManyWrites"}'), true, false],
+    [
+      "repeated rate rejection",
+      new Error('{"code":"TooManyWrites"}'),
+      true,
+      true,
+    ],
+    [
+      "lost reply",
+      Object.assign(new Error('{"code":"TooManyWrites"}'), {
+        name: "TimeoutError",
+      }),
+      false,
+      true,
+    ],
+    ["application error", new Error('{"code":"Other"}'), false, true],
+  ] as const)(
+    "acknowledges a handled invoice after a marker %s",
+    async (_, failure, retry, exhausted) => {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_marker",
+        type: "invoice.paid",
+        data: {
+          object: {
+            id: "in_marker",
+            customer: "cus_marker",
+            amount_paid: 2000,
+            currency: "usd",
+            billing_reason: "subscription_cycle",
+            parent: { subscription_details: { subscription: "sub_marker" } },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_marker",
+        metadata: { userId: "b8c832c4-3e1e-4a76-89c1-28a5b4f56302" },
+      } as never);
+      mockConvexMutation
+        .mockResolvedValueOnce({ alreadyProcessed: false } as never)
+        .mockRejectedValueOnce(failure as never);
+      if (retry && exhausted)
+        mockConvexMutation.mockRejectedValueOnce(failure as never);
+      const { POST } = await import("../route");
+      const response = await POST(makeWebhookRequest());
+      expect(response.status).toBe(200);
+      expect(mockRetrieveCustomer).toHaveBeenCalledTimes(1);
+      const marker = [
+        "extraUsage.checkAndMarkWebhook",
+        { serviceKey: "service_key", eventId: "evt_marker" },
+      ];
+      expect(mockConvexMutation.mock.calls.slice(1)).toEqual(
+        retry ? [marker, marker] : [marker],
+      );
+      expect(console.error).toHaveBeenCalledTimes(exhausted ? 1 : 0);
+    },
+  );
 
   it("skips old PentestGPT subscription products even after the customer has WorkOS metadata", async () => {
     mockConstructEvent.mockReturnValue({

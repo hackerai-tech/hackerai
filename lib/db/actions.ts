@@ -14,6 +14,7 @@ import { api } from "@/convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
 import { ChatSDKError } from "../errors";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
+import { isConvexWriteRateRejection } from "./convex-write-rate";
 import { createServiceConvexClient } from "./service-client";
 import { hasServiceQueryRecoveryScope } from "./service-query-recovery";
 import {
@@ -3400,26 +3401,6 @@ export async function getNotes({
     return [];
   }
 }
-
-// Convex answers a write-rate rejection with a non-OK HTTP response, which the
-// SDK rethrows as a plain Error whose whole message is the JSON body. Requiring
-// that exact code excludes lost responses, application errors and quoted text.
-const isConvexWriteRateRejection = (error: unknown): boolean => {
-  if (
-    !(error instanceof Error) ||
-    getRawErrorData(error) !== undefined ||
-    isConvexOutcomeUnknownError(error)
-  ) {
-    return false;
-  }
-  try {
-    return (
-      getObjectString(JSON.parse(error.message), "code") === "TooManyWrites"
-    );
-  } catch {
-    return false;
-  }
-};
 
 export async function logUsageRecord({
   usageSettlementId,
