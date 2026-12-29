@@ -298,7 +298,7 @@ interface GlobalStateType {
   optimisticChatId: string | null;
   setOptimisticChatId: (chatId: string | null) => void;
   activeProjectId: string | null;
-  setActiveProjectId: (projectId: string | null) => void;
+  setActiveProjectId: React.Dispatch<React.SetStateAction<string | null>>;
 
   // Todos state
   todos: Todo[];
