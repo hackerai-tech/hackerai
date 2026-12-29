@@ -81,6 +81,7 @@ function createViewTool() {
       resetHealthFailures: () => {},
       isSandboxUnavailable: () => false,
     },
+    ptySessionManager: { waitForLateSaves: async () => {} },
     userID: "user-1",
     chatId: "chat-1",
     mode: "agent",

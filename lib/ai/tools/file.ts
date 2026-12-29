@@ -46,6 +46,7 @@ import {
   getSandboxWithFallbackGuard,
   resolveToolErrorMessage,
 } from "./utils/sandbox-fallback";
+import { StoppedBeforeRequestError } from "./utils/pty-session-manager";
 import {
   classifyHostPath,
   describeHostCommandRisks,
@@ -2475,13 +2476,19 @@ export const createFile = (
     context.auxiliaryVision?.isEnabled?.() === false
       ? undefined
       : context.auxiliaryVision;
-  const getSandboxForFileTool = (
+  const getSandboxForFileTool = async (
+    abortSignal?: AbortSignal,
     expectedSandboxIdentity?: AgentApprovalSandboxIdentity,
-  ) =>
-    getSandboxWithFallbackGuard({
+  ) => {
+    await context.ptySessionManager.waitForLateSaves(
+      context.ptyScopeId ?? context.chatId,
+      abortSignal,
+    );
+    return getSandboxWithFallbackGuard({
       sandboxManager,
       expectedSandboxIdentity,
     });
+  };
   const canViewMultimodalFiles = () =>
     supportsMultimodalToolResults(getCurrentModelName?.() ?? modelName);
   // Agent streams consume image-data as a handoff boundary: prepareStep
@@ -2562,7 +2569,7 @@ export const createFile = (
           ReturnType<typeof createFileEditToolSchema>
         >["edits"];
       },
-      { toolCallId },
+      { toolCallId, abortSignal },
     ) => {
       let source: { environment: string; identity: string } | undefined;
       const executeOperation = async () => {
@@ -2612,7 +2619,7 @@ export const createFile = (
             hostAccess &&
             sandboxManager?.getEffectivePreference?.() !== "e2b"
           ) {
-            const { sandbox } = await getSandboxForFileTool();
+            const { sandbox } = await getSandboxForFileTool(abortSignal);
             if (isCentrifugoSandbox(sandbox)) {
               // Resolve a relative path where the connected machine would.
               hostFileRisks = classifyHostPath(path, {
@@ -2714,6 +2721,7 @@ export const createFile = (
           }
 
           const { sandbox } = await getSandboxForFileTool(
+            abortSignal,
             approvedSandboxIdentity,
           );
           // Check again against the machine actually acquired, with its own
@@ -3262,6 +3270,11 @@ export const createFile = (
               return { error: `Unknown action ${action}` };
           }
         } catch (error) {
+          if (error instanceof StoppedBeforeRequestError)
+            return {
+              error: error.message,
+              executionOutcome: "not_executed" as const,
+            };
           if (context.auxiliaryVision?.isAborted?.()) throw error;
           if (error instanceof IncompleteFileWriteError)
             return {

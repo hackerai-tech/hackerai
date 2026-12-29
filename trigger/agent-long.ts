@@ -158,7 +158,10 @@ import {
   describeImageWithAuxiliaryVision,
   getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
-import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
+import {
+  markExpiredApprovalTools,
+  summarizeIncompleteToolParts,
+} from "@/lib/chat/tool-abort-utils";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import {
   hasVisibleAssistantContent,
@@ -2233,7 +2236,20 @@ export const agentLongTask = task({
     // Register before async setup and handle a signal already canceled while
     // the task was starting. Abort events are not replayed to late listeners.
     const userStopSignal = stopSignal.controller;
-    let stopLocalConnectionWatch: (() => void) | undefined;
+    const expiredApprovalToolCallIds = new Set<string>();
+    let stopLocalConnectionWatch:
+      | ReturnType<NonNullable<SandboxManager["stopOnLocalDisconnect"]>>
+      | undefined;
+    /** Once the outcome is set, a lost computer only ends the wait for saves. */
+    const endLocalConnectionWatch = () => {
+      const settled = ptySessionManager.lateSaves(chatId);
+      stopLocalConnectionWatch?.(
+        settled && {
+          settled,
+          onLost: () => ptySessionManager.stopWaitingForRecords(chatId),
+        },
+      );
+    };
     const localConnectionLost = () =>
       userStopSignal.signal.reason instanceof LocalConnectionLostError;
     // A lost host or an abandoned browser handoff won the first stop: save
@@ -3483,6 +3499,16 @@ export const agentLongTask = task({
             let approvalSandboxManager: SandboxManager | undefined;
             let suspendE2BLeaseForWait: (() => Promise<void>) | undefined;
             let resumeE2BLeaseAfterWait: (() => void) | undefined;
+            /** Runs before every wait that can suspend this run. */
+            const prepareForSuspension = async () => {
+              await Promise.allSettled([
+                suspendE2BLeaseForWait?.(),
+                ptySessionManager.finishRecordsBeforeSuspend(
+                  chatId,
+                  userStopSignal.signal,
+                ),
+              ]);
+            };
             const resolveApprovalSandboxIdentity = async () => {
               if (!approvalSandboxManager) {
                 throw new Error("Sandbox manager is unavailable for approval");
@@ -3521,9 +3547,7 @@ export const agentLongTask = task({
                       await releaseFreeRunLockOnce();
                     }
                   : undefined,
-              onWaitSuspend: async () => {
-                await suspendE2BLeaseForWait?.();
-              },
+              onWaitSuspend: prepareForSuspension,
               onWaitResume: () => {
                 resumeE2BLeaseAfterWait?.();
               },
@@ -3547,7 +3571,10 @@ export const agentLongTask = task({
                 stopSignal.abort("auto_review_circuit_breaker"),
               onPostWaitAuthorizationDenied: () =>
                 stopSignal.abort("post_wait_authorization_denied"),
-              onApprovalExpired: () => stopSignal.abort("approval_timeout"),
+              onApprovalExpired: (toolCallId) => {
+                expiredApprovalToolCallIds.add(toolCallId);
+                stopSignal.abort("approval_timeout");
+              },
               onApprovalWait: runTimingTracker.recordApprovalWait,
             });
             // A free run releases its concurrency lock while it waits for
@@ -3825,9 +3852,7 @@ export const agentLongTask = task({
                       subscription === "free"
                         ? releaseFreeRunLockOnce
                         : undefined,
-                    onWaitSuspend: async () => {
-                      await suspendE2BLeaseForWait?.();
-                    },
+                    onWaitSuspend: prepareForSuspension,
                     onWaitResume: () => {
                       resumeE2BLeaseAfterWait?.();
                     },
@@ -3910,6 +3935,7 @@ export const agentLongTask = task({
             resumeE2BLeaseAfterWait = resumeE2BSandboxLeaseAfterWait;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(
               (error) => {
+                ptySessionManager.stopWaitingForRecords(chatId);
                 // A side-table lookup proves construction without invoking
                 // proxy traps, so an unknown argument cannot block the stop.
                 stopSignal.abort(
@@ -4792,6 +4818,8 @@ export const agentLongTask = task({
               getBrowserHandoffNotes: readBrowserHandoffNotes,
               waitForBrowserHandoff,
               steerInbox,
+              // The last closeAll in this task's finally waits for them.
+              drainsLateSaves: true,
               cacheVisionDescription: cacheAuxiliaryVisionDescription,
               renewProviderImageUrls: renewFileViewPreviewImageUrls,
               onAgentGuardrail: (observation) =>
@@ -5266,7 +5294,7 @@ export const agentLongTask = task({
                 );
               }
               goalFinalMessageId = retryMessageId;
-              stopLocalConnectionWatch?.();
+              endLocalConnectionWatch();
               const manualResume = manualResumeFinishReason();
               if (manualResume) {
                 retryAborted = true;
@@ -5485,8 +5513,11 @@ export const agentLongTask = task({
               const fallbackGenerationTimeMs = Date.now() - retryStartTime;
               for (const message of retryMessages) {
                 if (message.role !== "assistant") continue;
-                const processed = stripAgentLongHeartbeatParts(
-                  summarizationTracker.processMessageForSave(message),
+                const processed = markExpiredApprovalTools(
+                  stripAgentLongHeartbeatParts(
+                    summarizationTracker.processMessageForSave(message),
+                  ),
+                  expiredApprovalToolCallIds,
                 );
                 await saveMessage({
                   chatId,
@@ -6942,7 +6973,7 @@ export const agentLongTask = task({
 
                       // A budget handoff must reach the live stream before its terminal chunk.
                       if (!budgetFinish) primaryProviderErrors.release();
-                      stopLocalConnectionWatch?.();
+                      endLocalConnectionWatch();
                       const finalManualResume = manualResumeFinishReason();
                       if (finalManualResume) {
                         isAborted = true;
@@ -7238,8 +7269,13 @@ export const agentLongTask = task({
                           !state.stoppedDueToAgentRunSpendCap &&
                           !state.stoppedDueToElapsedTimeout;
                         for (const message of finishedMessages) {
-                          const processed = stripAgentLongHeartbeatParts(
-                            summarizationTracker.processMessageForSave(message),
+                          const processed = markExpiredApprovalTools(
+                            stripAgentLongHeartbeatParts(
+                              summarizationTracker.processMessageForSave(
+                                message,
+                              ),
+                            ),
+                            expiredApprovalToolCallIds,
                           );
                           if (
                             (!processed.parts ||
@@ -7708,7 +7744,7 @@ export const agentLongTask = task({
         // A product stop can also leave a canceled call to look up.
         cancellationUsage.drainRecoveryRequests(),
       ]);
-      stopLocalConnectionWatch?.();
+      endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();
       await releaseFreeRunLockBestEffort("outer_finally");
@@ -7724,6 +7760,8 @@ export const agentLongTask = task({
         ).catch(() => undefined);
       }
       await ptySessionManager.closeAll(chatId).catch(() => undefined);
+      // A save that failed after the answer ended is reported only now.
+      await phLogger.flush().catch(() => undefined);
       await cleanupBrowserSessions();
       await finishE2BIdleLeaseRelease?.().catch((error) => {
         triggerLogger.warn("[agent-long] E2B idle lease release failed", {

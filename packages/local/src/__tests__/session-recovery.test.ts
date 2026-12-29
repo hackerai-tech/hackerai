@@ -293,6 +293,24 @@ describe("LocalSandboxClient session recovery", () => {
     expect((await challenge(["command-1"]))?.retainedCommandIds).toEqual([]);
   });
 
+  it("sends a 64 KiB read as frames that each fit one relay message", async () => {
+    const { proc, operation } = await startCommand("command-3", {
+      outputProtocol: "ack-v1",
+    });
+    const output = "a" + "😀".repeat(16 * 1024 - 1) + "end";
+    proc.stdout.emit("data", Buffer.from(output));
+    proc.emit("close", 0, null);
+    await until(() => frames(operation).some(({ type }) => type === "exit"));
+
+    // Pieces of one larger frame would share a single publish timeout.
+    const sent = frames(operation).slice(0, -1);
+    for (const { type, data } of sent) {
+      expect(type).toBe("stdout");
+      expect(Buffer.byteLength(String(data))).toBeLessThanOrEqual(16 * 1024);
+    }
+    expect(sent.map(({ data }) => data).join("")).toBe(output);
+  });
+
   it("keeps the unsequenced stream for a receiver that did not ask to retain output", async () => {
     const { proc, operation } = await startCommand("command-2");
     proc.stdout.emit("data", Buffer.from("out\n"));

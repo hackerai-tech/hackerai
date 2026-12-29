@@ -1,7 +1,16 @@
 /**
  * @jest-environment node
  */
-import type { UIMessageStreamWriter } from "ai";
+import {
+  createUIMessageStream,
+  readUIMessageStream,
+  streamText,
+  tool,
+  type UIMessage,
+  type UIMessageStreamWriter,
+} from "ai";
+import { MockLanguageModelV3, simulateReadableStream } from "ai/test";
+import { z } from "zod";
 
 import { logger as triggerLogger } from "@trigger.dev/sdk";
 
@@ -22,6 +31,12 @@ import {
   buildAgentToolApprovalRequester,
 } from "@/lib/chat/agent-tool-approval-requester";
 import { deriveAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
+import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
+import {
+  APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
+  INTERRUPTED_TOOL_ERROR_TEXT,
+  markExpiredApprovalTools,
+} from "@/lib/chat/tool-abort-utils";
 import {
   AGENT_TOOL_APPROVAL_PROTOCOL_VERSION,
   type AgentToolApprovalInputRecord,
@@ -964,6 +979,114 @@ describe("buildAgentToolApprovalRequester approval expiry", () => {
     );
   });
 
+  it("shows and saves the expired tool as not run, and leaves its unfinished neighbor interrupted", async () => {
+    const stop = new AbortController();
+    const expiredToolCallIds = new Set<string>();
+    let finishedMessage: UIMessage | undefined;
+    const input = { command: "nmap -sV 10.0.0.5" };
+    const call = (toolCallId: string, toolName: string) => ({
+      type: "tool-call" as const,
+      toolCallId,
+      toolName,
+      input: JSON.stringify(input),
+    });
+    const stream = createUIMessageStream({
+      execute: ({ writer }) => {
+        const { requester } = buildRequester({
+          writer,
+          signal: stop.signal,
+          onApprovalExpired: (toolCallId) => {
+            expiredToolCallIds.add(toolCallId);
+            stop.abort();
+          },
+        });
+        const result = streamText({
+          model: new MockLanguageModelV3({
+            doStream: async () => ({
+              stream: simulateReadableStream({
+                chunks: [
+                  call(request.toolCallId, "run_terminal_cmd"),
+                  call("neighbor", "interact_terminal_session"),
+                  {
+                    type: "finish",
+                    finishReason: { unified: "tool-calls", raw: undefined },
+                    usage: {
+                      inputTokens: {
+                        total: 1,
+                        noCache: 1,
+                        cacheRead: 0,
+                        cacheWrite: 0,
+                      },
+                      outputTokens: { total: 1, text: 1, reasoning: 0 },
+                    },
+                  },
+                ],
+              }),
+            }),
+          }),
+          prompt: "Test",
+          abortSignal: stop.signal,
+          tools: {
+            run_terminal_cmd: tool({
+              inputSchema: z.object({ command: z.string() }),
+              execute: async (_input, { toolCallId }) =>
+                requester({ ...request, toolCallId }),
+            }),
+            interact_terminal_session: tool({
+              inputSchema: z.object({ command: z.string() }),
+              execute: () => new Promise<never>(() => {}),
+            }),
+          },
+        });
+        writer.merge(
+          result.toUIMessageStream({
+            onFinish: ({ responseMessage }) => {
+              finishedMessage = responseMessage;
+            },
+          }),
+        );
+      },
+    });
+    const statesById = (parts: unknown[]) =>
+      Object.fromEntries(
+        (parts as Array<{ toolCallId?: string; state?: string }>)
+          .filter((part) => part.toolCallId)
+          .map((part) => [part.toolCallId, part]),
+      );
+    let openChat: UIMessage | undefined;
+    const reading = (async () => {
+      for await (const message of readUIMessageStream({ stream }))
+        openChat = structuredClone(message);
+    })();
+    while (
+      statesById(openChat?.parts ?? [])[request.toolCallId]?.state !==
+      "approval-requested"
+    )
+      await flush();
+
+    now.mockReturnValue(T0 + 3 * HOUR);
+    mockSessionWaits[0].resolve({ ok: false, error: new Error("Timed out") });
+    await reading;
+
+    const expired = {
+      state: "output-error",
+      errorText: APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
+    };
+    expect(statesById(openChat!.parts)[request.toolCallId]).toMatchObject(
+      expired,
+    );
+    const saved = statesById(
+      fixIncompleteMessageParts(
+        markExpiredApprovalTools(finishedMessage!, expiredToolCallIds).parts,
+      ),
+    );
+    expect(saved[request.toolCallId]).toMatchObject({ ...expired, input });
+    expect(saved.neighbor).toMatchObject({
+      state: "output-error",
+      errorText: INTERRUPTED_TOOL_ERROR_TEXT,
+    });
+  });
+
   it("expires without another waitpoint when unrelated input arrives after the deadline", async () => {
     const onApprovalExpired = jest.fn();
     const { requester } = buildRequester({ onApprovalExpired });
@@ -1009,7 +1132,7 @@ describe("buildAgentToolApprovalRequester approval expiry", () => {
   it("reports Stop instead of expiry when the stopped wait times out", async () => {
     const stop = new AbortController();
     const onApprovalExpired = jest.fn();
-    const { requester } = buildRequester({
+    const { requester, writer } = buildRequester({
       signal: stop.signal,
       onApprovalExpired,
     });
@@ -1026,6 +1149,9 @@ describe("buildAgentToolApprovalRequester approval expiry", () => {
       reason: "The Agent run was stopped before approval was received.",
     });
     expect(onApprovalExpired).not.toHaveBeenCalled();
+    expect(writer.write).not.toHaveBeenCalledWith(
+      expect.objectContaining({ type: "tool-output-error" }),
+    );
   });
 
   it("denies a valid approval that is read at the deadline", async () => {
@@ -1454,6 +1580,24 @@ describe("host command guard approvals", () => {
     expect(mockReviewAgentToolAction).not.toHaveBeenCalled();
     expect(slotClaims()).toBe(1);
     expect(result.settled).toBe(false);
+  });
+
+  it("does not claim the approval slot or wait before the suspend hook has finished", async () => {
+    const hook = deferred<void>();
+    const { requester, writer } = buildRequester({
+      onWaitSuspend: () => hook.promise,
+    });
+
+    track(requester(request));
+    await flush();
+    // Claiming a busy slot can already suspend the run.
+    expect(slotClaims()).toBe(0);
+    expect(mockSessionWait).not.toHaveBeenCalled();
+
+    hook.resolve();
+    await flush();
+    expect(approvalRequestsWritten(writer)).toBe(1);
+    expect(mockSessionWait).toHaveBeenCalledTimes(1);
   });
 
   it("calls onWaitSuspend before waiting for approval and pairs onWaitResume after decision even if suspend throws", async () => {

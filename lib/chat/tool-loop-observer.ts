@@ -36,6 +36,8 @@ const POLLING_TOOLS = new Set(["interact_terminal_session", "wait_for_agents"]);
 const TERMINAL_BOOKKEEPING_FIELDS = new Set([
   "session",
   "recordPath",
+  "recordPersistenceStatus",
+  "recordPersistenceFailed",
   "pid",
   "rawSnapshot",
   "callTiming",

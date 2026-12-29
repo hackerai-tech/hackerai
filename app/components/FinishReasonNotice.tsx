@@ -1,5 +1,5 @@
 import type { LimitRescueRequest } from "@/types/chat";
-import { useId, useRef, useState } from "react";
+import { memo, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
 import {
@@ -9,7 +9,7 @@ import {
 } from "@/lib/chat/manual-agent-resume";
 import type { ChatStatus } from "@/types";
 import { ChatMode } from "@/types/chat";
-import { useDataStreamState } from "@/app/components/DataStreamProvider";
+import { useDataStreamStatus } from "@/app/components/DataStreamProvider";
 import { Button } from "@/components/ui/button";
 import { AGENT_RUN_SPEND_CAP_FINISH_REASON } from "@/lib/chat/agent-run-spend-cap";
 import {
@@ -72,7 +72,7 @@ interface FinishReasonNoticeProps {
   ) => void | Promise<void>;
 }
 
-export const FinishReasonNotice = ({
+export const FinishReasonNotice = memo(function FinishReasonNotice({
   finishReason,
   mode,
   onContinue,
@@ -81,8 +81,8 @@ export const FinishReasonNotice = ({
   stoppedRunAutoContinues,
   status,
   lastSavedStep = "conversation",
-}: FinishReasonNoticeProps) => {
-  const { isAutoResuming, isAutoContinuing } = useDataStreamState();
+}: FinishReasonNoticeProps) {
+  const { isAutoResuming, isAutoContinuing } = useDataStreamStatus();
   const pendingRef = useRef(false);
   const disabledReasonId = useId();
   const [pending, setPending] = useState(false);
@@ -272,4 +272,4 @@ export const FinishReasonNotice = ({
       </div>
     </div>
   );
-};
+});

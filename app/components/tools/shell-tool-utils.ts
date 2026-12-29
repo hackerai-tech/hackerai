@@ -15,6 +15,7 @@ import type {
   SidebarTerminalCommandSource,
 } from "@/types";
 import {
+  isApprovalExpiredToolError,
   isUserStoppedToolError,
   LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT,
 } from "@/lib/chat/tool-abort-utils";
@@ -45,6 +46,7 @@ export function getTerminalExecutionPhase({
   if (toolState === "output-error") {
     if (errorText === LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT)
       return "interrupted";
+    if (isApprovalExpiredToolError(errorText)) return "approval_expired";
     return isUserStoppedToolError(errorText) ? "stopped" : "failed";
   }
   if (toolState === "output-available") return "completed";
@@ -196,6 +198,7 @@ export function getTerminalFailureAction(
 ): string {
   if (errorText === LOCAL_CONNECTION_LOST_TOOL_ERROR_TEXT)
     return "Command interrupted";
+  if (isApprovalExpiredToolError(errorText)) return "Approval expired";
   if (action === "wait") return "Couldn’t check command output";
   return isToolInputValidationError(errorText)
     ? "Invalid command"

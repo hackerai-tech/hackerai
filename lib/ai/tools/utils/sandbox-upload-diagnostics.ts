@@ -36,12 +36,34 @@ export function isDesktopUploadHttp(
 
 export function desktopUploadEvidence(
   stdout: string,
-): [http?: DesktopUploadHttp, responseBytesObserved?: boolean] {
-  const observed = /^__HACKERAI_PUT__:200:([01])\r?\n?$/.exec(stdout);
-  if (observed) return ["200", observed[1] === "1"];
+): [
+  http?: DesktopUploadHttp,
+  responseBytesObserved?: boolean,
+  redirected?: boolean,
+] {
+  const observed = /^__HACKERAI_PUT__:200:([01])(?::([01]))?\r?\n?$/.exec(
+    stdout,
+  );
+  if (observed) {
+    const bytes = observed[1] === "1";
+    return observed[2] === undefined
+      ? ["200", bytes]
+      : ["200", bytes, observed[2] === "1"];
+  }
   const value = /^__HACKERAI_PUT__:([a-z0-9_]+)\r?\n?$/.exec(stdout)?.[1];
   return isDesktopUploadHttp(value) ? [value] : [];
 }
+
+// Desktop only: split curl's "status:redirects" write-out before any status
+// check. Reduce the count to one bit here, so the count never leaves the host.
+// An absent or malformed count stays unknown and keeps the shorter marker.
+const SPLIT_DESKTOP_REDIRECTS = `
+redirect_evidence=
+case "$http_status" in
+  [0-9][0-9][0-9]:0) redirect_evidence=:0 ;;
+  [0-9][0-9][0-9]:[1-9]|[0-9][0-9][0-9]:[1-9][0-9]) redirect_evidence=:1 ;;
+esac
+http_status=\${http_status%%:*}`;
 
 // Classify curl's final response locally. The host's report is only a hint,
 // never a substitute for storage verification. Leave fallback uploads silent.
@@ -51,9 +73,9 @@ const REPORT_DESKTOP_HTTP = `
 case "$http_status" in
   200)
     if [ -s "$response_file" ]; then
-      printf '__HACKERAI_PUT__:200:1\\n'
+      printf '__HACKERAI_PUT__:200:1%s\\n' "$redirect_evidence"
     else
-      printf '__HACKERAI_PUT__:200:0\\n'
+      printf '__HACKERAI_PUT__:200:0%s\\n' "$redirect_evidence"
     fi
     ;;
   2[0-9][0-9]) printf '__HACKERAI_PUT__:other_2xx\\n' ;;
@@ -98,6 +120,9 @@ export function buildPosixCurlUploadCommand(
       ? String(signedLength)
       : "";
   const ordinaryUpload = `curl -fsSL${tlsFlags} ${request} -o /dev/null`;
+  const writeOut = options.reportDesktopHttp
+    ? "%{http_code}:%{num_redirects}"
+    : "%{http_code}";
   // FD 4 streams the response through a bounded, best-effort file sink. Always
   // drain the rest so a failed diagnostic write cannot cause curl's EPIPE/23.
   // FD 3 returns HTTP status and curl exit status independently of that sink.
@@ -140,14 +165,14 @@ curl_result=$(
       if [ "$windows_curl" = 1 ]; then
         curl --fail-with-body -sSL${tlsFlags} ${request} >&4 || curl_exit=$?
       else
-        http_status=$(curl -sSL -o /dev/fd/4 -w '%{http_code}' ${request}) || curl_exit=$?
+        http_status=$(curl -sSL -o /dev/fd/4 -w '${writeOut}' ${request}) || curl_exit=$?
       fi
       printf '%s %s' "$http_status" "$curl_exit" >&3
     } 4>&1 |
     { head -c 8192 > "$response_file" || :; cat >/dev/null; } 2>/dev/null
   } 3>&1
 )
-http_status=\${curl_result% *}
+http_status=\${curl_result% *}${options.reportDesktopHttp ? SPLIT_DESKTOP_REDIRECTS : ""}
 curl_exit=\${curl_result##* }
 report_storage_rejection() {
   storage_code=$(LC_ALL=C head -c 8192 "$response_file" 2>/dev/null | LC_ALL=C sed -nE 's@.*<Code>(${STORAGE_ERROR_CODES.join("|")})</Code>.*@\\1@p' | head -n 1)
@@ -185,6 +210,51 @@ case "$http_status" in
     exit 22
     ;;
 esac${options.reportDesktopHttp ? REPORT_DESKTOP_HTTP : ""}
+)`;
+}
+
+/** The dynamic linker's one complete line for a curl whose libcurl lacks a
+ * symbol. Nothing else may be present: any other text is another failure.
+ * Callers must separately hold a delivered exit 127 for the same command. */
+export function isCurlLoaderFailure(stderr: string): boolean {
+  return (
+    stderr.length <= 2048 &&
+    /^curl: symbol lookup error: (?:\/(?:[^:\r\n]*\/)?)?libcurl\.so(?:\.\d+)*: undefined symbol: [\w.@$]+(?:, version [\w.@$]+)?\r?\n?$/.test(
+      stderr,
+    )
+  );
+}
+
+/**
+ * Send the PUT once with GNU wget when it is installed; otherwise run
+ * `curlCommand` unchanged. The choice is made before any transfer, so a failed
+ * wget PUT is final and never followed by curl.
+ *
+ * The probe parses the PUT's own options, so BusyBox, Wget2 and versions
+ * without them keep curl. User/system wgetrc, .netrc and HSTS state are
+ * ignored. wget can print the signed URL and host, so its output is dropped
+ * and only a fixed line and its exit status are returned.
+ */
+export function buildGnuWgetUploadCommand(
+  path: string,
+  url: string,
+  contentType: string,
+  curlCommand: string,
+): string {
+  return `(
+wget_put() {
+  LC_ALL=C wget --no-config --no-netrc --no-hsts --max-redirect=0 --tries=1 --connect-timeout=15 --method=PUT "$@" 2>/dev/null
+}
+wget_version=$(wget_put --version) || wget_version=
+case "$wget_version" in
+  "GNU Wget 1."*)
+    wget_put -q --header=${quote(`Content-Type: ${contentType}`)} --body-file=${quote(path)} -O /dev/null ${quote(url)} >/dev/null
+    wget_exit=$?
+    if [ "$wget_exit" -ne 0 ]; then printf 'GNU wget upload failed\\n' >&2; fi
+    exit "$wget_exit"
+    ;;
+esac
+${curlCommand}
 )`;
 }
 

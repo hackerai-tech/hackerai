@@ -4,7 +4,7 @@ import { useEffect, useRef, useCallback } from "react";
 import { requiresManualAgentResume } from "@/lib/chat/manual-agent-resume";
 import type { ChatStatus, MessageMetadata, Todo } from "@/types";
 import {
-  useDataStreamState,
+  useDataStreamParts,
   useDataStreamDispatch,
   type ScopedDataUIPart,
 } from "@/app/components/DataStreamProvider";
@@ -46,7 +46,7 @@ export function useAutoContinue({
   sendDisabledReason,
   finishReason,
 }: UseAutoContinueParams) {
-  const { dataStream } = useDataStreamState();
+  const { dataStream } = useDataStreamParts();
   const { setIsAutoResuming, setIsAutoContinuing, setAutoContinueCount } =
     useDataStreamDispatch();
   const autoContinueCountRef = useRef(0);
@@ -57,6 +57,7 @@ export function useAutoContinue({
     null,
   );
   const lastProcessedIndexRef = useRef(0);
+  const lastProcessedPartRef = useRef<ScopedDataUIPart | null>(null);
 
   const sendMessageRef = useLatestRef(sendMessage);
   const sandboxPreferenceRef = useLatestRef(sandboxPreference);
@@ -84,6 +85,7 @@ export function useAutoContinue({
     autoContinueCountRef.current = 0;
     pendingAutoContinueRef.current = false;
     lastProcessedIndexRef.current = 0;
+    lastProcessedPartRef.current = null;
     clearAutoContinueLifecycle();
     setIsAutoResuming(false);
     setAutoContinueCount(0);
@@ -96,15 +98,29 @@ export function useAutoContinue({
 
   // Detect data-auto-continue signal and immediately mark pending
   useEffect(() => {
-    if (!dataStream?.length) return;
-    const currentChatDataStream = dataStream.filter(isPartForCurrentChat);
-    const newParts = currentChatDataStream.slice(lastProcessedIndexRef.current);
-    if (newParts.some((part) => part.type === "data-auto-continue")) {
-      pendingAutoContinueRef.current = true;
-      setIsAutoResuming(true);
-      setIsAutoContinuing(true);
+    if (!dataStream?.length) {
+      lastProcessedIndexRef.current = 0;
+      lastProcessedPartRef.current = null;
+      return;
     }
-    lastProcessedIndexRef.current = currentChatDataStream.length;
+    const prevIndex = lastProcessedIndexRef.current;
+    const startIndex =
+      prevIndex > 0 &&
+      prevIndex <= dataStream.length &&
+      dataStream[prevIndex - 1] === lastProcessedPartRef.current
+        ? prevIndex
+        : 0;
+    for (let i = startIndex; i < dataStream.length; i++) {
+      const part = dataStream[i];
+      if (isPartForCurrentChat(part) && part.type === "data-auto-continue") {
+        pendingAutoContinueRef.current = true;
+        setIsAutoResuming(true);
+        setIsAutoContinuing(true);
+        break;
+      }
+    }
+    lastProcessedIndexRef.current = dataStream.length;
+    lastProcessedPartRef.current = dataStream[dataStream.length - 1] ?? null;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [dataStream, setIsAutoContinuing, setIsAutoResuming]);
 
@@ -300,6 +316,7 @@ export function useAutoContinue({
     autoContinueCountRef.current = 0;
     pendingAutoContinueRef.current = false;
     lastProcessedIndexRef.current = 0;
+    lastProcessedPartRef.current = null;
     clearAutoContinueLifecycle();
     setIsAutoResuming(false);
     setAutoContinueCount(0);
