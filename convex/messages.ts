@@ -1858,12 +1858,14 @@ async function deleteMessageFiles(
   message: Doc<"messages">,
   fileIds: Id<"files">[] = message.file_ids ?? [],
   scanBudget?: LegacyFileRefScanBudget,
+  options?: { deletingMessage?: boolean },
 ): Promise<void> {
   const unreferencedFileIds = await filterUnreferencedMessageFileIds(
     ctx,
     message,
     fileIds,
     scanBudget,
+    options,
   );
   for (const fileId of unreferencedFileIds) {
     try {
@@ -3424,7 +3426,9 @@ export const regenerateWithNewContent = mutation({
       }
 
       const scanBudget = createLegacyFileRefScanBudget();
-      await deleteMessageFiles(ctx, message, filesToDelete, scanBudget);
+      await deleteMessageFiles(ctx, message, filesToDelete, scanBudget, {
+        deletingMessage: false,
+      });
 
       // Build new parts: text + remaining file parts
       const newParts: any[] = [];

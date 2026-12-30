@@ -551,3 +551,39 @@ it("drops a deleted message's reference rows even for files protected from physi
   expect(chat.fileNames()).toEqual([]);
   expect(chat.deletedObjects()).toEqual(["shared-answer-report"]);
 });
+
+it("preserves reference rows for kept attachments when editing a surviving message", async () => {
+  const { filterUnreferencedMessageFileIds } =
+    await import("../lib/messageFileReferences");
+  const chat = await savedChat();
+  const keptFile = await chat.upload("kept-file");
+  const removedFile = await chat.upload("removed-file");
+  await run(saveMessage, chat.ctx, {
+    serviceKey: "service",
+    id: "edited-user-msg",
+    chatId: "original",
+    userId: OWNER,
+    role: "user",
+    parts: [
+      { type: "file", fileId: keptFile },
+      { type: "file", fileId: removedFile },
+    ],
+    fileIds: [keptFile, removedFile],
+  });
+
+  const editedMsg = chat.tables.messages.find(
+    (m: any) => m.id === "edited-user-msg",
+  );
+  const unreferenced = await filterUnreferencedMessageFileIds(
+    chat.ctx,
+    editedMsg,
+    [removedFile],
+    undefined,
+    { deletingMessage: false },
+  );
+  expect(unreferenced).toEqual([removedFile]);
+  // Kept attachment still has its message_file_refs row intact.
+  expect(chat.tables.message_file_refs.map((r: any) => r.file_id)).toEqual([
+    keptFile,
+  ]);
+});

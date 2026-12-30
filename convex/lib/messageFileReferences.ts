@@ -74,20 +74,37 @@ export async function filterUnreferencedMessageFileIds(
   message: Doc<"messages">,
   candidateFileIds: Id<"files">[] = message.file_ids ?? [],
   scanBudget?: LegacyFileRefScanBudget,
+  options?: { deletingMessage?: boolean },
 ): Promise<Id<"files">[]> {
-  // Skip the reference-table read when the message has no attached files and
-  // no explicit candidates; otherwise drop every reference row owned by the
-  // deleted message so protected files do not keep stale rows.
-  if (!message.file_ids?.length && candidateFileIds.length === 0) return [];
-  const ownRefs = await ctx.db
-    .query("message_file_refs")
-    .withIndex("by_message_id", (q) => q.eq("message_id", message.id))
-    .collect();
-  for (const ref of ownRefs) {
-    await ctx.db.delete(ref._id);
+  const deletingMessage = options?.deletingMessage !== false;
+  if (deletingMessage) {
+    // Skip the reference-table read when the deleted message has no attached
+    // files and no explicit candidates; otherwise drop every reference row
+    // owned by the deleted message so protected files do not keep stale rows.
+    if (!message.file_ids?.length && candidateFileIds.length === 0) return [];
+    const ownRefs = await ctx.db
+      .query("message_file_refs")
+      .withIndex("by_message_id", (q) => q.eq("message_id", message.id))
+      .collect();
+    for (const ref of ownRefs) {
+      await ctx.db.delete(ref._id);
+    }
+    if (candidateFileIds.length === 0) return [];
+  } else {
+    // Editing a surviving message: remove reference rows ONLY for detached files.
+    if (candidateFileIds.length === 0) return [];
+    const candidateSet = new Set<Id<"files">>(candidateFileIds);
+    const ownRefs = await ctx.db
+      .query("message_file_refs")
+      .withIndex("by_message_id", (q) => q.eq("message_id", message.id))
+      .collect();
+    for (const ref of ownRefs) {
+      if (candidateSet.has(ref.file_id)) {
+        await ctx.db.delete(ref._id);
+      }
+    }
   }
 
-  if (candidateFileIds.length === 0) return [];
   const uniqueFileIds = [...new Set(candidateFileIds)];
 
   const trackedUnreferenced: Id<"files">[] = [];
