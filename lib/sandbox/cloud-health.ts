@@ -320,15 +320,7 @@ function tokenizeShellWordsSafely(input: string): string[] | null {
       flush();
       continue;
     }
-    if (
-      ch === "(" ||
-      ch === ")" ||
-      ch === "{" ||
-      ch === "}" ||
-      ch === ";" ||
-      ch === "&" ||
-      ch === "|"
-    ) {
+    if (ch === "(" || ch === ")" || ch === ";" || ch === "&" || ch === "|") {
       flush();
       if ((ch === "&" || ch === "|") && input[i + 1] === ch) {
         words.push(ch + ch);
@@ -371,7 +363,7 @@ export function sanitizeProcessDisplayName(raw: string): string {
       sawFlagAfterWrapper = false;
       continue;
     }
-    if (ENV_ASSIGNMENT_TOKEN.test(token) || token.includes("=")) {
+    if (ENV_ASSIGNMENT_TOKEN.test(token)) {
       continue;
     }
     if (token.startsWith("-")) {

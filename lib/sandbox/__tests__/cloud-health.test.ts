@@ -699,6 +699,12 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
     expect(sanitizeProcessDisplayName("{ VAR=1 && python3 script.py; }")).toBe(
       "python3",
     );
+    expect(
+      sanitizeProcessDisplayName("VAR=abc{example-val} python3 worker.py"),
+    ).toBe("python3");
+    expect(
+      sanitizeProcessDisplayName("/tmp/release=canary/bin/python3 example-arg"),
+    ).toBe("python3");
     expect(sanitizeProcessDisplayName("(VAR=only-assignment)")).toBe("process");
 
     // Older companion temp_storage snapshot must not falsely clear newer live pressure.
