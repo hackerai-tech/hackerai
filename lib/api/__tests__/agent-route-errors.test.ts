@@ -853,6 +853,53 @@ describe("typed Agent start forbidden receipts", () => {
     },
   );
 
+  const preferenceAccessor = jest.fn(() => "e2b");
+  const freeGate = { guardBoundary: "free_agent_sandbox_gate" };
+  test.each([
+    ["missing", freeGate],
+    [
+      "outside the closed set",
+      { ...freeGate, freeSandboxPreference: "PRIVATE_PREFERENCE" },
+    ],
+    [
+      "an accessor",
+      Object.defineProperty({ ...freeGate }, "freeSandboxPreference", {
+        get: preferenceAccessor,
+      }),
+    ],
+    [
+      "inherited",
+      Object.assign(Object.create({ freeSandboxPreference: "e2b" }), freeGate),
+    ],
+    [
+      "a throwing proxy",
+      new Proxy(freeGate, {
+        getOwnPropertyDescriptor(target, key) {
+          if (key === "freeSandboxPreference") throw new Error("PRIVATE_TRAP");
+          return Reflect.getOwnPropertyDescriptor(target, key);
+        },
+      }),
+    ],
+    [
+      "recorded for another guard",
+      { guardBoundary: "chat_owner_gate", freeSandboxPreference: "e2b" },
+    ],
+    ["recorded without a guard", { freeSandboxPreference: "e2b" }],
+  ] as const)(
+    "keeps the receipt but omits a free sandbox preference that is %s",
+    (_label, context) => {
+      forbidden("/api/agent", "start", context as Record<string, unknown>);
+      expect(warn).toHaveBeenCalledTimes(1);
+      const fields = JSON.parse(warn.mock.calls[0][0]);
+      expect(fields.guard_boundary).toBe(
+        "guardBoundary" in context ? context.guardBoundary : "other",
+      );
+      expect(fields).not.toHaveProperty("free_sandbox_preference_v1");
+      expect(preferenceAccessor).not.toHaveBeenCalled();
+      expect(JSON.stringify(warn.mock.calls)).not.toContain("PRIVATE");
+    },
+  );
+
   test("bounds an unrecognized stage instead of logging it", () => {
     forbidden("/api/agent", "start", {
       stage: "PRIVATE_STAGE",

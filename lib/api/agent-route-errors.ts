@@ -64,6 +64,10 @@ const AGENT_START_GUARD_BOUNDARIES = [
 export type AgentStartGuardBoundary =
   (typeof AGENT_START_GUARD_BOUNDARIES)[number];
 
+/** The parsed choices free_agent_sandbox_gate denies; not what a client sent. */
+const FREE_SANDBOX_PREFERENCES = ["e2b", "unset", "empty"] as const;
+export type FreeSandboxPreference = (typeof FREE_SANDBOX_PREFERENCES)[number];
+
 type AgentRouteErrorContext = {
   requestId?: string;
   userId?: string;
@@ -73,6 +77,7 @@ type AgentRouteErrorContext = {
   stage?: string;
   initialPersistenceStep?: InitialChatPersistenceStep;
   guardBoundary?: AgentStartGuardBoundary;
+  freeSandboxPreference?: FreeSandboxPreference;
   goalReconciliationStep?: GoalReconciliationStep;
 };
 
@@ -117,6 +122,19 @@ const getGuardBoundary = (context: AgentRouteErrorContext) => {
   }
 };
 
+const getFreeSandboxPreference = (context: AgentRouteErrorContext) => {
+  try {
+    const value = Object.getOwnPropertyDescriptor(
+      context,
+      "freeSandboxPreference",
+    )?.value;
+    return FREE_SANDBOX_PREFERENCES.find((known) => known === value);
+  } catch {
+    // An unreadable marker is omitted without losing the receipt.
+    return undefined;
+  }
+};
+
 /** Finite reconcile_goal attribution for a failed Agent start; never error contents. */
 const getGoalReconciliationFields = (
   error: unknown,
@@ -156,6 +174,11 @@ const logAgentStartForbidden = (
   )?.value;
   const requestIdKind = getRequestIdKind(requestId);
   const build = process.env.VERCEL_GIT_COMMIT_SHA;
+  const guardBoundary = getGuardBoundary(context);
+  const freeSandboxPreference =
+    guardBoundary === "free_agent_sandbox_gate"
+      ? getFreeSandboxPreference(context)
+      : undefined;
   console.warn(
     JSON.stringify({
       timestamp: new Date().toISOString(),
@@ -169,7 +192,10 @@ const logAgentStartForbidden = (
       stage: AGENT_START_STAGES.some((value) => value === stage)
         ? stage
         : "unknown",
-      guard_boundary: getGuardBoundary(context),
+      guard_boundary: guardBoundary,
+      ...(freeSandboxPreference
+        ? { free_sandbox_preference_v1: freeSandboxPreference }
+        : {}),
       error_code: getTypedErrorCode(error),
       request_id_kind: requestIdKind,
       ...(requestIdKind !== "unavailable" ? { request_id: requestId } : {}),
