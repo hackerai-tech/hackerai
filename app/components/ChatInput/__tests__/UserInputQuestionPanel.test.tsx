@@ -25,14 +25,24 @@ beforeEach(() => {
 });
 afterEach(() => jest.useRealTimers());
 
-it("keeps the question text visible before the lazy markdown chunk resolves", async () => {
-  render(<UserInputQuestionPanel {...props} />);
-  expect(screen.getByText("Choose a scope")).toBeVisible();
-  expect(screen.getByText("Choose a scope")).toHaveAttribute("dir", "auto");
+it("keeps the question text visible before the lazy markdown chunk resolves and upgrades to markdown", async () => {
+  render(
+    <UserInputQuestionPanel
+      {...props}
+      question={{ ...question, question: "**Choose a scope**" }}
+    />,
+  );
+  const fallback = screen.getByText("**Choose a scope**");
+  expect(fallback).toBeVisible();
+  expect(fallback.tagName).toBe("P");
+  expect(fallback).toHaveAttribute("dir", "auto");
+  expect(screen.queryByTestId("streamdown")).not.toBeInTheDocument();
   await act(async () => {
     await import("../../MemoizedMarkdown");
   });
-  expect(screen.getByText("Choose a scope")).toBeVisible();
+  expect(await screen.findByTestId("streamdown")).toHaveTextContent(
+    "**Choose a scope**",
+  );
 });
 
 it("distinguishes stopping the agent from choosing a Stop answer", () => {
