@@ -328,8 +328,8 @@ mod tests {
     #[test]
     fn compiled_acl_gives_task_windows_no_desktop_commands_or_plugins() {
         let app = build_app();
-        let main = window(&app, "main", "http://localhost:3000/");
-        let task = window(&app, "task-acl", "http://localhost:3000/c/chat");
+        let main = window(&app, "main", "https://hackerai.co/");
+        let task = window(&app, "task-acl", "https://hackerai.co/c/chat");
 
         assert_eq!(
             invoke(&main, "desktop_workflow_capabilities", json!({})).unwrap(),
@@ -359,7 +359,7 @@ mod tests {
             let denial = invoke(&task, cmd, body).unwrap_err();
             assert!(denial.contains("not allowed"), "{cmd}: {denial}");
         }
-        assert_eq!(task_urls(&app), ["http://localhost:3000/c/chat"]);
+        assert_eq!(task_urls(&app), ["https://hackerai.co/c/chat"]);
     }
 
     #[test]

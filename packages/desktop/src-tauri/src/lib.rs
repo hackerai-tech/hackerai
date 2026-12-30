@@ -2995,7 +2995,11 @@ async fn save_update_check_timestamp(app: &tauri::AppHandle) {
 fn get_allowed_hosts() -> Vec<String> {
     match std::env::var("HACKERAI_ALLOWED_HOSTS") {
         Ok(hosts) => hosts.split(',').map(|s| s.trim().to_string()).collect(),
-        Err(_) => vec!["hackerai.co".to_string(), "localhost".to_string()],
+        // Matches the pages build.rs gives access to the native commands.
+        Err(_) if cfg!(debug_assertions) => {
+            vec!["hackerai.co".to_string(), "localhost".to_string()]
+        }
+        Err(_) => vec!["hackerai.co".to_string()],
     }
 }
 
@@ -6095,7 +6099,7 @@ mod tests {
             "an untrusted page saved a preference"
         );
 
-        let (_trusted_app, trusted) = page("http://localhost:3000/");
+        let (_trusted_app, trusted) = page("https://hackerai.co/");
         assert_eq!(
             invoke(&trusted, "get_keep_awake_enabled", serde_json::json!({})),
             Ok(serde_json::json!(true))
@@ -6115,6 +6119,27 @@ mod tests {
         // The next launch starts from the saved choice.
         assert!(!keep_awake::KeepAwake::start_for_test(scratch.clone()).enabled());
         let _ = fs::remove_dir_all(&scratch);
+    }
+
+    /// Release builds compile only `capabilities/*.json`; debug builds add
+    /// `capabilities/development` (see build.rs).
+    #[test]
+    fn local_pages_have_the_same_access_as_the_site_but_only_in_debug_builds() {
+        let read = |file: &str| -> serde_json::Value {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("capabilities")
+                .join(file);
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap()
+        };
+        let release = read("default.json");
+        let development = read("development/localhost.json");
+
+        assert_eq!(
+            release["remote"]["urls"],
+            serde_json::json!(["https://hackerai.co/*"])
+        );
+        assert_eq!(development["permissions"], release["permissions"]);
+        assert_eq!(development["windows"], release["windows"]);
     }
 
     fn unique_test_dir(label: &str) -> PathBuf {
