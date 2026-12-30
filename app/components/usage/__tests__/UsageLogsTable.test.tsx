@@ -288,7 +288,7 @@ describe("UsageLogsTable", () => {
     expect(anchorClick).toHaveBeenCalledTimes(1);
   });
 
-  it("saves usage CSV through the native file dialog on Desktop", async () => {
+  it("saves usage CSV through the native file dialog on Desktop and re-enables export after settling", async () => {
     const { isTauriEnvironment, saveFileToLocal } = jest.requireMock(
       "@/app/hooks/useTauri",
     ) as {
@@ -296,7 +296,13 @@ describe("UsageLogsTable", () => {
       saveFileToLocal: jest.Mock;
     };
     isTauriEnvironment.mockReturnValue(true);
-    saveFileToLocal.mockResolvedValueOnce("/tmp/usage.csv");
+    let settleFirst!: (path: string | null) => void;
+    saveFileToLocal.mockImplementationOnce(
+      () =>
+        new Promise<string | null>((resolve) => {
+          settleFirst = resolve;
+        }),
+    );
     try {
       convexReact.setMockPaginatedQueryResult?.({
         results: [
@@ -324,11 +330,17 @@ describe("UsageLogsTable", () => {
         </TooltipProvider>,
       );
 
-      fireEvent.click(
-        screen.getByRole("button", { name: "Export usage data as CSV" }),
-      );
-
+      const exportButton = screen.getByRole("button", {
+        name: "Export usage data as CSV",
+      });
+      fireEvent.click(exportButton);
       await waitFor(() => expect(saveFileToLocal).toHaveBeenCalledTimes(1));
+      expect(exportButton).toBeDisabled();
+
+      // Clicking again while the native dialog is still open must not trigger a duplicate save.
+      fireEvent.click(exportButton);
+      expect(saveFileToLocal).toHaveBeenCalledTimes(1);
+
       const [filename, csvContent] = saveFileToLocal.mock.calls[0] as [
         string,
         string,
@@ -336,6 +348,15 @@ describe("UsageLogsTable", () => {
       expect(filename).toMatch(/^usage-\d{4}-\d{2}-\d{2}\.csv$/);
       expect(csvContent).toContain('"HackerAI Pro","No"');
       expect(createObjectURL).not.toHaveBeenCalled();
+
+      // Canceling the save dialog must re-enable the button so retrying starts a new save.
+      settleFirst(null);
+      await waitFor(() => expect(exportButton).toBeEnabled());
+
+      saveFileToLocal.mockResolvedValueOnce("/tmp/usage.csv");
+      fireEvent.click(exportButton);
+      await waitFor(() => expect(saveFileToLocal).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(exportButton).toBeEnabled());
     } finally {
       isTauriEnvironment.mockReturnValue(false);
     }

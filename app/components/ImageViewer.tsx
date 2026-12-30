@@ -15,6 +15,32 @@ import { Download, ZoomIn, ZoomOut } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
 import { useCommittedRef } from "../hooks/useLatestRef";
 
+const IMAGE_EXTENSION_BY_MIME: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+  "image/svg+xml": ".svg",
+  "image/avif": ".avif",
+  "image/bmp": ".bmp",
+};
+
+const HAS_IMAGE_EXTENSION = /\.(?:png|jpe?g|webp|gif|svg|avif|bmp|ico)$/i;
+
+function ensureNativeImageExtension(name: string, mimeType: string): string {
+  if (HAS_IMAGE_EXTENSION.test(name)) return name;
+  const normalizedMime = mimeType.split(";")[0].trim().toLowerCase();
+  const ext = IMAGE_EXTENSION_BY_MIME[normalizedMime];
+  if (!ext) return name;
+  const encoder = new TextEncoder();
+  let stem = name;
+  while (stem.length > 0 && encoder.encode(`${stem}${ext}`).length > 255) {
+    stem = [...stem].slice(0, -1).join("");
+  }
+  return `${stem || "image"}${ext}`;
+}
+
 interface ImageViewerProps {
   isOpen: boolean;
   onClose: () => void;
@@ -178,8 +204,11 @@ export const ImageViewer = ({
         ) {
           return;
         }
+        const nativeFilename = fileName
+          ? downloadName
+          : ensureNativeImageExtension(downloadName, blob.type);
         const result = await downloadFile({
-          filename: downloadName,
+          filename: nativeFilename,
           content: bytes,
           mimeType: blob.type || "application/octet-stream",
         });

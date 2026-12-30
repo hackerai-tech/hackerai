@@ -186,6 +186,21 @@ describe("ImageViewer downloads", () => {
         "Download failed.",
       );
       expect(window.open).not.toHaveBeenCalled();
+
+      // Derived names truncated before the extension regain an extension from blob.type on Desktop.
+      showImage(`${"a".repeat(81)}.png`);
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        blob: async () => new Blob(["png-bytes"], { type: "image/png" }),
+      });
+      saveBinaryFileToLocal.mockResolvedValueOnce("/tmp/long.png");
+      await download();
+      await waitFor(() =>
+        expect(saveBinaryFileToLocal).toHaveBeenLastCalledWith(
+          `${"a".repeat(80)}.png`,
+          expect.any(Uint8Array),
+        ),
+      );
     } finally {
       isTauriEnvironment.mockReturnValue(false);
     }
