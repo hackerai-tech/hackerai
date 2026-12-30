@@ -1327,6 +1327,26 @@ describe("the independent check in a bug bounty report", () => {
       expect(JSON.stringify([view, download])).not.toContain(value);
   });
 
+  it("retains stored markdown when structured sections cannot be laid out", async () => {
+    const storedRow = tables.finding_bounty_reports[0];
+    const [firstSecret, ...restSecrets] = storedRow.secrets;
+    storedRow.secrets = [
+      {
+        ...firstSecret,
+        at: firstSecret.at.map((at: { offset: number }) => ({
+          ...at,
+          offset: at.offset + 1,
+        })),
+      },
+      ...restSecrets,
+    ];
+
+    const view: any = await getBountyReportView(read);
+    expect(view.success).toBe(true);
+    expect(view.sections).toBeUndefined();
+    expect(view.markdown).toBe(storedRow.markdown);
+  });
+
   it("redacts raw credentials inside independent check bullet items and echoed values", async () => {
     const basicCred = "dXNlcjpwYXNz";
     const cookieVal = "a1b2c3d4e5f60718293a4b5c6d7e8f90";

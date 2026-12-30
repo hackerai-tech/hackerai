@@ -76,6 +76,15 @@ describe("createRunSteerInbox", () => {
       chatId: "chat-1",
       runId: "run-1",
     });
+
+    // If a steer settles between peek and claim, return the mutation result, not peek.steers.
+    mockQuery.mockResolvedValueOnce({
+      steers: [{ id: "steer-2", text: "already settled", createdAt: 200 }],
+      needsClaim: true,
+    });
+    mockMutation.mockResolvedValueOnce([]);
+    await expect(inbox.claim()).resolves.toEqual([]);
+    expect(mockMutation).toHaveBeenCalledTimes(2);
   });
 
   it("falls back to claimForBackend on Convex deploy skew and sticks to fallback for the run", async () => {

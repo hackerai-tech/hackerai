@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState, type FC, type MouseEvent } from "react";
 import { usePathname } from "next/navigation";
 import { useFindingReports } from "@/app/hooks/useFindingReports";
-import { canUseSchedules } from "@/lib/schedules/access";
+import { canUseSchedules } from "@/lib/schedules/plan-access";
 import { Button } from "@/components/ui/button";
 import {
   PanelLeft,

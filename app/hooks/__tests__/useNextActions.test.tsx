@@ -1363,6 +1363,7 @@ test("skips redundant DELETE after definitive empty POST, before unsent debounce
   act(() => {
     second.result.current.prepareSubmission()(true);
   });
+  await settle();
   expect(generationCalls()).toHaveLength(0);
   expect(deletions()).toHaveLength(0);
   second.unmount();

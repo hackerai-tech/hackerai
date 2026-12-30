@@ -469,4 +469,59 @@ it("falls back cleanly from getFindingCardSummary to getFinding on Convex deploy
   expect(screen.getByRole("note")).toHaveTextContent(
     /Evidence verification incomplete/,
   );
+  resetMockConvexQueries();
+});
+
+it("follows live has_evidence_warning from getFindingCardSummary over transcript output.warning", () => {
+  const baseSummary = {
+    finding_id: "finding-1",
+    title: "Confirmed IDOR",
+    target: "app.example.test",
+    endpoint: "/api/invoices/other",
+    severity: "high" as const,
+    cvss_score: 7.1,
+    status: "active" as const,
+    seen_count: 1,
+  };
+
+  // Summary reports warning when transcript snapshot had none.
+  setMockQueriesResolver((queries: Record<string, any>) => {
+    expect(getFunctionName(queries.finding.query)).toBe(
+      "findings:getFindingCardSummary",
+    );
+    return {
+      finding: { ...baseSummary, has_evidence_warning: true },
+    };
+  });
+  const first = render(
+    <FindingToolHandler status="ready" part={successPart} />,
+  );
+  expect(screen.getByRole("note")).toHaveTextContent(
+    /Evidence verification incomplete/,
+  );
+  first.unmount();
+
+  // Summary clears warning even when transcript snapshot carries a stale warning.
+  setMockQueriesResolver((queries: Record<string, any>) => {
+    expect(getFunctionName(queries.finding.query)).toBe(
+      "findings:getFindingCardSummary",
+    );
+    return {
+      finding: { ...baseSummary, has_evidence_warning: false },
+    };
+  });
+  render(
+    <FindingToolHandler
+      status="ready"
+      part={{
+        ...successPart,
+        output: {
+          ...successPart.output,
+          warning: "stale warning from transcript snapshot",
+        },
+      }}
+    />,
+  );
+  expect(screen.queryByRole("note")).not.toBeInTheDocument();
+  resetMockConvexQueries();
 });

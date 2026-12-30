@@ -21,6 +21,7 @@ jest.mock("../_generated/api", () => ({
 }));
 
 import * as subagents from "../subagents";
+import { findingClaimRevision } from "../../lib/findings/claim-revision";
 import {
   deleteFindingChecksForChatBatch,
   deleteForFinding,
@@ -721,6 +722,16 @@ describe("reading and deleting checks", () => {
   });
 
   it("getCheckStates skips reading full findings documents for unchecked findings", async () => {
+    const currentFinding = {
+      _id: "findings:current",
+      finding_id: "checked-current",
+      user_id: "user-1",
+      chat_id: "chat-1",
+      title: "Current SSRF",
+      severity: "high",
+      description: "z".repeat(20_000),
+      updated_at: 100,
+    };
     const tables: Tables = {
       findings: [
         {
@@ -733,6 +744,7 @@ describe("reading and deleting checks", () => {
           description: "x".repeat(20_000),
           updated_at: 100,
         },
+        currentFinding,
         ...Array.from({ length: 10 }, (_, idx) => ({
           _id: `findings:${idx + 2}`,
           finding_id: `unchecked-${idx + 1}`,
@@ -756,6 +768,17 @@ describe("reading and deleting checks", () => {
           claim_revision: "rev-old",
           started_at: 200,
         },
+        {
+          _id: "check:2",
+          finding_id: "checked-current",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          subagent_id: "sa-2",
+          origin: "automatic",
+          status: "confirmed",
+          claim_revision: await findingClaimRevision(currentFinding),
+          started_at: 201,
+        },
       ],
     };
     const ctx = createCtx(tables, "user-1");
@@ -770,16 +793,18 @@ describe("reading and deleting checks", () => {
     const states = await (getCheckStates as any).handler(ctx, {
       findingIds: [
         "checked-1",
+        "checked-current",
         ...Array.from({ length: 10 }, (_, idx) => `unchecked-${idx + 1}`),
       ],
     });
     expect(states).toEqual([
       { finding_id: "checked-1", status: "confirmed", outdated: true },
+      { finding_id: "checked-current", status: "confirmed", outdated: false },
     ]);
-    // Only the 1 checked finding should have been read from the findings table.
-    expect(queriedTables.filter((t) => t === "findings")).toHaveLength(1);
+    // Only the 2 checked findings should have been read from the findings table.
+    expect(queriedTables.filter((t) => t === "findings")).toHaveLength(2);
     expect(
       queriedTables.filter((t) => t === "finding_independent_checks"),
-    ).toHaveLength(11);
+    ).toHaveLength(12);
   });
 });
