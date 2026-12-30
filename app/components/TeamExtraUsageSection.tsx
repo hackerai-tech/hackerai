@@ -1,10 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { useSWRConfig } from "swr";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
 import { openCreditCheckout } from "@/app/hooks/useTauri";
+import { isTeamExtraUsageStatusKey } from "@/lib/billing/team-extra-usage-status";
 import {
   AdjustSpendingLimitDialog,
   AutoReloadDialog,
@@ -56,6 +58,7 @@ const getUsageColorClass = (percentage: number): string => {
  * Mirrors ExtraUsageSection's idiom; data comes from /api/team/extra-usage.
  */
 export const TeamExtraUsageSection = () => {
+  const { mutate: mutateCache } = useSWRConfig();
   const [pool, setPool] = useState<Pool | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [loading, setLoading] = useState(true);
@@ -72,45 +75,49 @@ export const TeamExtraUsageSection = () => {
   const loadsInFlightRef = useRef(0);
   const quietRefreshPendingRef = useRef(false);
 
-  const load = useCallback(async ({ quiet = false } = {}): Promise<void> => {
-    // A quiet refresh waits for a running load rather than superseding it, so
-    // its failure can't discard a save's reload. It runs once that finishes.
-    if (quiet && loadsInFlightRef.current > 0) {
-      quietRefreshPendingRef.current = true;
-      return;
-    }
-    // A save's reload can overlap a quiet refresh; only the newest applies.
-    const loadId = ++latestLoadRef.current;
-    const isLatest = () => loadId === latestLoadRef.current;
-    loadsInFlightRef.current += 1;
-    if (!quiet) {
-      setLoading(true);
-      setLoadError(false);
-    }
-    try {
-      const res = await fetch("/api/team/extra-usage");
-      if (!res.ok) throw new Error(await res.text());
-      const data = await res.json();
-      if (!isLatest()) return;
-      setPool(data.pool);
-      setMembers(data.members);
-      setLoadError(false);
-    } catch (err) {
-      console.error("Failed to load team extra usage:", err);
-      if (!quiet && isLatest()) {
-        toast.error("Failed to load team extra usage");
-        setLoadError(true);
+  const load = useCallback(
+    async ({ quiet = false } = {}): Promise<void> => {
+      // A quiet refresh waits for a running load rather than superseding it, so
+      // its failure can't discard a save's reload. It runs once that finishes.
+      if (quiet && loadsInFlightRef.current > 0) {
+        quietRefreshPendingRef.current = true;
+        return;
       }
-    } finally {
-      loadsInFlightRef.current -= 1;
-      // The newest load ends any spinner a superseded one started.
-      if (isLatest()) setLoading(false);
-      if (loadsInFlightRef.current === 0 && quietRefreshPendingRef.current) {
-        quietRefreshPendingRef.current = false;
-        void load({ quiet: true });
+      // A save's reload can overlap a quiet refresh; only the newest applies.
+      const loadId = ++latestLoadRef.current;
+      const isLatest = () => loadId === latestLoadRef.current;
+      loadsInFlightRef.current += 1;
+      if (!quiet) {
+        setLoading(true);
+        setLoadError(false);
       }
-    }
-  }, []);
+      try {
+        const res = await fetch("/api/team/extra-usage");
+        if (!res.ok) throw new Error(await res.text());
+        const data = await res.json();
+        if (!isLatest()) return;
+        setPool(data.pool);
+        setMembers(data.members);
+        setLoadError(false);
+        void mutateCache(isTeamExtraUsageStatusKey);
+      } catch (err) {
+        console.error("Failed to load team extra usage:", err);
+        if (!quiet && isLatest()) {
+          toast.error("Failed to load team extra usage");
+          setLoadError(true);
+        }
+      } finally {
+        loadsInFlightRef.current -= 1;
+        // The newest load ends any spinner a superseded one started.
+        if (isLatest()) setLoading(false);
+        if (loadsInFlightRef.current === 0 && quietRefreshPendingRef.current) {
+          quietRefreshPendingRef.current = false;
+          void load({ quiet: true });
+        }
+      }
+    },
+    [mutateCache],
+  );
 
   useEffect(() => {
     void load();

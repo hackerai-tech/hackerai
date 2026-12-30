@@ -7,7 +7,10 @@ import { RefreshCw } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
 import { openSettingsDialog } from "@/lib/utils/settings-dialog";
-import type { TeamExtraUsageStatusResponse } from "@/app/api/team/extra-usage/status/route";
+import {
+  TEAM_EXTRA_USAGE_STATUS_SWR_KEY,
+  fetchTeamExtraUsageStatus,
+} from "@/lib/billing/team-extra-usage-status";
 import type { SubscriptionTier } from "@/types";
 
 interface OnDemandUsageCardProps {
@@ -16,19 +19,8 @@ interface OnDemandUsageCardProps {
 
 const TEAM_EXTRA_USAGE_REFRESH_MS = 60_000;
 
-const fetchTeamExtraUsageStatus =
-  async (): Promise<TeamExtraUsageStatusResponse> => {
-    const response = await fetch("/api/team/extra-usage/status", {
-      cache: "no-store",
-    });
-    if (!response.ok) {
-      throw new Error("Unable to load team extra usage");
-    }
-    return (await response.json()) as TeamExtraUsageStatusResponse;
-  };
-
 const OnDemandUsageCard = ({ subscription }: OnDemandUsageCardProps) => {
-  const { user, loading: authLoading } = useAuth();
+  const { user, organizationId, loading: authLoading } = useAuth();
   const isTeam = subscription === "team";
 
   const extraUsageSettings = useQuery(
@@ -46,7 +38,12 @@ const OnDemandUsageCard = ({ subscription }: OnDemandUsageCardProps) => {
     isLoading: isFetchingTeamStatus,
   } = useSWR(
     isTeam && user && !authLoading
-      ? (["team-extra-usage-status", user.id, subscription] as const)
+      ? ([
+          TEAM_EXTRA_USAGE_STATUS_SWR_KEY,
+          user.id,
+          organizationId ?? null,
+          subscription,
+        ] as const)
       : null,
     fetchTeamExtraUsageStatus,
     {
