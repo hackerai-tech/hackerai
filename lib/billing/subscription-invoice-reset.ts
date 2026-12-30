@@ -205,6 +205,12 @@ export type CustomerBalanceRenewalInput = {
     currentPeriodStartSeconds?: number;
     currentPeriodEndSeconds?: number;
   };
+  /**
+   * Allow prior-period proration credits on the same subscription and Price
+   * (such as a mid-cycle Team seat reduction via create_prorations) to offset
+   * the full-price current renewal line.
+   */
+  allowPriorPeriodProrationCredits?: boolean;
 };
 
 export type CustomerBalanceRenewal =
@@ -223,6 +229,7 @@ export function customerBalanceCoveredRenewal({
   invoice,
   lines,
   subscription,
+  allowPriorPeriodProrationCredits = false,
 }: CustomerBalanceRenewalInput): CustomerBalanceRenewal {
   const notApplicable = (reason: string): CustomerBalanceRenewal => ({
     kind: "not_applicable",
@@ -236,10 +243,21 @@ export function customerBalanceCoveredRenewal({
     return notApplicable("invoice_not_paid_by_stripe");
   }
   const total = invoice.total;
-  if (!isPositiveInteger(total)) return notApplicable("non_positive_total");
+  const hasPriorProrationLines =
+    allowPriorPeriodProrationCredits && lines.some((line) => line.proration);
+  if (
+    typeof total !== "number" ||
+    !Number.isInteger(total) ||
+    (!hasPriorProrationLines && total <= 0)
+  ) {
+    return notApplicable("non_positive_total");
+  }
+  const validAmountDue =
+    invoice.amount_due === 0 ||
+    (hasPriorProrationLines && total < 0 && invoice.amount_due === total);
   if (
     invoice.amount_paid !== 0 ||
-    invoice.amount_due !== 0 ||
+    !validAmountDue ||
     invoice.amount_remaining !== 0
   ) {
     return notApplicable("amount_collected_or_outstanding");
@@ -250,7 +268,7 @@ export function customerBalanceCoveredRenewal({
     typeof ending !== "number" ||
     !Number.isInteger(starting) ||
     !Number.isInteger(ending) ||
-    starting >= 0 ||
+    (hasPriorProrationLines ? starting > 0 : starting >= 0) ||
     ending > 0 ||
     ending - starting !== total
   ) {
@@ -269,25 +287,78 @@ export function customerBalanceCoveredRenewal({
     return notApplicable("subscription_not_single_monthly_item");
   }
 
-  if (lines.length !== 1) return notApplicable("unexpected_invoice_lines");
-  const [line] = lines;
+  if (!hasPriorProrationLines) {
+    if (lines.length !== 1) return notApplicable("unexpected_invoice_lines");
+    const [line] = lines;
+    if (
+      line.subscriptionId !== subscription.id ||
+      line.priceId !== subscription.priceId ||
+      line.proration ||
+      line.quantity !== quantity ||
+      line.amount !== unitAmount * quantity ||
+      line.amount !== total
+    ) {
+      return notApplicable("line_not_full_price_renewal");
+    }
+    if (
+      !isPositiveInteger(subscription.currentPeriodStartSeconds) ||
+      !isPositiveInteger(subscription.currentPeriodEndSeconds) ||
+      line.periodStartSeconds !== subscription.currentPeriodStartSeconds ||
+      line.periodEndSeconds !== subscription.currentPeriodEndSeconds
+    ) {
+      return notApplicable("period_not_current");
+    }
+    return { kind: "covered" };
+  }
+
   if (
-    line.subscriptionId !== subscription.id ||
-    line.priceId !== subscription.priceId ||
-    line.proration ||
-    line.quantity !== quantity ||
-    line.amount !== unitAmount * quantity ||
-    line.amount !== total
+    !isPositiveInteger(subscription.currentPeriodStartSeconds) ||
+    !isPositiveInteger(subscription.currentPeriodEndSeconds)
+  ) {
+    return notApplicable("period_not_current");
+  }
+
+  const nonProrationLines = lines.filter((line) => !line.proration);
+  const prorationLines = lines.filter((line) => line.proration);
+  if (nonProrationLines.length !== 1) {
+    return notApplicable("unexpected_invoice_lines");
+  }
+  const [renewalLine] = nonProrationLines;
+  const expectedRenewalAmount = unitAmount * quantity;
+  if (
+    renewalLine.subscriptionId !== subscription.id ||
+    renewalLine.priceId !== subscription.priceId ||
+    renewalLine.quantity !== quantity ||
+    renewalLine.amount !== expectedRenewalAmount
   ) {
     return notApplicable("line_not_full_price_renewal");
   }
   if (
-    !isPositiveInteger(subscription.currentPeriodStartSeconds) ||
-    !isPositiveInteger(subscription.currentPeriodEndSeconds) ||
-    line.periodStartSeconds !== subscription.currentPeriodStartSeconds ||
-    line.periodEndSeconds !== subscription.currentPeriodEndSeconds
+    renewalLine.periodStartSeconds !== subscription.currentPeriodStartSeconds ||
+    renewalLine.periodEndSeconds !== subscription.currentPeriodEndSeconds
   ) {
     return notApplicable("period_not_current");
   }
+
+  let prorationSum = 0;
+  for (const line of prorationLines) {
+    if (
+      line.subscriptionId !== subscription.id ||
+      line.priceId !== subscription.priceId ||
+      !Number.isInteger(line.amount) ||
+      !isPositiveInteger(line.periodStartSeconds) ||
+      !isPositiveInteger(line.periodEndSeconds) ||
+      line.periodStartSeconds >= line.periodEndSeconds ||
+      line.periodEndSeconds > subscription.currentPeriodStartSeconds
+    ) {
+      return notApplicable("unexpected_proration_line");
+    }
+    prorationSum += line.amount;
+  }
+
+  if (prorationSum >= 0 || expectedRenewalAmount + prorationSum !== total) {
+    return notApplicable("proration_credit_mismatch");
+  }
+
   return { kind: "covered" };
 }

@@ -43,6 +43,7 @@ const applyTierChangeLua = script(
   "APPLY_TIER_CHANGE_BUCKET_SCRIPT",
 );
 const seatDebtLua = script(bucketSource, "APPLY_TEAM_SEAT_DEBT_SCRIPT");
+const clearOrgDebtLua = script(bucketSource, "CLEAR_ORG_REMOVED_USAGE_SCRIPT");
 const directory = mkdtempSync(join(tmpdir(), "paid-ledger-"));
 const socket = join(directory, "redis.sock");
 const redisCli = process.env.REDIS_CLI_BIN ?? "redis-cli";
@@ -790,6 +791,36 @@ try {
       assert.equal(heldAnnualStash.cycleAllocation, 290000);
       assert.equal(heldAnnualStash.remaining, 200000);
       assert.equal(heldAnnualStash.consumedCredits, 90000);
+    },
+  );
+  await check(
+    "org seat debt clear is idempotent across duplicate and stale renewals",
+    () => {
+      const debtKey = "team:removed_usage:org_credit_test";
+      const stateKey = "team:removed_usage_reset:org_credit_test";
+      const clearDebt = (at, sub, inv) =>
+        command("EVAL", clearOrgDebtLua, 2, debtKey, stateKey, at, sub, inv);
+
+      // Cycle 1 accumulated seat debt is cleared by renewal invoice in_jan.
+      command("SET", debtKey, 250000);
+      assert.equal(clearDebt(start + 30 * day, "sub_team", "in_jan"), 1);
+      assert.equal(command("EXISTS", debtKey), 0);
+      assert.equal(command("TTL", stateKey), -1);
+
+      // A member departs in the new cycle, accumulating fresh debt.
+      command("INCRBY", debtKey, 400000);
+
+      // A concurrent or delayed duplicate delivery of in_jan must NOT wipe new debt.
+      assert.equal(clearDebt(start + 30 * day, "sub_team", "in_jan"), 2);
+      assert.equal(Number(command("GET", debtKey)), 400000);
+
+      // A delayed older invoice (in_dec) must NOT wipe new debt either.
+      assert.equal(clearDebt(start, "sub_team", "in_dec"), 0);
+      assert.equal(Number(command("GET", debtKey)), 400000);
+
+      // The next cycle renewal (in_feb) clears the new debt cleanly.
+      assert.equal(clearDebt(start + 60 * day, "sub_team", "in_feb"), 1);
+      assert.equal(command("EXISTS", debtKey), 0);
     },
   );
   console.log(`${cases} real Redis ledger scenarios passed`);

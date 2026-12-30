@@ -451,4 +451,327 @@ describe("customerBalanceCoveredRenewal", () => {
       reason,
     });
   });
+
+  describe("team credit-covered renewals", () => {
+    const teamPriceId = "price_team_monthly";
+    const priorStart = periodStart - 20 * 24 * 60 * 60;
+    const teamRenewalLine: SubscriptionInvoiceLineFacts = {
+      subscriptionId: "sub_team",
+      priceId: teamPriceId,
+      proration: false,
+      amount: 12_000,
+      quantity: 3,
+      periodStartSeconds: periodStart,
+      periodEndSeconds: periodEnd,
+    };
+    const teamSubscription: CustomerBalanceRenewalInput["subscription"] = {
+      id: "sub_team",
+      status: "active",
+      singleItem: true,
+      monthly: true,
+      priceId: teamPriceId,
+      unitAmount: 4_000,
+      quantity: 3,
+      currentPeriodStartSeconds: periodStart,
+      currentPeriodEndSeconds: periodEnd,
+    };
+
+    it("accepts a multi-seat Team renewal settled from existing customer credit balance", () => {
+      expect(
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 12_000,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: -15_000,
+            ending_balance: -3_000,
+          },
+          lines: [teamRenewalLine],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        }),
+      ).toEqual({ kind: "covered" });
+    });
+
+    it("accepts a Team renewal offset by prior-period seat-reduction proration credits", () => {
+      // Surplus proration credit rolls onto customer ending_balance (total < 0)
+      expect(
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: -6_000,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: -6_000,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -24_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: 6_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        }),
+      ).toEqual({ kind: "covered" });
+
+      // Negative amount_due equal to negative total is also accepted
+      expect(
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: -6_000,
+            amount_paid: 0,
+            amount_due: -6_000,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: -6_000,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -18_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        }),
+      ).toEqual({ kind: "covered" });
+
+      // Exact proration offset (total === 0)
+      expect(
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 0,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: 0,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -12_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        }),
+      ).toEqual({ kind: "covered" });
+
+      // Proration reduces total to +4_000 and existing customer credit covers the rest
+      expect(
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 4_000,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: -5_000,
+            ending_balance: -1_000,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -8_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        }),
+      ).toEqual({ kind: "covered" });
+    });
+
+    it.each([
+      {
+        name: "a 100%-off coupon with no proration lines",
+        input: {
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 0,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: 0,
+          },
+          lines: [teamRenewalLine],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        },
+        reason: "non_positive_total",
+      },
+      {
+        name: "a coupon combined with a partial proration credit",
+        input: {
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 0,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: 0,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -6_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        },
+        reason: "proration_credit_mismatch",
+      },
+      {
+        name: "a proration line overlapping the new period",
+        input: {
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 0,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: 0,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -12_000,
+              periodStartSeconds: periodStart,
+              periodEndSeconds: periodEnd,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        },
+        reason: "unexpected_proration_line",
+      },
+      {
+        name: "a proration line from a different subscription",
+        input: {
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: 0,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: 0,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_other",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -12_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        },
+        reason: "unexpected_proration_line",
+      },
+      {
+        name: "only proration lines without a full renewal line",
+        input: {
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: -12_000,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: -12_000,
+          },
+          lines: [
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -12_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        },
+        reason: "unexpected_invoice_lines",
+      },
+    ])("rejects $name", ({ input, reason }) => {
+      expect(customerBalanceCoveredRenewal(input)).toEqual({
+        kind: "not_applicable",
+        reason,
+      });
+    });
+  });
 });

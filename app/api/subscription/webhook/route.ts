@@ -1259,11 +1259,39 @@ async function customerBalanceRenewalResetMode(args: {
     mode: "skip",
     reason: "subscription_cycle:non_positive_amount",
   } as const;
-  // Only an applied credit balance can explain a positive, uncharged total.
-  if ((invoice.starting_balance ?? 0) >= 0) return skipped;
-  // The customer resolver returns the entire organization. A personal
-  // subscription can only renew the allowance of its sole, verified payer.
+  // Personal renewals require an existing negative customer balance. Team
+  // renewals can also be covered by prior-period seat-reduction proration
+  // credits on the renewal invoice itself (total <= 0, starting_balance <= 0).
+  const isTeam = args.tier === "team";
+  const startingBalance = invoice.starting_balance ?? 0;
+  const endingBalance = invoice.ending_balance ?? 0;
+  const total = invoice.total ?? 0;
   if (
+    isTeam
+      ? startingBalance >= 0 &&
+        (total > 0 || startingBalance > 0 || endingBalance > 0)
+      : startingBalance >= 0
+  ) {
+    return skipped;
+  }
+
+  if (isTeam) {
+    if (
+      args.userIds.length === 0 ||
+      !args.orgId ||
+      stripeObjectId(subscription.customer) !== args.customerId ||
+      metadataString(subscription.metadata, "workOSOrganizationId") !==
+        args.orgId
+    ) {
+      phLogger.info("billing_customer_balance_renewal_not_applicable", {
+        stripe_invoice_id: invoice.id,
+        skip_reason: "unverified_team_organization",
+      });
+      return skipped;
+    }
+  } else if (
+    // The customer resolver returns the entire organization. A personal
+    // subscription can only renew the allowance of its sole, verified payer.
     args.userIds.length !== 1 ||
     !args.orgId ||
     stripeObjectId(subscription.customer) !== args.customerId ||
@@ -1299,6 +1327,7 @@ async function customerBalanceRenewalResetMode(args: {
       currentPeriodStartSeconds: item?.current_period_start,
       currentPeriodEndSeconds: item?.current_period_end,
     },
+    allowPriorPeriodProrationCredits: isTeam,
   });
   const properties = {
     userId: args.userIds[0],
@@ -1694,12 +1723,7 @@ async function handleInvoicePaid(
     return;
   }
 
-  // Team renewals also clear seat debt. Keep their existing behavior until
-  // that operation is idempotent across concurrent webhook deliveries.
-  if (
-    tier !== "team" &&
-    resetMode.reason === "subscription_cycle:non_positive_amount"
-  ) {
+  if (resetMode.reason === "subscription_cycle:non_positive_amount") {
     resetMode = await customerBalanceRenewalResetMode({
       invoice,
       subscription,
@@ -1818,6 +1842,17 @@ async function handleInvoicePaid(
   const paidTransitionAtMs = invoice.status_transitions?.paid_at
     ? invoice.status_transitions.paid_at * 1000
     : eventOccurredAtMs;
+  // Clear prior-cycle team seat debt atomically before resetting member
+  // buckets. If this step fails and Stripe retries, no member has received
+  // new-cycle credits yet; once it commits, the persisted invoice marker
+  // ensures retries or concurrent deliveries never clear new-cycle debt.
+  if (tier === "team" && orgId) {
+    await clearOrgRemovedUsage(orgId, {
+      subscriptionId,
+      invoiceId: invoice.id,
+      occurredAtMs: paidTransitionAtMs,
+    });
+  }
   const resetResults = await Promise.all(
     userIds.map((uid) =>
       resetRateLimitBucketAfterPayment(
@@ -2117,11 +2152,6 @@ async function handleInvoicePaid(
       checkoutSessionId,
       checkoutAttemptId,
     });
-  }
-
-  // Clear team seat rotation debt on renewal (fresh cycle)
-  if (tier === "team" && orgId) {
-    await clearOrgRemovedUsage(orgId);
   }
 }
 

@@ -2884,6 +2884,10 @@ const TEAM_CREDITS = MONTHLY_CREDITS["team"] ?? 0;
 /** Redis key for accumulated removed-member usage per org. */
 const orgRemovedUsageKey = (orgId: string) => `team:removed_usage:${orgId}`;
 
+/** Redis key recording the latest paid renewal that cleared org seat debt. */
+const orgRemovedUsageResetKey = (orgId: string) =>
+  `team:removed_usage_reset:${orgId}`;
+
 /** Redis key to ensure seat debt is applied only once per user per cycle. */
 const debtAppliedKey = (orgId: string, userId: string) =>
   `team:debt_applied:${orgId}:${userId}`;
@@ -2973,19 +2977,68 @@ export const addOrgRemovedUsage = async (
   }
 };
 
-/**
- * Clear the org-level removed-member usage counter.
- * Called on subscription renewal to start a fresh cycle.
- */
-export const clearOrgRemovedUsage = async (orgId: string): Promise<void> => {
-  const redis = createRedisClient();
-  if (!redis) return;
+const CLEAR_ORG_REMOVED_USAGE_SCRIPT = `
+local debtKey = KEYS[1]
+local stateKey = KEYS[2]
+local transitionAtMs = tonumber(ARGV[1])
+local subscriptionId = ARGV[2]
+local invoiceId = ARGV[3]
 
-  try {
-    await redis.del(orgRemovedUsageKey(orgId));
-  } catch (error) {
-    console.error(`[clearOrgRemovedUsage] Failed for org ${orgId}:`, error);
-  }
+local existingTransitionAtMs = tonumber(redis.call("HGET", stateKey, "billingTransitionAtMs"))
+local existingSubscriptionId = redis.call("HGET", stateKey, "billingSubscriptionId")
+local existingInvoiceId = redis.call("HGET", stateKey, "billingInvoiceId")
+
+if existingSubscriptionId == subscriptionId and existingInvoiceId == invoiceId then
+  return 2
+end
+
+if existingTransitionAtMs and existingTransitionAtMs >= transitionAtMs then
+  return 0
+end
+
+redis.call("DEL", debtKey)
+redis.call(
+  "HSET",
+  stateKey,
+  "billingTransitionAtMs", transitionAtMs,
+  "billingSubscriptionId", subscriptionId,
+  "billingInvoiceId", invoiceId
+)
+redis.call("PERSIST", stateKey)
+return 1
+`;
+
+export type OrgRemovedUsageResetOutcome =
+  "applied" | "already_applied" | "stale" | "skipped";
+
+/**
+ * Atomically clear the org-level removed-member usage counter once per paid
+ * invoice. Duplicate, concurrent, or older out-of-order deliveries for the
+ * same or earlier transition leave newly accumulated cycle debt intact.
+ */
+export const clearOrgRemovedUsage = async (
+  orgId: string,
+  transition: BillingCreditTransitionIdentity,
+): Promise<OrgRemovedUsageResetOutcome> => {
+  const redis = createRedisClient();
+  if (!redis) return "skipped";
+
+  const transitionAtMs =
+    Number.isFinite(transition.occurredAtMs) && transition.occurredAtMs > 0
+      ? Math.floor(transition.occurredAtMs)
+      : Date.now();
+
+  const outcomeCode = await redis.eval<[number, string, string], number>(
+    CLEAR_ORG_REMOVED_USAGE_SCRIPT,
+    [orgRemovedUsageKey(orgId), orgRemovedUsageResetKey(orgId)],
+    [transitionAtMs, transition.subscriptionId, transition.invoiceId],
+  );
+
+  return outcomeCode === 1
+    ? "applied"
+    : outcomeCode === 2
+      ? "already_applied"
+      : "stale";
 };
 
 const APPLY_TEAM_SEAT_DEBT_SCRIPT = `
