@@ -27,7 +27,11 @@ jest.mock("@/lib/rate-limit/redis", () => ({
 
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: jest.fn(),
-  phLogger: { event: jest.fn(), flush: jest.fn(async () => {}) },
+  phLogger: {
+    event: jest.fn(),
+    warn: jest.fn(),
+    flush: jest.fn(async () => {}),
+  },
 }));
 
 jest.mock("@/lib/suspensions", () => ({
@@ -48,7 +52,20 @@ jest.mock("@/lib/ai/tools/utils/cloud-background-processes", () => ({
   listCloudBackgroundProcesses: jest.fn(async () => []),
 }));
 
+const mockClientTrigger = jest.fn(async () => ({ id: "run-backup-1" }));
+const mockTriggerClientCtor = jest.fn(() => ({
+  tasks: {
+    trigger: mockClientTrigger,
+  },
+}));
+
 jest.mock("@trigger.dev/sdk", () => ({
+  idempotencyKeys: {
+    create: jest.fn(async (key: string) => `idem:${key}`),
+  },
+  TriggerClient: jest.fn((...args: unknown[]) =>
+    mockTriggerClientCtor(...args),
+  ),
   tasks: {
     trigger: jest.fn(async () => ({ id: "run-backup-1" })),
   },
@@ -73,10 +90,13 @@ import {
 import { reconcileActiveAgentRuns } from "@/lib/api/agent-run-reconciliation";
 import { claimEvidenceDeletion } from "@/lib/evidence-holds";
 import { listCloudBackgroundProcesses } from "@/lib/ai/tools/utils/cloud-background-processes";
-import { tasks } from "@trigger.dev/sdk";
+import { idempotencyKeys } from "@trigger.dev/sdk";
 import {
+  cloudRecoveryConsentKey,
+  cloudResumeFailureKey,
   cloudWorkspaceStateKey,
   readCloudWorkspaceState,
+  recoveryResultKeyFor,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { runAutomaticWorkspaceBackup } from "../backup-runner";
 import { scheduleAutomaticCloudWorkspaceBackupIfEligible } from "../dispatch";
@@ -721,26 +741,116 @@ describe("runAutomaticWorkspaceBackup", () => {
     );
   });
 
-  test("dispatch passes workspace region as Trigger execution option", async () => {
-    const scheduled = await scheduleAutomaticCloudWorkspaceBackupIfEligible({
-      userId,
-      region: "eu-central-1",
-      nowMs,
-    });
-    // Binding in setup is us-east-1, so eu-central-1 skips; test matching region.
-    expect(scheduled).toBe(false);
+  test("dispatch detaches from parent context, passes region/version, and uses a short coalescing window", async () => {
+    const prevVersion = process.env.TRIGGER_VERSION;
+    process.env.TRIGGER_VERSION = "20261230.1";
+    try {
+      const scheduled = await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+        userId,
+        region: "eu-central-1",
+        nowMs,
+      });
+      // Binding in setup is us-east-1, so eu-central-1 skips; test matching region.
+      expect(scheduled).toBe(false);
 
-    const scheduledUs = await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+      const scheduledUs = await scheduleAutomaticCloudWorkspaceBackupIfEligible(
+        {
+          userId,
+          region,
+          nowMs,
+        },
+      );
+      expect(scheduledUs).toBe(true);
+      expect(mockTriggerClientCtor).toHaveBeenCalledWith({
+        inheritContext: false,
+      });
+      expect(idempotencyKeys.create).toHaveBeenCalledTimes(1);
+      expect(mockClientTrigger).toHaveBeenCalledWith(
+        "cloud-workspace-backup",
+        expect.objectContaining({ userId, sandboxId, region }),
+        expect.objectContaining({
+          region,
+          delay: "20s",
+          version: "20261230.1",
+          idempotencyKeyTTL: "10m",
+        }),
+      );
+
+      // A later run after the 5-minute coalescing window gets a fresh key so
+      // an earlier transient skip never suppresses backups for 24 hours.
+      const firstKey = (
+        mockClientTrigger.mock.calls[0][2] as {
+          idempotencyKey: string;
+        }
+      ).idempotencyKey;
+      await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+        userId,
+        region,
+        nowMs: nowMs + 6 * 60_000,
+      });
+      const secondKey = (
+        mockClientTrigger.mock.calls[1][2] as {
+          idempotencyKey: string;
+        }
+      ).idempotencyKey;
+      expect(secondKey).not.toBe(firstKey);
+    } finally {
+      if (prevVersion === undefined) delete process.env.TRIGGER_VERSION;
+      else process.env.TRIGGER_VERSION = prevVersion;
+    }
+  });
+
+  test("does not skip backups for completed recovery markers or obsolete resume failures, while skipping active recovery", async () => {
+    const snapName = buildBackupSnapshotName(userId, sandboxId, utcDay);
+    const snapId = `team/${snapName}:default`;
+    (Sandbox.createSnapshot as jest.Mock).mockResolvedValue({
+      snapshotId: snapId,
+      names: [snapId],
+    });
+    mockListSnapshots([{ snapshotId: snapId, names: [snapId] }]);
+
+    // Retained completed recovery result + declined consent + failure for a different sandbox must not block backups.
+    redis.kv.set(
+      cloudRecoveryConsentKey(userId),
+      JSON.stringify({ status: "declined", token: "tok-old" }),
+    );
+    redis.kv.set(
+      recoveryResultKeyFor(userId),
+      JSON.stringify({
+        token: "tok-old",
+        status: "verified_ready",
+        sandboxId: "sbx-older",
+        region,
+      }),
+    );
+    redis.kv.set(
+      cloudResumeFailureKey(userId),
+      JSON.stringify({ sandboxId: "sbx-older", region }),
+    );
+
+    const allowed = await runAutomaticWorkspaceBackup({
       userId,
+      sandboxId,
       region,
+      utcDay,
       nowMs,
     });
-    expect(scheduledUs).toBe(true);
-    expect(tasks.trigger).toHaveBeenCalledWith(
-      "cloud-workspace-backup",
-      expect.objectContaining({ userId, sandboxId, region }),
-      expect.objectContaining({ region, delay: "20s" }),
+    expect(allowed.outcome).toBe("verified");
+
+    // Active confirmed recovery consent still skips cleanly.
+    const nextDay = "2026-12-31";
+    redis.kv.set(
+      cloudRecoveryConsentKey(userId),
+      JSON.stringify({ status: "confirmed", token: "tok-active" }),
     );
+    const blocked = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay: nextDay,
+      nowMs: nowMs + 86_400_000,
+    });
+    expect(blocked.outcome).toBe("skipped_recovery_or_cleanup");
   });
 
   test("durably registers uncertain timeout and verification-failed attempts for cleanup and clears pending on verification", async () => {

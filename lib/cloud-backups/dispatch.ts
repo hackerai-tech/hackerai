@@ -1,5 +1,6 @@
 import { readCloudWorkspaceState } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
+import { phLogger } from "@/lib/posthog/server";
 import { formatUtcDay } from "./types";
 import {
   areBackupWritesDisabled,
@@ -9,19 +10,24 @@ import {
   readBackupDayAttempt,
 } from "./store";
 
+const DISPATCH_COALESCE_WINDOW_MS = 5 * 60_000;
+
 /**
- * Fast-path check at Cloud run-end that enqueues at most one delayed
- * `cloud-workspace-backup` Trigger.dev job per (user, workspace, UTC day)
- * only when the user has enabled backups and today's backup is not yet verified.
+ * Fast-path check at Cloud run-end that enqueues a delayed
+ * `cloud-workspace-backup` Trigger.dev job only when the user has enabled
+ * backups and today's backup is not yet verified or in progress.
  *
  * Waiting 20s lets immediate follow-up turns claim active status (so backup
  * cleanly skips as busy) while staying well inside E2B's 2-minute idle tail
- * so paused workspaces are never woken.
+ * so paused workspaces are never woken. A short coalescing window deduplicates
+ * bursty run completions without suppressing later retries on the same day if
+ * an earlier attempt skipped while the workspace was busy.
  */
 export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
   userId: string;
   region: TriggerRunRegion;
   nowMs?: number;
+  isTest?: boolean;
 }): Promise<boolean> {
   try {
     if (areBackupWritesDisabled()) return false;
@@ -58,8 +64,15 @@ export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
       binding.destinationId,
       utcDay,
     );
-    const { tasks } = await import("@trigger.dev/sdk");
-    await tasks.trigger(
+    const bucket = Math.floor(nowMs / DISPATCH_COALESCE_WINDOW_MS);
+    const { idempotencyKeys, TriggerClient } = await import("@trigger.dev/sdk");
+    const idempotencyKey = await idempotencyKeys.create(
+      `cloud-backup:${snapshotName}:${bucket}`,
+    );
+    // Detach delayed backup runs from parent cancellation unless this is a
+    // dashboard test run, and pin to the current worker deployment version.
+    const client = new TriggerClient({ inheritContext: Boolean(args.isTest) });
+    await client.tasks.trigger(
       "cloud-workspace-backup",
       {
         userId: args.userId,
@@ -70,13 +83,19 @@ export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
       {
         delay: "20s",
         region: args.region,
-        idempotencyKey: snapshotName,
-        idempotencyKeyTTL: "24h",
+        version: process.env.TRIGGER_VERSION,
+        idempotencyKey,
+        idempotencyKeyTTL: "10m",
       },
     );
     return true;
-  } catch {
+  } catch (error) {
     // Scheduling automatic backups must never fail or delay an Agent run.
+    phLogger.warn("Automatic cloud workspace backup dispatch failed", {
+      userId: args.userId,
+      region: args.region,
+      error,
+    });
     return false;
   }
 }

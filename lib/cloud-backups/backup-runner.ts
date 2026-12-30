@@ -71,6 +71,76 @@ export type RunAutomaticBackupResult = {
   durationMs: number;
 };
 
+function parseRecordObject(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+function hasActiveRecoveryOrResumeFailureBlocker(args: {
+  consentRaw: unknown;
+  resultRaw: unknown;
+  failureRaw: unknown;
+  sandboxId: string;
+  region: TriggerRunRegion;
+}): boolean {
+  if (args.consentRaw !== null && args.consentRaw !== undefined) {
+    const consent = parseRecordObject(args.consentRaw);
+    if (!consent) return true;
+    const status = consent.status;
+    if (status === "confirmed") return true;
+    if (status === "executing") {
+      const result = parseRecordObject(args.resultRaw);
+      const target = parseRecordObject(consent.target);
+      const validCompletedResult =
+        result !== null &&
+        target !== null &&
+        typeof consent.token === "string" &&
+        consent.token.length > 0 &&
+        typeof target.sandboxId === "string" &&
+        target.sandboxId.length > 0 &&
+        (target.region === "us-east-1" ||
+          target.region === "us-west-2" ||
+          target.region === "eu-central-1") &&
+        result.token === consent.token &&
+        result.status === "verified_ready" &&
+        result.sandboxId === target.sandboxId &&
+        result.region === target.region;
+      if (!validCompletedResult) return true;
+    } else if (
+      status !== "offered" &&
+      status !== "declined" &&
+      status !== "failed"
+    ) {
+      return true;
+    }
+  }
+
+  if (args.failureRaw !== null && args.failureRaw !== undefined) {
+    const failure = parseRecordObject(args.failureRaw);
+    if (!failure) return true;
+    if (
+      failure.sandboxId === args.sandboxId &&
+      failure.region === args.region
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function isTimeoutOrNetworkError(error: unknown): boolean {
   if (error instanceof DOMException && error.name === "AbortError") return true;
   if (error instanceof Error) {
@@ -533,7 +603,11 @@ export async function runAutomaticWorkspaceBackup(
       }
     }
 
-    // Coordinate with recovery, cleanup, deletion, and binding state.
+    // Coordinate with active recovery, cleanup, deletion, and binding state.
+    // Match `cloud-workspace-guard.ts` admission semantics so retained
+    // completed recovery results (`verified_ready`), non-blocking consent
+    // records (`offered`, `declined`, `failed`), and obsolete resume-failure
+    // records from a different sandbox never permanently block backups.
     const redis = createRedisClient();
     if (!redis) return finish("skipped_recovery_or_cleanup");
     const [consentRaw, resultRaw, failureRaw] = await redis.mget<unknown[]>(
@@ -541,7 +615,15 @@ export async function runAutomaticWorkspaceBackup(
       recoveryResultKeyFor(args.userId),
       cloudResumeFailureKey(args.userId),
     );
-    if (consentRaw !== null || resultRaw !== null || failureRaw !== null) {
+    if (
+      hasActiveRecoveryOrResumeFailureBlocker({
+        consentRaw,
+        resultRaw,
+        failureRaw,
+        sandboxId: args.sandboxId,
+        region: args.region,
+      })
+    ) {
       return finish("skipped_recovery_or_cleanup");
     }
 

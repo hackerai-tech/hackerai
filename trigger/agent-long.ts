@@ -2158,6 +2158,7 @@ export const agentLongTask = task({
           scheduleAutomaticCloudWorkspaceBackupIfEligible({
             userId,
             region: triggerRegion,
+            isTest: ctx.run.isTest,
           }),
         ]).catch(() => undefined);
         await phLogger.flush().catch(() => undefined);
@@ -7722,7 +7723,9 @@ export const agentLongTask = task({
         cancellationUsage.drainRecoveryRequests(),
       ]);
       cloudBackupRunComplete =
-        (sandboxPreference === "e2b" || sandboxPreference === "cloud") &&
+        (!sandboxPreference ||
+          sandboxPreference === "e2b" ||
+          sandboxPreference === "cloud") &&
         subscription !== "free" &&
         !triggerSignal.aborted &&
         !cancellationReporting.canceling &&
