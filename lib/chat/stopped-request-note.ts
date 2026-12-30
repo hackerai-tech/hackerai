@@ -6,6 +6,10 @@ import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 export const STOPPED_REQUEST_NOTE =
   "<stopped_by_user>The user stopped this request before it finished. Keep it as context, but do not start or continue its work unless a later user message asks for it.</stopped_by_user>";
 
+/** The note travels as a steer part, but the user did not write it. */
+export const isStoppedRequestNotePart = (part: unknown): boolean =>
+  isAgentSteerPart(part) && part.data.text === STOPPED_REQUEST_NOTE;
+
 export type SavedHistoryMessage = UIMessage & { user_stopped?: boolean };
 
 /** An empty or thinking-only reply is dropped before the model sees history. */

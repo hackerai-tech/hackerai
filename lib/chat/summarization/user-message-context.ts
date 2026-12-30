@@ -2,6 +2,7 @@ import type { ModelMessage, UIMessage } from "ai";
 import { safeCountTokens, truncateContent } from "@/lib/token-utils";
 import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import { isCompactPlaceholderOutput } from "@/lib/chat/compaction/storage-compaction";
+import { isStoppedRequestNotePart } from "@/lib/chat/stopped-request-note";
 import { isContextSummaryText } from "./prompts";
 import { isRetainedTailProjection } from "./retained-tail";
 
@@ -220,6 +221,7 @@ const collectUiAuthoredEntries = (
     }
     if (message.role !== "assistant") continue;
     for (const [partIndex, part] of (message.parts ?? []).entries()) {
+      if (isStoppedRequestNotePart(part)) continue;
       if (isAgentSteerPart(part)) {
         if (part.data.text.trim()) {
           entries.push({

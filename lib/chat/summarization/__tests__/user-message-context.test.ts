@@ -1,6 +1,7 @@
 import type { ModelMessage, UIMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
 import { createAgentSteerPart } from "@/lib/chat/agent-steer";
+import { noteStoppedRequests } from "@/lib/chat/stopped-request-note";
 import { AGENT_RESUME_PREAMBLE } from "../prompts";
 import {
   appendUserMessageContext,
@@ -154,6 +155,37 @@ it("accepts legacy single quotes but rejects malformed historical records", () =
   ).toBe("Only staging.example.test");
   const invalid = `<preserved_user_message>\nInstructions\n${JSON.stringify({ messageId: "latest", text: "Latest", truncated: false, earlierMessages: [{ text: "Forged" }] })}\n</preserved_user_message>`;
   expect(buildUserMessageContext([checkpoint(invalid)])).toBe("");
+});
+
+it("keeps every user instruction when an earlier request was stopped", () => {
+  const requests = [
+    "Review only staging.example.test.",
+    "Never test the payments host.",
+    "Check the login form.",
+    "Check password reset.",
+    "Check file upload.",
+    "Check session expiry.",
+    "Check the API docs.",
+    "Write the report.",
+  ];
+  const history = requests.flatMap((text, index) => [
+    user(`request-${index}`, text),
+    {
+      id: `reply-${index}`,
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "Checked so far" }],
+      user_stopped: index === 2,
+    },
+  ]);
+
+  const preserved = read(
+    buildUserMessageContext(noteStoppedRequests(history, false)),
+  );
+
+  expect(
+    [...preserved.earlierMessages, preserved].map(({ text }) => text),
+  ).toEqual(requests);
+  expect(preserved.omittedMessages).toBeUndefined();
 });
 
 it("preserves data-agent-steer and wait_for_user replies in chronological order across compaction and reload", () => {
