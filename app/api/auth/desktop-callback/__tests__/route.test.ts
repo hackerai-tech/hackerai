@@ -1,7 +1,11 @@
 /** @jest-environment node */
 
 import { NextRequest } from "next/server";
-import { verifyAndConsumeOAuthState } from "@/lib/desktop-auth";
+import { workos } from "@/app/api/workos";
+import {
+  createDesktopTransferToken,
+  verifyAndConsumeOAuthState,
+} from "@/lib/desktop-auth";
 import { GET } from "../route";
 
 jest.mock("@/lib/desktop-auth", () => ({
@@ -9,7 +13,14 @@ jest.mock("@/lib/desktop-auth", () => ({
   verifyAndConsumeOAuthState: jest.fn(),
 }));
 
-jest.mock("@/app/api/workos", () => ({ workos: {} }));
+jest.mock("@/app/api/workos", () => ({
+  workos: {
+    userManagement: {
+      authenticateWithCode: jest.fn(),
+      listOrganizationMemberships: jest.fn(),
+    },
+  },
+}));
 
 const requestId = "iad1::abcd1234-1796497000000-deadbeef";
 const originalBuild = process.env.VERCEL_GIT_COMMIT_SHA;
@@ -170,5 +181,98 @@ describe("Desktop callback entry diagnostic", () => {
     expect(response.status).toBe(400);
     expect(response.headers.get("cache-control")).toBe("no-store");
     expect(verifyAndConsumeOAuthState).not.toHaveBeenCalled();
+  });
+});
+
+describe("Desktop callback error logging", () => {
+  const manager = jest.mocked(workos.userManagement);
+  let log: jest.SpyInstance;
+
+  beforeEach(() => {
+    jest.replaceProperty(process, "env", {
+      ...process.env,
+      WORKOS_CLIENT_ID: "test-client",
+      WORKOS_COOKIE_PASSWORD: "x".repeat(32),
+    });
+    log = jest.spyOn(console, "error").mockImplementation(() => {});
+    jest.mocked(verifyAndConsumeOAuthState).mockResolvedValueOnce({
+      valid: true,
+      metadata: { desktopAuthState: "a".repeat(64) },
+    });
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    jest.clearAllMocks();
+  });
+
+  it("reports an expired grant without logging the authorization code or retrying", async () => {
+    manager.authenticateWithCode.mockRejectedValueOnce(
+      Object.assign(new Error("private-oauth-code"), {
+        error: "invalid_grant",
+        errorDescription:
+          "Authorization code 'private-oauth-code' has expired.",
+        rawData: { error_description: "private-oauth-code" },
+      }),
+    );
+
+    const response = await GET(callbackRequest(undefined, false));
+
+    expect(response.status).toBe(500);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.text()).not.toContain("private-oauth-code");
+    expect(manager.authenticateWithCode).toHaveBeenCalledTimes(1);
+    expect(createDesktopTransferToken).not.toHaveBeenCalled();
+    expect(log.mock.calls).toEqual([
+      ["[Desktop Auth] Failed to authenticate:", "expired_grant"],
+    ]);
+  });
+
+  it("keeps the membership fallback without logging provider details", async () => {
+    manager.authenticateWithCode.mockResolvedValueOnce({
+      user: { id: "user_test" },
+      accessToken: "test-access",
+      refreshToken: "test-refresh",
+      authenticationMethod: "Password",
+    } as Awaited<ReturnType<typeof manager.authenticateWithCode>>);
+    manager.listOrganizationMemberships.mockRejectedValueOnce(
+      new Error("private membership details"),
+    );
+    jest
+      .mocked(createDesktopTransferToken)
+      .mockResolvedValueOnce("test-transfer");
+
+    const response = await GET(callbackRequest(undefined, false));
+
+    expect(response.status).toBe(200);
+    expect(createDesktopTransferToken).toHaveBeenCalledTimes(1);
+    expect(log.mock.calls).toEqual([
+      ["[Desktop Auth] Failed to fetch organization memberships"],
+    ]);
+  });
+
+  it("does not infer expiry from an invalid grant alone", async () => {
+    manager.authenticateWithCode.mockRejectedValueOnce({
+      error: "invalid_grant",
+      errorDescription: "Code 'private-oauth-code' has already been exchanged.",
+    });
+
+    expect((await GET(callbackRequest(undefined, false))).status).toBe(500);
+    expect(log.mock.calls).toEqual([
+      ["[Desktop Auth] Failed to authenticate:", "invalid_grant"],
+    ]);
+  });
+
+  it("keeps the generic 500 when the exception cannot be inspected", async () => {
+    manager.authenticateWithCode.mockRejectedValueOnce({
+      get error() {
+        throw new Error("private provider detail");
+      },
+    });
+
+    expect((await GET(callbackRequest(undefined, false))).status).toBe(500);
+    expect(log.mock.calls).toEqual([
+      ["[Desktop Auth] Failed to authenticate:", "other"],
+    ]);
   });
 });
