@@ -2897,6 +2897,41 @@ describe("token-bucket async functions", () => {
     });
   });
 
+  describe("clearOrgRemovedUsage", () => {
+    it("atomically evaluates CLEAR_ORG_REMOVED_USAGE_SCRIPT and maps applied, already_applied, and stale outcomes", async () => {
+      const { clearOrgRemovedUsage } = getIsolatedModule();
+      const transition = {
+        subscriptionId: "sub_team",
+        invoiceId: "in_jan",
+        occurredAtMs: 1_790_000_000_000,
+      };
+
+      mockEvalFn.mockResolvedValueOnce(1);
+      await expect(clearOrgRemovedUsage("org_1", transition)).resolves.toBe(
+        "applied",
+      );
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.stringContaining("billingTransitionAtMs"),
+        ["team:removed_usage:org_1", "team:removed_usage_reset:org_1"],
+        [1_790_000_000_000, "sub_team", "in_jan"],
+      );
+
+      mockEvalFn.mockResolvedValueOnce(2);
+      await expect(clearOrgRemovedUsage("org_1", transition)).resolves.toBe(
+        "already_applied",
+      );
+
+      mockEvalFn.mockResolvedValueOnce(0);
+      await expect(
+        clearOrgRemovedUsage("org_1", {
+          subscriptionId: "sub_team",
+          invoiceId: "in_dec",
+          occurredAtMs: 1_780_000_000_000,
+        }),
+      ).resolves.toBe("stale");
+    });
+  });
+
   describe("end-to-end scenarios", () => {
     it("typical conversation flow: check -> deduct -> complete", async () => {
       const { checkTokenBucketLimit, deductUsage } = getIsolatedModule();

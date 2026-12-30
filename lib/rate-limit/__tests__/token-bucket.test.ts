@@ -398,6 +398,9 @@ describe("token-bucket", () => {
       expect(
         isUserRateLimitKey(`team:removed_usage:org_${userId}`, userId),
       ).toBe(false);
+      expect(
+        isUserRateLimitKey(`team:removed_usage_reset:org_${userId}`, userId),
+      ).toBe(false);
       expect(isUserRateLimitKey(`usage:monthly:user_456:pro`, userId)).toBe(
         false,
       );

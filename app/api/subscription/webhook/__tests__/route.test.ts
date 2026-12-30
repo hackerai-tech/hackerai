@@ -2232,12 +2232,197 @@ describe("POST /api/subscription/webhook", () => {
       },
     );
 
-    it("keeps credit-only team invoices out of the seat debt reset path", async () => {
-      mockCreditCoveredRenewal({ team: true });
+    it("refreshes all Team members and clears seat debt idempotently for a credit-balance Team renewal", async () => {
+      mockCreditCoveredRenewal({
+        team: true,
+        members: ["user_team_1", "user_team_2"],
+        metadata: { workOSOrganizationId: "org_credit" },
+        invoice: {
+          total: 5000,
+          starting_balance: -8000,
+          ending_balance: -3000,
+        },
+        line: {
+          quantity: 2,
+          amount: 5000,
+        },
+      });
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_credit",
+        customer: "cus_credit",
+        status: "active",
+        latest_invoice: "in_credit",
+        metadata: { workOSOrganizationId: "org_credit" },
+        items: {
+          data: [
+            {
+              quantity: 2,
+              current_period_start: periodStart,
+              current_period_end: periodEnd,
+              price: {
+                id: "price_pro",
+                lookup_key: "team-monthly-plan",
+                unit_amount: 2500,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_team",
+                  name: "HackerAI Team",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+
       const { POST } = await import("../route");
       expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(2);
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+        "user_team_1",
+        "team",
+        {
+          subscriptionId: "sub_credit",
+          invoiceId: "in_credit",
+          occurredAtMs: paidAt * 1000,
+        },
+        periodEnd,
+        undefined,
+      );
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+        "user_team_2",
+        "team",
+        {
+          subscriptionId: "sub_credit",
+          invoiceId: "in_credit",
+          occurredAtMs: paidAt * 1000,
+        },
+        periodEnd,
+        undefined,
+      );
+      expect(mockClearOrgRemovedUsage).toHaveBeenCalledTimes(1);
+      expect(mockClearOrgRemovedUsage).toHaveBeenCalledWith("org_credit", {
+        subscriptionId: "sub_credit",
+        invoiceId: "in_credit",
+        occurredAtMs: paidAt * 1000,
+      });
+      expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
+      expect(mockConvexMutation).not.toHaveBeenCalledWith(
+        "unitEconomics.recordRevenueEvent",
+        expect.anything(),
+      );
+    });
+
+    it("refreshes Team members when prior-period seat-reduction proration credits cover the renewal", async () => {
+      const priorProrationStart = periodStart - 20 * 24 * 60 * 60;
+      mockCreditCoveredRenewal({
+        team: true,
+        members: ["user_team_1", "user_team_2"],
+        metadata: { workOSOrganizationId: "org_credit" },
+        invoice: {
+          total: -3000,
+          amount_paid: 0,
+          amount_due: 0,
+          amount_remaining: 0,
+          starting_balance: 0,
+          ending_balance: -3000,
+          lines: {
+            data: [
+              {
+                ...subscriptionInvoiceLine("sub_credit", "price_pro", 5000, 2),
+                period: { start: periodStart, end: periodEnd },
+              },
+              {
+                ...subscriptionInvoiceLine(
+                  "sub_credit",
+                  "price_pro",
+                  -10000,
+                  5,
+                ),
+                parent: {
+                  type: "subscription_item_details",
+                  subscription_item_details: {
+                    subscription: "sub_credit",
+                    proration: true,
+                  },
+                },
+                period: { start: priorProrationStart, end: periodStart },
+              },
+              {
+                ...subscriptionInvoiceLine("sub_credit", "price_pro", 2000, 2),
+                parent: {
+                  type: "subscription_item_details",
+                  subscription_item_details: {
+                    subscription: "sub_credit",
+                    proration: true,
+                  },
+                },
+                period: { start: priorProrationStart, end: periodStart },
+              },
+            ],
+            has_more: false,
+          },
+        },
+      });
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_credit",
+        customer: "cus_credit",
+        status: "active",
+        latest_invoice: "in_credit",
+        metadata: { workOSOrganizationId: "org_credit" },
+        items: {
+          data: [
+            {
+              quantity: 2,
+              current_period_start: periodStart,
+              current_period_end: periodEnd,
+              price: {
+                id: "price_pro",
+                lookup_key: "team-monthly-plan",
+                unit_amount: 2500,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_team",
+                  name: "HackerAI Team",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(2);
+      expect(mockClearOrgRemovedUsage).toHaveBeenCalledWith("org_credit", {
+        subscriptionId: "sub_credit",
+        invoiceId: "in_credit",
+        occurredAtMs: paidAt * 1000,
+      });
+    });
+
+    it("skips a credit-covered Team renewal when subscription org metadata does not match", async () => {
+      mockCreditCoveredRenewal({
+        team: true,
+        members: ["user_team_1", "user_team_2"],
+        metadata: { workOSOrganizationId: "org_other" },
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
       expect(mockClearOrgRemovedUsage).not.toHaveBeenCalled();
       expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+      expect(mockPostHogInfo).toHaveBeenCalledWith(
+        "billing_customer_balance_renewal_not_applicable",
+        expect.objectContaining({
+          stripe_invoice_id: "in_credit",
+          skip_reason: "unverified_team_organization",
+        }),
+      );
     });
 
     it("refreshes the allowance for the current period", async () => {

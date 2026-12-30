@@ -67,6 +67,7 @@ export {
   type BillingCreditTransitionIdentity,
   type DelinquencyCreditHoldResult,
   type PaidCreditResetResult,
+  type OrgRemovedUsageResetOutcome,
   type AnnualAllowanceScheduleOutcome,
   type TierChangeBucketState,
   type TierChangeCredits,
