@@ -29,15 +29,23 @@ export async function evaluateCloudTaskNetworkFlagDecision(
     return false;
   }
 
+  if (typeof getPostHogBooleanFlagDecisionForUser !== "function") {
+    return null;
+  }
+
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      getPostHogBooleanFlagDecisionForUser(
-        CLOUD_TASK_NETWORK_FLAG,
-        userId,
-        undefined,
-        { sendFeatureFlagEvents: false },
-      ).catch(() => null),
+      Promise.resolve()
+        .then(() =>
+          getPostHogBooleanFlagDecisionForUser(
+            CLOUD_TASK_NETWORK_FLAG,
+            userId,
+            undefined,
+            { sendFeatureFlagEvents: false },
+          ),
+        )
+        .catch(() => null),
       new Promise<null>((resolve) => {
         timer = setTimeout(() => resolve(null), FLAG_EVAL_TIMEOUT_MS);
       }),

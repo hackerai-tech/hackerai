@@ -731,9 +731,15 @@ export async function connectBrowserSandbox(
             session.isolatedBrowser
               ? info.metadata?.purpose !== ISOLATED_BROWSER_SANDBOX_PURPOSE ||
                 info.metadata?.browserUserID !== session.userId
-              : info.metadata?.purpose === ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE
-                ? info.metadata?.taskUserID !== session.userId
-                : info.metadata?.userID !== session.userId
+              : ((metadata) => {
+                  if (!metadata) return true;
+                  const userID = metadata.userID;
+                  if (userID !== undefined) return userID !== session.userId;
+                  return (
+                    metadata.purpose !== ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE ||
+                    metadata.taskUserID !== session.userId
+                  );
+                })(info.metadata)
           )
         ? "user_mismatch"
         : // Older reusable sandboxes predate cluster metadata. The selected E2B

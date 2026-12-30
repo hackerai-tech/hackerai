@@ -170,8 +170,14 @@ export function useCloudTaskNetwork(args: {
         setEnabled(false);
         return;
       }
-      const data = (await res.json()) as TaskNetworkApiResponse;
-      if (!data.enabled) {
+      const data = (await res.json()) as Partial<TaskNetworkApiResponse> | null;
+      if (
+        !data ||
+        data.enabled !== true ||
+        !data.workspacePolicy?.mode ||
+        !Array.isArray(data.allowedModes) ||
+        !data.taskPolicy?.policy?.mode
+      ) {
         setEnabled(false);
         return;
       }
@@ -179,17 +185,29 @@ export function useCloudTaskNetwork(args: {
       setError(null);
       setWorkspacePolicy(data.workspacePolicy);
       setAllowedModes(data.allowedModes);
-      setCappedByWorkspace(data.cappedByWorkspace);
-      setCappedByManagedEgress(data.cappedByManagedEgress);
-      setLimitationsCopy(data.limitationsCopy);
+      setCappedByWorkspace(Boolean(data.cappedByWorkspace));
+      setCappedByManagedEgress(Boolean(data.cappedByManagedEgress));
+      setLimitationsCopy(
+        typeof data.limitationsCopy === "string"
+          ? data.limitationsCopy
+          : CLOUD_TASK_NETWORK_LIMITATIONS_COPY,
+      );
       setPolicy(data.taskPolicy.policy);
-      setLocked(data.taskPolicy.locked);
-      setVerified(data.taskPolicy.verified);
-      setApprovedDestinations(data.taskPolicy.approvedDestinations);
-      setDeniedDestinations(data.taskPolicy.deniedDestinations);
-      setTaskKey(data.taskPolicy.taskKey);
-      setHelpfulnessSampled(data.taskPolicy.helpfulnessSampled);
-      setPendingApproval(data.pendingApproval);
+      setLocked(Boolean(data.taskPolicy.locked));
+      setVerified(Boolean(data.taskPolicy.verified));
+      setApprovedDestinations(
+        Array.isArray(data.taskPolicy.approvedDestinations)
+          ? data.taskPolicy.approvedDestinations
+          : [],
+      );
+      setDeniedDestinations(
+        Array.isArray(data.taskPolicy.deniedDestinations)
+          ? data.taskPolicy.deniedDestinations
+          : [],
+      );
+      setTaskKey(data.taskPolicy.taskKey ?? null);
+      setHelpfulnessSampled(Boolean(data.taskPolicy.helpfulnessSampled));
+      setPendingApproval(data.pendingApproval ?? null);
     } catch {
       // Fail quietly so existing chat composer behavior is undisturbed.
     } finally {

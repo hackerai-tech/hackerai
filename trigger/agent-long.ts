@@ -3784,6 +3784,56 @@ export const agentLongTask = task({
                   ),
                 });
               };
+            if (
+              subscription !== "free" &&
+              ((sandboxPreference ?? "e2b") === "e2b" ||
+                sandboxPreference === "cloud")
+            ) {
+              const flagDecision =
+                await evaluateCloudTaskNetworkFlagDecision(userId);
+              taskNetworkArm = toTaskNetworkExperimentArm(flagDecision);
+              taskNetworkEligible = taskNetworkArm !== "unknown";
+              if (taskNetworkEligible) {
+                const claimed = await claimTaskNetworkAssignmentOnce(
+                  userId,
+                  taskNetworkArm,
+                );
+                if (claimed) {
+                  trackTaskNetworkAssigned({
+                    userId,
+                    arm: taskNetworkArm,
+                    subscription,
+                  });
+                }
+              }
+              if (
+                flagDecision === true &&
+                payload.taskNetwork &&
+                isIsolatedTaskNetworkMode(payload.taskNetwork.policy.mode)
+              ) {
+                isolatedTaskNetworkController = new IsolatedTaskSandboxManager({
+                  userId,
+                  chatId,
+                  runId: ctx.run.id,
+                  taskKey: payload.taskNetwork.taskKey,
+                  policy: {
+                    mode: payload.taskNetwork.policy.mode,
+                    allow: payload.taskNetwork.policy.allow,
+                  },
+                  workspacePolicy: payload.taskNetwork.workspacePolicySnapshot,
+                  initialApprovedDestinations:
+                    payload.taskNetwork.approvedDestinations,
+                  initialDeniedDestinations:
+                    payload.taskNetwork.deniedDestinations,
+                  triggerRegion,
+                  subscription,
+                  signal: userStopSignal.signal,
+                  onBoot: (info) => {
+                    chatLogger?.setSandboxBoot(info);
+                  },
+                });
+              }
+            }
             const {
               cloudNetworkPrompt,
               tools: baseTools,
@@ -3856,61 +3906,9 @@ export const agentLongTask = task({
                     }),
                     allowSavedLoginSaves: !payload.scheduledRun,
                   }),
-                ...(await (async () => {
-                  const isPaidCloud =
-                    subscription !== "free" &&
-                    ((sandboxPreference ?? "e2b") === "e2b" ||
-                      sandboxPreference === "cloud");
-                  if (!isPaidCloud) return {};
-                  const flagDecision =
-                    await evaluateCloudTaskNetworkFlagDecision(userId);
-                  taskNetworkArm = toTaskNetworkExperimentArm(flagDecision);
-                  taskNetworkEligible = taskNetworkArm !== "unknown";
-                  if (taskNetworkEligible) {
-                    const claimed = await claimTaskNetworkAssignmentOnce(
-                      userId,
-                      taskNetworkArm,
-                    );
-                    if (claimed) {
-                      trackTaskNetworkAssigned({
-                        userId,
-                        arm: taskNetworkArm,
-                        subscription,
-                      });
-                    }
-                  }
-                  if (
-                    flagDecision === true &&
-                    payload.taskNetwork &&
-                    isIsolatedTaskNetworkMode(payload.taskNetwork.policy.mode)
-                  ) {
-                    const controller = new IsolatedTaskSandboxManager({
-                      userId,
-                      chatId,
-                      runId: ctx.run.id,
-                      taskKey: payload.taskNetwork.taskKey,
-                      policy: {
-                        mode: payload.taskNetwork.policy.mode,
-                        allow: payload.taskNetwork.policy.allow,
-                      },
-                      workspacePolicy:
-                        payload.taskNetwork.workspacePolicySnapshot,
-                      initialApprovedDestinations:
-                        payload.taskNetwork.approvedDestinations,
-                      initialDeniedDestinations:
-                        payload.taskNetwork.deniedDestinations,
-                      triggerRegion,
-                      subscription,
-                      signal: userStopSignal.signal,
-                      onBoot: (info) => {
-                        chatLogger?.setSandboxBoot(info);
-                      },
-                    });
-                    isolatedTaskNetworkController = controller;
-                    return { isolatedTaskNetwork: controller };
-                  }
-                  return {};
-                })()),
+                ...(isolatedTaskNetworkController && {
+                  isolatedTaskNetwork: isolatedTaskNetworkController,
+                }),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,

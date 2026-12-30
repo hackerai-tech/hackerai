@@ -1375,116 +1375,126 @@ export const createAgentTriggerPost = ({
         ((sandboxPreference ?? "e2b") === "e2b" ||
           sandboxPreference === "cloud");
       if (isPaidCloudRequest) {
-        const {
-          evaluateCloudTaskNetworkFlagDecision,
-          toTaskNetworkExperimentArm,
-        } = await import("@/lib/cloud-network/task-flag");
-        const flagDecision = await evaluateCloudTaskNetworkFlagDecision(userId);
-        const arm = toTaskNetworkExperimentArm(flagDecision);
-        if (arm !== "unknown") {
-          const { claimTaskNetworkAssignmentOnce } =
-            await import("@/lib/cloud-network/task-store");
-          const { trackTaskNetworkAssigned } =
-            await import("@/lib/cloud-network/task-analytics");
-          const claimed = await claimTaskNetworkAssignmentOnce(userId, arm);
-          if (claimed) {
-            trackTaskNetworkAssigned({ userId, arm, subscription });
-          }
-        }
-        if (flagDecision === true) {
+        try {
           const {
-            computeOpaqueTaskKey,
-            isIsolatedTaskNetworkMode,
-            normalizeTaskNetworkPolicy,
-          } = await import("@/lib/cloud-network/task-policy");
-          const { DEFAULT_NETWORK_POLICY } =
-            await import("@/lib/cloud-network/policy");
-          const { readNetworkSettings } =
-            await import("@/lib/cloud-network/service");
-          const { managedEgressForCluster, resolveManagedEgress } =
-            await import("@/lib/cloud-network/managed-egress");
-          const { readChatTaskNetworkStateStrict, saveChatTaskNetworkState } =
-            await import("@/lib/cloud-network/task-store");
-          const storedChatNetwork = await readChatTaskNetworkStateStrict(
-            chatId,
-          ).catch(() => null);
-          const candidateInput =
-            storedChatNetwork?.locked && storedChatNetwork.userId === userId
-              ? storedChatNetwork.policy
-              : parsedBody.body.taskNetworkPolicy !== undefined
-                ? parsedBody.body.taskNetworkPolicy
-                : storedChatNetwork && storedChatNetwork.userId === userId
-                  ? storedChatNetwork.policy
-                  : undefined;
+            evaluateCloudTaskNetworkFlagDecision,
+            toTaskNetworkExperimentArm,
+          } = await import("@/lib/cloud-network/task-flag");
+          const flagDecision =
+            await evaluateCloudTaskNetworkFlagDecision(userId);
+          const arm = toTaskNetworkExperimentArm(flagDecision);
+          if (arm !== "unknown") {
+            const { claimTaskNetworkAssignmentOnce } =
+              await import("@/lib/cloud-network/task-store");
+            const { trackTaskNetworkAssigned } =
+              await import("@/lib/cloud-network/task-analytics");
+            const claimed = await claimTaskNetworkAssignmentOnce(userId, arm);
+            if (claimed) {
+              trackTaskNetworkAssigned({ userId, arm, subscription });
+            }
+          }
+          if (flagDecision === true) {
+            const {
+              computeOpaqueTaskKey,
+              isIsolatedTaskNetworkMode,
+              normalizeTaskNetworkPolicy,
+            } = await import("@/lib/cloud-network/task-policy");
+            const { DEFAULT_NETWORK_POLICY } =
+              await import("@/lib/cloud-network/policy");
+            const { readNetworkSettings } =
+              await import("@/lib/cloud-network/service");
+            const { managedEgressForCluster, resolveManagedEgress } =
+              await import("@/lib/cloud-network/managed-egress");
+            const { readChatTaskNetworkStateStrict, saveChatTaskNetworkState } =
+              await import("@/lib/cloud-network/task-store");
+            const storedChatNetwork = await readChatTaskNetworkStateStrict(
+              chatId,
+            ).catch(() => null);
+            const candidateInput =
+              storedChatNetwork?.locked && storedChatNetwork.userId === userId
+                ? storedChatNetwork.policy
+                : parsedBody.body.taskNetworkPolicy !== undefined
+                  ? parsedBody.body.taskNetworkPolicy
+                  : storedChatNetwork && storedChatNetwork.userId === userId
+                    ? storedChatNetwork.policy
+                    : undefined;
 
-          if (candidateInput !== undefined) {
-            const wsSettings = await readNetworkSettings(userId).catch(
-              () => null,
-            );
-            const workspacePolicySnapshot =
-              wsSettings?.policy ?? DEFAULT_NETWORK_POLICY;
-            let managedEgress = null;
-            try {
-              const cfg = resolveManagedEgress(userId);
-              managedEgress =
-                managedEgressForCluster(cfg, "us") ??
-                managedEgressForCluster(cfg, "eu");
-            } catch {
-              managedEgress = null;
-            }
-            let normalizedPolicy: import("@/lib/cloud-network/task-policy").TaskNetworkPolicy;
-            try {
-              normalizedPolicy = normalizeTaskNetworkPolicy(candidateInput, {
-                workspacePolicy: workspacePolicySnapshot,
-                managedEgress,
-              });
-            } catch (error) {
-              throw new ChatSDKError(
-                "bad_request:api",
-                error instanceof Error
-                  ? error.message
-                  : "Invalid per-task network policy.",
+            if (candidateInput !== undefined) {
+              const wsSettings = await readNetworkSettings(userId).catch(
+                () => null,
               );
+              const workspacePolicySnapshot =
+                wsSettings?.policy ?? DEFAULT_NETWORK_POLICY;
+              let managedEgress = null;
+              try {
+                const cfg = resolveManagedEgress(userId);
+                managedEgress =
+                  managedEgressForCluster(cfg, "us") ??
+                  managedEgressForCluster(cfg, "eu");
+              } catch {
+                managedEgress = null;
+              }
+              let normalizedPolicy: import("@/lib/cloud-network/task-policy").TaskNetworkPolicy;
+              try {
+                normalizedPolicy = normalizeTaskNetworkPolicy(candidateInput, {
+                  workspacePolicy: workspacePolicySnapshot,
+                  managedEgress,
+                });
+              } catch (error) {
+                throw new ChatSDKError(
+                  "bad_request:api",
+                  error instanceof Error
+                    ? error.message
+                    : "Invalid per-task network policy.",
+                );
+              }
+              if (isIsolatedTaskNetworkMode(normalizedPolicy.mode)) {
+                const taskKey =
+                  storedChatNetwork?.taskKey ?? computeOpaqueTaskKey(chatId);
+                const approvedDestinations = [
+                  ...new Set([
+                    ...normalizedPolicy.allow,
+                    ...(storedChatNetwork?.approvedDestinations ?? []),
+                  ]),
+                ].sort();
+                const deniedDestinations =
+                  storedChatNetwork?.deniedDestinations ?? [];
+                const explicitSelection =
+                  storedChatNetwork?.explicitSelection ??
+                  parsedBody.body.taskNetworkPolicy !== undefined;
+                await saveChatTaskNetworkState({
+                  userId,
+                  chatId,
+                  taskKey,
+                  policy: normalizedPolicy,
+                  workspacePolicySnapshot,
+                  approvedDestinations,
+                  deniedDestinations,
+                  explicitSelection,
+                  locked: true,
+                  verified: storedChatNetwork?.verified ?? false,
+                  ...(storedChatNetwork?.activeSandboxId
+                    ? { activeSandboxId: storedChatNetwork.activeSandboxId }
+                    : {}),
+                  updatedAtMs: Date.now(),
+                });
+                resolvedTaskNetwork = {
+                  taskKey,
+                  policy: normalizedPolicy,
+                  workspacePolicySnapshot,
+                  approvedDestinations,
+                  deniedDestinations,
+                  explicitSelection,
+                };
+              }
             }
-            if (isIsolatedTaskNetworkMode(normalizedPolicy.mode)) {
-              const taskKey =
-                storedChatNetwork?.taskKey ?? computeOpaqueTaskKey(chatId);
-              const approvedDestinations = [
-                ...new Set([
-                  ...normalizedPolicy.allow,
-                  ...(storedChatNetwork?.approvedDestinations ?? []),
-                ]),
-              ].sort();
-              const deniedDestinations =
-                storedChatNetwork?.deniedDestinations ?? [];
-              const explicitSelection =
-                storedChatNetwork?.explicitSelection ??
-                parsedBody.body.taskNetworkPolicy !== undefined;
-              await saveChatTaskNetworkState({
-                userId,
-                chatId,
-                taskKey,
-                policy: normalizedPolicy,
-                workspacePolicySnapshot,
-                approvedDestinations,
-                deniedDestinations,
-                explicitSelection,
-                locked: true,
-                verified: storedChatNetwork?.verified ?? false,
-                ...(storedChatNetwork?.activeSandboxId
-                  ? { activeSandboxId: storedChatNetwork.activeSandboxId }
-                  : {}),
-                updatedAtMs: Date.now(),
-              });
-              resolvedTaskNetwork = {
-                taskKey,
-                policy: normalizedPolicy,
-                workspacePolicySnapshot,
-                approvedDestinations,
-                deniedDestinations,
-                explicitSelection,
-              };
-            }
+          }
+        } catch (error) {
+          if (
+            error instanceof ChatSDKError ||
+            parsedBody.body.taskNetworkPolicy !== undefined
+          ) {
+            throw error;
           }
         }
       }
