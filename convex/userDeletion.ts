@@ -442,9 +442,15 @@ async function deleteFiles(
 
   for (const file of unique) {
     // The pass already refused a held account.
+    const linkedReservation = file.upload_reservation_id
+      ? await ctx.db.get(file.upload_reservation_id)
+      : null;
     await scheduleFileDeletion(ctx, file, undefined, { notHeld: true });
     await fileCountAggregate.deleteIfExists(ctx, file);
     await ctx.db.delete(file._id);
+    if (linkedReservation) {
+      increment(stats.deleted, "file_upload_reservations", 1);
+    }
   }
 }
 

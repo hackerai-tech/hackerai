@@ -2558,6 +2558,7 @@ describe("userDeletion", () => {
       userId: "user_123",
     });
     expect(stats.hasMore).toBe(false);
+    expect(stats.deleted.file_upload_reservations).toBe(2);
     expect(tables.file_upload_reservations.map((r) => r._id)).toEqual([
       "upload-res-other",
     ]);
@@ -2641,4 +2642,21 @@ describe("userDeletion", () => {
       expect(tables[table].map((r) => r._id)).toEqual(["live-1"]);
     },
   );
+
+  it("refuses agent_queue_settings writes once a user deletion fence is active", async () => {
+    const { saveQueuedMessageSettings } =
+      await import("../lib/queuedMessageSettings");
+    const tables: Tables = {
+      user_deletion_fences: [{ _id: "fence-1", user_id: "user_123" }],
+      agent_queue_settings: [],
+    };
+    const { ctx, db } = createMockCtx(tables);
+
+    await saveQueuedMessageSettings(ctx as any, "user_123", {
+      agentPermissionMode: "full_access",
+    });
+    expect(db.insert).not.toHaveBeenCalled();
+    expect(db.patch).not.toHaveBeenCalled();
+    expect(tables.agent_queue_settings).toEqual([]);
+  });
 });
