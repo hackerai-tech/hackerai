@@ -43,6 +43,7 @@ import {
   subscriptionMrrDollars,
 } from "@/lib/billing/subscription-mrr";
 import { voidUnpaidCanceledRenewalInvoice } from "@/lib/billing/canceled-renewal-invoice";
+import { queueTopCustomerEmail } from "@/lib/billing/top-customer-email-queue";
 import type { SubscriptionTier } from "@/types";
 import {
   proMonthlyPricingAssignmentFromMetadata,
@@ -454,6 +455,19 @@ async function cancelWithinOperation(
       );
       shouldEmitCancellationCompleted =
         !cancellationStartRecorded || result.updatedCount > 0;
+      // The webhook queues this email only when it completes the cancellation
+      // first. Usually this action does.
+      if (result.updatedCount > 0 && result.cancellationReasonId) {
+        queueTopCustomerEmail({
+          kind: "canceled",
+          sourceId: result.cancellationReasonId,
+          userIds: [user.id],
+          tier: subscriptionContext.tier ?? null,
+          customerId: stripeCustomerId,
+          subscriptionId: subscriptionContext.id,
+          occurredAt: completedAt,
+        });
+      }
     } catch (error) {
       phLogger.warn("cancellation_reason_completion_update_failed", {
         userId: user.id,

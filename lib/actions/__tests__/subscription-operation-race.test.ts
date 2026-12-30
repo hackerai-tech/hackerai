@@ -5,6 +5,7 @@ import * as operations from "@/convex/billingOperations";
 import cancel from "../cancel-subscription";
 import keep from "../keep-subscription";
 
+jest.mock("next/server", () => ({ after: jest.fn() }));
 jest.mock("@/convex/lib/serviceFunctions", () => ({
   mutation: (x: unknown) => x,
 }));

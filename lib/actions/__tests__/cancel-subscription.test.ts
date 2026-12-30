@@ -23,6 +23,11 @@ const mockPostHogEvent = jest.fn();
 const mockPostHogError = jest.fn();
 const mockConvexMutation = jest.fn();
 const mockGetConvexClient = jest.fn();
+const mockAfterResponse: Array<() => Promise<void>> = [];
+
+jest.mock("next/server", () => ({
+  after: (callback: () => Promise<void>) => mockAfterResponse.push(callback),
+}));
 
 jest.mock("@/lib/billing/subscription-operation", () => ({
   withSubscriptionOperation: async (
@@ -58,15 +63,19 @@ jest.mock("@/lib/posthog/server", () => ({
   phLogger: {
     error: mockPostHogError,
     warn: jest.fn(),
+    info: jest.fn(),
     event: mockPostHogEvent,
+    flush: jest.fn(),
   },
 }));
 
 describe("cancelSubscriptionAction", () => {
   const originalConvexServiceRoleKey = process.env.CONVEX_SERVICE_ROLE_KEY;
+  const originalBaseUrl = process.env.NEXT_PUBLIC_BASE_URL;
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockConvexMutation.mockReset();
     mockListInvoicePayments.mockResolvedValue({
       data: [],
       has_more: false,
@@ -93,6 +102,8 @@ describe("cancelSubscriptionAction", () => {
     } else {
       process.env.CONVEX_SERVICE_ROLE_KEY = originalConvexServiceRoleKey;
     }
+    if (originalBaseUrl === undefined) delete process.env.NEXT_PUBLIC_BASE_URL;
+    else process.env.NEXT_PUBLIC_BASE_URL = originalBaseUrl;
   });
 
   it("rejects a structured follow-up that does not match the main reason", async () => {
@@ -557,6 +568,69 @@ describe("cancelSubscriptionAction", () => {
         reason_subcategory: "billing_or_renewal",
       }),
     );
+  });
+
+  it("asks a top customer why they canceled when it completes before the webhook", async () => {
+    process.env.CONVEX_SERVICE_ROLE_KEY = "service_key";
+    process.env.NEXT_PUBLIC_BASE_URL = "https://hackerai.example";
+    mockAfterResponse.length = 0;
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_123",
+          status: "active",
+          cancel_at_period_end: false,
+          items: {
+            data: [
+              {
+                price: { id: "price_ultra", lookup_key: "ultra-monthly-plan" },
+              },
+            ],
+          },
+        },
+      ],
+    } as never);
+    mockUpdateSubscription.mockResolvedValue({
+      id: "sub_123",
+      cancel_at_period_end: true,
+      canceled_at: 1_782_000_400,
+      cancellation_details: { reason: "cancellation_requested" },
+    } as never);
+    mockConvexMutation
+      .mockResolvedValueOnce("reason_123" as never)
+      .mockResolvedValueOnce({
+        matchedCount: 1,
+        updatedCount: 1,
+        cancellationReasonId: "reason_123",
+      } as never)
+      .mockResolvedValueOnce({ queued: true } as never);
+
+    const { default: cancelSubscriptionAction } =
+      await import("../cancel-subscription");
+
+    await cancelSubscriptionAction({
+      cancellationReason: {
+        reasonCategory: "too_expensive",
+        reasonSubcategory: "too_expensive_low_frequency",
+        reasonDetails: "Done for now",
+      },
+    });
+    // The email is optional work, so it must not delay the cancellation.
+    expect(mockConvexMutation).toHaveBeenCalledTimes(2);
+    await Promise.all(mockAfterResponse.map((run) => run()));
+
+    expect(mockConvexMutation).toHaveBeenCalledTimes(3);
+    expect(mockConvexMutation).toHaveBeenLastCalledWith(expect.anything(), {
+      serviceKey: "service_key",
+      appUrl: "https://hackerai.example",
+      kind: "canceled",
+      sourceId: "reason_123",
+      userId: "user_123",
+      tier: "ultra",
+      customerId: "cus_123",
+      subscriptionId: "sub_123",
+      occurredAt: 1_782_000_400_000,
+    });
   });
 
   it("keeps fallback completion analytics when the completion mutation fails", async () => {
