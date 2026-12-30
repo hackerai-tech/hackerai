@@ -1375,126 +1375,207 @@ export const createAgentTriggerPost = ({
         ((sandboxPreference ?? "e2b") === "e2b" ||
           sandboxPreference === "cloud");
       if (isPaidCloudRequest) {
-        try {
-          const {
-            evaluateCloudTaskNetworkFlagDecision,
-            toTaskNetworkExperimentArm,
-          } = await import("@/lib/cloud-network/task-flag");
-          const flagDecision =
-            await evaluateCloudTaskNetworkFlagDecision(userId);
-          const arm = toTaskNetworkExperimentArm(flagDecision);
-          if (arm !== "unknown") {
-            const { claimTaskNetworkAssignmentOnce } =
-              await import("@/lib/cloud-network/task-store");
-            const { trackTaskNetworkAssigned } =
-              await import("@/lib/cloud-network/task-analytics");
-            const claimed = await claimTaskNetworkAssignmentOnce(userId, arm);
-            if (claimed) {
-              trackTaskNetworkAssigned({ userId, arm, subscription });
-            }
-          }
-          if (flagDecision === true) {
-            const {
-              computeOpaqueTaskKey,
-              isIsolatedTaskNetworkMode,
-              normalizeTaskNetworkPolicy,
-            } = await import("@/lib/cloud-network/task-policy");
-            const { DEFAULT_NETWORK_POLICY } =
-              await import("@/lib/cloud-network/policy");
-            const { readNetworkSettings } =
-              await import("@/lib/cloud-network/service");
-            const { managedEgressForCluster, resolveManagedEgress } =
-              await import("@/lib/cloud-network/managed-egress");
-            const { readChatTaskNetworkStateStrict, saveChatTaskNetworkState } =
-              await import("@/lib/cloud-network/task-store");
-            const storedChatNetwork = await readChatTaskNetworkStateStrict(
-              chatId,
-            ).catch(() => null);
-            const candidateInput =
-              storedChatNetwork?.locked && storedChatNetwork.userId === userId
-                ? storedChatNetwork.policy
-                : parsedBody.body.taskNetworkPolicy !== undefined
-                  ? parsedBody.body.taskNetworkPolicy
-                  : storedChatNetwork && storedChatNetwork.userId === userId
-                    ? storedChatNetwork.policy
-                    : undefined;
+        const {
+          evaluateCloudTaskNetworkFlagDecision,
+          toTaskNetworkExperimentArm,
+        } = await import("@/lib/cloud-network/task-flag");
+        const {
+          computeOpaqueTaskKey,
+          isIsolatedTaskNetworkMode,
+          normalizeTaskNetworkPolicy,
+        } = await import("@/lib/cloud-network/task-policy");
+        const {
+          claimTaskNetworkAssignmentOnce,
+          isTaskNetworkStoreConfigured,
+          readChatTaskNetworkStateStrict,
+          saveChatTaskNetworkState,
+        } = await import("@/lib/cloud-network/task-store");
+        const { trackTaskNetworkAssigned } =
+          await import("@/lib/cloud-network/task-analytics");
 
-            if (candidateInput !== undefined) {
-              const wsSettings = await readNetworkSettings(userId).catch(
-                () => null,
-              );
-              const workspacePolicySnapshot =
-                wsSettings?.policy ?? DEFAULT_NETWORK_POLICY;
-              let managedEgress = null;
-              try {
-                const cfg = resolveManagedEgress(userId);
-                managedEgress =
-                  managedEgressForCluster(cfg, "us") ??
-                  managedEgressForCluster(cfg, "eu");
-              } catch {
-                managedEgress = null;
-              }
-              let normalizedPolicy: import("@/lib/cloud-network/task-policy").TaskNetworkPolicy;
-              try {
-                normalizedPolicy = normalizeTaskNetworkPolicy(candidateInput, {
-                  workspacePolicy: workspacePolicySnapshot,
-                  managedEgress,
-                });
-              } catch (error) {
-                throw new ChatSDKError(
-                  "bad_request:api",
-                  error instanceof Error
-                    ? error.message
-                    : "Invalid per-task network policy.",
-                );
-              }
-              if (isIsolatedTaskNetworkMode(normalizedPolicy.mode)) {
-                const taskKey =
-                  storedChatNetwork?.taskKey ?? computeOpaqueTaskKey(chatId);
-                const approvedDestinations = [
-                  ...new Set([
-                    ...normalizedPolicy.allow,
-                    ...(storedChatNetwork?.approvedDestinations ?? []),
-                  ]),
-                ].sort();
-                const deniedDestinations =
-                  storedChatNetwork?.deniedDestinations ?? [];
-                const explicitSelection =
-                  storedChatNetwork?.explicitSelection ??
-                  parsedBody.body.taskNetworkPolicy !== undefined;
-                await saveChatTaskNetworkState({
-                  userId,
-                  chatId,
-                  taskKey,
-                  policy: normalizedPolicy,
-                  workspacePolicySnapshot,
-                  approvedDestinations,
-                  deniedDestinations,
-                  explicitSelection,
-                  locked: true,
-                  verified: storedChatNetwork?.verified ?? false,
-                  ...(storedChatNetwork?.activeSandboxId
-                    ? { activeSandboxId: storedChatNetwork.activeSandboxId }
-                    : {}),
-                  updatedAtMs: Date.now(),
-                });
-                resolvedTaskNetwork = {
-                  taskKey,
-                  policy: normalizedPolicy,
-                  workspacePolicySnapshot,
-                  approvedDestinations,
-                  deniedDestinations,
-                  explicitSelection,
-                };
-              }
+        // 1. Read any existing saved per-task policy FIRST and independently
+        // of rollout flag evaluation so a flag timeout or pause can NEVER
+        // silently downgrade an isolated chat to the shared workspace.
+        let storedChatNetwork:
+          | import("@/lib/cloud-network/task-store").StoredChatTaskNetworkState
+          | null = null;
+        if (isTaskNetworkStoreConfigured()) {
+          try {
+            storedChatNetwork = await readChatTaskNetworkStateStrict(chatId);
+          } catch {
+            throw new ChatSDKError(
+              "offline:chat",
+              "Task network settings are temporarily unavailable. Please try again.",
+            );
+          }
+        } else if (parsedBody.body.taskNetworkPolicy !== undefined) {
+          throw new ChatSDKError(
+            "offline:chat",
+            "Task network settings are temporarily unavailable. Please try again.",
+          );
+        }
+
+        const ownedStoredNetwork =
+          storedChatNetwork && storedChatNetwork.userId === userId
+            ? storedChatNetwork
+            : null;
+        const hasSavedIsolatedPolicy = Boolean(
+          ownedStoredNetwork &&
+          isIsolatedTaskNetworkMode(ownedStoredNetwork.policy.mode),
+        );
+
+        // 2. Evaluate rollout flag for experiment assignment and new selections.
+        const flagDecision = await evaluateCloudTaskNetworkFlagDecision(userId);
+        const arm = toTaskNetworkExperimentArm(flagDecision);
+        if (arm !== "unknown" && isTaskNetworkStoreConfigured()) {
+          const claimed = await claimTaskNetworkAssignmentOnce(
+            userId,
+            arm,
+          ).catch(() => false);
+          if (claimed) {
+            try {
+              trackTaskNetworkAssigned({ userId, arm, subscription });
+            } catch {
+              // Optional telemetry must not fail request admission.
             }
           }
-        } catch (error) {
-          if (
-            error instanceof ChatSDKError ||
-            parsedBody.body.taskNetworkPolicy !== undefined
-          ) {
-            throw error;
+        }
+
+        // Emergency kill switch: refuse to downgrade an existing isolated chat
+        // to the shared workspace.
+        if (
+          process.env.CLOUD_TASK_NETWORK_DISABLED === "true" &&
+          hasSavedIsolatedPolicy
+        ) {
+          throw new ChatSDKError(
+            "offline:chat",
+            "Per-task network isolation is temporarily disabled. This isolated task cannot fall back to the shared workspace.",
+          );
+        }
+
+        let candidateInput: unknown = undefined;
+        if (ownedStoredNetwork?.locked && hasSavedIsolatedPolicy) {
+          candidateInput = ownedStoredNetwork.policy;
+        } else if (parsedBody.body.taskNetworkPolicy !== undefined) {
+          if (flagDecision !== true) {
+            const explicitMode =
+              typeof parsedBody.body.taskNetworkPolicy === "object" &&
+              parsedBody.body.taskNetworkPolicy !== null &&
+              "mode" in parsedBody.body.taskNetworkPolicy
+                ? (parsedBody.body.taskNetworkPolicy as { mode?: unknown }).mode
+                : undefined;
+            if (explicitMode !== "workspace_default") {
+              throw new ChatSDKError(
+                flagDecision === null ? "offline:chat" : "forbidden:api",
+                flagDecision === null
+                  ? "Per-task network permissions are temporarily unavailable. Please try again."
+                  : "Per-task network permissions are not enabled for this account.",
+              );
+            }
+          } else {
+            candidateInput = parsedBody.body.taskNetworkPolicy;
+          }
+        } else if (hasSavedIsolatedPolicy && ownedStoredNetwork) {
+          // Honor an already-saved isolated draft policy even if rollout flag
+          // timed out or paused before first send.
+          candidateInput = ownedStoredNetwork.policy;
+        }
+
+        if (candidateInput !== undefined) {
+          const { DEFAULT_NETWORK_POLICY } =
+            await import("@/lib/cloud-network/policy");
+          const { readNetworkSettings } =
+            await import("@/lib/cloud-network/service");
+          const { managedEgressForCluster, resolveManagedEgress } =
+            await import("@/lib/cloud-network/managed-egress");
+
+          // Fail closed if workspace network limits cannot be read; reserve
+          // DEFAULT_NETWORK_POLICY strictly for a successful query returning null.
+          let wsSettings: Awaited<ReturnType<typeof readNetworkSettings>>;
+          try {
+            wsSettings = await readNetworkSettings(userId);
+          } catch {
+            throw new ChatSDKError(
+              "offline:chat",
+              "Workspace network limits are temporarily unavailable. Please try again.",
+            );
+          }
+          const workspacePolicySnapshot =
+            wsSettings?.policy ?? DEFAULT_NETWORK_POLICY;
+
+          let managedEgress = null;
+          try {
+            const cfg = resolveManagedEgress(userId);
+            managedEgress =
+              managedEgressForCluster(cfg, "us") ??
+              managedEgressForCluster(cfg, "eu");
+          } catch {
+            throw new ChatSDKError(
+              "offline:chat",
+              "Managed network settings are temporarily unavailable. Please try again.",
+            );
+          }
+
+          let normalizedPolicy: import("@/lib/cloud-network/task-policy").TaskNetworkPolicy;
+          try {
+            normalizedPolicy = normalizeTaskNetworkPolicy(candidateInput, {
+              workspacePolicy: workspacePolicySnapshot,
+              managedEgress,
+            });
+          } catch (error) {
+            throw new ChatSDKError(
+              "bad_request:api",
+              error instanceof Error
+                ? error.message
+                : "Invalid per-task network policy.",
+            );
+          }
+
+          if (isIsolatedTaskNetworkMode(normalizedPolicy.mode)) {
+            const taskKey =
+              ownedStoredNetwork?.taskKey ?? computeOpaqueTaskKey(chatId);
+            const approvedDestinations = [
+              ...new Set([
+                ...normalizedPolicy.allow,
+                ...(ownedStoredNetwork?.approvedDestinations ?? []),
+              ]),
+            ].sort();
+            const deniedDestinations =
+              ownedStoredNetwork?.deniedDestinations ?? [];
+            const explicitSelection =
+              ownedStoredNetwork?.explicitSelection ??
+              parsedBody.body.taskNetworkPolicy !== undefined;
+            try {
+              await saveChatTaskNetworkState({
+                userId,
+                chatId,
+                taskKey,
+                policy: normalizedPolicy,
+                workspacePolicySnapshot,
+                approvedDestinations,
+                deniedDestinations,
+                explicitSelection,
+                locked: true,
+                verified: ownedStoredNetwork?.verified ?? false,
+                ...(ownedStoredNetwork?.activeSandboxId
+                  ? { activeSandboxId: ownedStoredNetwork.activeSandboxId }
+                  : {}),
+                updatedAtMs: Date.now(),
+              });
+            } catch {
+              throw new ChatSDKError(
+                "offline:chat",
+                "Could not lock task network settings. Please try again.",
+              );
+            }
+            resolvedTaskNetwork = {
+              taskKey,
+              policy: normalizedPolicy,
+              workspacePolicySnapshot,
+              approvedDestinations,
+              deniedDestinations,
+              explicitSelection,
+            };
           }
         }
       }

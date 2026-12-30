@@ -1115,6 +1115,9 @@ const ChatInputContent = ({
       : undefined;
   const effectiveSendDisabledReason =
     (submissionPending ? "Sending message…" : undefined) ??
+    (taskNetworkController.saving
+      ? "Saving task network policy…"
+      : undefined) ??
     (uploadedFiles.some((file) => file.removing)
       ? "Wait for the attachment to finish removing."
       : undefined) ??

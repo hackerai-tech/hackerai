@@ -79,13 +79,15 @@ export class TaskNetworkVerificationError extends Error {
 
 export type IsolatedTaskNetworkBrowserSync = {
   syncTaskNetwork: (
-    expected: TaskE2BNetworkConfig,
+    buildExpected: (egress: ManagedEgress | null) => TaskE2BNetworkConfig,
     verify: (
       actual: Awaited<ReturnType<Sandbox["getInfo"]>>["network"],
+      expected: TaskE2BNetworkConfig,
       egress: ManagedEgress | null,
       cluster: E2BClusterConfig["cluster"],
     ) => boolean,
   ) => Promise<void>;
+  killOnNetworkFailure?: () => Promise<void>;
 };
 
 export type IsolatedTaskNetworkController = {
@@ -759,6 +761,8 @@ export class IsolatedTaskSandboxManager
         getE2BClusterRouting(this.options.triggerRegion).createCluster;
 
       let dest: string;
+      let candidateAllow: string[];
+      let previousNetwork: TaskE2BNetworkConfig;
       let nextNetwork: TaskE2BNetworkConfig;
       let effectiveEgress: ManagedEgress | null;
       try {
@@ -769,9 +773,13 @@ export class IsolatedTaskSandboxManager
           regionEgress,
         );
         effectiveEgress = this.activeEgress ?? regionEgress;
-        const candidateAllow = [
-          ...new Set([...this.getApprovedDestinations(), dest]),
-        ].sort();
+        const previousAllow = this.getApprovedDestinations();
+        candidateAllow = [...new Set([...previousAllow, dest])].sort();
+        previousNetwork = desiredTaskE2BNetwork(
+          this.policy,
+          effectiveEgress,
+          previousAllow,
+        );
         nextNetwork = desiredTaskE2BNetwork(
           this.policy,
           effectiveEgress,
@@ -797,13 +805,61 @@ export class IsolatedTaskSandboxManager
         return { verified: false, error: reason };
       }
 
+      const failClosedRestoreOrKillMain = async (): Promise<void> => {
+        this.verified = false;
+        const active = this.sandbox;
+        const activeCluster = this.cluster ?? cluster;
+        if (!active) return;
+        try {
+          await active.updateNetwork(previousNetwork, {
+            signal: this.options.signal,
+            requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
+          });
+          const rollbackInfo = await active.getInfo({
+            signal: this.options.signal,
+            requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
+          });
+          if (
+            verifyTaskNetworkReadback(
+              rollbackInfo.network,
+              previousNetwork,
+              effectiveEgress,
+              activeCluster.cluster,
+            )
+          ) {
+            this.verified = true;
+            return;
+          }
+        } catch {
+          // Fall through and hard-kill the unverified VM.
+        }
+        this.stopHeartbeat();
+        if (this.startedAtPerf !== null) {
+          this.settledRuntimeMs += Math.max(
+            0,
+            performance.now() - this.startedAtPerf,
+          );
+          this.startedAtPerf = null;
+        }
+        this.sandbox = null;
+        this.cluster = null;
+        this.verified = false;
+        if (this.runId) {
+          await clearIsolatedTaskRunSandbox(this.runId).catch(() => undefined);
+        }
+        const killer = this.options.killSandbox ?? defaultKillSandbox;
+        await killer(active, activeCluster).catch(() => undefined);
+      };
+
       // If the main sandbox is already live, apply atomic update + readback verify.
+      let mainUpdated = false;
       if (this.sandbox) {
         try {
           await this.sandbox.updateNetwork(nextNetwork, {
             signal: this.options.signal,
             requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
           });
+          mainUpdated = true;
           const readback = await this.sandbox.getInfo({
             signal: this.options.signal,
             requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
@@ -822,6 +878,11 @@ export class IsolatedTaskSandboxManager
             );
           }
         } catch (error) {
+          if (mainUpdated) {
+            await failClosedRestoreOrKillMain();
+          } else {
+            this.verified = false;
+          }
           this.recordInfraError();
           trackTaskNetworkApplied({
             userId: this.userId,
@@ -849,20 +910,30 @@ export class IsolatedTaskSandboxManager
         }
       }
 
-      // Keep any active protected browser sandbox synchronized too.
+      // Keep any active protected browser sandbox synchronized using its OWN
+      // egress identity (never copying the main VM's attributed credentials).
       if (this.browserSync) {
         try {
           await this.browserSync.syncTaskNetwork(
-            nextNetwork,
-            (actual, browserEgress, browserCluster) =>
+            (browserEgress) =>
+              desiredTaskE2BNetwork(this.policy, browserEgress, candidateAllow),
+            (actual, browserExpected, browserEgress, browserCluster) =>
               verifyTaskNetworkReadback(
                 actual,
-                nextNetwork,
+                browserExpected,
                 browserEgress,
                 browserCluster,
               ),
           );
         } catch {
+          await this.browserSync
+            .killOnNetworkFailure?.()
+            .catch(() => undefined);
+          if (mainUpdated) {
+            await failClosedRestoreOrKillMain();
+          } else {
+            this.verified = false;
+          }
           this.recordInfraError();
           trackTaskNetworkApplied({
             userId: this.userId,

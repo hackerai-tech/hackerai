@@ -465,4 +465,152 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     const res = await rightOwner.getSandbox();
     expect(res.sandbox.sandboxId).toBe("sbx-parent-iso");
   });
+
+  test("fails closed and kills the task VM when live updateNetwork succeeds but getInfo readback fails", async () => {
+    const killedIds: string[] = [];
+    let currentNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+    };
+    let getInfoCalls = 0;
+    const createSandbox = jest.fn(async (_t: string, opts: any) => {
+      currentNetwork = { ...opts.network };
+      return {
+        sandboxId: `sbx-failclosed-${createSandbox.mock.calls.length}`,
+        getInfo: jest.fn(async () => {
+          getInfoCalls += 1;
+          // Initial creation verification succeeds; post-update & rollback readbacks fail.
+          if (getInfoCalls >= 2) {
+            throw new Error("provider readback unavailable");
+          }
+          return {
+            metadata: opts.metadata,
+            network: currentNetwork,
+          };
+        }),
+        updateNetwork: jest.fn(async (next: any) => {
+          currentNetwork = { ...next };
+        }),
+        kill: jest.fn(async () => {
+          killedIds.push("sbx-failclosed-1");
+        }),
+      } as any;
+    });
+
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-fc",
+      chatId: "chat-fc",
+      runId: "run-fc",
+      taskKey: "tn_fcfcfcfcfcfcfcfcfcfcfcfc",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      workspacePolicy: { mode: "unrestricted", allow: [] },
+      createSandbox,
+      killSandbox: async (sb) => {
+        killedIds.push(sb.sandboxId);
+      },
+    });
+
+    const first = await mgr.getSandbox();
+    expect(first.sandbox.sandboxId).toBe("sbx-failclosed-1");
+    expect(mgr.isPolicyVerified()).toBe(true);
+
+    const expanded = await mgr.expandApprovedDestination("api.example.com");
+    expect(expanded.verified).toBe(false);
+    expect(mgr.isPolicyVerified()).toBe(false);
+    expect(killedIds).toContain("sbx-failclosed-1");
+    expect(mgr.getApprovedDestinations()).toEqual([]);
+
+    // Next acquisition must NOT return the killed unverified VM.
+    getInfoCalls = 0;
+    const second = await mgr.getSandbox();
+    expect(second.sandbox.sandboxId).toBe("sbx-failclosed-2");
+
+    await mgr.cleanup();
+  });
+
+  test("syncs protected browser with the browser VM's own egress identity and fails closed on browser sync error", async () => {
+    let mainNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+    };
+    const mainUpdateCalls: Array<Record<string, unknown>> = [];
+    const createSandbox = jest.fn(async (_t: string, opts: any) => {
+      mainNetwork = { ...opts.network };
+      return {
+        sandboxId: "sbx-main-sync",
+        getInfo: jest.fn(async () => ({
+          metadata: opts.metadata,
+          network: mainNetwork,
+        })),
+        updateNetwork: jest.fn(async (next: any) => {
+          mainUpdateCalls.push(next);
+          mainNetwork = { ...next };
+        }),
+        kill: jest.fn(async () => {}),
+      } as any;
+    });
+
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-bsync",
+      chatId: "chat-bsync",
+      runId: "run-bsync",
+      taskKey: "tn_bbbbbbbbbbbbbbbbbbbb1111",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      workspacePolicy: { mode: "unrestricted", allow: [] },
+      createSandbox,
+    });
+    await mgr.getSandbox();
+
+    // 1. Browser receives builder receiving its OWN egress identity (not main VM credentials).
+    const prevManagedClusters = process.env.E2B_MANAGED_EGRESS_CLUSTERS;
+    process.env.E2B_MANAGED_EGRESS_CLUSTERS = "eu";
+    try {
+      const browserOwnEgress = {
+        proxy: {
+          address: "proxy.eu.example:3128",
+          username: "shared-browser-user",
+          password: "shared-browser-pass",
+        },
+        destinations: "*" as const,
+        attribution: null,
+      };
+      let observedBrowserProxyUser: string | undefined;
+      mgr.attachBrowserSync({
+        syncTaskNetwork: async (buildExpected, verify) => {
+          const expected = buildExpected(browserOwnEgress);
+          observedBrowserProxyUser = expected.egressProxy?.username;
+          expect(verify(expected, expected, browserOwnEgress, "eu")).toBe(true);
+        },
+      });
+      const ok = await mgr.expandApprovedDestination("docs.example.com");
+      expect(ok.verified).toBe(true);
+      expect(observedBrowserProxyUser).toBe("shared-browser-user");
+      expect(mgr.getApprovedDestinations()).toEqual(["docs.example.com"]);
+    } finally {
+      if (prevManagedClusters === undefined) {
+        delete process.env.E2B_MANAGED_EGRESS_CLUSTERS;
+      } else {
+        process.env.E2B_MANAGED_EGRESS_CLUSTERS = prevManagedClusters;
+      }
+    }
+
+    // 2. When browser sync fails, browser is killed AND main VM rolls back to previous rules.
+    const killBrowser = jest.fn(async () => {});
+    mgr.attachBrowserSync({
+      syncTaskNetwork: async () => {
+        throw new Error("browser readback mismatch");
+      },
+      killOnNetworkFailure: killBrowser,
+    });
+    const failRes = await mgr.expandApprovedDestination("evil.example.com");
+    expect(failRes.verified).toBe(false);
+    expect(killBrowser).toHaveBeenCalledTimes(1);
+    // Main VM was rolled back so evil.example.com is NOT allowed.
+    expect((mainNetwork.allowOut as string[]) ?? []).not.toContain(
+      "evil.example.com",
+    );
+    expect(mgr.getApprovedDestinations()).toEqual(["docs.example.com"]);
+
+    await mgr.cleanup();
+  });
 });

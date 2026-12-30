@@ -36,7 +36,8 @@ export const cloudTaskNetworkAssignedKey = (userId: string) =>
 export const cloudTaskNetworkDedupeKey = (kind: string, key: string) =>
   `cloud_task_network:v1:dedupe:${kind}:${key}`;
 
-const CHAT_POLICY_TTL_SECONDS = 7 * 24 * 60 * 60;
+// Chat task policy keys intentionally have NO TTL so an isolated chat's
+// selected policy never silently expires and falls back to the shared workspace.
 const PENDING_APPROVAL_TTL_SECONDS = 15 * 60;
 const RUN_SANDBOX_TTL_SECONDS = 24 * 60 * 60;
 const ASSIGNED_TTL_SECONDS = 90 * 24 * 60 * 60;
@@ -157,6 +158,11 @@ function parseJson(raw: unknown): unknown {
   return raw;
 }
 
+/** Returns true when a Redis store is configured in this environment. */
+export function isTaskNetworkStoreConfigured(): boolean {
+  return createRedisClient() !== null;
+}
+
 /** Strict reader: throws when Redis is unavailable or stored state is corrupt. */
 export async function readChatTaskNetworkStateStrict(
   chatId: string,
@@ -181,13 +187,13 @@ export async function saveChatTaskNetworkState(
   await redis.set(
     cloudTaskNetworkChatKey(validated.chatId),
     JSON.stringify(validated),
-    { ex: CHAT_POLICY_TTL_SECONDS },
   );
 }
 
 /**
  * Atomically add an approved or denied destination to this chat's isolated
  * task state (never leaks to other tasks or workspace settings).
+ * Ensures every empty list encodes as a JSON array (`[]`) under Redis Lua cjson.
  */
 export async function recordTaskNetworkDecisionInChatState(args: {
   chatId: string;
@@ -206,6 +212,12 @@ export async function recordTaskNetworkDecisionInChatState(args: {
      if not ok or type(state) ~= 'table' or state.userId ~= ARGV[1] then
        return nil
      end
+     local function as_array(v)
+       if type(v) ~= 'table' or #v == 0 then
+         return cjson.empty_array
+       end
+       return v
+     end
      local field = ARGV[3] == 'approved' and 'approvedDestinations' or 'deniedDestinations'
      local list = state[field]
      if type(list) ~= 'table' then list = {} end
@@ -218,18 +230,20 @@ export async function recordTaskNetworkDecisionInChatState(args: {
        table.sort(list)
      end
      state[field] = list
+     state.approvedDestinations = as_array(state.approvedDestinations)
+     state.deniedDestinations = as_array(state.deniedDestinations)
+     if type(state.policy) == 'table' then
+       state.policy.allow = as_array(state.policy.allow)
+     end
+     if type(state.workspacePolicySnapshot) == 'table' then
+       state.workspacePolicySnapshot.allow = as_array(state.workspacePolicySnapshot.allow)
+     end
      state.updatedAtMs = tonumber(ARGV[4])
      local encoded = cjson.encode(state)
-     redis.call('SET', KEYS[1], encoded, 'EX', tonumber(ARGV[5]))
+     redis.call('SET', KEYS[1], encoded)
      return encoded`,
     [cloudTaskNetworkChatKey(args.chatId)],
-    [
-      args.userId,
-      args.destination,
-      args.outcome,
-      String(nowMs),
-      String(CHAT_POLICY_TTL_SECONDS),
-    ],
+    [args.userId, args.destination, args.outcome, String(nowMs)],
   );
   if (!raw) return null;
   const parsed = storedChatStateSchema.safeParse(parseJson(raw));

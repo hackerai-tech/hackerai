@@ -2171,15 +2171,14 @@ export const agentLongTask = task({
     let taskNetworkArm: CloudTaskNetworkExperimentArm = "unknown";
     let taskNetworkEligible = false;
     let taskNetworkOutcomeRecorded = false;
+    let runTerminalFailure = false;
+    let isolatedTaskNetworkCleanupPromise: Promise<void> | undefined;
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
     let cloudSandboxLifecyclePromise: Promise<void> | undefined;
     let finishE2BIdleLeaseRelease: (() => Promise<void>) | undefined;
-    const finishCloudSandboxLifecycle = () => {
-      // onCancel can arrive while finally is still closing the session. Do not
-      // cache that pending result and prevent finally from clearing it later.
-      if (approvalSessionId && !approvalSessionClosed) return Promise.resolve();
-      cloudSandboxLifecyclePromise ??= (async () => {
+    const finishIsolatedTaskNetwork = () => {
+      isolatedTaskNetworkCleanupPromise ??= (async () => {
         if (isolatedTaskNetworkController) {
           await isolatedTaskNetworkController.cleanup().catch(() => undefined);
         }
@@ -2205,7 +2204,9 @@ export const agentLongTask = task({
             const outcome: "completed" | "canceled" | "failed" =
               triggerSignal.aborted || userStopSignal.signal.aborted
                 ? "canceled"
-                : "completed";
+                : runTerminalFailure
+                  ? "failed"
+                  : "completed";
             trackTaskNetworkTaskCompleted({
               userId,
               arm: taskNetworkArm,
@@ -2229,17 +2230,27 @@ export const agentLongTask = task({
               utcDay: new Date().toISOString().slice(0, 10),
               subscription,
             });
+            await phLogger.flush().catch(() => undefined);
           }
         }
-        await finishCloudSandboxLifecycleForParentRun({
-          chatId,
-          userId,
-          triggerRunId: ctx.run.id,
-          approvalSessionId,
-          approvalSessionClosed,
-        });
       })();
-      return cloudSandboxLifecyclePromise;
+      return isolatedTaskNetworkCleanupPromise;
+    };
+    const finishCloudSandboxLifecycle = async () => {
+      // Isolated per-task VMs belong only to this run and must always stop
+      // their heartbeat and terminate, even if approval-session close fails.
+      await finishIsolatedTaskNetwork();
+      // onCancel can arrive while finally is still closing the session. Do not
+      // cache that pending result and prevent finally from clearing it later.
+      if (approvalSessionId && !approvalSessionClosed) return;
+      cloudSandboxLifecyclePromise ??= finishCloudSandboxLifecycleForParentRun({
+        chatId,
+        userId,
+        triggerRunId: ctx.run.id,
+        approvalSessionId,
+        approvalSessionClosed,
+      });
+      await cloudSandboxLifecyclePromise;
     };
     const goalRunMessageIds = new Set([ctx.run.id]);
 
@@ -3784,11 +3795,57 @@ export const agentLongTask = task({
                   ),
                 });
               };
-            if (
+            const isPaidCloudTaskNetworkEligible =
               subscription !== "free" &&
               ((sandboxPreference ?? "e2b") === "e2b" ||
-                sandboxPreference === "cloud")
-            ) {
+                sandboxPreference === "cloud");
+            const acceptedIsolatedTaskNetwork =
+              payload.taskNetwork &&
+              isIsolatedTaskNetworkMode(payload.taskNetwork.policy.mode)
+                ? {
+                    ...payload.taskNetwork,
+                    policy: {
+                      mode: payload.taskNetwork.policy.mode,
+                      allow: payload.taskNetwork.policy.allow,
+                    },
+                  }
+                : null;
+            if (acceptedIsolatedTaskNetwork) {
+              if (
+                process.env.CLOUD_TASK_NETWORK_DISABLED === "true" ||
+                !isPaidCloudTaskNetworkEligible
+              ) {
+                throw new ChatSDKError(
+                  "offline:chat",
+                  "Per-task network isolation is unavailable; refusing to fall back to the shared workspace.",
+                );
+              }
+              // Always honor an accepted isolated policy from the trigger route
+              // regardless of any transient second flag-evaluation failure.
+              isolatedTaskNetworkController = new IsolatedTaskSandboxManager({
+                userId,
+                chatId,
+                runId: ctx.run.id,
+                taskKey: acceptedIsolatedTaskNetwork.taskKey,
+                policy: {
+                  mode: acceptedIsolatedTaskNetwork.policy.mode,
+                  allow: acceptedIsolatedTaskNetwork.policy.allow,
+                },
+                workspacePolicy:
+                  acceptedIsolatedTaskNetwork.workspacePolicySnapshot,
+                initialApprovedDestinations:
+                  acceptedIsolatedTaskNetwork.approvedDestinations,
+                initialDeniedDestinations:
+                  acceptedIsolatedTaskNetwork.deniedDestinations,
+                triggerRegion,
+                subscription,
+                signal: userStopSignal.signal,
+                onBoot: (info) => {
+                  chatLogger?.setSandboxBoot(info);
+                },
+              });
+            }
+            if (isPaidCloudTaskNetworkEligible) {
               const flagDecision =
                 await evaluateCloudTaskNetworkFlagDecision(userId);
               taskNetworkArm = toTaskNetworkExperimentArm(flagDecision);
@@ -3797,7 +3854,7 @@ export const agentLongTask = task({
                 const claimed = await claimTaskNetworkAssignmentOnce(
                   userId,
                   taskNetworkArm,
-                );
+                ).catch(() => false);
                 if (claimed) {
                   trackTaskNetworkAssigned({
                     userId,
@@ -3805,33 +3862,6 @@ export const agentLongTask = task({
                     subscription,
                   });
                 }
-              }
-              if (
-                flagDecision === true &&
-                payload.taskNetwork &&
-                isIsolatedTaskNetworkMode(payload.taskNetwork.policy.mode)
-              ) {
-                isolatedTaskNetworkController = new IsolatedTaskSandboxManager({
-                  userId,
-                  chatId,
-                  runId: ctx.run.id,
-                  taskKey: payload.taskNetwork.taskKey,
-                  policy: {
-                    mode: payload.taskNetwork.policy.mode,
-                    allow: payload.taskNetwork.policy.allow,
-                  },
-                  workspacePolicy: payload.taskNetwork.workspacePolicySnapshot,
-                  initialApprovedDestinations:
-                    payload.taskNetwork.approvedDestinations,
-                  initialDeniedDestinations:
-                    payload.taskNetwork.deniedDestinations,
-                  triggerRegion,
-                  subscription,
-                  signal: userStopSignal.signal,
-                  onBoot: (info) => {
-                    chatLogger?.setSandboxBoot(info);
-                  },
-                });
               }
             }
             const {
@@ -7673,6 +7703,7 @@ export const agentLongTask = task({
       await phLogger.flush().catch(() => {});
     } catch (error) {
       goalFailed = true;
+      runTerminalFailure = true;
       goalUsageExhausted = isHandledUserRateLimitError(error);
       runReporting.fail(
         error,

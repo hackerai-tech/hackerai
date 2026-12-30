@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useCloudTaskNetwork } from "@/app/hooks/useCloudTaskNetwork";
 import { CloudTaskNetworkSelector } from "../CloudTaskNetworkSelector";
@@ -230,6 +230,196 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
           decision: "approve",
         }),
       }),
+    );
+  });
+
+  test("keeps approval polling recoverable after a transient HTTP 503 failure", async () => {
+    jest.useFakeTimers();
+    try {
+      let calls = 0;
+      fetchMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls === 2) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({ error: "unavailable" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            enabled: true,
+            workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+            allowedModes: [
+              "workspace_default",
+              "internet",
+              "restricted",
+              "offline",
+              "ask_before_connecting",
+            ],
+            cappedByWorkspace: false,
+            cappedByManagedEgress: false,
+            limitationsCopy:
+              "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+            taskPolicy: {
+              policy: { mode: "ask_before_connecting", allow: [] },
+              locked: true,
+              verified: true,
+              explicitSelection: true,
+              approvedDestinations: [],
+              deniedDestinations: [],
+              taskKey: "tn_503503503503503503503503",
+              helpfulnessSampled: false,
+            },
+            pendingApproval:
+              calls >= 3
+                ? {
+                    requestId: "req-recovered",
+                    chatId: "chat-poll-503",
+                    destination: "recovered.example.com",
+                    destinationKind: "hostname",
+                    reason: "Fetch after transient 503",
+                    status: "pending",
+                    createdAtMs: Date.now(),
+                    expiresAtMs: Date.now() + 300_000,
+                  }
+                : null,
+          }),
+        };
+      });
+
+      render(<Harness chatId="chat-poll-503" isGenerating hasMessages />);
+
+      // Initial load succeeds.
+      await waitFor(() => {
+        expect(
+          screen.getByTestId("cloud-task-network-trigger"),
+        ).toBeInTheDocument();
+      });
+      expect(calls).toBe(1);
+
+      // First poll hits transient 503; polling must stay enabled.
+      await act(async () => {
+        jest.advanceTimersByTime(4_000);
+      });
+      await waitFor(() => {
+        expect(calls).toBe(2);
+      });
+
+      // Next poll recovers and surfaces the pending approval.
+      await act(async () => {
+        jest.advanceTimersByTime(4_000);
+      });
+      expect(
+        await screen.findByTestId("cloud-task-network-approval-prompt"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("cloud-task-network-approval-destination"),
+      ).toHaveTextContent("recovered.example.com");
+      expect(calls).toBeGreaterThanOrEqual(3);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("ignores stale chat A responses after switching to chat B", async () => {
+    let resolveChatA: ((value: unknown) => void) | undefined;
+    fetchMock.mockImplementation((url: string) => {
+      if (url.includes("chatId=chat-a")) {
+        return new Promise((resolve) => {
+          resolveChatA = resolve;
+        });
+      }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          enabled: true,
+          workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+          allowedModes: [
+            "workspace_default",
+            "internet",
+            "restricted",
+            "offline",
+            "ask_before_connecting",
+          ],
+          cappedByWorkspace: false,
+          cappedByManagedEgress: false,
+          limitationsCopy:
+            "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+          taskPolicy: {
+            policy: { mode: "ask_before_connecting", allow: [] },
+            locked: true,
+            verified: true,
+            explicitSelection: true,
+            approvedDestinations: [],
+            deniedDestinations: [],
+            taskKey: "tn_bbbbbbbbbbbbbbbbbbbbbbbb",
+            helpfulnessSampled: false,
+          },
+          pendingApproval: {
+            requestId: "req-chat-b",
+            chatId: "chat-b",
+            destination: "chat-b.example.com",
+            destinationKind: "hostname",
+            reason: "Chat B check",
+            status: "pending",
+            createdAtMs: Date.now(),
+            expiresAtMs: Date.now() + 300_000,
+          },
+        }),
+      });
+    });
+
+    const { rerender } = render(
+      <Harness chatId="chat-a" isGenerating hasMessages />,
+    );
+    rerender(<Harness chatId="chat-b" isGenerating hasMessages />);
+
+    expect(
+      await screen.findByTestId("cloud-task-network-approval-destination"),
+    ).toHaveTextContent("chat-b.example.com");
+
+    // Resolve the older chat-a Offline response AFTER chat-b has loaded.
+    resolveChatA?.({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        enabled: true,
+        workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+        allowedModes: [
+          "workspace_default",
+          "internet",
+          "restricted",
+          "offline",
+          "ask_before_connecting",
+        ],
+        cappedByWorkspace: false,
+        cappedByManagedEgress: false,
+        limitationsCopy:
+          "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+        taskPolicy: {
+          policy: { mode: "offline", allow: [] },
+          locked: true,
+          verified: true,
+          explicitSelection: true,
+          approvedDestinations: [],
+          deniedDestinations: [],
+          taskKey: "tn_aaaaaaaaaaaaaaaaaaaaaaaa",
+          helpfulnessSampled: false,
+        },
+        pendingApproval: null,
+      }),
+    });
+
+    await new Promise((r) => setTimeout(r, 25));
+    expect(
+      screen.getByTestId("cloud-task-network-approval-destination"),
+    ).toHaveTextContent("chat-b.example.com");
+    expect(screen.getByTestId("cloud-task-network-trigger")).toHaveTextContent(
+      /Isolated · Ask/i,
     );
   });
 });

@@ -308,4 +308,48 @@ describe("HAC-361 /api/agent/task-network routes", () => {
     );
     expect(await res2.json()).toEqual({ ok: true, recorded: false });
   });
+
+  test("GET preserves existing isolated chat when flag times out and POST fails closed with 503 when workspace settings fail", async () => {
+    await saveChatTaskNetworkState({
+      userId: "user-pro-1",
+      chatId: "chat-flag-timeout",
+      taskKey: "tn_999999999999999999999999",
+      policy: { mode: "offline", allow: [] },
+      workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+      approvedDestinations: [],
+      deniedDestinations: [],
+      explicitSelection: true,
+      locked: true,
+      verified: true,
+      updatedAtMs: Date.now(),
+    });
+
+    (getPostHogBooleanFlagDecisionForUser as jest.Mock).mockResolvedValueOnce(
+      null,
+    );
+    const getRes = await GET(
+      new NextRequest(
+        "https://app.hackerai.co/api/agent/task-network?chatId=chat-flag-timeout",
+      ),
+    );
+    expect(getRes.status).toBe(200);
+    const body = await getRes.json();
+    expect(body.enabled).toBe(true);
+    expect(body.taskPolicy.policy.mode).toBe("offline");
+
+    (readNetworkSettings as jest.Mock).mockRejectedValueOnce(
+      new Error("Convex unavailable"),
+    );
+    const postRes = await POST(
+      new NextRequest("https://app.hackerai.co/api/agent/task-network", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chatId: "chat-ws-err",
+          policy: { mode: "internet", allow: [] },
+        }),
+      }),
+    );
+    expect(postRes.status).toBe(503);
+  });
 });

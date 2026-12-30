@@ -367,13 +367,38 @@ export const createTools = (
     runtimePolicy.disableServerWebTools === true ||
     shouldDisableServerWebToolsForTaskPolicy(isolatedTaskNetwork?.policy);
 
+  const attachCurrentSandboxObserver = (
+    manager: SandboxManager,
+  ): SandboxManager =>
+    new Proxy(manager, {
+      get(target, prop, receiver) {
+        if (prop === "getSandbox") {
+          return async () => {
+            const acquired = await target.getSandbox();
+            // Publish the isolated VM into current-sandbox state for evidence tools
+            // while keeping persistent-workspace leases and cost segments separate.
+            sandbox = acquired.sandbox;
+            return acquired;
+          };
+        }
+        if (prop === "setSandbox") {
+          return (nextSandbox: AnySandbox) => {
+            sandbox = nextSandbox;
+            target.setSandbox(nextSandbox);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
   // Use dedicated isolated task sandbox manager when per-task network policy
   // is active (HAC-361), or attached subagent manager, never mutating the
   // shared workspace sandbox.
   const sandboxManager: SandboxManager = isolatedTaskNetwork
-    ? isolatedTaskNetwork.sandboxManager
+    ? attachCurrentSandboxObserver(isolatedTaskNetwork.sandboxManager)
     : runtimePolicy.attachedSandboxManager
-      ? runtimePolicy.attachedSandboxManager
+      ? attachCurrentSandboxObserver(runtimePolicy.attachedSandboxManager)
       : sandboxPreference && serviceKey
         ? new HybridSandboxManager(
             userID,
@@ -409,16 +434,17 @@ export const createTools = (
     triggerRunId,
   });
 
-  const isolatedBrowserSandbox = resolveTemplateBuild
-    ? (runtimePolicy.isolatedBrowserSandbox ??
-      new IsolatedBrowserSandboxManager({
-        userId: userID,
-        runId: triggerRunId,
-        triggerRegion: runtimePolicy.triggerRegion,
-        resolveTemplateBuild,
-        taskNetwork: isolatedTaskNetwork,
-      }))
-    : undefined;
+  const isolatedBrowserSandbox =
+    runtimePolicy.isolatedBrowserSandbox ??
+    (resolveTemplateBuild
+      ? new IsolatedBrowserSandboxManager({
+          userId: userID,
+          runId: triggerRunId,
+          triggerRegion: runtimePolicy.triggerRegion,
+          resolveTemplateBuild,
+          taskNetwork: isolatedTaskNetwork,
+        })
+      : undefined);
   const browserSessions = triggerRunId
     ? new BrowserSessions(
         serviceKey
@@ -752,15 +778,15 @@ export const createTools = (
       if (sandboxCostProvider === "e2b")
         e2bCostDollars += e2bCostOf(elapsedMs, lastE2BSandbox);
     }
+    const taskVmUsage = isolatedTaskNetwork?.getUsage();
+    if (taskVmUsage && taskVmUsage.runtimeMs > 0) {
+      runtimeMs.e2b += taskVmUsage.runtimeMs;
+      e2bCostDollars += taskVmUsage.costDollars;
+    }
     const browserUsage = isolatedBrowserSandbox?.getUsage();
     if (browserUsage && browserUsage.runtimeMs > 0) {
       runtimeMs.e2b += browserUsage.runtimeMs;
       e2bCostDollars += browserUsage.costDollars;
-    }
-    const taskVmUsage = isolatedTaskNetwork?.getUsage();
-    if (taskVmUsage && taskVmUsage.runtimeMs > 0 && runtimeMs.e2b === 0) {
-      runtimeMs.e2b += taskVmUsage.runtimeMs;
-      e2bCostDollars += taskVmUsage.costDollars;
     }
     return {
       totalCostDollars: e2bCostDollars,

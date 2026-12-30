@@ -18,6 +18,7 @@ import {
   computeAllowedTaskModes,
   computeOpaqueTaskKey,
   DEFAULT_TASK_NETWORK_POLICY,
+  isIsolatedTaskNetworkMode,
   isSampledForHelpfulnessCheck,
   normalizeTaskNetworkPolicy,
   type TaskNetworkPolicy,
@@ -55,24 +56,23 @@ function flushBestEffort() {
 
 async function resolveWorkspaceAndLimits(userId: string): Promise<{
   workspacePolicy: NetworkPolicy;
+  managedEgress: ReturnType<typeof managedEgressForCluster>;
   allowedModes: ReturnType<typeof computeAllowedTaskModes>["allowedModes"];
   cappedByWorkspace: boolean;
   cappedByManagedEgress: boolean;
 }> {
-  const settings = await readNetworkSettings(userId).catch(() => null);
+  // Fail closed when workspace settings or managed egress cannot be read;
+  // reserve DEFAULT_NETWORK_POLICY for a successful query returning null.
+  const settings = await readNetworkSettings(userId);
   const workspacePolicy = settings?.policy ?? DEFAULT_NETWORK_POLICY;
-  let managedEgress = null;
-  try {
-    const config = resolveManagedEgress(userId);
-    managedEgress =
-      managedEgressForCluster(config, "us") ??
-      managedEgressForCluster(config, "eu");
-  } catch {
-    managedEgress = null;
-  }
+  const config = resolveManagedEgress(userId);
+  const managedEgress =
+    managedEgressForCluster(config, "us") ??
+    managedEgressForCluster(config, "eu");
   const limits = computeAllowedTaskModes(workspacePolicy, managedEgress);
   return {
     workspacePolicy,
+    managedEgress,
     ...limits,
   };
 }
@@ -111,18 +111,16 @@ export async function GET(request: NextRequest) {
   const flagDecision = await evaluateCloudTaskNetworkFlagDecision(userId);
   const arm = toTaskNetworkExperimentArm(flagDecision);
   if (arm !== "unknown") {
-    const claimed = await claimTaskNetworkAssignmentOnce(userId, arm);
+    const claimed = await claimTaskNetworkAssignmentOnce(userId, arm).catch(
+      () => false,
+    );
     if (claimed) {
       trackTaskNetworkAssigned({ userId, arm, subscription });
       flushBestEffort();
     }
   }
-  if (flagDecision !== true) {
-    return json({ enabled: false }, 200);
-  }
 
   const chatId = request.nextUrl.searchParams.get("chatId")?.trim() || null;
-  const limits = await resolveWorkspaceAndLimits(userId);
 
   let chatState = null;
   let pendingApproval = null;
@@ -157,6 +155,25 @@ export async function GET(request: NextRequest) {
     } catch {
       return json({ error: "unavailable" }, 503);
     }
+  }
+
+  const hasSavedIsolatedState = Boolean(
+    chatState && isIsolatedTaskNetworkMode(chatState.policy.mode),
+  );
+  if (flagDecision !== true) {
+    if (
+      process.env.CLOUD_TASK_NETWORK_DISABLED === "true" ||
+      !hasSavedIsolatedState
+    ) {
+      return json({ enabled: false }, 200);
+    }
+  }
+
+  let limits: Awaited<ReturnType<typeof resolveWorkspaceAndLimits>>;
+  try {
+    limits = await resolveWorkspaceAndLimits(userId);
+  } catch {
+    return json({ error: "unavailable" }, 503);
   }
 
   const effectivePolicy: TaskNetworkPolicy =
@@ -247,7 +264,12 @@ export async function POST(request: NextRequest) {
     return json({ error: "Valid chatId is required." }, 400);
   }
 
-  const chat = await getChatStatusForBackend({ id: chatId }).catch(() => null);
+  let chat: Awaited<ReturnType<typeof getChatStatusForBackend>>;
+  try {
+    chat = await getChatStatusForBackend({ id: chatId });
+  } catch {
+    return json({ error: "Could not verify chat ownership." }, 503);
+  }
   if (chat && chat.user_id !== userId) {
     return json({ error: "forbidden" }, 403);
   }
@@ -271,21 +293,17 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const limits = await resolveWorkspaceAndLimits(userId);
+  let limits: Awaited<ReturnType<typeof resolveWorkspaceAndLimits>>;
+  try {
+    limits = await resolveWorkspaceAndLimits(userId);
+  } catch {
+    return json({ error: "Workspace network limits are unavailable." }, 503);
+  }
   let normalized: TaskNetworkPolicy;
   try {
-    let managedEgress = null;
-    try {
-      const cfg = resolveManagedEgress(userId);
-      managedEgress =
-        managedEgressForCluster(cfg, "us") ??
-        managedEgressForCluster(cfg, "eu");
-    } catch {
-      managedEgress = null;
-    }
     normalized = normalizeTaskNetworkPolicy(body.policy, {
       workspacePolicy: limits.workspacePolicy,
-      managedEgress,
+      managedEgress: limits.managedEgress,
     });
   } catch (error) {
     return json(

@@ -86,6 +86,8 @@ export type CloudTaskNetworkController = {
   receiveStreamApproval: (approval: PendingTaskNetworkApprovalView) => void;
 };
 
+const MAX_TRANSIENT_POLL_FAILURES = 8;
+
 function utcDayKey(nowMs = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 10);
 }
@@ -154,23 +156,59 @@ export function useCloudTaskNetwork(args: {
   const [helpfulnessDismissed, setHelpfulnessDismissed] = useState(false);
 
   const exposedDayRef = useRef<string | null>(null);
+  const activeChatIdRef = useRef<string | null | undefined>(chatId);
+  const requestSeqRef = useRef(0);
+  const transientErrorCountRef = useRef(0);
+
+  const resetChatOwnedState = useCallback(() => {
+    setPolicy(DEFAULT_TASK_NETWORK_POLICY);
+    setLocked(false);
+    setVerified(false);
+    setApprovedDestinations([]);
+    setDeniedDestinations([]);
+    setTaskKey(null);
+    setPendingApproval(null);
+    setError(null);
+    setDecisionError(null);
+    setSaving(false);
+    setSubmittingDecision(false);
+    setHelpfulnessSampled(false);
+    setHelpfulnessSubmitted(false);
+    setHelpfulnessDismissed(false);
+    transientErrorCountRef.current = 0;
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!isPaidCloudAgent) return;
+    const reqChatId = chatId;
+    const reqSeq = ++requestSeqRef.current;
+    const isStale = () =>
+      activeChatIdRef.current !== reqChatId || requestSeqRef.current !== reqSeq;
+
     setLoading(true);
     try {
-      const url = chatId
-        ? `/api/agent/task-network?chatId=${encodeURIComponent(chatId)}`
+      const url = reqChatId
+        ? `/api/agent/task-network?chatId=${encodeURIComponent(reqChatId)}`
         : "/api/agent/task-network";
       const res = await fetch(url, {
         method: "GET",
         cache: "no-store",
       });
+      if (isStale()) return;
       if (!res.ok) {
-        setEnabled(false);
+        if (res.status === 401 || res.status === 403 || res.status === 404) {
+          transientErrorCountRef.current = 0;
+          setEnabled(false);
+        } else {
+          // Transient availability failure (5xx / 429): keep current `enabled`
+          // state so active Ask-mode polling can recover on subsequent ticks.
+          transientErrorCountRef.current += 1;
+        }
         return;
       }
+      transientErrorCountRef.current = 0;
       const data = (await res.json()) as Partial<TaskNetworkApiResponse> | null;
+      if (isStale()) return;
       if (
         !data ||
         data.enabled !== true ||
@@ -207,27 +245,34 @@ export function useCloudTaskNetwork(args: {
       );
       setTaskKey(data.taskPolicy.taskKey ?? null);
       setHelpfulnessSampled(Boolean(data.taskPolicy.helpfulnessSampled));
-      setPendingApproval(data.pendingApproval ?? null);
+      setPendingApproval(
+        data.pendingApproval && data.pendingApproval.chatId === reqChatId
+          ? data.pendingApproval
+          : null,
+      );
     } catch {
-      // Fail quietly so existing chat composer behavior is undisturbed.
+      if (!isStale()) {
+        // Transient network error: preserve `enabled` for bounded poll retries.
+        transientErrorCountRef.current += 1;
+      }
     } finally {
-      setLoading(false);
+      if (!isStale()) {
+        setLoading(false);
+      }
     }
   }, [isPaidCloudAgent, chatId]);
 
   useEffect(() => {
+    activeChatIdRef.current = chatId;
+    requestSeqRef.current += 1;
+    resetChatOwnedState();
     if (!isPaidCloudAgent) {
       setEnabled(false);
-      setPolicy(DEFAULT_TASK_NETWORK_POLICY);
-      setLocked(false);
-      setPendingApproval(null);
-      setError(null);
+      setLoading(false);
       return;
     }
-    setHelpfulnessSubmitted(false);
-    setHelpfulnessDismissed(false);
     void refresh();
-  }, [isPaidCloudAgent, chatId, refresh]);
+  }, [isPaidCloudAgent, chatId, refresh, resetChatOwnedState]);
 
   // Poll for pending `Ask before connecting` approvals while an isolated
   // Ask-mode run is actively executing so reload/reconnect always catches up.
@@ -242,6 +287,9 @@ export function useCloudTaskNetwork(args: {
       return;
     }
     const timer = setInterval(() => {
+      if (transientErrorCountRef.current >= MAX_TRANSIENT_POLL_FAILURES) {
+        return;
+      }
       void refresh();
     }, 4_000);
     return () => clearInterval(timer);
@@ -269,17 +317,23 @@ export function useCloudTaskNetwork(args: {
   const selectPolicy = useCallback(
     async (next: TaskNetworkPolicy): Promise<boolean> => {
       if (!isPaidCloudAgent || !enabled || locked) return false;
+      const reqChatId = chatId;
+      const reqSeq = ++requestSeqRef.current;
+      const isStale = () =>
+        activeChatIdRef.current !== reqChatId ||
+        requestSeqRef.current !== reqSeq;
+
       setSaving(true);
       setError(null);
       try {
-        if (!chatId) {
+        if (!reqChatId) {
           setPolicy(next);
           return true;
         }
         const res = await fetch("/api/agent/task-network", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId, policy: next }),
+          body: JSON.stringify({ chatId: reqChatId, policy: next }),
         });
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
@@ -287,6 +341,7 @@ export function useCloudTaskNetwork(args: {
           taskKey?: string;
           error?: string;
         };
+        if (isStale()) return false;
         if (!res.ok) {
           setError(data.error ?? "Could not update task network policy.");
           return false;
@@ -295,10 +350,14 @@ export function useCloudTaskNetwork(args: {
         if (data.taskKey) setTaskKey(data.taskKey);
         return true;
       } catch {
-        setError("Could not update task network policy.");
+        if (!isStale()) {
+          setError("Could not update task network policy.");
+        }
         return false;
       } finally {
-        setSaving(false);
+        if (!isStale()) {
+          setSaving(false);
+        }
       }
     },
     [isPaidCloudAgent, enabled, locked, chatId],
@@ -310,19 +369,26 @@ export function useCloudTaskNetwork(args: {
       decision: "approve" | "deny",
     ): Promise<boolean> => {
       if (!chatId) return false;
+      const reqChatId = chatId;
+      const reqSeq = ++requestSeqRef.current;
+      const isStale = () =>
+        activeChatIdRef.current !== reqChatId ||
+        requestSeqRef.current !== reqSeq;
+
       setSubmittingDecision(true);
       setDecisionError(null);
       try {
         const res = await fetch("/api/agent/task-network/decision", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ chatId, requestId, decision }),
+          body: JSON.stringify({ chatId: reqChatId, requestId, decision }),
         });
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           destination?: string;
           error?: string;
         };
+        if (isStale()) return false;
         if (!res.ok) {
           setDecisionError(
             data.error ?? "Could not submit network access decision.",
@@ -346,10 +412,14 @@ export function useCloudTaskNetwork(args: {
         }
         return true;
       } catch {
-        setDecisionError("Could not submit network access decision.");
+        if (!isStale()) {
+          setDecisionError("Could not submit network access decision.");
+        }
         return false;
       } finally {
-        setSubmittingDecision(false);
+        if (!isStale()) {
+          setSubmittingDecision(false);
+        }
       }
     },
     [chatId, refresh],
@@ -374,6 +444,7 @@ export function useCloudTaskNetwork(args: {
 
   const receiveStreamApproval = useCallback(
     (approval: PendingTaskNetworkApprovalView) => {
+      if (approval.chatId !== activeChatIdRef.current) return;
       setPendingApproval(approval);
       setDecisionError(null);
     },

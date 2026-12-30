@@ -48,10 +48,13 @@ export async function POST(request: NextRequest) {
     return json({ error: "unavailable" }, 503);
   }
 
-  const flagDecision = await evaluateCloudTaskNetworkFlagDecision(userId);
-  if (flagDecision !== true) {
-    return json({ error: "forbidden" }, 403);
+  if (process.env.CLOUD_TASK_NETWORK_DISABLED === "true") {
+    return json({ error: "unavailable" }, 503);
   }
+
+  // Still allow owners to decide an already-active pending approval even if
+  // rollout flag evaluation transiently times out.
+  await evaluateCloudTaskNetworkFlagDecision(userId);
 
   let body: { chatId?: unknown; requestId?: unknown; decision?: unknown };
   try {
@@ -89,7 +92,12 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const chat = await getChatStatusForBackend({ id: chatId }).catch(() => null);
+  let chat: Awaited<ReturnType<typeof getChatStatusForBackend>>;
+  try {
+    chat = await getChatStatusForBackend({ id: chatId });
+  } catch {
+    return json({ error: "Could not verify chat ownership." }, 503);
+  }
   if (chat && chat.user_id !== userId) {
     return json({ error: "forbidden" }, 403);
   }

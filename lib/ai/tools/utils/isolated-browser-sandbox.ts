@@ -227,20 +227,25 @@ export class IsolatedBrowserSandboxManager {
     this.nowWall = options.nowWall ?? (() => Date.now());
     this.killSandboxFn = options.killSandbox ?? defaultKillSandbox;
     this.options.taskNetwork?.attachBrowserSync({
-      syncTaskNetwork: async (expected, verify) => {
-        await this.syncTaskNetwork(expected, verify);
+      syncTaskNetwork: async (buildExpected, verify) => {
+        await this.syncTaskNetwork(buildExpected, verify);
+      },
+      killOnNetworkFailure: async () => {
+        await this.kill();
       },
     });
   }
 
   /**
    * Synchronize a live `ask_before_connecting` network expansion onto an
-   * active protected browser sandbox and verify live `getInfo()` readback.
+   * active protected browser sandbox using the browser VM's own egress
+   * identity, then verify live `getInfo()` readback.
    */
   async syncTaskNetwork(
-    expected: TaskE2BNetworkConfig,
+    buildExpected: (egress: ManagedEgress | null) => TaskE2BNetworkConfig,
     verify: (
       actual: Awaited<ReturnType<Sandbox["getInfo"]>>["network"],
+      expected: TaskE2BNetworkConfig,
       egress: ManagedEgress | null,
       cluster: E2BClusterConfig["cluster"],
     ) => boolean,
@@ -248,9 +253,10 @@ export class IsolatedBrowserSandboxManager {
     if (this.closed || !this.sandbox || !this.cluster) return;
     const active = this.sandbox;
     const cluster = this.cluster;
+    const expected = buildExpected(this.taskEgress);
     await active.updateNetwork(expected, { requestTimeoutMs: 15_000 });
     const info = await active.getInfo({ requestTimeoutMs: 15_000 });
-    if (!verify(info.network, this.taskEgress, cluster.cluster)) {
+    if (!verify(info.network, expected, this.taskEgress, cluster.cluster)) {
       throw new Error("Protected browser network readback mismatch");
     }
   }
