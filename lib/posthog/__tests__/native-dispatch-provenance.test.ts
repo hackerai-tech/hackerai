@@ -1082,6 +1082,182 @@ it.each([
   ).toEqual({});
 });
 
+const syntheticOverflowEntry = (frameCount = 1) => ({
+  type: "RangeError",
+  value: "Maximum call stack size exceeded.",
+  mechanism: { handled: false, synthetic: true, type: "generic" },
+  stacktrace: {
+    frames: Array.from({ length: frameCount }, () => ({
+      filename: "https://qa.invalid/PRIVATE-frame.js?token=canary",
+      in_app: true,
+    })),
+  },
+});
+
+function syntheticOverflowEvent(exception: unknown = syntheticOverflowEntry()) {
+  return {
+    event: "$exception",
+    properties: {
+      $current_url:
+        "https://qa.invalid/c/PRIVATE-chat?PRIVATE-query#PRIVATE-hash",
+      $exception_list: [exception],
+    },
+  };
+}
+
+it("labels the SDK's message-only stack overflow with private-safe nearby context", () => {
+  const dispatched = new ErrorEvent("error", {
+    message: "RangeError: Maximum call stack size exceeded.",
+    filename: `${location.origin}/c/PRIVATE-source?token=canary`,
+    lineno: 12,
+    colno: 4,
+    cancelable: true,
+  });
+  window.dispatchEvent(dispatched);
+  const properties = buildErrorPropertiesBuilder().buildFromUnknown(
+    dispatched,
+    { mechanism: { handled: false, type: "generic" } },
+  );
+  const list = properties.$exception_list;
+  // Guard the fixture: the installed SDK itself must produce the observed shape.
+  expect(list).toEqual([
+    expect.objectContaining({
+      type: "RangeError",
+      value: "Maximum call stack size exceeded.",
+      mechanism: expect.objectContaining({
+        handled: false,
+        synthetic: true,
+        type: "generic",
+      }),
+    }),
+  ]);
+  const event = {
+    event: "$exception",
+    properties: {
+      ...properties,
+      $current_url: "https://qa.invalid/c/PRIVATE-chat?PRIVATE-query",
+    },
+  };
+  expect(shouldDropExpectedFrontendException(event)).toBe(false);
+  const enriched = enrichFrontendExceptionEvent(
+    sanitizeFrontendExceptionUrlProperties(event),
+  );
+  const context = nearbyProperties(enriched);
+  expect(context).toMatchObject({
+    hackerai_nearby_dispatch_group: "synthetic_chat_stack_overflow",
+    hackerai_nearby_dispatch_association: "nearby_only",
+    hackerai_nearby_dispatch_error_count: 1,
+    hackerai_nearby_dispatch_error_native_count: 1,
+    hackerai_nearby_dispatch_error_untrusted_count: 1,
+    hackerai_nearby_dispatch_error_trusted_native_count: 0,
+    hackerai_nearby_dispatch_error_latest_source: "same_origin",
+    hackerai_nearby_dispatch_error_latest_object: false,
+    hackerai_nearby_dispatch_rejection_count: 0,
+  });
+  expect(JSON.stringify(context)).not.toMatch(
+    /PRIVATE|canary|qa\.invalid|localhost|\/c\/|Maximum|token=/,
+  );
+  expect(enriched.properties.$exception_list).toBe(list);
+  expect(shouldDropExpectedFrontendException(enriched)).toBe(false);
+  expect(dispatched.defaultPrevented).toBe(false);
+  identity.mockReturnValue("another-owner");
+  expect(nearbyProperties(enrichFrontendExceptionEvent(enriched))).toEqual({});
+});
+
+it("distinguishes a nearby rejection from no nearby dispatch for synthetic chat overflows", () => {
+  window.dispatchEvent(
+    new CustomEvent("unhandledrejection", { detail: { reason: undefined } }),
+  );
+  expect(
+    nearbyProperties(enrichFrontendExceptionEvent(syntheticOverflowEvent())),
+  ).toMatchObject({
+    hackerai_nearby_dispatch_group: "synthetic_chat_stack_overflow",
+    hackerai_nearby_dispatch_error_count: 0,
+    hackerai_nearby_dispatch_rejection_count: 1,
+    hackerai_nearby_dispatch_rejection_latest_age: "lt_50ms",
+  });
+  now += 1000;
+  expect(
+    nearbyProperties(enrichFrontendExceptionEvent(syntheticOverflowEvent())),
+  ).toMatchObject({
+    hackerai_nearby_dispatch_group: "synthetic_chat_stack_overflow",
+    hackerai_nearby_dispatch_error_count: 0,
+    hackerai_nearby_dispatch_rejection_count: 0,
+    hackerai_nearby_dispatch_rejection_latest_age: "none",
+  });
+});
+
+it("accepts one to five synthetic overflow frames without requiring a frame source", () => {
+  const sourceless = {
+    ...syntheticOverflowEntry(),
+    stacktrace: { frames: [{ in_app: false }] },
+  };
+  for (const exception of [
+    syntheticOverflowEntry(1),
+    syntheticOverflowEntry(5),
+    sourceless,
+  ])
+    expect(
+      nearbyProperties(
+        enrichFrontendExceptionEvent(syntheticOverflowEvent(exception)),
+      ).hackerai_nearby_dispatch_group,
+    ).toBe("synthetic_chat_stack_overflow");
+});
+
+it("keeps synthetic chat overflow context within the retained singleton shape", () => {
+  const entry = syntheticOverflowEntry();
+  for (const candidate of [
+    syntheticOverflowEntry(0),
+    syntheticOverflowEntry(6),
+    { ...entry, stacktrace: undefined },
+    { ...entry, stacktrace: { frames: { length: 1 } } },
+    { ...entry, type: "Error" },
+    { ...entry, type: "InternalError" },
+    { ...entry, value: "Maximum call stack size exceeded" },
+    { ...entry, value: "RangeError: Maximum call stack size exceeded." },
+    { ...entry, mechanism: { ...entry.mechanism, handled: true } },
+    { ...entry, mechanism: { synthetic: true, type: "generic" } },
+    { ...entry, mechanism: { ...entry.mechanism, synthetic: false } },
+    { ...entry, mechanism: { handled: false, type: "generic" } },
+    { ...entry, mechanism: { ...entry.mechanism, type: "onerror" } },
+  ]) {
+    const event = syntheticOverflowEvent(candidate);
+    const list = event.properties.$exception_list;
+    const enriched = enrichFrontendExceptionEvent(event);
+    expect(nearbyProperties(enriched)).toEqual({});
+    expect(enriched.properties.$exception_list).toBe(list);
+    expect(shouldDropExpectedFrontendException(enriched)).toBe(false);
+  }
+  const event = syntheticOverflowEvent(entry);
+  event.properties.$exception_list.push(entry);
+  expect(nearbyProperties(enrichFrontendExceptionEvent(event))).toEqual({});
+});
+
+it.each([
+  undefined,
+  "not a URL",
+  "/c/current",
+  "http://qa.invalid/c/current",
+  "https://PRIVATE-user@qa.invalid/c/current",
+  "https://:PRIVATE-pass@qa.invalid/c/current",
+  "https://qa.invalid/",
+  "https://qa.invalid/c/",
+  "https://qa.invalid/c/current/extra",
+  "https://qa.invalid/share/current",
+  `https://qa.invalid/c/${"x".repeat(129)}`,
+  `https://qa.invalid/c/current?${"x".repeat(4096)}`,
+])("omits synthetic overflow context on an ineligible route %s", (current) => {
+  const event = syntheticOverflowEvent();
+  expect(
+    nearbyProperties(
+      enrichFrontendExceptionEvent({
+        ...event,
+        properties: { ...event.properties, $current_url: current },
+      }),
+    ),
+  ).toEqual({});
+});
+
 const singleFrameSyntaxEntry = (value = "Unexpected identifier 'PRIVATE'") => ({
   type: "SyntaxError",
   value,
