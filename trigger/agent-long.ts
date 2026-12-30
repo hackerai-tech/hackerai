@@ -127,6 +127,12 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
+import { CLOUD_SANDBOX_HEALTH_FLAG } from "@/lib/sandbox/cloud-health";
+import {
+  createCloudHealthExperimentTracker,
+  type CloudHealthExperimentTracker,
+  type CloudHealthTaskOutcome,
+} from "@/lib/analytics/sandbox-resource-pressure";
 import {
   createWaitForUserTool,
   type WaitRevalidationCheck,
@@ -2135,6 +2141,8 @@ export const agentLongTask = task({
     let cleanupBrowserSessions = async () => {};
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
+    let cloudHealthExperiment: CloudHealthExperimentTracker | undefined;
+    let cloudHealthRunErrored = false;
     let cloudSandboxLifecyclePromise: Promise<void> | undefined;
     let finishE2BIdleLeaseRelease: (() => Promise<void>) | undefined;
     const finishCloudSandboxLifecycle = () => {
@@ -2550,6 +2558,9 @@ export const agentLongTask = task({
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
       const notesEnabled = userCustomization?.include_notes ?? true;
+      const cloudHealthEligible =
+        (sandboxPreference === "e2b" || sandboxPreference === "cloud") &&
+        subscription !== "free";
       // Evaluated once per task run, in two requests: these flags overlap
       // message preparation, and the rest wait for a run that gets past it.
       const earlyRunFlags = resolveAgentRunFlag({
@@ -2559,6 +2570,7 @@ export const agentLongTask = task({
             [
               ...(notesEnabled ? [NOTES_RELEVANT_RECALL_FLAG] : []),
               ...(activeGoal ? [] : [AGENT_RUNTIME_CHECKPOINT_FLAG]),
+              ...(cloudHealthEligible ? [CLOUD_SANDBOX_HEALTH_FLAG] : []),
             ],
             userId,
           ),
@@ -3750,6 +3762,17 @@ export const agentLongTask = task({
                 cloudSandboxSelectionReason: cloudSandboxSelection.reason,
                 triggerRegion,
                 environment: ctx.environment.type,
+                ...(cloudHealthEligible && {
+                  cloudHealthExperiment: (cloudHealthExperiment =
+                    createCloudHealthExperimentTracker({
+                      userId,
+                      taskId: ctx.run.id,
+                      flagDecision:
+                        (await earlyRunFlags)?.[CLOUD_SANDBOX_HEALTH_FLAG] ??
+                        null,
+                      subscription,
+                    })),
+                }),
                 findingRetestToolsEnabled: await findingRetestAssignment,
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
@@ -7584,12 +7607,14 @@ export const agentLongTask = task({
         await usageRefundTracker.refund().catch(() => {});
       }
       if (error instanceof ChatSDKError) {
+        cloudHealthRunErrored = true;
         const alreadyEmittedFromStream =
           streamPiped && isSandboxUploadError(error);
         if (!alreadyEmittedFromStream) {
           chatLogger?.emitChatError(error);
         }
       } else {
+        cloudHealthRunErrored = true;
         chatLogger?.emitUnexpectedError(error);
       }
       await ptySessionManager
@@ -7705,6 +7730,28 @@ export const agentLongTask = task({
         // A product stop can also leave a canceled call to look up.
         cancellationUsage.drainRecoveryRequests(),
       ]);
+      if (cloudHealthExperiment) {
+        const isCanceled =
+          triggerSignal.aborted ||
+          cancellationReporting.canceling ||
+          (userStopSignal.signal.aborted &&
+            !terminalAgentState?.stoppedDueToElapsedTimeout &&
+            !terminalAgentState?.stoppedDueToBudgetExhaustion &&
+            !terminalAgentState?.stoppedDueToAgentRunSpendCap);
+        const taskOutcome: CloudHealthTaskOutcome = isCanceled
+          ? "canceled"
+          : terminalAgentState?.stoppedDueToBudgetExhaustion ||
+              terminalAgentState?.stoppedDueToAgentRunSpendCap
+            ? "budget_exhausted"
+            : terminalAgentState?.stoppedDueToElapsedTimeout
+              ? "timeout"
+              : cloudHealthRunErrored ||
+                  goalFailed ||
+                  Boolean(getTerminalProviderStreamError(terminalAgentState))
+                ? "failed"
+                : "completed";
+        cloudHealthExperiment.complete(taskOutcome);
+      }
       endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();

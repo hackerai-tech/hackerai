@@ -1,4 +1,23 @@
 import { phLogger } from "@/lib/posthog/server";
+import {
+  CLOUD_HEALTH_EVENT_VERSION,
+  CLOUD_HEALTH_RECOVERY_WINDOW_MS,
+  CLOUD_SANDBOX_HEALTH_FLAG,
+  createUnavailableTempStorageSnapshot,
+  evaluateCloudHealthMetricsAndWarnings,
+  hasResourceRecovered,
+  toExperimentArm,
+  type CloudHealthExperimentArm,
+  type CloudHealthResource,
+  type CloudHealthSample,
+  type CloudHealthSeverity,
+  type CloudHealthUsageBucket,
+  type TempStorageSnapshot,
+} from "@/lib/sandbox/cloud-health";
+import {
+  opaqueCloudHealthId,
+  readWorkspaceHealthCompanionState,
+} from "@/lib/sandbox/cloud-health-telemetry";
 import type {
   ChatMode,
   SandboxResourceMetrics,
@@ -180,5 +199,210 @@ export function createE2BResourcePressureObserver(args: {
       newly_pressured_resource: newlyPressuredResource,
       observation_source: observation.source,
     });
+  };
+}
+
+export type CloudHealthTaskOutcome =
+  "completed" | "failed" | "canceled" | "budget_exhausted" | "timeout";
+
+export type CloudHealthExperimentTracker = {
+  readonly arm: CloudHealthExperimentArm;
+  readonly taskCorrelationId: string;
+  observeSamples: (
+    samples: readonly CloudHealthSample[],
+    options?: {
+      tempStorage?: TempStorageSnapshot;
+      sandboxId?: string;
+      nowMs?: number;
+    },
+  ) => void;
+  recordResourceInterruption: (reason: string) => void;
+  complete: (outcome: CloudHealthTaskOutcome, nowMs?: number) => void;
+};
+
+type CloudHealthWindowListener = (
+  samples: readonly CloudHealthSample[],
+  sandboxId?: string,
+) => void;
+
+const windowListeners = new WeakMap<
+  SandboxResourceMetricsObserver,
+  CloudHealthWindowListener
+>();
+
+/** Attach a sustained-window listener to an observer without altering its observation shape. */
+export function registerCloudHealthWindowObserver(
+  observer: SandboxResourceMetricsObserver,
+  listener: CloudHealthWindowListener,
+): void {
+  windowListeners.set(observer, listener);
+}
+
+export function notifyCloudHealthWindowObserver(
+  observer: SandboxResourceMetricsObserver | undefined,
+  samples: readonly CloudHealthSample[],
+  sandboxId?: string,
+): void {
+  if (!observer || samples.length === 0) return;
+  const listener = windowListeners.get(observer);
+  if (!listener) return;
+  try {
+    listener(samples, sandboxId);
+  } catch {
+    // Analytics must never disrupt sandbox health checks.
+  }
+}
+
+/**
+ * Symmetric treatment + control experiment tracker for Cloud sandbox health.
+ *
+ * Records eligibility, the first qualifying pressure episode (using the exact
+ * same thresholds and sustained-sample rule as the Computer panel UI),
+ * resource recoveries, and task completion independently of panel visibility.
+ */
+export function createCloudHealthExperimentTracker(args: {
+  userId: string;
+  taskId: string;
+  flagDecision: boolean | null | undefined;
+  subscription?: SubscriptionTier;
+}): CloudHealthExperimentTracker {
+  const arm = toExperimentArm(args.flagDecision);
+  const taskCorrelationId =
+    opaqueCloudHealthId("cloud-health-task:v1", args.taskId) ?? "unknown";
+  const baseProps = {
+    userId: args.userId,
+    flag_key: CLOUD_SANDBOX_HEALTH_FLAG,
+    experiment_arm: arm,
+    task_correlation_id: taskCorrelationId,
+    subscription_tier: args.subscription ?? "unknown",
+    event_version: CLOUD_HEALTH_EVENT_VERSION,
+    $process_person_profile: false,
+  };
+
+  let firstEpisodeAtMs: number | null = null;
+  let primaryPressureResource: CloudHealthResource | null = null;
+  let primaryPressureSeverity: CloudHealthSeverity | null = null;
+  let primaryPressureBucket: CloudHealthUsageBucket | null = null;
+  let hadResourceInterruption = false;
+  let completed = false;
+  const activePressuredSince = new Map<CloudHealthResource, number>();
+
+  phLogger.event("cloud_sandbox_health_task_eligible", baseProps);
+
+  const evaluateAndRecord = (
+    samples: readonly CloudHealthSample[],
+    tempStorage: TempStorageSnapshot,
+    nowMs: number,
+  ) => {
+    if (completed) return;
+    const { metrics, warnings } = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples,
+      tempStorage,
+      nowMs,
+    });
+
+    const activeResources = new Set<CloudHealthResource>();
+    for (const warning of warnings) {
+      activeResources.add(warning.resource);
+      if (!activePressuredSince.has(warning.resource)) {
+        activePressuredSince.set(warning.resource, nowMs);
+      }
+    }
+
+    if (warnings.length > 0 && firstEpisodeAtMs === null) {
+      const primary = warnings[0];
+      firstEpisodeAtMs = nowMs;
+      primaryPressureResource = primary.resource;
+      primaryPressureSeverity = primary.severity;
+      primaryPressureBucket = primary.usageBucket;
+      phLogger.event("cloud_sandbox_health_pressure_episode_started", {
+        ...baseProps,
+        primary_resource: primary.resource,
+        affected_resources: warnings.map((w) => w.resource),
+        severity: primary.severity,
+        usage_bucket: primary.usageBucket,
+        episode_started_at_ms: nowMs,
+      });
+    }
+
+    for (const [resource, startedAtMs] of activePressuredSince.entries()) {
+      if (activeResources.has(resource)) continue;
+      if (hasResourceRecovered(resource, metrics, tempStorage)) {
+        activePressuredSince.delete(resource);
+        phLogger.event("cloud_sandbox_health_pressure_recovered", {
+          ...baseProps,
+          resource,
+          time_to_recovery_ms: Math.max(0, nowMs - startedAtMs),
+        });
+      }
+    }
+  };
+
+  return {
+    arm,
+    taskCorrelationId,
+    observeSamples: (samples, options) => {
+      if (completed) return;
+      const nowMs = options?.nowMs ?? Date.now();
+      if (options?.tempStorage) {
+        evaluateAndRecord(samples, options.tempStorage, nowMs);
+        return;
+      }
+      if (options?.sandboxId) {
+        void readWorkspaceHealthCompanionState(options.sandboxId, nowMs)
+          .then((companion) => {
+            evaluateAndRecord(samples, companion.tempStorage, nowMs);
+          })
+          .catch(() => {
+            evaluateAndRecord(
+              samples,
+              createUnavailableTempStorageSnapshot(),
+              nowMs,
+            );
+          });
+        return;
+      }
+      evaluateAndRecord(samples, createUnavailableTempStorageSnapshot(), nowMs);
+    },
+    recordResourceInterruption: () => {
+      hadResourceInterruption = true;
+    },
+    complete: (outcome, nowMs = Date.now()) => {
+      if (completed) return;
+      completed = true;
+      const hadPressureEpisode = firstEpisodeAtMs !== null;
+      const msSincePressure =
+        firstEpisodeAtMs !== null
+          ? Math.max(0, nowMs - firstEpisodeAtMs)
+          : undefined;
+      const completedWithin30m =
+        hadPressureEpisode && msSincePressure !== undefined
+          ? outcome === "completed" &&
+            msSincePressure <= CLOUD_HEALTH_RECOVERY_WINDOW_MS
+          : undefined;
+
+      phLogger.event("cloud_sandbox_health_task_completed", {
+        ...baseProps,
+        outcome,
+        had_pressure_episode: hadPressureEpisode,
+        had_resource_interruption: hadResourceInterruption,
+        ...(primaryPressureResource
+          ? { primary_pressure_resource: primaryPressureResource }
+          : {}),
+        ...(primaryPressureSeverity
+          ? { primary_pressure_severity: primaryPressureSeverity }
+          : {}),
+        ...(primaryPressureBucket
+          ? { primary_pressure_usage_bucket: primaryPressureBucket }
+          : {}),
+        ...(msSincePressure !== undefined
+          ? { ms_since_first_pressure_episode: msSincePressure }
+          : {}),
+        ...(completedWithin30m !== undefined
+          ? { completed_within_30m_of_pressure: completedWithin30m }
+          : {}),
+      });
+    },
   };
 }

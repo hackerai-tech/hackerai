@@ -1,0 +1,341 @@
+import {
+  CLOUD_HEALTH_RECOVERY_WINDOW_MS,
+  CLOUD_HEALTH_STALE_SAMPLE_MS,
+  CLOUD_HEALTH_THRESHOLDS,
+  createUnavailableTempStorageSnapshot,
+  evaluateCloudHealthMetricsAndWarnings,
+  formatBytesBinary,
+  formatDurationShort,
+  hasResourceRecovered,
+  sanitizeProcessDisplayName,
+  toUsageBucket,
+  type CloudHealthSample,
+  type TempStorageSnapshot,
+} from "../cloud-health";
+import { parseSandboxHealthGuestProbe } from "../cloud-health-telemetry";
+import { createCloudHealthExperimentTracker } from "@/lib/analytics/sandbox-resource-pressure";
+import { phLogger } from "@/lib/posthog/server";
+
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: jest.fn(), flush: jest.fn(async () => {}) },
+}));
+
+const GIB = 1024 * 1024 * 1024;
+const MIB = 1024 * 1024;
+
+function makeSample(
+  timestampMs: number,
+  overrides: Partial<CloudHealthSample> = {},
+): CloudHealthSample {
+  return {
+    timestampMs,
+    cpuUsedPct: 18,
+    cpuCount: 4,
+    memUsedBytes: 1 * GIB,
+    memTotalBytes: 4 * GIB,
+    diskUsedBytes: 4 * GIB,
+    diskTotalBytes: 20 * GIB,
+    ...overrides,
+  };
+}
+
+describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization (HAC-362)", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+  });
+
+  test("suppresses brief CPU and memory spikes and warns only on sustained pressure", () => {
+    const nowMs = Date.parse("2026-12-30T15:00:00.000Z");
+
+    // Brief 1-sample spike: must NOT warn.
+    const briefSpike = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [
+        makeSample(nowMs - 15_000, { cpuUsedPct: 22 }),
+        makeSample(nowMs - 10_000, { cpuUsedPct: 24 }),
+        makeSample(nowMs - 5_000, { cpuUsedPct: 97 }),
+      ],
+      tempStorage: createUnavailableTempStorageSnapshot(),
+      nowMs,
+    });
+    expect(briefSpike.warnings).toHaveLength(0);
+
+    // Sustained 3+ samples >= warning threshold: warns on CPU.
+    const sustained = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [
+        makeSample(nowMs - 15_000, { cpuUsedPct: 91 }),
+        makeSample(nowMs - 10_000, { cpuUsedPct: 94 }),
+        makeSample(nowMs - 5_000, { cpuUsedPct: 96 }),
+      ],
+      tempStorage: createUnavailableTempStorageSnapshot(),
+      nowMs,
+    });
+    expect(sustained.warnings).toHaveLength(1);
+    expect(sustained.warnings[0]).toMatchObject({
+      resource: "cpu",
+      severity: "warning",
+    });
+
+    // Sustained >= critical threshold escalates severity to critical.
+    const critical = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [
+        makeSample(nowMs - 15_000, { cpuUsedPct: 98 }),
+        makeSample(nowMs - 10_000, { cpuUsedPct: 99 }),
+        makeSample(nowMs - 5_000, { cpuUsedPct: 99 }),
+      ],
+      tempStorage: createUnavailableTempStorageSnapshot(),
+      nowMs,
+    });
+    expect(critical.warnings[0]).toMatchObject({
+      resource: "cpu",
+      severity: "critical",
+    });
+
+    // Recovery hysteresis: dropping below recovery threshold clears warning.
+    const recovered = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [
+        makeSample(nowMs - 15_000, { cpuUsedPct: 94 }),
+        makeSample(nowMs - 10_000, { cpuUsedPct: 60 }),
+        makeSample(nowMs - 5_000, { cpuUsedPct: 45 }),
+      ],
+      tempStorage: createUnavailableTempStorageSnapshot(),
+      nowMs,
+    });
+    expect(recovered.warnings).toHaveLength(0);
+    expect(
+      hasResourceRecovered(
+        "cpu",
+        recovered.metrics,
+        createUnavailableTempStorageSnapshot(),
+      ),
+    ).toBe(true);
+  });
+
+  test("warns specifically on high tmpfs /dev/shm or /tmp usage even when root disk has ample free space (HAC-292)", () => {
+    const nowMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const tempStorage: TempStorageSnapshot = {
+      status: "available",
+      observedAtMs: nowMs - 5_000,
+      ageMs: 5_000,
+      tmp: {
+        mount: "/tmp",
+        fstype: "disk",
+        sizeBytes: 20 * GIB,
+        usedBytes: 4 * GIB,
+        availableBytes: 16 * GIB,
+        usedPct: 20,
+      },
+      shm: {
+        mount: "/dev/shm",
+        fstype: "tmpfs",
+        sizeBytes: 256 * MIB,
+        usedBytes: 230 * MIB,
+        availableBytes: 26 * MIB,
+        usedPct: 89.8,
+      },
+    };
+
+    const result = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [
+        makeSample(nowMs - 10_000, {
+          diskUsedBytes: 2 * GIB,
+          diskTotalBytes: 20 * GIB,
+        }),
+        makeSample(nowMs - 5_000, {
+          diskUsedBytes: 2 * GIB,
+          diskTotalBytes: 20 * GIB,
+        }),
+      ],
+      tempStorage,
+      nowMs,
+    });
+
+    expect(result.warnings.map((w) => w.resource)).toEqual(["temp_storage"]);
+    expect(result.warnings[0].severity).toBe("critical");
+    expect(result.warnings[0].affectedMount).toBe("/dev/shm");
+    expect(result.warnings[0].title).toContain("/dev/shm");
+    expect(result.warnings[0].nextStep).toContain("/dev/shm");
+
+    // When /dev/shm is freed, recovery returns true.
+    const clearedTemp: TempStorageSnapshot = {
+      ...tempStorage,
+      shm: {
+        ...tempStorage.shm,
+        usedBytes: 40 * MIB,
+        availableBytes: 216 * MIB,
+        usedPct: 15.6,
+      },
+    };
+    expect(
+      hasResourceRecovered("temp_storage", result.metrics, clearedTemp),
+    ).toBe(true);
+  });
+
+  test("marks old samples as stale and omits warnings for stale or paused workspaces", () => {
+    const nowMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const staleTimestamp = nowMs - CLOUD_HEALTH_STALE_SAMPLE_MS - 10_000;
+
+    const staleEval = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [
+        makeSample(staleTimestamp - 10_000, { cpuUsedPct: 99 }),
+        makeSample(staleTimestamp - 5_000, { cpuUsedPct: 99 }),
+        makeSample(staleTimestamp, { cpuUsedPct: 99 }),
+      ],
+      tempStorage: createUnavailableTempStorageSnapshot(),
+      nowMs,
+    });
+    expect(staleEval.metrics.stale).toBe(true);
+    expect(staleEval.warnings).toHaveLength(0);
+
+    const pausedEval = evaluateCloudHealthMetricsAndWarnings({
+      state: "paused",
+      samples: [
+        makeSample(nowMs - 10_000, { cpuUsedPct: 99 }),
+        makeSample(nowMs - 5_000, { cpuUsedPct: 99 }),
+      ],
+      tempStorage: createUnavailableTempStorageSnapshot(),
+      nowMs,
+    });
+    expect(pausedEval.warnings).toHaveLength(0);
+  });
+
+  test("sanitizes process names to strip paths, arguments, and secret-looking tokens", () => {
+    expect(
+      sanitizeProcessDisplayName("/usr/bin/python3 --token=sk-live-secret"),
+    ).toBe("python3");
+    expect(
+      sanitizeProcessDisplayName("node /home/user/app.js API_KEY=xyz"),
+    ).toBe("node");
+    expect(sanitizeProcessDisplayName("   ")).toBe("process");
+
+    const parsed = parseSandboxHealthGuestProbe(
+      [
+        "MOUNT\t/tmp\tdisk\t20971520\t4194304",
+        "MOUNT\t/dev/shm\ttmpfs\t262144\t204800",
+        "PROC\t1\tSs\t12000\t0.0\tsystemd",
+        "PROC\t421\tR+\t131072\t64.5\t/usr/bin/nmap -sV --script=auth 10.0.0.1",
+        "PROC\t422\tS\t65536\t2.1\tpython3",
+      ].join("\n"),
+      1_700_000_000_000,
+    );
+
+    expect(parsed.tempStorage.tmp.fstype).toBe("disk");
+    expect(parsed.tempStorage.shm.fstype).toBe("tmpfs");
+    expect(parsed.processes.scope).toBe("sandbox_processes");
+    // System daemons are filtered; arguments/IPs are stripped.
+    expect(parsed.processes.items.map((p) => p.displayName)).toEqual([
+      "nmap",
+      "python3",
+    ]);
+    expect(JSON.stringify(parsed.processes)).not.toContain("10.0.0.1");
+    expect(JSON.stringify(parsed.processes)).not.toContain("--script");
+  });
+
+  test("formats binary units, durations, and bounded usage buckets cleanly", () => {
+    expect(formatBytesBinary(0)).toBe("0 B");
+    expect(formatBytesBinary(1536 * MIB)).toBe("1.50 GiB");
+    expect(formatDurationShort(90_000)).toBe("1m 30s");
+    expect(toUsageBucket(null)).toBe("unknown");
+    expect(toUsageBucket(87)).toBe("85_89");
+    expect(toUsageBucket(96)).toBe("95_plus");
+  });
+
+  test("tracks one qualifying pressure episode symmetrically across treatment and control arms with 30m outcome window", () => {
+    const startMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const tracker = createCloudHealthExperimentTracker({
+      userId: "user-control-1",
+      taskId: "run_abc123",
+      flagDecision: false,
+      subscription: "pro",
+    });
+
+    const highMem = CLOUD_HEALTH_THRESHOLDS.memory.warningPct + 5;
+    const samples = [
+      makeSample(startMs - 15_000, {
+        memUsedBytes: Math.round((highMem / 100) * 4 * GIB),
+      }),
+      makeSample(startMs - 10_000, {
+        memUsedBytes: Math.round((highMem / 100) * 4 * GIB),
+      }),
+      makeSample(startMs - 5_000, {
+        memUsedBytes: Math.round((highMem / 100) * 4 * GIB),
+      }),
+    ];
+
+    tracker.observeSamples(samples, {
+      nowMs: startMs,
+      tempStorage: createUnavailableTempStorageSnapshot(),
+    });
+    // Second episode on the same task must not emit a duplicate qualifying episode.
+    tracker.observeSamples(samples, {
+      nowMs: startMs + 20_000,
+      tempStorage: createUnavailableTempStorageSnapshot(),
+    });
+
+    const episodeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_pressure_episode_started",
+    );
+    expect(episodeCalls).toHaveLength(1);
+    expect(episodeCalls[0][1]).toMatchObject({
+      experiment_arm: "control",
+      primary_resource: "memory",
+    });
+    // Never sends raw task IDs or process names.
+    expect(JSON.stringify(episodeCalls[0][1])).not.toContain("run_abc123");
+
+    // Recovery below threshold emits once.
+    tracker.observeSamples(
+      [makeSample(startMs + 60_000, { memUsedBytes: 1 * GIB })],
+      {
+        nowMs: startMs + 60_000,
+        tempStorage: createUnavailableTempStorageSnapshot(),
+      },
+    );
+    const recoveryCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_pressure_recovered",
+    );
+    expect(recoveryCalls).toHaveLength(1);
+
+    // Completing within 30 minutes sets completed_within_30m_of_pressure = true.
+    tracker.complete("completed", startMs + 5 * 60_000);
+    const outcomeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_task_completed",
+    );
+    expect(outcomeCalls).toHaveLength(1);
+    expect(outcomeCalls[0][1]).toMatchObject({
+      experiment_arm: "control",
+      had_pressure_episode: true,
+      outcome: "completed",
+      completed_within_30m_of_pressure: true,
+    });
+
+    // Separate task completing after the 30-minute window is counted outside window.
+    const lateTracker = createCloudHealthExperimentTracker({
+      userId: "user-treat-1",
+      taskId: "run_late999",
+      flagDecision: true,
+      subscription: "pro",
+    });
+    lateTracker.observeSamples(samples, {
+      nowMs: startMs,
+      tempStorage: createUnavailableTempStorageSnapshot(),
+    });
+    lateTracker.complete(
+      "completed",
+      startMs + CLOUD_HEALTH_RECOVERY_WINDOW_MS + 60_000,
+    );
+    const lateOutcome = (phLogger.event as jest.Mock).mock.calls
+      .filter((c) => c[0] === "cloud_sandbox_health_task_completed")
+      .pop();
+    expect(lateOutcome?.[1]).toMatchObject({
+      experiment_arm: "treatment",
+      had_pressure_episode: true,
+      completed_within_30m_of_pressure: false,
+    });
+  });
+});

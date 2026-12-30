@@ -90,7 +90,11 @@ import {
 } from "./utils/sandbox-types";
 import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
 import { SANDBOX_ENVIRONMENT_TOOLS } from "./utils/sandbox-tools";
-import { createE2BResourcePressureObserver } from "@/lib/analytics/sandbox-resource-pressure";
+import {
+  createE2BResourcePressureObserver,
+  registerCloudHealthWindowObserver,
+  type CloudHealthExperimentTracker,
+} from "@/lib/analytics/sandbox-resource-pressure";
 import { e2bCostPerMs } from "./utils/e2b-cost";
 import { getE2BSandboxBilledResources } from "./utils/e2b-workspace-size";
 import { observeWorkspaceMemoryAtRunEnd } from "./utils/cloud-workspace-sizing";
@@ -174,6 +178,8 @@ export type CreateToolsRuntimePolicy = {
   allowSavedLoginSaves?: boolean;
   /** Test hook: inject a custom isolated browser sandbox manager. */
   isolatedBrowserSandbox?: IsolatedBrowserSandboxManager;
+  /** Symmetric treatment/control tracker for Cloud sandbox health pressure episodes. */
+  cloudHealthExperiment?: CloudHealthExperimentTracker;
 };
 
 export type SandboxSessionUsage = {
@@ -381,7 +387,7 @@ export const createTools = (
   const todoManager = new TodoManager(initialTodos);
   const fileAccumulator = new FileAccumulator();
   const backgroundProcessTracker = new BackgroundProcessTracker();
-  const onSandboxResourceMetrics = createE2BResourcePressureObserver({
+  const baseSandboxResourceMetrics = createE2BResourcePressureObserver({
     userId: userID,
     chatId,
     ptyScopeId: runtimePolicy.ptyScopeId,
@@ -389,6 +395,26 @@ export const createTools = (
     subscription,
     triggerRunId,
   });
+  const cloudHealthExperiment = runtimePolicy.cloudHealthExperiment;
+  const onSandboxResourceMetrics: typeof baseSandboxResourceMetrics =
+    cloudHealthExperiment
+      ? (observation) => {
+          baseSandboxResourceMetrics(observation);
+          if (observation.kind === "failure") {
+            cloudHealthExperiment.recordResourceInterruption(
+              observation.failureType,
+            );
+          }
+        }
+      : baseSandboxResourceMetrics;
+  if (cloudHealthExperiment) {
+    registerCloudHealthWindowObserver(
+      onSandboxResourceMetrics,
+      (samples, sandboxId) => {
+        cloudHealthExperiment.observeSamples(samples, { sandboxId });
+      },
+    );
+  }
 
   const isolatedBrowserSandbox = resolveTemplateBuild
     ? (runtimePolicy.isolatedBrowserSandbox ??

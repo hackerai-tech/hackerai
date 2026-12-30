@@ -81,6 +81,11 @@ import {
   recordDesktopAction,
   useDesktopWorkflow,
 } from "@/app/contexts/DesktopWorkflow";
+import {
+  CloudSandboxHealthPanel,
+  CloudSandboxHealthTrigger,
+  useCloudSandboxHealth,
+} from "./CloudSandboxHealth";
 
 // Below Tailwind `sm`, previews replace the tab strip with back navigation.
 const PHONE_QUERY = "(width < 40rem)";
@@ -293,6 +298,8 @@ export function ComputerWorkspace({
   const overlay = useComputerSidebarOverlay();
   const phone = useMediaQuery(PHONE_QUERY);
   const fullscreen = expanded && !overlay;
+  const cloudHealth = useCloudSandboxHealth({ open, chatId });
+  const cloudHealthPanelId = `${prefix}-cloud-health`;
   const frame = useRef<HTMLDivElement>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
   const tabMenuAnchor = useRef<HTMLElement | null>(null);
@@ -1137,6 +1144,11 @@ export function ComputerWorkspace({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+          <CloudSandboxHealthTrigger
+            controller={cloudHealth}
+            panelId={cloudHealthPanelId}
+            compact={phone}
+          />
           {!overlay && (
             <button
               ref={expandButton}
@@ -1155,6 +1167,11 @@ export function ComputerWorkspace({
             {overlay ? <X size={20} /> : <PanelRight size={16} />}
           </button>
         </div>
+        <CloudSandboxHealthPanel
+          controller={cloudHealth}
+          panelId={cloudHealthPanelId}
+          open={open}
+        />
         <div className="min-h-0 flex-1 p-2 sm:p-3">
           <div
             role="tabpanel"

@@ -5,6 +5,7 @@ import type { SandboxManager } from "@/types";
 import { buildSandboxCommandOptions } from "./sandbox-command-options";
 import { isE2BSandbox } from "./sandbox-types";
 import { MAX_CLOUD_BACKGROUND_PROCESSES } from "../schemas";
+import { recordBackgroundProcessesSnapshot } from "@/lib/sandbox/cloud-health-telemetry";
 
 /**
  * Cloud (E2B) background processes.
@@ -230,15 +231,18 @@ export async function startCloudBackgroundProcess(
       `Background process launcher failed with exit code ${exitCode}`,
     );
   }
+  const startedProcess: CloudBackgroundProcess = {
+    id,
+    pid: Number(started[1]),
+    startedAt: Number(started[2]),
+    label: cloudBackgroundLabel(args.label),
+    logPath: cloudBackgroundLogPath(id),
+  };
+  // Update companion health snapshot immediately (sanitized display name only).
+  void recordBackgroundProcessesSnapshot(sandbox.sandboxId, [startedProcess]);
   return {
     kind: "started",
-    process: {
-      id,
-      pid: Number(started[1]),
-      startedAt: Number(started[2]),
-      label: cloudBackgroundLabel(args.label),
-      logPath: cloudBackgroundLogPath(id),
-    },
+    process: startedProcess,
   };
 }
 
@@ -253,7 +257,9 @@ export async function listCloudBackgroundProcesses(
   if (exitCode !== 0) {
     throw new Error(`Background inventory failed with exit code ${exitCode}`);
   }
-  return parseCloudBackgroundRows(stdout);
+  const parsed = parseCloudBackgroundRows(stdout);
+  void recordBackgroundProcessesSnapshot(sandbox.sandboxId, parsed);
+  return parsed;
 }
 
 const formatStartedAt = (startedAt: number) =>

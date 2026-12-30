@@ -25,6 +25,9 @@ import {
   TimeoutError,
 } from "./e2b-errors";
 import { classifySandboxReadinessFailureSignal } from "./sandbox-readiness-failure";
+import { notifyCloudHealthWindowObserver } from "@/lib/analytics/sandbox-resource-pressure";
+import type { CloudHealthSample } from "@/lib/sandbox/cloud-health";
+import { observeConnectedSandboxHealthSnapshot } from "@/lib/sandbox/cloud-health-telemetry";
 
 const sandboxHealthLogger = createRetryLogger("sandbox-health");
 
@@ -43,6 +46,9 @@ const metricsRefreshInFlight = new WeakMap<object, Promise<void>>();
 export function markSandboxReady(sandbox: AnySandbox): void {
   if (!isE2BSandbox(sandbox)) return;
   lastReadyAt.set(sandbox, Date.now());
+  // Keep mount and sanitized process snapshots fresh during long-running Cloud
+  // tasks without waking paused sandboxes or blocking command execution.
+  observeConnectedSandboxHealthSnapshot(sandbox);
 }
 
 /** Clear cached readiness and metrics timestamps after failure or client reset. */
@@ -64,7 +70,13 @@ export function isSandboxRecentlyReady(sandbox: AnySandbox): boolean {
 }
 
 function reportMetricsSample(
-  metrics: (SandboxResourceMetrics & { warning: string | null }) | null,
+  metrics:
+    | (SandboxResourceMetrics & {
+        warning: string | null;
+        windowSamples?: CloudHealthSample[];
+        sandboxId?: string;
+      })
+    | null,
   onResourceMetrics?: SandboxResourceMetricsObserver,
 ): void {
   if (metrics) {
@@ -73,6 +85,13 @@ function reportMetricsSample(
       source: "pre_command_health_check",
       metrics: stripWarning(metrics)!,
     });
+    if (metrics.windowSamples && metrics.windowSamples.length > 0) {
+      notifyCloudHealthWindowObserver(
+        onResourceMetrics,
+        metrics.windowSamples,
+        metrics.sandboxId,
+      );
+    }
   }
   if (metrics?.warning) {
     console.warn(
@@ -116,7 +135,14 @@ function sampleMetricsInBackground(
 async function checkSandboxMetrics(
   sandbox: AnySandbox,
   options?: { requestTimeoutMs?: number; signal?: AbortSignal },
-): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
+): Promise<
+  | (SandboxResourceMetrics & {
+      warning: string | null;
+      windowSamples?: CloudHealthSample[];
+      sandboxId?: string;
+    })
+  | null
+> {
   if (!isE2BSandbox(sandbox)) return null;
 
   try {
@@ -155,12 +181,32 @@ async function checkSandboxMetrics(
       );
     }
 
+    const windowSamples: CloudHealthSample[] = metrics
+      .map((sample) => {
+        const ts =
+          sample.timestamp instanceof Date
+            ? Date.prototype.getTime.call(sample.timestamp)
+            : NaN;
+        return {
+          timestampMs: ts,
+          cpuUsedPct: sample.cpuUsedPct,
+          cpuCount: Number.isFinite(sample.cpuCount) ? sample.cpuCount : null,
+          memUsedBytes: sample.memUsed,
+          memTotalBytes: sample.memTotal,
+          diskUsedBytes: sample.diskUsed,
+          diskTotalBytes: sample.diskTotal,
+        };
+      })
+      .filter((sample) => Number.isFinite(sample.timestampMs));
+
     return {
       cpuPct,
       memPct,
       diskPct,
       ...(Number.isSafeInteger(sampleAgeMs) && { sampleAgeMs }),
       warning: warnings.length > 0 ? warnings.join(", ") : null,
+      windowSamples,
+      sandboxId: sandbox.sandboxId,
     };
   } catch {
     // Metrics API failure shouldn't block health checks
@@ -200,7 +246,14 @@ async function checkSandboxMetricsWithTimeout(
   sandbox: AnySandbox,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
+): Promise<
+  | (SandboxResourceMetrics & {
+      warning: string | null;
+      windowSamples?: CloudHealthSample[];
+      sandboxId?: string;
+    })
+  | null
+> {
   if (!isE2BSandbox(sandbox) || signal?.aborted) return null;
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
