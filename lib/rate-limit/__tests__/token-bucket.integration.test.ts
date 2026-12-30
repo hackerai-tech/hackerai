@@ -2811,6 +2811,7 @@ describe("token-bucket async functions", () => {
           400_000,
           expect.any(Number),
           30 * 24 * 60 * 60,
+          "user-123",
           30 * 24 * 60 * 60 * 1000,
         ],
       );
@@ -3026,13 +3027,12 @@ describe("token-bucket async functions", () => {
         cleared: 0,
         refreshesAtMs: 0,
         usedUntilMs: 1_790_000_000_000,
-        vacant: true,
       };
       mockHgetallFn.mockResolvedValueOnce({
         monthly: { ...record, cleared: 100_000 },
         yearly: { ...record, refreshesAtMs: 1_800_000_000_000 },
-        inherited: { ...record, cleared: 250_000 },
-        given_up: { ...record, vacant: false },
+        taken_over: { ...record, cleared: 250_000 },
+        new_member: { ...record, points: 0, cleared: 250_000 },
       });
 
       await expect(getOrgRemovedSeats("org_1")).resolves.toEqual([

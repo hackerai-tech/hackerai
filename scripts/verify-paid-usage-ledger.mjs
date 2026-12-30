@@ -383,6 +383,7 @@ try {
           400000,
           start,
           30 * 86400,
+          "carol",
           30 * day,
         );
       assert.equal(apply(), 400000);
@@ -415,6 +416,7 @@ try {
           400000,
           start,
           30 * 86400,
+          "carol",
           30 * day,
         ),
         400000,
@@ -449,6 +451,7 @@ try {
         400000,
         start,
         30 * 86400,
+        "carol",
         30 * day,
       ),
       10000,
@@ -845,150 +848,170 @@ try {
     },
   );
   const seatUsage = (name) => {
-    const keys = [`${name}:debt`, `${name}:seats`];
-    const claims = (...list) =>
-      JSON.stringify(
-        list.map(([userId, usedPoints, settledPoints]) => ({
-          userId,
-          usedPoints,
-          settledPoints,
-        })),
+    const [debtKey, seatsKey] = [`${name}:debt`, `${name}:seats`];
+    const bucket = (user) => `${name}:${user}`;
+    const settle = (lua, last, claims) =>
+      command(
+        "EVAL",
+        lua,
+        2 + claims.length,
+        debtKey,
+        seatsKey,
+        ...claims.map(([userId]) => bucket(userId)),
+        JSON.stringify(
+          claims.map(([userId, usedPoints, settledPoints]) => ({
+            userId,
+            usedPoints,
+            settledPoints,
+          })),
+        ),
+        last,
       );
     return {
-      keys,
-      leave: (user, points, refreshesAtMs = 0, recordId = user) =>
-        command(
+      keys: [debtKey, seatsKey],
+      left: (user) => Number(command("HGET", bucket(user), "tokens")),
+      use: (user, points, at = start) => {
+        const [ok] = evalLua(limitLua, bucket(user), [
+          400000,
+          30 * day,
+          at,
+          points,
+        ]);
+        assert.equal(ok, 1, `${user} must have ${points} points left`);
+      },
+      leave: (user, recordId = user) => {
+        const [tokens, refilledAt] = command(
+          "HMGET",
+          bucket(user),
+          "tokens",
+          "refilledAt",
+        );
+        return command(
           "EVAL",
           addOrgUsageLua,
           2,
-          ...keys,
+          debtKey,
+          seatsKey,
           user,
-          points,
-          refreshesAtMs,
+          400000 - tokens,
+          Number(refilledAt) + 30 * day,
           start,
           30 * 86400,
           recordId,
-        ),
-      claim: (...list) =>
-        command("EVAL", claimSeatsLua, 2, ...keys, claims(...list)),
-      release: (...list) =>
-        command("EVAL", releaseSeatsLua, 2, ...keys, claims(...list), 86400),
-      inherit: (user, allowance = 400000) =>
+        );
+      },
+      claim: (...claims) => settle(claimSeatsLua, 400000, claims),
+      release: (...claims) => settle(releaseSeatsLua, 86400, claims),
+      join: (user, at = start) =>
         command(
           "EVAL",
           seatDebtLua,
           4,
-          `${name}:${user}`,
-          keys[0],
+          bucket(user),
+          debtKey,
           `${name}:${user}:flag`,
-          keys[1],
-          allowance,
-          start,
+          seatsKey,
+          400000,
+          at,
           30 * 86400,
+          user,
           30 * day,
         ),
-      debt: () => Number(command("GET", keys[0])),
+      debt: () => Number(command("GET", debtKey)),
       open: (user) => {
-        const seat = JSON.parse(command("HGET", keys[1], user));
-        return [seat.points - seat.cleared, seat.vacant];
+        const seat = JSON.parse(command("HGET", seatsKey, user));
+        return seat.points - seat.cleared;
       },
     };
   };
   await check("a returning member's usage is recorded once per cycle", () => {
-    const usage = seatUsage("return");
-    usage.leave("bob", 300000);
-    usage.leave("bob", 400000);
-    assert.equal(usage.debt(), 400000);
-    assert.deepEqual(usage.open("bob"), [400000, true]);
+    const team = seatUsage("return");
+    team.use("bob", 300000);
+    team.leave("bob");
+    team.use("bob", 100000);
+    team.leave("bob");
+    assert.equal(team.debt(), 400000);
+    assert.equal(team.open("bob"), 400000);
 
     // A refreshed allowance is new usage.
-    usage.leave("eve", 100000, start + 5 * day);
-    usage.leave("eve", 50000, start + 35 * day);
-    assert.equal(usage.debt(), 550000);
-    assert.deepEqual(usage.open("eve"), [50000, true]);
-    for (const key of usage.keys) {
+    team.use("bob", 50000, start + 31 * day);
+    team.leave("bob");
+    assert.equal(team.open("bob"), 50000);
+    for (const key of team.keys) {
       const ttl = command("TTL", key);
       assert.ok(ttl > 0 && ttl <= 30 * 86400, `${key} must expire`);
     }
   });
   await check("a deleted account's earlier usage is not counted again", () => {
-    const usage = seatUsage("deleted");
-    usage.leave("bob", 300000);
-    usage.leave("bob", 400000, 0, "deleted:1");
-    assert.equal(usage.debt(), 400000);
-    assert.deepEqual(command("HKEYS", usage.keys[1]), ["deleted:1"]);
-    assert.deepEqual(usage.open("deleted:1"), [400000, true]);
+    const team = seatUsage("deleted");
+    team.use("bob", 300000);
+    team.leave("bob");
+    team.use("bob", 100000);
+    team.leave("bob", "deleted:1");
+    assert.equal(team.debt(), 400000);
+    assert.deepEqual(command("HKEYS", team.keys[1]), ["deleted:1"]);
+    assert.equal(team.open("deleted:1"), 400000);
   });
-  await check("a seat reduction settles used seats once", () => {
-    const usage = seatUsage("claim");
-    usage.leave("bob", 400000);
-    usage.leave("eve", 200000);
-    assert.equal(usage.claim(["bob", 400000, 360000]), 1);
-    assert.equal(usage.debt(), 240000);
-    assert.deepEqual(usage.open("bob"), [40000, false]);
+  await check("a seat reduction settles a used seat once", () => {
+    const team = seatUsage("claim");
+    team.use("bob", 400000);
+    team.leave("bob");
+    team.use("eve", 200000);
+    team.leave("eve");
+    assert.equal(team.claim(["bob", 400000, 360000]), 1);
+    assert.equal(team.open("bob"), 0);
 
     // Neither a repeat nor a stale price may take effect, even in part.
-    assert.equal(usage.claim(["bob", 40000, 40000]), 0);
-    assert.equal(usage.claim(["eve", 200000, 1], ["nobody", 1, 1]), 0);
-    assert.equal(usage.claim(["eve", 199999, 1]), 0);
-    assert.equal(usage.debt(), 240000);
-    assert.deepEqual(usage.open("eve"), [200000, true]);
+    assert.equal(team.claim(["bob", 400000, 360000]), 0);
+    assert.equal(team.claim(["eve", 200000, 1], ["nobody", 1, 1]), 0);
+    assert.equal(team.claim(["eve", 199999, 1]), 0);
+    assert.equal(team.open("eve"), 200000);
+    assert.equal(team.left("eve"), 200000);
 
-    // Back on another seat, Bob owes only what the credit did not cover.
-    usage.leave("bob", 400000);
-    assert.equal(usage.debt(), 240000);
-    assert.deepEqual(usage.open("bob"), [40000, true]);
+    // Nobody inherits the settled seat, and Bob can use a seat bought back.
+    assert.equal(team.debt(), 200000);
+    assert.equal(team.left("bob"), 360000);
+    team.use("bob", 50000);
+    team.leave("bob");
+    assert.equal(team.open("bob"), 50000);
+    assert.equal(team.debt(), 250000);
   });
   await check("a rejected seat reduction restores the claimed usage", () => {
-    const usage = seatUsage("release");
-    usage.leave("bob", 400000);
-    usage.claim(["bob", 400000, 360000]);
-    usage.release(["bob", 400000, 360000]);
-    usage.release(["bob", 400000, 360000]);
-    assert.equal(usage.debt(), 400000);
-    assert.deepEqual(usage.open("bob"), [400000, true]);
+    const team = seatUsage("release");
+    const claim = ["bob", 400000, 360000];
+    team.use("bob", 400000);
+    team.leave("bob");
+    team.claim(claim);
+    team.release(claim);
+    team.release(claim);
+    assert.equal(team.debt(), 400000);
+    assert.equal(team.open("bob"), 400000);
+    assert.equal(team.left("bob"), 0);
 
     // A paid renewal in between already forgave it.
-    usage.claim(["bob", 400000, 360000]);
-    command("DEL", ...usage.keys);
-    usage.release(["bob", 400000, 360000]);
-    assert.equal(command("EXISTS", ...usage.keys), 0);
+    team.claim(claim);
+    command("DEL", ...team.keys);
+    team.release(claim);
+    assert.equal(command("EXISTS", ...team.keys), 0);
   });
-  await check("a new member takes over the most used vacant seats", () => {
-    const usage = seatUsage("inherit");
-    usage.leave("given_up", 400000);
-    usage.claim(["given_up", 400000, 100000]);
-    usage.leave("light", 50000);
-    usage.leave("heavy", 350000);
-    assert.equal(usage.inherit("carol", 380000), 380000);
-    assert.equal(usage.debt(), 320000);
-    assert.deepEqual(usage.open("heavy"), [0, true]);
-    assert.deepEqual(usage.open("light"), [20000, true]);
-    assert.deepEqual(usage.open("given_up"), [300000, false]);
+  await check("a new member is never priced on usage they inherited", () => {
+    const team = seatUsage("inherit");
+    team.use("light", 50000);
+    team.leave("light");
+    team.use("heavy", 300000);
+    team.leave("heavy");
 
-    // Pricing done before this inheritance no longer applies.
-    assert.equal(usage.claim(["heavy", 350000, 350000]), 0);
+    // Carol fills the most used seat, so pricing it no longer applies.
+    assert.equal(team.join("carol"), 350000);
+    assert.equal(team.open("heavy"), 0);
+    assert.equal(team.open("light"), 50000);
+    assert.equal(team.claim(["heavy", 300000, 300000]), 0);
 
-    assert.equal(usage.inherit("dave"), 320000);
-    assert.equal(usage.debt(), 0);
-    assert.deepEqual(usage.open("light"), [0, true]);
-    assert.deepEqual(usage.open("given_up"), [0, false]);
-  });
-  await check("inherited usage keeps the refresh date it already had", () => {
-    const usage = seatUsage("refresh");
-    usage.leave("bob", 400000, start + 2 * day);
-    assert.equal(usage.inherit("carol"), 400000);
-    assert.equal(
-      Number(command("HGET", "refresh:carol", "refilledAt")),
-      start - 28 * day,
-    );
-
-    // Usage that has refreshed since is neither inherited nor kept.
-    usage.leave("eve", 300000, start);
-    usage.leave("frank", 50000, start + day);
-    assert.equal(usage.inherit("dave"), 50000);
-    assert.equal(usage.debt(), 0);
-    assert.equal(command("HEXISTS", usage.keys[1], "eve"), 0);
+    team.use("carol", 20000);
+    team.leave("carol");
+    assert.equal(team.open("carol"), 20000);
+    // The next new member still inherits everything used on that seat.
+    assert.equal(team.debt(), 370000);
   });
   console.log(`${cases} real Redis ledger scenarios passed`);
 } finally {
