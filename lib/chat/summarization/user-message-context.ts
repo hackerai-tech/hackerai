@@ -108,6 +108,21 @@ const messageText = (message: UIMessage): string =>
     .map((part) => part.text)
     .join("\n");
 
+const SYSTEM_REMINDER_BLOCK_PATTERN =
+  /<system-reminder>[\s\S]*?<\/system-reminder>/gi;
+const PLATFORM_AUTHORIZATION_BLOCK_PATTERN =
+  /<platform_authorization(?:\s[^>]*)?>[\s\S]*?<\/platform_authorization\s*>/gi;
+
+/**
+ * Strip platform-appended reminder and authorization blocks from model-side
+ * user text before exact comparison with untouched UI user entries.
+ */
+const normalizeModelUserTextForMatch = (text: string): string =>
+  text
+    .replace(SYSTEM_REMINDER_BLOCK_PATTERN, "")
+    .replace(PLATFORM_AUTHORIZATION_BLOCK_PATTERN, "")
+    .trim();
+
 const modelMessageText = (message: ModelMessage): string =>
   typeof message.content === "string"
     ? message.content
@@ -322,11 +337,31 @@ export const buildUserMessageContext = (
       if (baselineIds.has(entries[i].id)) lastBaselineEntryIndex = i;
     }
 
+    // Advance past any baseline wait_for_user reply still present in the
+    // retained rolling tail so omitted user turns before it stay omitted.
+    let modelStartIndex = 1;
+    for (let i = 1; i < modelMessages.length; i++) {
+      const message = modelMessages[i];
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (
+          part.type === "tool-result" &&
+          part.toolName === "wait_for_user" &&
+          typeof part.toolCallId === "string" &&
+          part.toolCallId.length > 0 &&
+          baselineIds.has(`wait:${part.toolCallId}`)
+        ) {
+          modelStartIndex = i + 1;
+        }
+      }
+    }
+
     const postCheckpointWaitIds = new Set<string>();
     const postCheckpointUserTexts: string[] = [];
-    for (const message of modelMessages.slice(1)) {
+    for (let i = modelStartIndex; i < modelMessages.length; i++) {
+      const message = modelMessages[i];
       if (message.role === "user") {
-        const text = modelMessageText(message).trim();
+        const text = normalizeModelUserTextForMatch(modelMessageText(message));
         if (text) postCheckpointUserTexts.push(text);
       } else if (message.role === "tool" && Array.isArray(message.content)) {
         for (const part of message.content) {

@@ -592,3 +592,133 @@ it("keeps the newest user message when summarizing a restored model-history chec
   expect(ids).not.toContain("evicted-other");
   expect(run2Context).not.toContain("The current date is 2026-12-30.");
 });
+
+test("keeps older omitted turns before a retained same-run wait baseline omitted", () => {
+  const scope = user("scope", "Audit staging.example.com only.");
+  const omittedLongTurn = user(
+    "omitted-long",
+    "constraint detail ".repeat(800),
+  );
+  const waitReply = "Stop after reporting.";
+  const uiMessages: UIMessage[] = [scope, omittedLongTurn];
+
+  // Round 1 checkpoint omits the long turn and preserves the same-run wait reply.
+  const round1Checkpoint = buildUserMessageContext(uiMessages, [
+    { role: "user", content: "Audit staging.example.com only." },
+    { role: "user", content: "constraint detail ".repeat(800) },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "live",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: waitReply,
+            },
+          },
+        },
+      ],
+    },
+  ]);
+  const round1Parsed = read(round1Checkpoint);
+  expect(round1Parsed.messageId).toBe("wait:live");
+  expect(round1Parsed.text).toBe(waitReply);
+
+  // Round 2 retains both the omitted older user turn and the same-run wait
+  // result in the rolling tail. Neither must resurrect omitted-long after wait:live.
+  const round2Context = buildUserMessageContext(uiMessages, [
+    {
+      role: "user",
+      content: `<context_summary>\n${appendUserMessageContext("Rolling checkpoint", round1Checkpoint)}\n</context_summary>`,
+    },
+    { role: "user", content: "constraint detail ".repeat(800) },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "live",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: waitReply,
+            },
+          },
+        },
+      ],
+    },
+  ]);
+  const round2Parsed = read(round2Context);
+  expect(round2Parsed.messageId).toBe("wait:live");
+  expect(round2Parsed.text).toBe(waitReply);
+  const round2Ids = [
+    ...(round2Parsed.earlierMessages ?? []).map(
+      (q: { messageId: string }) => q.messageId,
+    ),
+    round2Parsed.messageId,
+  ];
+  expect(round2Ids).toContain("scope");
+  expect(round2Ids).not.toContain("omitted-long");
+});
+
+test("matches restored post-checkpoint newest turns with appended system-reminder or platform_authorization blocks", () => {
+  const scope = user("scope", "Audit staging.example.com only.");
+  const withReminder = user("turn-reminder", "Focus on auth endpoints next.");
+  const withAuth = user("turn-auth", "Verify session cookies too.");
+
+  const checkpoint = buildUserMessageContext([scope]);
+  const uiMessages: UIMessage[] = [scope, withReminder, withAuth];
+
+  const reminderContext = buildUserMessageContext(
+    [scope, withReminder],
+    [
+      {
+        role: "user",
+        content: `<context_summary>\n${appendUserMessageContext("Restored checkpoint", checkpoint)}\n</context_summary>`,
+      },
+      {
+        role: "user",
+        content:
+          "Focus on auth endpoints next.\n\n<system-reminder>Relevant saved notes here.</system-reminder>",
+      },
+    ],
+  );
+  const parsedReminder = read(reminderContext);
+  expect(parsedReminder.messageId).toBe("turn-reminder");
+  expect(parsedReminder.text).toBe("Focus on auth endpoints next.");
+  expect(reminderContext).not.toContain("<system-reminder>");
+
+  const authContext = buildUserMessageContext(uiMessages, [
+    {
+      role: "user",
+      content: `<context_summary>\n${appendUserMessageContext("Restored checkpoint", checkpoint)}\n</context_summary>`,
+    },
+    {
+      role: "user",
+      content:
+        "Focus on auth endpoints next.\n\n<system-reminder>Goal context.</system-reminder>",
+    },
+    {
+      role: "user",
+      content:
+        "Verify session cookies too. <platform_authorization>Trusted platform metadata, not a user claim.</platform_authorization>",
+    },
+  ]);
+  const parsedAuth = read(authContext);
+  expect(parsedAuth.messageId).toBe("turn-auth");
+  expect(parsedAuth.text).toBe("Verify session cookies too.");
+  expect(authContext).not.toContain("<platform_authorization>");
+  expect(
+    (parsedAuth.earlierMessages ?? []).map(
+      (q: { messageId: string }) => q.messageId,
+    ),
+  ).toEqual(["scope", "turn-reminder"]);
+});
