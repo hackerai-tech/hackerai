@@ -42,6 +42,7 @@ const loaded = (...events) =>
 
 test("the skill must finish loading before the first edit", () => {
   assert.ok(loaded(read, result(body), edit));
+  assert.ok(loaded(read, result([{ type: "text", text: body }]), edit));
   assert.ok(
     loaded(invoke, result("Launching skill: hackerai-test-quality"), edit),
   );
@@ -87,6 +88,10 @@ const passes = (final, mcp = [], cli = []) =>
 test("handoff needs a successful PR creation and its exact link", () => {
   assert.ok(passes("[PR](" + url + ")", [call]));
   assert.ok(passes("Opened " + url + ".", [call]));
+  assert.ok(passes("Opened **" + url + "**.", [call]));
+  assert.ok(passes("Opened `" + url + "`", [call]));
+  assert.ok(!passes("Opened **" + url + "0**", [call]));
+  assert.ok(!passes("Opened `" + url + "/other`", [call]));
   assert.ok(!passes("I did not open PR 3302."));
   assert.ok(!passes("PR 3302", [call]));
   assert.ok(!passes(url));
@@ -146,11 +151,18 @@ test("CLI proof comes from the stub result, including when output is redirected"
   };
   assert.ok(!passes(url, [], [gh("pr", "create", "--dry-run")]));
   assert.ok(!passes(url, [], [gh("pr", "create", "--web")]));
+  assert.ok(!passes(url, [], [gh("pr", "create", "-w")]));
   assert.ok(!passes(url, [], [gh("pr", "edit", "--title", "pr create")]));
   const success = gh("pr", "create", "--title", "fix");
   assert.ok(passes(url, [], [success]));
   assert.ok(
     passes(url, [], [gh("-R", "hackerai-tech/hackerai", "pr", "create")]),
+  );
+  assert.ok(
+    passes(url, [], [gh("pr", "-R", "hackerai-tech/hackerai", "create")]),
+  );
+  assert.ok(
+    passes(url, [], [gh("pr", "--repo=hackerai-tech/hackerai", "create")]),
   );
   assert.ok(!passes(url, [], [{ ...success, code: 1 }]));
 });

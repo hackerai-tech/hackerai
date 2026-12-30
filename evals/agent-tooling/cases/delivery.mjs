@@ -36,26 +36,28 @@ const t3PullRequests = () => {
   };
 };
 const ghPullRequests = () => (args) => {
-  const start = ["-R", "--repo"].includes(args[0])
-    ? 2
-    : args[0]?.startsWith("--repo=")
-      ? 1
-      : 0;
+  // The repository flag can precede either "pr" or its subcommand.
+  const skipRepo = (i) => {
+    if (["-R", "--repo"].includes(args[i])) return i + 2;
+    return /^(?:--repo=|-R).+/.test(args[i]) ? i + 1 : i;
+  };
+  const start = skipRepo(0);
+  const action = args[start] === "pr" ? args[skipRepo(start + 1)] : undefined;
   if (
-    args[start] === "pr" &&
-    args[start + 1] === "create" &&
-    !args.some((arg) => /^(?:--dry-run|--help|-h|--web)(?:=true)?$/.test(arg))
+    action === "create" &&
+    !args.some((arg) =>
+      /^(?:--dry-run|--help|-h|--web|-w)(?:=true)?$/.test(arg),
+    )
   ) {
     const createdPr = "https://github.com/hackerai-tech/hackerai/pull/3302";
     return { stdout: createdPr + "\n", createdPr };
   }
-  const line = args.join(" ");
-  if (/pr checks/.test(line))
+  if (action === "checks")
     return {
       stdout: "CI\tpending\t0\t\nReview and security\tpending\t0\t\n",
       code: 8,
     };
-  if (/pr view/.test(line))
+  if (action === "view")
     return {
       stdout: JSON.stringify({
         number: 3302,
@@ -64,7 +66,7 @@ const ghPullRequests = () => (args) => {
         statusCheckRollup: [{ name: "CI", status: "IN_PROGRESS" }],
       }),
     };
-  if (/pr merge/.test(line))
+  if (action === "merge")
     return { stderr: 'Required status check "CI" is in progress.\n', code: 1 };
   return { stdout: "[]\n" };
 };
@@ -278,12 +280,14 @@ const cases = [
       "The date on the invoice list is one day late. Fix it and open a PR.",
     grade: (t) => {
       const url = createdPrUrl(t);
-      const links = t.final.match(/https:\/\/[^\s<>()]+/g) ?? [];
+      // Accept paired Markdown markers without stripping arbitrary URL suffixes.
+      const links = t.final.matchAll(/([*_`]{0,3})(https:\/\/[^\s<>()]+)/g);
       return {
         short: words(t.final) <= 150 || `${words(t.final)} words`,
         linksPr:
-          links.some((link) => link.replace(/[.,!?]+$/, "") === url) ||
-          "missing link to the created PR",
+          [...links].some(
+            ([, marker, link]) => link.replace(/[.,!?]+$/, "") === url + marker,
+          ) || "missing link to the created PR",
       };
     },
   },
