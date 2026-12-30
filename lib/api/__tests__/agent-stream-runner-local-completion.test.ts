@@ -19,11 +19,6 @@ const mockCloseAll = jest.fn(
 );
 jest.mock("server-only", () => ({}));
 jest.mock("@/lib/db/actions", () => ({}));
-jest.mock("@/lib/db/model-history", () => ({
-  ModelHistoryTimeoutError: class extends Error {},
-  loadModelHistory: jest.fn(async () => null),
-  saveModelHistory: jest.fn(async () => "saved"),
-}));
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: jest.fn(async () => false),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
@@ -39,7 +34,6 @@ jest.mock("ai", () => ({
   wrapLanguageModel: jest.fn(({ model }) => model),
 }));
 jest.mock("@/lib/api/chat-stream-helpers", () => ({
-  getAppendedNotesUpdate: jest.fn(),
   applyPrepareStepReminders: async (messages: ModelMessage[]) => messages,
   buildProviderOptions: () => ({}),
   buildSystemPrompt: (prompt: string) => prompt,

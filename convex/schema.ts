@@ -630,7 +630,9 @@ export default defineSchema({
     envelope: v.string(),
   }).index("by_user_and_saved_login", ["user_id", "saved_login_id"]),
 
-  // Backend-only bounded replay state. Never copied into shared/branched chats.
+  // Leftover rows from the saved model history pilot, stopped October 5, 2026.
+  // Nothing reads or adds them. They hold chat content, so edits and deletes
+  // must keep clearing them until the rows and this table are removed.
   model_history: defineTable({
     chat_id: v.string(),
     revision: v.number(),

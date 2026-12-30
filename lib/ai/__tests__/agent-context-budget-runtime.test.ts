@@ -25,12 +25,6 @@ const mockFallbackSlugs = jest.fn((): string[] => []);
 const mockFlag = jest.fn(async () => false);
 
 jest.mock("server-only", () => ({}));
-jest.mock("@/lib/db/model-history", () => ({
-  ModelHistoryTimeoutError: jest.requireActual("@/lib/db/model-history")
-    .ModelHistoryTimeoutError,
-  loadModelHistory: jest.fn(async () => null),
-  saveModelHistory: jest.fn(),
-}));
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: () => mockFlag(),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
@@ -52,7 +46,6 @@ jest.mock("ai", () => ({
   wrapLanguageModel: jest.fn(({ model }) => model),
 }));
 jest.mock("@/lib/api/chat-stream-helpers", () => ({
-  getAppendedNotesUpdate: jest.fn(),
   applyPrepareStepReminders: async (messages: ModelMessage[]) => messages,
   buildProviderOptions: () => ({}),
   buildSystemPrompt: (prompt: string) => prompt,

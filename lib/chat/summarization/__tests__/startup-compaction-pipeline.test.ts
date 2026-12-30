@@ -625,7 +625,6 @@ describe("startup compaction through the real AI SDK", () => {
         boundary: {
           route: DEEPSEEK_1017,
           checkpoint: null,
-          historyEnabled: false,
           projection: prefix.messages,
         },
         parentSignal: new AbortController().signal,

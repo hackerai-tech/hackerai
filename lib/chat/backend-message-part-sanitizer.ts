@@ -8,7 +8,7 @@
  *   Anthropic/Gemini/OpenAI multi-turn prompt continuity requires them.
  * - NEVER strip `data-agent-steer`: steers become user turns in model history.
  * - Stripping shape MUST remain identical to `chat-processor.ts` so
- *   `lib/chat/model-history.ts` `canonicalSourceJson` digests never drift.
+ *   `lib/chat/message-digests.ts` `sourceMessageDigests` never drift.
  */
 
 export const BACKEND_UI_ONLY_PART_TYPES = new Set<string>([

@@ -8,7 +8,6 @@ import { convertToModelMessagesWithSteers } from "@/lib/chat/agent-steer-model-m
 import {
   AGENT_BROWSER_EXTENDED_GUIDANCE,
   getSandboxBrowserGuidance,
-  messagesContainExtendedBrowserGuidance,
   messagesNeedExtendedBrowserGuidance,
 } from "@/lib/ai/browser-guidance";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
@@ -54,7 +53,6 @@ import {
   isDeepSeekFlashLogicalModelKey,
   DEEPSEEK_1017_SLUG,
   isDeepSeekFlashRoute,
-  isDeepSeekFlashRouteServedModelId,
   FLASH_PRIMARY_HEADER,
   DEEPSEEK_1214_SLUG,
   normalizeFlashSnapshot,
@@ -110,7 +108,6 @@ import {
  */
 
 import {
-  asSchema,
   streamText,
   type LanguageModel,
   type ModelMessage,
@@ -119,35 +116,8 @@ import {
   type ToolSet,
 } from "ai";
 import { randomUUID } from "crypto";
-import {
-  ModelHistoryReplay,
-  MODEL_HISTORY_FLAG,
-  historyDigest,
-  sourceMessageDigests,
-  parseModelHistory,
-  restoreModelHistory,
-  isReplayableTextHistory,
-  prepareReplayAuthorization,
-  type ModelHistorySnapshot,
-} from "@/lib/chat/model-history";
-import {
-  loadModelHistory,
-  saveModelHistory,
-  ModelHistoryTimeoutError,
-} from "@/lib/db/model-history";
-import {
-  getPostHogBooleanFlagDecisionForUser,
-  phLogger,
-} from "@/lib/posthog/server";
-import {
-  cacheHistoryProperties,
-  sampleCacheHistoryStart,
-  type CacheHistoryTelemetry,
-} from "@/lib/analytics/cache-history";
-import {
-  getAppendedNotesUpdate,
-  type NoteInjectionOpts,
-} from "./chat-stream-helpers";
+import { phLogger } from "@/lib/posthog/server";
+import type { NoteInjectionOpts } from "./chat-stream-helpers";
 import { createOpenRouterCacheSessionId } from "@/lib/ai/openrouter-cache-session";
 import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
 import {
@@ -436,24 +406,6 @@ export const resolveAgentModelAfterSummarization = (
   return modelName;
 };
 
-const isCacheStableHistoryRoute = (modelId: string): boolean =>
-  modelId.startsWith("deepseek/deepseek-v4") ||
-  modelId.startsWith("amazon/ergo-1.0") ||
-  modelId.startsWith("x-ai/grok-4.6");
-
-const isSameHistoryRouteModel = (
-  responseModelId: string,
-  historyRoute: string,
-): boolean => {
-  if (responseModelId === historyRoute) return true;
-  if (responseModelId.startsWith(`${historyRoute}-`)) return true;
-  // The logical Flash route may be served by either DeepSeek snapshot.
-  return (
-    isDeepSeekFlashRouteServedModelId(historyRoute) &&
-    isDeepSeekFlashRouteServedModelId(responseModelId)
-  );
-};
-
 export const resolveAgentModelForImageToolResults = (
   modelName: string,
   mode: ChatMode,
@@ -562,7 +514,8 @@ export type AgentStreamState = {
   preparedCompaction?: PreparedRollingCompaction;
   /** Compaction cycle that already had its one opportunity, across retries. */
   preparedCompactionCycle?: number;
-  cacheHistoryTelemetry?: CacheHistoryTelemetry;
+  /** Joins this run's compaction events to its `hackerai-agent_run` receipt. */
+  compactionRunId?: string;
   /** Current UI messages fed into the model; updated each prepareStep. */
   finalMessages: UIMessage[];
   /** UI history before injected reminders/notes, kept for source-derived checkpoints. */
@@ -2036,7 +1989,6 @@ export async function createAgentStream(
     },
   });
   let latestToolCallBatchSplitCount = 0;
-  let trustedHistoryPrefix: ModelMessage[] = [];
   const hasPlatformAnnotationContext = () =>
     ctx.platformAuthorized || state.hasCompletedAbliterationStep;
   let toolSchemaInputEstimate: Promise<number> | undefined;
@@ -2143,19 +2095,12 @@ export async function createAgentStream(
       repairedMessages = repair.messages as ModelMessage[];
     }
 
-    const messagesWithAuthorization = historyEnabled
-      ? prepareReplayAuthorization(
-          repairedMessages,
-          trustedHistoryPrefix,
-          hasPlatformAnnotationContext(),
-          effectiveModelName,
-        )
-      : preparePlatformAuthorizationForModel(
-          repairedMessages,
-          hasPlatformAnnotationContext(),
-          effectiveModelName,
-          state.annotatedUserMessages,
-        );
+    const messagesWithAuthorization = preparePlatformAuthorizationForModel(
+      repairedMessages,
+      hasPlatformAnnotationContext(),
+      effectiveModelName,
+      state.annotatedUserMessages,
+    );
 
     const requestModelId =
       ctx.trackedProvider.languageModel(effectiveModelName).modelId;
@@ -2250,7 +2195,6 @@ export async function createAgentStream(
           : compactionAttempts.pendingInputEstimate;
       await repriceFinish(effectiveModelName, inputTokens);
     }
-    if (historyEnabled) trustedHistoryPrefix = structuredClone(prepared);
     return prepared;
   };
   let rejectedRequestSource:
@@ -2395,9 +2339,7 @@ export async function createAgentStream(
         abortSignal,
         ensureSandbox: ctx.ensureSandbox,
         systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
-        chatSystemPrompt: historyEnabled
-          ? frozenSystemPrompt
-          : ctx.currentSystemPrompt + cloudNetworkSection,
+        chatSystemPrompt: ctx.currentSystemPrompt + cloudNetworkSection,
         maxTokens: activeContextBudget,
         providerPromptPressure: {
           reason: "provider_request_rejected",
@@ -2484,8 +2426,6 @@ export async function createAgentStream(
     // the retried provider call before deciding whether it cleared pressure.
     // Keep the canonical transcript untouched. Future SDK steps project from
     // this checkpoint, so already completed tools are not submitted again.
-    historyEnabled = false;
-    historyReplay.reset();
     rollingContextCheckpoint = {
       // Keep notes as separate messages so subsequent projection recognizes
       // them and does not inject the same private update twice.
@@ -2686,7 +2626,6 @@ export async function createAgentStream(
   if (recoveredContext) initialSerializedMessages = recoveredContext;
   else state.providerRecoveryContext = undefined;
   const initialModelInfo = getEffectiveModelInfo();
-  const historyRoute = initialModelInfo.languageModel.modelId ?? "";
   const cloudNetworkPrompt = async () =>
     (await ctx.cloudNetworkPrompt?.()) ?? "";
   const sandboxBrowserPrompt = () =>
@@ -2695,149 +2634,14 @@ export async function createAgentStream(
       : "";
   let cloudNetworkSection = await cloudNetworkPrompt();
   let runtimePromptTokens = safeCountTokens(cloudNetworkSection);
-  const historyEligible =
-    !recoveredContext &&
-    isCacheStableHistoryRoute(historyRoute) &&
-    isReplayableTextHistory(initialSerializedMessages);
-  const historyDecision = historyEligible
-    ? await getPostHogBooleanFlagDecisionForUser(MODEL_HISTORY_FLAG, ctx.userId)
-    : null;
-  let historyEnabled = historyEligible && historyDecision === true;
-  const firstAttempt = !state.cacheHistoryTelemetry;
-  const telemetryRunId =
-    state.cacheHistoryTelemetry?.runId ??
-    ctx.usageTracker.usageSettlementId ??
-    randomUUID();
-  const historyTelemetry = (state.cacheHistoryTelemetry ??= {
-    runId: telemetryRunId,
-    eligible: historyEligible,
-    assignment: !historyEligible
-      ? "ineligible"
-      : historyDecision === null
-        ? "unavailable"
-        : historyDecision
-          ? "treatment"
-          : "control",
-    model: historyRoute,
-    startedAt: Date.now(),
-    sampled: historyEligible && sampleCacheHistoryStart(telemetryRunId),
-    attempts: 0,
-    exposures: 0,
-    restores: 0,
-    load: "not_attempted",
-    save: "not_attempted",
-  });
-  historyTelemetry.attempts++;
-  // One sampled start per eligible request, independent of treatment assignment.
-  // Retries and tool steps never emit another start. Terminal events remain unsampled.
-  if (firstAttempt && historyTelemetry.sampled)
-    phLogger.event("cache_history_run_started", {
-      userId: ctx.userId,
-      chat_id: ctx.chatId,
-      trigger_run_id: ctx.triggerRunId,
-      mode: ctx.mode,
-      ...cacheHistoryProperties(historyTelemetry),
-    });
-  const historyReplay = new ModelHistoryReplay();
-  let historyRevision: number | undefined;
-  let sourceModelMessages: ModelMessage[] = [];
-  let frozenSystemPrompt = ctx.currentSystemPrompt + cloudNetworkSection;
-  // All non-date prompt changes (including authorization/customization) invalidate replay.
-  let historyIdentity = "";
-  let sourceResponseCursor = 0;
-  let historyRestored = false;
-  let loadingHistory = false;
-  if (historyEnabled) {
-    try {
-      const schemas = await Promise.all(
-        Object.entries(ctx.tools).map(async ([name, tool]) => ({
-          name,
-          description: tool.description,
-          schema: await asSchema(tool.inputSchema).jsonSchema,
-          type: tool.type,
-          strict: tool.strict,
-          inputExamples: tool.inputExamples,
-          providerOptions: tool.providerOptions,
-        })),
-      );
-      historyIdentity = historyDigest({
-        version: 1,
-        model: historyRoute,
-        ...(initialModelInfo.modelName === GROK_4_6_BEDROCK_MODEL_KEY && {
-          explicitCache: true,
-        }),
-        mode: ctx.mode,
-        subscription: ctx.subscription,
-        authorization: hasPlatformAnnotationContext(),
-        notesEnabled: ctx.noteInjectionOpts.shouldIncludeNotes,
-        system: (ctx.currentSystemPrompt + cloudNetworkSection).replace(
-          /^The current date is .+$/m,
-          "The current date is <session-date>.",
-        ),
-        tools: schemas,
-      });
-      sourceModelMessages = await convertToModelMessagesWithSteers(
-        state.sourceUiMessages ?? state.finalMessages,
-        { tools: promptSerializationTools },
-      );
-      loadingHistory = true;
-      const stored = await loadModelHistory(ctx.chatId, ctx.userId);
-      loadingHistory = false;
-      historyRevision = stored?.revision;
-      const snapshot = parseModelHistory(stored?.payload ?? null);
-      const restored = restoreModelHistory(
-        snapshot,
-        historyIdentity,
-        sourceModelMessages,
-        initialSerializedMessages,
-      );
-      historyTelemetry.load = !stored?.payload
-        ? "missing"
-        : !snapshot
-          ? "invalid"
-          : restored
-            ? "restored"
-            : "invalidated";
-      if (restored && snapshot) {
-        historyTelemetry.restores++;
-        historyRestored = true;
-        initialSerializedMessages = restored;
-        frozenSystemPrompt = snapshot.system;
-        trustedHistoryPrefix = structuredClone(snapshot.messages);
-        if (snapshot.system !== ctx.currentSystemPrompt + cloudNetworkSection) {
-          const date = ctx.currentSystemPrompt.match(
-            /^The current date is .+$/m,
-          )?.[0];
-          initialSerializedMessages = historyReplay.append(
-            initialSerializedMessages,
-            "date",
-            date,
-          );
-        }
-      }
-      if (restored) {
-        // A resumed prefix may contain stale notes, including notes since deleted.
-        // Fresh histories already receive notes from their caller.
-        initialSerializedMessages = historyReplay.append(
-          initialSerializedMessages,
-          "notes",
-          await getAppendedNotesUpdate([], ctx.noteInjectionOpts, true),
-        );
-      }
-    } catch (error) {
-      // Missing deployment/schema/storage is a control fallback, not a chat failure.
-      if (loadingHistory)
-        historyTelemetry.load =
-          error instanceof ModelHistoryTimeoutError ? "timeout" : "error";
-      historyTelemetry.fallback = "initialization";
-      historyEnabled = false;
-    }
-  }
-  let lastHistoryRequest: ModelMessage[] | undefined;
+  // Shared by the run's compaction events and its `hackerai-agent_run` receipt.
+  // Provider retries reuse the state, so the ID stays stable for the whole run.
+  const compactionRunId = (state.compactionRunId ??=
+    ctx.usageTracker.usageSettlementId ?? randomUUID());
   const compactionPolicy = (state.compactionPolicy ??=
     new CompactionModelPolicy({
       userId: ctx.userId,
-      runId: telemetryRunId,
+      runId: compactionRunId,
       chatId: ctx.chatId,
       mode: ctx.mode,
       subscription: ctx.subscription,
@@ -2851,37 +2655,9 @@ export async function createAgentStream(
           ctx.usageTracker,
         ),
     }));
-  let lastHistoryResponseCursor = 0;
-  let pendingHistorySave:
-    | {
-        sourceBase: ModelMessage[];
-        sourceResponseCursor: number;
-        lastHistoryRequest: ModelMessage[];
-        lastHistoryResponseCursor: number;
-        responseMessages: ModelMessage[];
-      }
-    | undefined;
-  let historyExposed = false;
-  const exposeHistory = () => {
-    if (historyExposed || !historyEnabled) return;
-    historyExposed = true;
-    historyTelemetry.exposures++;
-    phLogger.event("cache_stable_history_exposed", {
-      userId: ctx.userId,
-      chat_id: ctx.chatId,
-      mode: ctx.mode,
-      model: historyRoute,
-      variant: "v1",
-      replay_restored: historyRestored,
-      trigger_run_id: ctx.triggerRunId,
-      ...cacheHistoryProperties(historyTelemetry),
-    });
-  };
   const requestSystemPrompt = (name: string) =>
     buildSystemPrompt(
-      historyEnabled
-        ? frozenSystemPrompt
-        : ctx.currentSystemPrompt + cloudNetworkSection,
+      ctx.currentSystemPrompt + cloudNetworkSection,
       name,
       ctx.trackedProvider.languageModel(name).modelId,
     );
@@ -3080,7 +2856,6 @@ export async function createAgentStream(
       }
       if (!abortSignal.aborted && !countMaxAdapterCalls)
         ctx.usageTracker.recordModelCall?.();
-      exposeHistory();
       reportMemoryActivity({ operation: "provider_stream" });
       ctx.onModelStreamStart?.();
       if (!abortSignal.aborted && !countMaxAdapterCalls)
@@ -3204,16 +2979,7 @@ export async function createAgentStream(
         compactedPrefixLength?: number,
       ): ModelMessage[] =>
         projectHandoffNotes(messages, handoffNotes, compactedPrefixLength);
-      if (handoffNotes.length && historyEnabled) {
-        historyEnabled = false;
-        historyReplay.reset();
-      }
-      const nextCloudNetwork = await cloudNetworkRead;
-      if (nextCloudNetwork !== cloudNetworkSection && historyEnabled) {
-        historyEnabled = false;
-        historyReplay.reset();
-      }
-      cloudNetworkSection = nextCloudNetwork;
+      cloudNetworkSection = await cloudNetworkRead;
       runtimePromptTokens = safeCountTokens(cloudNetworkSection);
       // Deliver dynamic sandbox browser guidance (e.g. v12/v13 once E2B boots)
       // and extended browser details (when browser automation is active) as
@@ -3274,8 +3040,7 @@ export async function createAgentStream(
       };
       // The runtime checkpoint asks the model to keep working, so it never
       // joins an active wrap-up. Append it as a trailing user message rather
-      // than mutating the system prompt so prefix caching stays intact, and
-      // keep it out of historyReplay commits and saved replay snapshots.
+      // than mutating the system prompt so prefix caching stays intact.
       let checkpointNotice =
         ctx.mode === "agent" &&
         !abortSignal.aborted &&
@@ -3303,28 +3068,18 @@ export async function createAgentStream(
       preparedRepeatedToolOutputRecovery = undefined;
       contextBudgetStepIndex = generationStepIndex;
       const rawModelMessages = messages as ModelMessage[];
-      if (
-        historyEnabled &&
-        (getEffectiveModelInfo(generationStepIndex).languageModel.modelId !==
-          historyRoute ||
-          !isReplayableTextHistory(rawModelMessages))
-      ) {
-        historyTelemetry.fallback = "route_or_content";
-        historyEnabled = false;
-        historyReplay.reset();
-      }
-      const projectedModelMessages = historyEnabled
-        ? historyReplay.project(rawModelMessages)
-        : buildRollingModelMessages(rawModelMessages, rollingContextCheckpoint);
+      const projectedModelMessages = buildRollingModelMessages(
+        rawModelMessages,
+        rollingContextCheckpoint,
+      );
       let rollingModelMessages = projectedModelMessages;
       // Anchor private notes before image elision changes prior tool messages.
       rollingModelMessages = withHandoffNotes(rollingModelMessages);
-      if (!historyEnabled)
-        rollingModelMessages = limitModelImageToolResults(
-          rollingModelMessages as Array<Record<string, unknown>>,
-          undefined,
-          modelPruneCheckpoint,
-        ).messages as ModelMessage[];
+      rollingModelMessages = limitModelImageToolResults(
+        rollingModelMessages as Array<Record<string, unknown>>,
+        undefined,
+        modelPruneCheckpoint,
+      ).messages as ModelMessage[];
       const forceFinishStep =
         budgetFinishDecision !== undefined ||
         generationStepIndex >= configuredMaxSteps ||
@@ -3394,8 +3149,7 @@ export async function createAgentStream(
             };
           }
         }
-        // Replay commits the unannotated prefix before appending this notice.
-        return historyEnabled ? input : withRuntimeCheckpoint(input);
+        return withRuntimeCheckpoint(input);
       };
       const finishCallSettings = () => {
         // A blocked parent keeps its mandatory wait. Preserve the existing
@@ -3437,9 +3191,7 @@ export async function createAgentStream(
           : [...activeTools, "wait_for_agents"];
       };
       try {
-        const pruneResult = historyEnabled
-          ? { prunedCount: 0, messages: state.finalMessages }
-          : pruneToolOutputs(state.finalMessages);
+        const pruneResult = pruneToolOutputs(state.finalMessages);
         if (pruneResult.prunedCount > 0) {
           state.transcriptSourceMessages ??= state.finalMessages;
           state.finalMessages = pruneResult.messages;
@@ -3483,43 +3235,17 @@ export async function createAgentStream(
         const withRecoveryNudge = (messages: ModelMessage[]): ModelMessage[] =>
           !loopRecovery.nudge
             ? messages
-            : historyEnabled
-              ? historyReplay.append(messages, "recovery", loopRecovery.nudge)
-              : [...messages, { role: "user", content: loopRecovery.nudge }];
-        const prepareMessagesWithRuntimeCheckpoint = async (
+            : [...messages, { role: "user", content: loopRecovery.nudge }];
+        const prepareMessagesWithRuntimeCheckpoint = (
           baseMessages: ModelMessage[],
           modelName: string,
-          options?: {
-            commitHistory?: boolean;
-            updateResponseCursor?: boolean;
-          },
-        ): Promise<ModelMessage[]> => {
-          const committedMessages = await prepareProviderMessages(
+        ): Promise<ModelMessage[]> =>
+          prepareProviderMessages(
             baseMessages,
             modelName,
             true,
             prepareStepNotices,
           );
-          if (historyEnabled) {
-            if (options?.commitHistory) {
-              // prepareProviderMessages just cloned `committedMessages` into
-              // `trustedHistoryPrefix`; reuse that isolated snapshot across
-              // replay checkpointing and save tracking instead of cloning twice more.
-              historyReplay.commit(
-                trustedHistoryPrefix,
-                rawModelMessages.length,
-                { clone: false },
-              );
-              lastHistoryRequest = trustedHistoryPrefix;
-              if (options.updateResponseCursor) {
-                lastHistoryResponseCursor =
-                  rawModelMessages.length - initialModelMessages.length;
-              }
-            }
-            return withRuntimeCheckpoint(committedMessages);
-          }
-          return committedMessages;
-        };
         const providerPromptPressure = getProviderPromptPressure(
           rollingModelMessages,
           {
@@ -3602,7 +3328,6 @@ export async function createAgentStream(
         const preparedBoundary = (): PreparedCompactionBoundary => ({
           route: effectiveModelInfo.modelName,
           checkpoint: rollingContextCheckpoint,
-          historyEnabled,
           projection: projectedModelMessages,
         });
         /**
@@ -3678,11 +3403,11 @@ export async function createAgentStream(
           ) => {
             reportPreparedCompactionStart(
               ctx.userId,
-              telemetryRunId,
+              compactionRunId,
               promptVariant,
             );
             if (promptVariant) {
-              exposePreparedPrompt(ctx.userId, promptVariant, telemetryRunId);
+              exposePreparedPrompt(ctx.userId, promptVariant, compactionRunId);
             }
             return generatePreparedRollingSummary({
               prefix,
@@ -3714,7 +3439,7 @@ export async function createAgentStream(
             report: (receipt) =>
               reportPreparedCompaction({
                 userId: ctx.userId,
-                runId: telemetryRunId,
+                runId: compactionRunId,
                 ...receipt,
               }),
             promptVariant,
@@ -3756,11 +3481,7 @@ export async function createAgentStream(
         // Records the value only when a gate actually evaluates it: the
         // short-circuited rolling comparison or the startup durable check.
         const rollingCheckInputTokens = async (): Promise<number> => {
-          // History replay sends its exact unpruned projection unless it
-          // compacts, so only the ordinary send measures the pruned one.
-          const sendMessages = historyEnabled
-            ? rollingModelMessages
-            : prunedSendMessages();
+          const sendMessages = prunedSendMessages();
           // The route-aware send guard counts parsed-file annotations attached
           // to the prepared request and the memoized tool schema estimate.
           // Count both here so compaction triggers before that guard fails.
@@ -3807,7 +3528,6 @@ export async function createAgentStream(
           routeAwareContext &&
           shouldCheckDurableSummary &&
           !shouldCompactInRun &&
-          !historyEnabled &&
           !providerPromptPressure &&
           state.lastStepInputTokens <= summarizationThreshold &&
           !budgetFinishDecision &&
@@ -3881,8 +3601,6 @@ export async function createAgentStream(
             // but the ordinary send prunes old tool outputs first. Gate the
             // durable summary on that projected send so a tool-heavy history
             // that fits after pruning starts without a blocking summary.
-            // History replay sends its exact unpruned projection, so it keeps
-            // the initial estimate and its existing gate.
             const rollingProjectedInputTokens =
               initialPreparedInputTokens !== undefined
                 ? await rollingCheckInputTokens()
@@ -3891,7 +3609,6 @@ export async function createAgentStream(
               startupGateInputTokens ?? rollingProjectedInputTokens;
             const projectionAuthoritative =
               routeAwareContext &&
-              !historyEnabled &&
               projectedInputTokens !== undefined &&
               (projectedInputTokens > summarizationThreshold ||
                 (startupGateInputTokens !== undefined &&
@@ -3925,10 +3642,7 @@ export async function createAgentStream(
                 ),
                 startup_guard_input_tokens:
                   startupGateInputTokens ?? projectedInputTokens,
-                pruned_tool_output_count: historyEnabled
-                  ? 0
-                  : (sendPrune?.count ?? 0),
-                history_replay: historyEnabled,
+                pruned_tool_output_count: sendPrune?.count ?? 0,
                 provider_pressure: providerPromptPressure !== null,
                 projection_authoritative: projectionAuthoritative,
                 // The projection alone would skip a summary the initial
@@ -3969,9 +3683,7 @@ export async function createAgentStream(
               providerInputTokens: state.lastStepInputTokens,
               preparedInputTokens: durablePreparedInputTokens,
               preparedInputTokensAuthoritative: projectionAuthoritative,
-              chatSystemPrompt: historyEnabled
-                ? frozenSystemPrompt
-                : ctx.currentSystemPrompt + cloudNetworkSection,
+              chatSystemPrompt: ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
@@ -4008,8 +3720,6 @@ export async function createAgentStream(
                     tools: promptSerializationTools,
                   }),
                 );
-              // Durable summary changed the source projection: restart replay from its checkpoint.
-              historyReplay.reset();
               state.transcriptSourceMessages = undefined;
               streamHasImageViewResults =
                 !ctx.auxiliaryVisionEnabled &&
@@ -4065,15 +3775,6 @@ export async function createAgentStream(
               // Durable summarization replaced the source UI itself. A run-local
               // checkpoint from the old source must no longer be replayed.
               state.providerRecoveryContext = undefined;
-              if (historyEnabled) {
-                sourceModelMessages = await convertToModelMessagesWithSteers(
-                  result.summarizedMessages,
-                  { tools: promptSerializationTools },
-                );
-                sourceResponseCursor =
-                  rawModelMessages.length - initialModelMessages.length;
-                lastHistoryResponseCursor = sourceResponseCursor;
-              }
               // Keep notes out of the durable checkpoint; fetch the current
               // handoff context again on each step, including after compaction.
               summarizedModelMessages = withHandoffNotes(
@@ -4084,7 +3785,6 @@ export async function createAgentStream(
                 await prepareMessagesWithRuntimeCheckpoint(
                   withRecoveryNudge(summarizedModelMessages),
                   continuationModelInfo.modelName,
-                  { commitHistory: true },
                 );
               const activeTools = resolveStepActiveTools(availableTools);
               const continuationSystemPrompt = requestSystemPrompt(
@@ -4147,9 +3847,7 @@ export async function createAgentStream(
               ensureSandbox: ctx.ensureSandbox,
               systemPromptTokens: ctx.systemPromptTokens + runtimePromptTokens,
               providerInputTokens: state.lastStepInputTokens,
-              chatSystemPrompt: historyEnabled
-                ? frozenSystemPrompt
-                : ctx.currentSystemPrompt + cloudNetworkSection,
+              chatSystemPrompt: ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
@@ -4322,10 +4020,6 @@ export async function createAgentStream(
                 browserGuidanceAnchor = undefined;
                 extendedBrowserGuidanceAnchor = undefined;
                 saveProviderRecoveryContext(nextBaseMessages, rawModelMessages);
-                if (historyEnabled) {
-                  lastHistoryResponseCursor =
-                    rawModelMessages.length - initialModelMessages.length;
-                }
                 rollingModelMessages = withHandoffNotes(
                   nextBaseMessages,
                   compactedMessageCount,
@@ -4351,30 +4045,15 @@ export async function createAgentStream(
                 const providerOptions = getStepProviderOptions(
                   continuationModelInfo.modelName,
                 );
-                const continuationMessages = historyEnabled
-                  ? historyReplay.append(
-                      withRecoveryNudge(
-                        withHandoffNotes(
-                          nextBaseMessages,
-                          compactedMessageCount,
-                        ),
-                      ),
-                      "sandbox_browser_runtime",
-                      browserGuidance || undefined,
-                    )
-                  : withRecoveryNudge(
-                      withBrowserGuidance(
-                        withHandoffNotes(
-                          nextBaseMessages,
-                          compactedMessageCount,
-                        ),
-                      ),
-                    );
+                const continuationMessages = withRecoveryNudge(
+                  withBrowserGuidance(
+                    withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                  ),
+                );
                 const preparedMessages =
                   await prepareMessagesWithRuntimeCheckpoint(
                     continuationMessages,
                     continuationModelInfo.modelName,
-                    { commitHistory: true },
                   );
                 const activeTools = resolveStepActiveTools(availableTools);
                 const continuationSystemPrompt = requestSystemPrompt(
@@ -4418,84 +4097,34 @@ export async function createAgentStream(
           }
         }
 
-        const currentMessages = (
-          historyEnabled && !shouldCompactInRun
-            ? rollingModelMessages
-            : prunedSendMessages()
-        ) as Array<Record<string, unknown>>;
+        const currentMessages = prunedSendMessages() as Array<
+          Record<string, unknown>
+        >;
 
-        let updatedMessages = historyEnabled
-          ? historyReplay.append(
-              historyReplay.append(
-                historyReplay.append(
-                  currentMessages as ModelMessage[],
-                  "notes",
-                  await getAppendedNotesUpdate(
-                    toolResults,
-                    ctx.noteInjectionOpts,
-                  ),
-                ),
-                "extended_browser_guidance",
-                extendedBrowserGuidance &&
-                  !messagesContainExtendedBrowserGuidance(
-                    currentMessages as ModelMessage[],
-                  )
-                  ? extendedBrowserGuidance
-                  : undefined,
-              ),
-              "sandbox_browser_runtime",
-              browserGuidance || undefined,
-            )
-          : (startupGateMessages ??
-            (await applyPrepareStepReminders(
-              withBrowserGuidance(
-                currentMessages as ModelMessage[],
-              ) as typeof currentMessages,
-              {
-                toolResults,
-                noteInjectionOpts: ctx.noteInjectionOpts,
-              },
-            )));
+        let updatedMessages =
+          startupGateMessages ??
+          (await applyPrepareStepReminders(
+            withBrowserGuidance(
+              currentMessages as ModelMessage[],
+            ) as typeof currentMessages,
+            {
+              toolResults,
+              noteInjectionOpts: ctx.noteInjectionOpts,
+            },
+          ));
 
-        if (loopRecovery.nudge) {
-          updatedMessages = historyEnabled
-            ? historyReplay.append(
-                updatedMessages as ModelMessage[],
-                "recovery",
-                loopRecovery.nudge,
-              )
-            : startupGateMessages === undefined
-              ? ([
-                  ...updatedMessages,
-                  { role: "user", content: loopRecovery.nudge },
-                ] as typeof updatedMessages)
-              : updatedMessages;
-        } else if (historyEnabled && historyReplay.hasEvent("recovery")) {
-          updatedMessages = historyReplay.append(
-            updatedMessages as ModelMessage[],
-            "recovery",
-            "The earlier loop-recovery intervention is complete. Continue the current task under the current tool permissions.",
-          );
+        // The startup gate already added both reminders to its projection.
+        if (loopRecovery.nudge && startupGateMessages === undefined) {
+          updatedMessages = [
+            ...updatedMessages,
+            { role: "user", content: loopRecovery.nudge },
+          ] as typeof updatedMessages;
         }
-        if (parentGate.reminder) {
-          updatedMessages = historyEnabled
-            ? historyReplay.append(
-                updatedMessages as ModelMessage[],
-                "parent",
-                parentGate.reminder,
-              )
-            : startupGateMessages === undefined
-              ? ([
-                  ...updatedMessages,
-                  { role: "user", content: parentGate.reminder },
-                ] as typeof updatedMessages)
-              : updatedMessages;
-        } else if (historyEnabled && historyReplay.hasEvent("parent")) {
-          updatedMessages = historyReplay.append(
-            updatedMessages as ModelMessage[],
-            "parent",
-            "The earlier delegated-result waiting requirement is now satisfied. Continue the current task under the current tool permissions.",
-          );
+        if (parentGate.reminder && startupGateMessages === undefined) {
+          updatedMessages = [
+            ...updatedMessages,
+            { role: "user", content: parentGate.reminder },
+          ] as typeof updatedMessages;
         }
 
         const availableTools = await getActiveToolsForRecovery(loopRecovery);
@@ -4505,7 +4134,6 @@ export async function createAgentStream(
         const preparedMessages = (await prepareMessagesWithRuntimeCheckpoint(
           updatedMessages as ModelMessage[],
           effectiveModelInfo.modelName,
-          { commitHistory: true, updateResponseCursor: true },
         )) as typeof messages;
         const activeTools = resolveStepActiveTools(availableTools);
         const stepSystemPrompt = requestSystemPrompt(
@@ -4537,10 +4165,6 @@ export async function createAgentStream(
           ...finishCallSettings(),
         };
       } catch (error) {
-        // Do not persist a request assembled through the recovery path as an exact replay.
-        historyTelemetry.fallback = "prepare_error";
-        historyEnabled = false;
-        historyReplay.reset();
         if (
           error instanceof AgentContextBudgetError ||
           error instanceof AbliterationVisionError ||
@@ -4823,31 +4447,6 @@ export async function createAgentStream(
           ))
       ) {
         state.hasCompletedAbliterationStep = true;
-      }
-      // Never persist an earlier partial candidate after an unsupported final step.
-      pendingHistorySave = undefined;
-      if (
-        historyEnabled &&
-        response.modelId &&
-        !isSameHistoryRouteModel(response.modelId, historyRoute)
-      ) {
-        historyTelemetry.fallback = "response_model";
-        historyEnabled = false;
-        historyReplay.reset();
-      }
-      if (
-        historyEnabled &&
-        lastHistoryRequest &&
-        historyRevision !== undefined &&
-        !abortSignal.aborted
-      ) {
-        pendingHistorySave = {
-          sourceBase: sourceModelMessages,
-          sourceResponseCursor,
-          lastHistoryRequest,
-          lastHistoryResponseCursor,
-          responseMessages: response.messages,
-        };
       }
       ctx.onModelStreamFinish?.();
       state.agentStepCount += 1;
@@ -5305,59 +4904,6 @@ export async function createAgentStream(
         finishReason,
         settled: true,
       });
-
-      if (
-        historyEnabled &&
-        pendingHistorySave &&
-        historyRevision !== undefined &&
-        !abortSignal.aborted &&
-        state.streamFinishReason === "stop"
-      ) {
-        const source = [
-          ...pendingHistorySave.sourceBase,
-          ...pendingHistorySave.responseMessages.slice(
-            pendingHistorySave.sourceResponseCursor,
-          ),
-        ];
-        const digests = sourceMessageDigests(source);
-        const replay = [
-          ...pendingHistorySave.lastHistoryRequest,
-          ...pendingHistorySave.responseMessages
-            .slice(pendingHistorySave.lastHistoryResponseCursor)
-            .map(sanitizeToolResultAuthorization),
-        ];
-        if (
-          digests.length === source.length &&
-          isReplayableTextHistory(replay)
-        ) {
-          const historyToSave: ModelHistorySnapshot = {
-            version: 1,
-            identity: historyIdentity,
-            source: digests,
-            messages: replay,
-            system: frozenSystemPrompt,
-          };
-          // Accounting/cleanup above must never wait on optional replay storage.
-          // The database wrapper also bounds the work if no registrar is available.
-          historyTelemetry.save = "pending";
-          const save = saveModelHistory(
-            ctx.chatId,
-            ctx.userId,
-            historyRevision,
-            ctx.streamStartTime,
-            historyToSave,
-          )
-            .then((result) => {
-              historyTelemetry.save = result;
-            })
-            .catch((error) => {
-              historyTelemetry.save =
-                error instanceof ModelHistoryTimeoutError ? "timeout" : "error";
-            });
-          if (ctx.registerBackgroundWork) ctx.registerBackgroundWork(save);
-          else await save;
-        }
-      }
     },
 
     onError: async ({ error }) => {

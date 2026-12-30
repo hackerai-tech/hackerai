@@ -1732,12 +1732,8 @@ export async function refreshNotesInModelMessages(
 export async function getAppendedNotesUpdate(
   toolResults: unknown[],
   opts: NoteInjectionOpts,
-  force = false,
 ): Promise<string | undefined> {
-  if (
-    !opts.shouldIncludeNotes ||
-    (!force && !hasSuccessfulNoteMutation(toolResults))
-  )
+  if (!opts.shouldIncludeNotes || !hasSuccessfulNoteMutation(toolResults))
     return;
   try {
     const notes = await loadNotesSection(opts);

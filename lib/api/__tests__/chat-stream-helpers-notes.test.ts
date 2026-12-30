@@ -72,19 +72,20 @@ describe("appended notes snapshots", () => {
     ).toBeUndefined();
     expect(mockGetNotes).not.toHaveBeenCalled();
     mockGetNotes.mockRejectedValue(new Error("unavailable"));
-    expect(await getAppendedNotesUpdate([], opts, true)).toBeUndefined();
+    expect(
+      await getAppendedNotesUpdate([{ toolName: "update_note" }], opts),
+    ).toBeUndefined();
     expect(mockGetNotes).toHaveBeenLastCalledWith({
       ...opts,
       throwOnError: true,
     });
   });
-  it("honors the current notes opt-out even during resume", async () => {
+  it("honors the current notes opt-out", async () => {
     expect(
-      await getAppendedNotesUpdate(
-        [],
-        { ...opts, shouldIncludeNotes: false },
-        true,
-      ),
+      await getAppendedNotesUpdate([{ toolName: "update_note" }], {
+        ...opts,
+        shouldIncludeNotes: false,
+      }),
     ).toBeUndefined();
     expect(mockGetNotes).not.toHaveBeenCalled();
   });
@@ -682,11 +683,10 @@ describe("relevant recall injection and refresh", () => {
 
   it("never recalls when notes are opted out", async () => {
     expect(
-      await getAppendedNotesUpdate(
-        [],
-        { ...recallOpts, shouldIncludeNotes: false },
-        true,
-      ),
+      await getAppendedNotesUpdate([{ toolName: "update_note" }], {
+        ...recallOpts,
+        shouldIncludeNotes: false,
+      }),
     ).toBeUndefined();
     await injectNotesIntoMessages([userMessage], {
       ...recallOpts,
@@ -719,7 +719,7 @@ describe("relevant recall injection and refresh", () => {
     );
   });
 
-  it("refreshes only after a successful note mutation, without repeating unchanged snapshots", async () => {
+  it("refreshes only after a successful note mutation", async () => {
     mockRecallCandidates.mockResolvedValue([alpha]);
     expect(
       await getAppendedNotesUpdate(
@@ -732,23 +732,12 @@ describe("relevant recall injection and refresh", () => {
     ).toBeUndefined();
     expect(mockRecallCandidates).not.toHaveBeenCalled();
 
-    const { ModelHistoryReplay } = jest.requireActual<
-      typeof import("@/lib/chat/model-history")
-    >("@/lib/chat/model-history");
-    const replay = new ModelHistoryReplay();
-    let messages = [{ role: "user" as const, content: "retest alpha.example" }];
-    for (let step = 0; step < 3; step++) {
-      messages = replay.append(
-        messages,
-        "notes",
-        await getAppendedNotesUpdate(
-          [{ toolName: "update_note", output: { success: true } }],
-          recallOpts,
-        ),
-      ) as typeof messages;
-    }
-    expect(messages).toHaveLength(2);
-    expect(messages[1].content).toContain("Current relevant saved notes");
+    expect(
+      await getAppendedNotesUpdate(
+        [{ toolName: "update_note", output: { success: true } }],
+        recallOpts,
+      ),
+    ).toContain("Current relevant saved notes");
   });
 
   it("appends updated notes in applyPrepareStepReminders without mutating prior user turns", async () => {

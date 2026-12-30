@@ -1543,7 +1543,6 @@ export const createChatHandler = () => {
                         settled.paidDailyFreeAllowanceFinalized;
                     }
                     captureUsageCost({
-                      cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                       moderationTiming,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
@@ -2523,8 +2522,7 @@ export const createChatHandler = () => {
                                     : "success";
                                 captureAgentCompletionAnalytics({
                                   responseMessageId: retryMessageId,
-                                  cacheHistoryTelemetry:
-                                    state.cacheHistoryTelemetry,
+                                  compactionRunId: state.compactionRunId,
                                   usageMeasurement:
                                     usageTracker.measurementProperties(
                                       selectedModel,
@@ -2979,7 +2977,7 @@ export const createChatHandler = () => {
                         : "success";
                     captureAgentCompletionAnalytics({
                       responseMessageId: assistantMessageId,
-                      cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                      compactionRunId: state.compactionRunId,
                       usageMeasurement:
                         usageTracker.measurementProperties(selectedModel),
                       hasResponseContent:

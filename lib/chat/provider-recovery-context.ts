@@ -1,7 +1,7 @@
 import type { ModelMessage, ToolModelMessage, ToolSet, UIMessage } from "ai";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
 import { convertToModelMessagesWithSteers } from "./agent-steer-model-messages";
-import { sourceMessageDigests } from "./model-history";
+import { sourceMessageDigests } from "./message-digests";
 
 /** Request-local only. The canonical UI transcript remains the source of truth. */
 export type ProviderRecoveryContext = {

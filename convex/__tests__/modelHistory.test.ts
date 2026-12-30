@@ -1,109 +1,67 @@
-jest.mock("../lib/serviceFunctions", () => ({
-  mutation: (config: unknown) => config,
-}));
-jest.mock("../lib/utils", () => ({ validateServiceKey: jest.fn() }));
-jest.mock("../lib/suspensionGuards", () => ({
-  assertUserCanAccessChatHistory: jest.fn(),
-}));
 import {
-  load,
-  save,
   invalidateModelHistory,
   deleteModelHistory,
-} from "../modelHistory";
-import { validateServiceKey } from "../lib/utils";
+} from "../lib/modelHistoryHelpers";
 
-const invoke = (fn: unknown, ctx: unknown, args: unknown) =>
-  (fn as { handler: (ctx: unknown, args: unknown) => Promise<any> }).handler(
-    ctx,
-    args,
+type Row = { _id: string; chat_id: string; revision: number; payload?: string };
+
+function database() {
+  const rows = new Map<string, Row>(
+    ["chat", "other"].map((chat_id) => [
+      `row-${chat_id}`,
+      { _id: `row-${chat_id}`, chat_id, revision: 1, payload: "old content" },
+    ]),
   );
-const owner = { serviceKey: "synthetic", chatId: "chat", userId: "owner" };
-function database(chat: Record<string, unknown> | null = { user_id: "owner" }) {
-  let row: Record<string, any> | undefined;
   const ctx = {
     db: {
-      query: (table: string) => ({
-        withIndex: () => ({
-          unique: async () => (table === "chats" ? chat : (row ?? null)),
-        }),
+      query: () => ({
+        withIndex: (
+          _index: string,
+          range: (q: { eq: (field: keyof Row, value: unknown) => unknown }) => {
+            field: keyof Row;
+            value: unknown;
+          },
+        ) => {
+          const { field, value } = range({
+            eq: (field, value) => ({ field, value }),
+          });
+          return {
+            unique: async () =>
+              [...rows.values()].find((row) => row[field] === value) ?? null,
+          };
+        },
       }),
-      insert: async (_table: string, value: Record<string, unknown>) => {
-        row = { _id: "snapshot", ...value };
+      patch: async (id: string, value: Partial<Row>) => {
+        Object.assign(rows.get(id)!, value);
       },
-      patch: async (_id: unknown, value: Record<string, unknown>) => {
-        Object.assign(row!, value);
-      },
-      delete: async () => {
-        row = undefined;
+      delete: async (id: string) => {
+        rows.delete(id);
       },
     },
   };
-  return { ctx: ctx as any, row: () => row };
+  return {
+    ctx: ctx as any,
+    row: (chatId: string) => rows.get(`row-${chatId}`),
+  };
 }
 
-describe("backend model history lifecycle", () => {
-  beforeEach(() => jest.clearAllMocks());
-  it("requires service authentication and chat ownership", async () => {
-    expect(
-      await invoke(load, database({ user_id: "other" }).ctx, owner),
-    ).toBeNull();
-    expect(validateServiceKey).toHaveBeenCalledWith("synthetic");
-    expect(await invoke(load, database(null).ctx, owner)).toBeNull();
-    expect(
-      await invoke(
-        load,
-        database({ user_id: "owner", deletion_started_at: 1 }).ctx,
-        owner,
-      ),
-    ).toBeNull();
-  });
-  it("persists privately and fences the previous worker when a new run loads", async () => {
+// Nothing writes these rows any more, but leftovers still hold chat content.
+describe("leftover model history rows", () => {
+  it("clears only the edited chat's saved content", async () => {
     const db = database();
-    const first = await invoke(load, db.ctx, owner);
-    const args = {
-      ...owner,
-      revision: first.revision,
-      startedAt: 1,
-      payload: "private prompt",
-    };
-    expect(await invoke(save, db.ctx, args)).toBe(true);
-    const second = await invoke(load, db.ctx, owner);
-    expect(second.payload).toBe("private prompt");
-    expect(
-      await invoke(save, db.ctx, { ...args, payload: "stale worker" }),
-    ).toBe(false);
-    expect(db.row()?.payload).toBe("private prompt");
+    await invalidateModelHistory(db.ctx, "chat");
+    expect(db.row("chat")).toMatchObject({ revision: 2, payload: undefined });
+    expect(db.row("other")).toMatchObject({
+      revision: 1,
+      payload: "old content",
+    });
   });
-  it("clears payload and rejects in-flight writes after edit/regeneration", async () => {
+
+  it("deletes only the deleted chat's row and reports whether one existed", async () => {
     const db = database();
-    const { revision } = await invoke(load, db.ctx, owner);
-    const args = { ...owner, revision, startedAt: 1, payload: "old content" };
-    await invoke(save, db.ctx, args);
-    await invalidateModelHistory(db.ctx, owner.chatId);
-    expect(db.row()?.payload).toBeUndefined();
-    expect(await invoke(save, db.ctx, args)).toBe(false);
-  });
-  it("enforces UTF-8 size bounds and deletes all replay data", async () => {
-    const db = database();
-    const { revision } = await invoke(load, db.ctx, owner);
-    expect(
-      await invoke(save, db.ctx, {
-        ...owner,
-        revision,
-        startedAt: 1,
-        payload: "字".repeat(250_000),
-      }),
-    ).toBe(false);
-    await deleteModelHistory(db.ctx, owner.chatId);
-    expect(db.row()).toBeUndefined();
-    expect(
-      await invoke(save, db.ctx, {
-        ...owner,
-        revision,
-        startedAt: 1,
-        payload: "late write",
-      }),
-    ).toBe(false);
+    expect(await deleteModelHistory(db.ctx, "chat")).toBe(true);
+    expect(db.row("chat")).toBeUndefined();
+    expect(db.row("other")).toBeDefined();
+    expect(await deleteModelHistory(db.ctx, "chat")).toBe(false);
   });
 });

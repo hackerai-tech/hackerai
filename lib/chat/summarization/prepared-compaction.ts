@@ -1,5 +1,5 @@
 import type { ModelMessage } from "ai";
-import { historyDigest } from "@/lib/chat/model-history";
+import { jsonDigest } from "@/lib/chat/message-digests";
 import { isValidTokenCount } from "@/lib/token-usage";
 import type { SummarizationUsage } from "./helpers";
 import {
@@ -64,7 +64,6 @@ export type PreparedCompactionBoundary = {
   route: string;
   /** Identity of the rolling checkpoint the projection was built from. */
   checkpoint: unknown;
-  historyEnabled: boolean;
   projection: ModelMessage[];
 };
 
@@ -75,7 +74,7 @@ type Snapshot = Omit<PreparedCompactionBoundary, "projection"> & {
 
 const digestOf = (messages: ModelMessage[]): string | undefined => {
   try {
-    return historyDigest(messages);
+    return jsonDigest(messages);
   } catch {
     return undefined;
   }
@@ -195,7 +194,6 @@ export class PreparedRollingCompaction {
     return (
       current.route === snapshot.route &&
       current.checkpoint === snapshot.checkpoint &&
-      current.historyEnabled === snapshot.historyEnabled &&
       current.projection.length >= snapshot.length &&
       digestOf(current.projection.slice(0, snapshot.length)) === snapshot.digest
     );

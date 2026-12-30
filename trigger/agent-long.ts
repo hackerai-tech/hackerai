@@ -4147,9 +4147,9 @@ export const agentLongTask = task({
               }),
             ]);
             // Keep system prompt immutable across goal continuation runs so
-            // cross-run KV prompt caching and cache_stable_history_v1 stay
-            // intact. Deliver the saved goal contract and mutable progress once
-            // at the latest user turn instead of duplicating it in `system`.
+            // cross-run KV prompt caching stays intact. Deliver the saved goal
+            // contract and mutable progress once at the latest user turn instead
+            // of duplicating it in `system`.
             const currentSystemPrompt = baseSystemPrompt;
             finalMessages = activeGoal
               ? appendSystemReminderToLastUserMessage(
@@ -4394,7 +4394,6 @@ export const agentLongTask = task({
                     settled.paidDailyFreeAllowanceFinalized;
                 }
                 runReporting.captureCost(captureUsageCost, {
-                  cacheHistoryTelemetry: state.cacheHistoryTelemetry,
                   moderationTiming,
                   usageMeasurement: await observeUsageMeasurement?.(),
                   usageSettlementId: usageTracker.usageSettlementId,
@@ -5369,7 +5368,7 @@ export const agentLongTask = task({
                   finishContinuationAttempted && outcome === "error"
                     ? finalization === "terminal_empty"
                     : undefined,
-                cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                compactionRunId: state.compactionRunId,
                 usageMeasurement,
                 hasResponseContent:
                   outcome === "success" &&
@@ -7017,7 +7016,7 @@ export const agentLongTask = task({
                           responseMessageId: assistantMessageId,
                           budgetFinishAssignment,
                           budgetFinishResult,
-                          cacheHistoryTelemetry: state.cacheHistoryTelemetry,
+                          compactionRunId: state.compactionRunId,
                           usageMeasurement,
                           hasResponseContent:
                             outcome === "success" &&

@@ -90,7 +90,6 @@ import {
   usageCostEventUuid,
   usageLogProperties,
 } from "@/lib/analytics/serving-cost";
-import { cacheHistoryProperties } from "@/lib/analytics/cache-history";
 import type { SandboxSessionUsage } from "@/lib/ai/tools";
 import type { TriggerRunCostBreakdown } from "@/lib/billing/trigger-run-cost";
 import type { UsageDeductionResult } from "@/lib/rate-limit";
@@ -1536,7 +1535,8 @@ export function resolveAgentAbortSource({
 type AgentCompletionAnalyticsArgs = {
   agentModelContextVariant?: AgentModelContextVariant;
   agentModelContextFlag?: AgentModelContextFlag;
-  cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
+  /** Matches `compaction_run_id` on the run's compaction events. */
+  compactionRunId?: string;
   usageMeasurement?: ReturnType<
     import("@/lib/usage-tracker").UsageTracker["measurementProperties"]
   >;
@@ -1630,7 +1630,7 @@ type AgentCompletionAnalyticsArgs = {
 export function captureAgentRun({
   agentModelContextFlag = AGENT_MODEL_CONTEXT_FLAG,
   agentModelContextVariant,
-  cacheHistoryTelemetry,
+  compactionRunId,
   usageMeasurement,
   abliteratedProviderSummary,
   posthog,
@@ -1857,7 +1857,7 @@ export function captureAgentRun({
       ...(agentModelContextVariant && {
         [`$feature/${agentModelContextFlag}`]: agentModelContextVariant,
       }),
-      ...cacheHistoryProperties(cacheHistoryTelemetry),
+      ...(compactionRunId && { compaction_run_id: compactionRunId }),
       ...usageMeasurement,
       ...(handledToolFailureCount !== undefined && {
         handled_tool_failure_count: handledToolFailureCount,
@@ -2172,7 +2172,7 @@ export function captureAgentCompletionAnalytics(
   captureAgentRun({
     agentModelContextVariant: args.agentModelContextVariant,
     agentModelContextFlag: args.agentModelContextFlag,
-    cacheHistoryTelemetry: args.cacheHistoryTelemetry,
+    compactionRunId: args.compactionRunId,
     usageMeasurement: args.usageMeasurement,
     abliteratedProviderSummary: args.abliteratedProviderSummary,
     posthog,
@@ -2255,7 +2255,6 @@ export function captureAgentCompletionAnalytics(
  * separately.
  */
 export function captureUsageCost({
-  cacheHistoryTelemetry,
   usageMeasurement,
   posthog,
   userId,
@@ -2280,7 +2279,6 @@ export function captureUsageCost({
   subagent,
   moderationTiming,
 }: {
-  cacheHistoryTelemetry?: import("@/lib/analytics/cache-history").CacheHistoryTelemetry;
   usageMeasurement?: ReturnType<
     import("@/lib/usage-tracker").UsageTracker["measurementProperties"]
   >;
@@ -2345,7 +2343,6 @@ export function captureUsageCost({
     properties: {
       cost_accounting_status: "recorded",
       ...(canceledUsageRecovery && { usage_settlement_source: "on_cancel" }),
-      ...cacheHistoryProperties(cacheHistoryTelemetry),
       ...usageMeasurement,
       ...usageLogProperties(usageLog),
       user_id: userId,
