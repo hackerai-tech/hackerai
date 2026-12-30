@@ -6,14 +6,30 @@ import {
   it,
   jest,
 } from "@jest/globals";
-import {
+
+type OpenHandler = (event: { payload: unknown }) => void;
+const mockListen =
+  jest.fn<(event: string, handler: OpenHandler) => Promise<() => void>>();
+jest.mock("@tauri-apps/api/event", () => ({
+  listen: (event: string, handler: OpenHandler) => mockListen(event, handler),
+}));
+
+const mockCaptureAuthenticatedEvent = jest.fn();
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: (...args: unknown[]) =>
+    mockCaptureAuthenticatedEvent(...args),
+}));
+
+const {
   MAX_AGENT_INPUT_NOTIFICATION_RECEIPTS,
   agentInputChatPath,
   claimAgentInputNotificationReceipt,
   createAgentInputNotificationTracker,
   deliverAgentInputNotification,
   isDocumentForeground,
-} from "../agent-input-notifications";
+  listenForDesktopNotificationOpen,
+} =
+  require("../agent-input-notifications") as typeof import("../agent-input-notifications");
 
 const question = {
   chatId: "chat-1",
@@ -288,6 +304,38 @@ describe("deliverAgentInputNotification", () => {
     expect(
       localStorage.getItem("agent_input_notification_receipts:v1:user-1"),
     ).toBeNull();
+  });
+});
+
+describe("listenForDesktopNotificationOpen", () => {
+  it("contains a rejected unlisten and still routes clicks after listening again", async () => {
+    // Tauri types unlisten as void, but it returns the native command's promise.
+    const unlisten = jest.fn(() =>
+      Promise.reject("Command plugin:event|unlisten not allowed by ACL"),
+    );
+    mockListen.mockResolvedValueOnce(unlisten);
+    const stop = await listenForDesktopNotificationOpen(jest.fn());
+
+    stop();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    // Unhandled rejections surface after a full event-loop turn.
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(mockCaptureAuthenticatedEvent.mock.calls).toEqual([
+      [
+        "desktop_event_cleanup_failed",
+        { operation: "notification_open", reason: "acl_denied" },
+      ],
+    ]);
+
+    let handler: OpenHandler | undefined;
+    mockListen.mockImplementationOnce(async (_event, next) => {
+      handler = next;
+      return () => undefined;
+    });
+    const openChat = jest.fn();
+    await listenForDesktopNotificationOpen(openChat);
+    handler?.({ payload: "chat-1" });
+    expect(openChat).toHaveBeenCalledWith("chat-1");
   });
 });
 

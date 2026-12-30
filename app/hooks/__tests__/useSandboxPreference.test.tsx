@@ -3257,6 +3257,75 @@ describe("useSandboxPreference", () => {
       expect(lateUnlisten).toHaveBeenCalledTimes(1);
     });
 
+    it("contains rejected desktop-system-wake cleanups and still handles wake after a remount", async () => {
+      const handleSystemWake = jest.fn();
+      (DesktopSandboxBridge as jest.Mock).mockImplementation(() => ({
+        start: jest.fn().mockResolvedValue("conn-wake"),
+        stop: jest.fn().mockResolvedValue(undefined),
+        getConnectionId: () => "conn-wake",
+        handleSystemWake,
+      }));
+      // Tauri types unlisten as void, but it returns the native command's promise.
+      const rejectUnlisten = () =>
+        Promise.reject("Command plugin:event|unlisten not allowed by ACL");
+
+      const unlisten = jest.fn(rejectUnlisten);
+      mockListen.mockImplementationOnce(async () => unlisten);
+      const first = renderHook(() => useSandboxPreference(true, "user-a"));
+      await waitFor(() =>
+        expect(first.result.current.desktopBridgeStatus).toBe("connected"),
+      );
+      await waitFor(() => expect(mockListen).toHaveBeenCalledTimes(1));
+      await act(async () => {});
+      first.unmount();
+      expect(unlisten).toHaveBeenCalledTimes(1);
+
+      const lateUnlisten = jest.fn(rejectUnlisten);
+      let resolveListen: ((fn: () => void) => void) | undefined;
+      mockListen.mockImplementationOnce(
+        () =>
+          new Promise<() => void>((resolve) => {
+            resolveListen = resolve;
+          }),
+      );
+      const late = renderHook(() => useSandboxPreference(true, "user-a"));
+      await waitFor(() => expect(resolveListen).toBeDefined());
+      late.unmount();
+      await act(async () => resolveListen?.(lateUnlisten));
+      expect(lateUnlisten).toHaveBeenCalledTimes(1);
+
+      const view = renderHook(
+        ({ authenticated }) => useSandboxPreference(authenticated, "user-a"),
+        { initialProps: { authenticated: true } },
+      );
+      try {
+        await waitFor(() =>
+          expect(mockListenHandlers.get("desktop-system-wake")?.size).toBe(1),
+        );
+        act(() =>
+          mockListenHandlers
+            .get("desktop-system-wake")
+            ?.forEach((handler) => handler()),
+        );
+        expect(handleSystemWake).toHaveBeenCalledTimes(1);
+
+        // Unhandled rejections surface after a full event-loop turn.
+        await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+        const failure = [
+          "desktop_event_cleanup_failed",
+          { operation: "system_wake", reason: "acl_denied" },
+        ];
+        expect(
+          mockCaptureAuthenticatedEvent.mock.calls.filter(
+            ([event]) => event === "desktop_event_cleanup_failed",
+          ),
+        ).toEqual([failure, failure]);
+      } finally {
+        await act(async () => view.rerender({ authenticated: false }));
+        view.unmount();
+      }
+    });
+
     it("does not fall through into startup_failed recovery when onTerminated fires during bridge.start()", async () => {
       let capturedOnTerminated: ((reason: string) => void) | undefined;
       (DesktopSandboxBridge as jest.Mock).mockImplementation((cfg: any) => {
