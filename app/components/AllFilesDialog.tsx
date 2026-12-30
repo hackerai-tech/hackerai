@@ -21,9 +21,18 @@ import type { Id } from "@/convex/_generated/dataModel";
 import { useFileUrlCacheContext } from "@/app/contexts/FileUrlCacheContext";
 import type { FilePart } from "@/types/file";
 import { toast } from "sonner";
-import { isTauriEnvironment, openDownloadsFolder } from "@/app/hooks/useTauri";
+import { isTauriEnvironment } from "@/app/hooks/useTauri";
 import { formatTaskTitle } from "@/app/utils/task-ui-copy";
-import { startBlobDownload, titleToFileStem } from "@/lib/utils/file-download";
+import {
+  blobToUint8Array,
+  downloadFile,
+  startBlobDownload,
+  titleToFileStem,
+} from "@/lib/utils/file-download";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+} from "@/lib/utils/file-save-limits";
 
 interface AllFilesDialogProps {
   open: boolean;
@@ -394,19 +403,27 @@ const AllFilesDialog = ({
         filename = `${title || `task-files-${new Date().toISOString().split("T")[0]}`}.zip`;
       }
       if (scope.signal.aborted) return;
-      startBlobDownload(blob, filename);
-      toast.success(
-        `Download started: ${filename}`,
-        isTauriEnvironment()
-          ? {
-              action: {
-                label: "Open Downloads",
-                onClick: () => openDownloadsFolder(),
-              },
-            }
-          : undefined,
-      );
-      if (singleIndex === undefined) handleCancelSelection();
+      if (isTauriEnvironment()) {
+        if (blob.size > DESKTOP_BINARY_SAVE_LIMIT) {
+          toast.error(DESKTOP_SAVE_LIMIT_MESSAGE);
+          return;
+        }
+        const bytes = await blobToUint8Array(blob);
+        if (scope.signal.aborted) return;
+        const result = await downloadFile({
+          filename,
+          content: bytes,
+          mimeType: blob.type || "application/octet-stream",
+        });
+        if (scope.signal.aborted) return;
+        if (result.outcome === "success" && singleIndex === undefined) {
+          handleCancelSelection();
+        }
+      } else {
+        startBlobDownload(blob, filename);
+        toast.success(`Download started: ${filename}`);
+        if (singleIndex === undefined) handleCancelSelection();
+      }
     } catch {
       if (!scope.signal.aborted)
         toast.error("Failed to download files. Try again.");

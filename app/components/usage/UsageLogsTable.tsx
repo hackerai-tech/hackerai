@@ -18,6 +18,7 @@ import {
 } from "@/app/components/usage/usage-charge";
 import type { DateRange } from "react-day-picker";
 import { serializeSpreadsheetCsv } from "@/lib/utils/spreadsheet-export";
+import { downloadFile } from "@/lib/utils/file-download";
 import {
   getUsageModelDisplay,
   USAGE_MODEL_NOT_RECORDED,
@@ -93,6 +94,7 @@ const UsageLogsTable = () => {
   const [preset, setPreset] = useState<Preset>("30d");
   const [customRange, setCustomRange] = useState<DateRange | undefined>();
   const [calendarOpen, setCalendarOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
 
   const { start, end } = useMemo(() => {
     if (preset === "custom" && customRange?.from) {
@@ -135,8 +137,8 @@ const UsageLogsTable = () => {
   const isLoadingMore = status === "LoadingMore";
   const canLoadMore = status === "CanLoadMore";
 
-  const handleExportCsv = () => {
-    if (results.length === 0) return;
+  const handleExportCsv = async () => {
+    if (results.length === 0 || exporting) return;
 
     const headers = [
       "Date",
@@ -177,13 +179,16 @@ const UsageLogsTable = () => {
     });
 
     const csvContent = serializeSpreadsheetCsv([headers, ...rows]);
-    const blob = new Blob([csvContent], { type: "text/csv" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `usage-${new Date().toISOString().split("T")[0]}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
+    setExporting(true);
+    try {
+      await downloadFile({
+        filename: `usage-${new Date().toISOString().split("T")[0]}.csv`,
+        content: csvContent,
+        mimeType: "text/csv",
+      });
+    } finally {
+      setExporting(false);
+    }
   };
 
   return (
@@ -257,7 +262,7 @@ const UsageLogsTable = () => {
             variant="outline"
             size="sm"
             onClick={handleExportCsv}
-            disabled={results.length === 0}
+            disabled={results.length === 0 || exporting}
             className="h-8 text-xs gap-1.5"
             aria-label="Export usage data as CSV"
           >

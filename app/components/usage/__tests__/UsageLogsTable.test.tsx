@@ -1,15 +1,21 @@
 import "@testing-library/jest-dom";
-import {
-  afterEach,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  jest,
-} from "@jest/globals";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { UsageLogsTable } from "../UsageLogsTable";
+
+jest.mock("sonner", () => ({
+  toast: {
+    error: jest.fn(),
+    success: jest.fn(),
+  },
+}));
+
+jest.mock("@/app/hooks/useTauri", () => ({
+  isTauriEnvironment: jest.fn(() => false),
+  revealFileInDir: jest.fn(),
+  saveFileToLocal: jest.fn(),
+  saveBinaryFileToLocal: jest.fn(),
+}));
 
 const convexReact = require("convex/react");
 
@@ -203,7 +209,7 @@ describe("UsageLogsTable", () => {
     expect(screen.getByRole("table")).not.toHaveTextContent(ROUTE_IDS);
   });
 
-  it("exports Model then Fallback used through the spreadsheet-safe serializer", () => {
+  it("exports Model then Fallback used through the spreadsheet-safe serializer", async () => {
     convexReact.setMockPaginatedQueryResult?.({
       results: [
         row("no-fallback", {
@@ -259,6 +265,8 @@ describe("UsageLogsTable", () => {
       screen.getByRole("button", { name: "Export usage data as CSV" }),
     );
 
+    await waitFor(() => expect(createObjectURL).toHaveBeenCalledTimes(1));
+
     const exportedBlob = createObjectURL.mock.calls[0]?.[0] as TestBlob;
     expect(exportedBlob.type).toBe("text/csv");
     const lines = exportedBlob.content.split("\r\n");
@@ -276,7 +284,60 @@ describe("UsageLogsTable", () => {
       ],
     ]);
     expect(exportedBlob.content).not.toMatch(ROUTE_IDS);
-    expect(revokeObjectURL).toHaveBeenCalledWith("blob:usage-export");
+    expect(revokeObjectURL).not.toHaveBeenCalled();
     expect(anchorClick).toHaveBeenCalledTimes(1);
+  });
+
+  it("saves usage CSV through the native file dialog on Desktop", async () => {
+    const { isTauriEnvironment, saveFileToLocal } = jest.requireMock(
+      "@/app/hooks/useTauri",
+    ) as {
+      isTauriEnvironment: jest.Mock;
+      saveFileToLocal: jest.Mock;
+    };
+    isTauriEnvironment.mockReturnValue(true);
+    saveFileToLocal.mockResolvedValueOnce("/tmp/usage.csv");
+    try {
+      convexReact.setMockPaginatedQueryResult?.({
+        results: [
+          row("desktop-csv", {
+            _creationTime: Date.parse("2026-12-16T05:24:00.000Z"),
+            model: "HackerAI Pro",
+            model_label: "HackerAI Pro",
+            fallback_used: false,
+            cost_dollars: 1.25,
+          }),
+        ],
+        status: "Exhausted",
+        loadMore: jest.fn(),
+        isLoading: false,
+      });
+      const createObjectURL = jest.fn(() => "blob:should-not-be-used");
+      Object.defineProperty(URL, "createObjectURL", {
+        configurable: true,
+        value: createObjectURL,
+      });
+
+      render(
+        <TooltipProvider>
+          <UsageLogsTable />
+        </TooltipProvider>,
+      );
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "Export usage data as CSV" }),
+      );
+
+      await waitFor(() => expect(saveFileToLocal).toHaveBeenCalledTimes(1));
+      const [filename, csvContent] = saveFileToLocal.mock.calls[0] as [
+        string,
+        string,
+      ];
+      expect(filename).toMatch(/^usage-\d{4}-\d{2}-\d{2}\.csv$/);
+      expect(csvContent).toContain('"HackerAI Pro","No"');
+      expect(createObjectURL).not.toHaveBeenCalled();
+    } finally {
+      isTauriEnvironment.mockReturnValue(false);
+    }
   });
 });

@@ -1,4 +1,15 @@
-import { titleToFileStem } from "@/lib/utils/file-download";
+import {
+  blobToUint8Array,
+  downloadFile,
+  startBlobDownload,
+  titleToFileStem,
+} from "@/lib/utils/file-download";
+import {
+  DESKTOP_BINARY_SAVE_LIMIT,
+  DESKTOP_SAVE_LIMIT_MESSAGE,
+} from "@/lib/utils/file-save-limits";
+import { isTauriEnvironment } from "@/app/hooks/useTauri";
+import { toast } from "sonner";
 import Image from "next/image";
 import { Download, ZoomIn, ZoomOut } from "lucide-react";
 import { useState, useEffect, useRef } from "react";
@@ -144,14 +155,49 @@ export const ImageViewer = ({
       const response = await fetch(imageSrc, { cache: "no-store" });
       if (!response.ok) throw new Error("Image download request failed");
       const blob = await response.blob();
-      const blobUrl = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = blobUrl;
-      link.download = downloadName;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(blobUrl);
+      if (isTauriEnvironment()) {
+        if (
+          attempt !== downloadAttemptRef.current ||
+          !dialogRef.current ||
+          !currentImageRef.current.isOpen ||
+          currentImageRef.current.imageSrc !== imageSrc
+        ) {
+          return;
+        }
+        if (blob.size > DESKTOP_BINARY_SAVE_LIMIT) {
+          toast.error(DESKTOP_SAVE_LIMIT_MESSAGE);
+          setFailedDownloadSrc(imageSrc);
+          return;
+        }
+        const bytes = await blobToUint8Array(blob);
+        if (
+          attempt !== downloadAttemptRef.current ||
+          !dialogRef.current ||
+          !currentImageRef.current.isOpen ||
+          currentImageRef.current.imageSrc !== imageSrc
+        ) {
+          return;
+        }
+        const result = await downloadFile({
+          filename: downloadName,
+          content: bytes,
+          mimeType: blob.type || "application/octet-stream",
+        });
+        if (
+          attempt !== downloadAttemptRef.current ||
+          !dialogRef.current ||
+          !currentImageRef.current.isOpen ||
+          currentImageRef.current.imageSrc !== imageSrc
+        ) {
+          return;
+        }
+        if (result.outcome === "failed") {
+          setFailedDownloadSrc(imageSrc);
+          return;
+        }
+      } else {
+        startBlobDownload(blob, downloadName);
+      }
       if (attempt === downloadAttemptRef.current) {
         setFailedDownloadSrc((current) =>
           current === imageSrc ? null : current,

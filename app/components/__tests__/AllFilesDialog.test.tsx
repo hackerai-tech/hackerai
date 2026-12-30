@@ -34,7 +34,9 @@ jest.mock("sonner", () => ({
 
 jest.mock("@/app/hooks/useTauri", () => ({
   isTauriEnvironment: jest.fn(() => false),
-  openDownloadsFolder: jest.fn(),
+  revealFileInDir: jest.fn(),
+  saveFileToLocal: jest.fn(),
+  saveBinaryFileToLocal: jest.fn(),
 }));
 
 function CommitProbe({
@@ -313,7 +315,6 @@ describe("AllFilesDialog", () => {
         expect(Buffer.byteLength(names[0])).toBeLessThanOrEqual(255);
         expect(toast.success).toHaveBeenCalledWith(
           `Download started: ${expected}`,
-          undefined,
         );
       },
     );
@@ -371,6 +372,65 @@ describe("AllFilesDialog", () => {
       expect(Buffer.from(await bytes(saved[0])).toString()).toBe(
         "single artifact",
       );
+    });
+
+    it("saves batch archives natively on Desktop and clears selection only on save", async () => {
+      const { isTauriEnvironment, saveBinaryFileToLocal } = jest.requireMock(
+        "@/app/hooks/useTauri",
+      ) as {
+        isTauriEnvironment: jest.Mock;
+        saveBinaryFileToLocal: jest.Mock;
+      };
+      isTauriEnvironment.mockReturnValue(true);
+      (fetch as jest.Mock).mockImplementation(async (url: string) =>
+        response(url.endsWith("/a") ? "alpha" : "beta"),
+      );
+
+      // First cancel the native save dialog: no fake success toast and selection stays open.
+      saveBinaryFileToLocal.mockResolvedValueOnce(null);
+      renderWithCache(files, "Audit files");
+      await screen.findAllByRole("button", { name: "Download file" });
+      fireEvent.click(screen.getByRole("button", { name: "Download files" }));
+      fireEvent.click(
+        screen.getByRole("button", { name: "Batch download (2)" }),
+      );
+      await waitFor(() =>
+        expect(saveBinaryFileToLocal).toHaveBeenCalledTimes(1),
+      );
+      expect(URL.createObjectURL).not.toHaveBeenCalled();
+      expect(toast.success).not.toHaveBeenCalled();
+      expect(toast.error).not.toHaveBeenCalled();
+      const retryButton = screen.getByRole("button", {
+        name: "Batch download (2)",
+      });
+      await waitFor(() => expect(retryButton).toBeEnabled());
+
+      // Now confirm the native save dialog: writes the exact ZIP bytes and exits selection mode.
+      saveBinaryFileToLocal.mockResolvedValueOnce("/tmp/Audit-files.zip");
+      fireEvent.click(retryButton);
+      await waitFor(() =>
+        expect(saveBinaryFileToLocal).toHaveBeenCalledTimes(2),
+      );
+      const [savedName, savedBytes] = saveBinaryFileToLocal.mock.calls[1] as [
+        string,
+        Uint8Array,
+      ];
+      expect(savedName).toBe("Audit-files.zip");
+      const zip = await JSZip.loadAsync(savedBytes);
+      expect(Object.keys(zip.files)).toEqual(["a.txt", "b.txt"]);
+      expect(await zip.file("a.txt")!.async("string")).toBe("alpha");
+      expect(await zip.file("b.txt")!.async("string")).toBe("beta");
+      expect(toast.success).toHaveBeenCalledWith(
+        "File saved successfully",
+        expect.objectContaining({
+          action: expect.objectContaining({ label: "Show in Finder" }),
+        }),
+      );
+      expect(
+        screen.queryByRole("button", { name: "Batch download (2)" }),
+      ).not.toBeInTheDocument();
+
+      isTauriEnvironment.mockReturnValue(false);
     });
   });
 

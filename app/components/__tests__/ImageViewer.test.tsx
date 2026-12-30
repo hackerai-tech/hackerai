@@ -1,11 +1,33 @@
 import "@testing-library/jest-dom";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { useState } from "react";
+import { toast } from "sonner";
 import { ImageViewer } from "../ImageViewer";
 
 jest.mock("next/image", () => ({
   __esModule: true,
   default: ({ alt, ...props }: any) => <img alt={alt} {...props} />,
+}));
+
+jest.mock("sonner", () => ({
+  toast: {
+    error: jest.fn(),
+    success: jest.fn(),
+  },
+}));
+
+jest.mock("@/app/hooks/useTauri", () => ({
+  isTauriEnvironment: jest.fn(() => false),
+  revealFileInDir: jest.fn(),
+  saveFileToLocal: jest.fn(),
+  saveBinaryFileToLocal: jest.fn(),
 }));
 
 describe("ImageViewer downloads", () => {
@@ -92,11 +114,82 @@ describe("ImageViewer downloads", () => {
       expect(downloaded).toEqual([
         { href: "blob:image-fixture", name: "screenshot.png" },
       ]);
-      expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:image-fixture");
+      expect(URL.revokeObjectURL).not.toHaveBeenCalled();
       expect(window.open).toHaveBeenCalledTimes(1);
       expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     },
   );
+
+  it("defers revoking the blob URL until the browser has started saving", async () => {
+    jest.useFakeTimers();
+    try {
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        blob: async () => new Blob(["image fixture"], { type: "image/png" }),
+      });
+
+      await download();
+
+      expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+      jest.advanceTimersByTime(60_000);
+      expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:image-fixture");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("uses the native save dialog on Desktop and treats cancel separately from failure", async () => {
+    const { isTauriEnvironment, saveBinaryFileToLocal } = jest.requireMock(
+      "@/app/hooks/useTauri",
+    ) as {
+      isTauriEnvironment: jest.Mock;
+      saveBinaryFileToLocal: jest.Mock;
+    };
+    isTauriEnvironment.mockReturnValue(true);
+    try {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        blob: async () => new Blob(["png-bytes"], { type: "image/png" }),
+      });
+
+      // Cancel: no alert, no popup, no fake success toast.
+      saveBinaryFileToLocal.mockResolvedValueOnce(null);
+      await download();
+      await waitFor(() =>
+        expect(saveBinaryFileToLocal).toHaveBeenCalledWith(
+          "screenshot.png",
+          expect.any(Uint8Array),
+        ),
+      );
+      expect(URL.createObjectURL).not.toHaveBeenCalled();
+      expect(window.open).not.toHaveBeenCalled();
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+      expect(toast.success).not.toHaveBeenCalled();
+
+      // Save succeeded.
+      saveBinaryFileToLocal.mockResolvedValueOnce("/tmp/screenshot.png");
+      await download();
+      await waitFor(() =>
+        expect(toast.success).toHaveBeenCalledWith(
+          "File saved successfully",
+          expect.objectContaining({
+            action: expect.objectContaining({ label: "Show in Finder" }),
+          }),
+        ),
+      );
+      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+
+      // Native save failure surfaces inline recovery without spawning a blank popup.
+      saveBinaryFileToLocal.mockRejectedValueOnce(new Error("disk full"));
+      await download();
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Download failed.",
+      );
+      expect(window.open).not.toHaveBeenCalled();
+    } finally {
+      isTauriEnvironment.mockReturnValue(false);
+    }
+  });
 
   function showImage(imageAlt: string, fileName?: string) {
     rerender(

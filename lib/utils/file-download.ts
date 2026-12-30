@@ -59,6 +59,23 @@ export function titleToFileStem(title: string, kind: "zip" | "image"): string {
   return stem === "." || stem === ".." ? "" : stem;
 }
 
+/** Read a Blob's bytes safely across browser, WebView, and test runtimes. */
+export async function blobToUint8Array(
+  blob: Blob,
+): Promise<Uint8Array<ArrayBuffer>> {
+  if (typeof blob.arrayBuffer === "function") {
+    return new Uint8Array(await blob.arrayBuffer());
+  }
+  const buffer = await new Promise<ArrayBuffer>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as ArrayBuffer);
+    reader.onerror = () =>
+      reject(reader.error ?? new Error("Failed to read file bytes"));
+    reader.readAsArrayBuffer(blob);
+  });
+  return new Uint8Array(buffer);
+}
+
 /** Keep the object URL alive while the browser starts its asynchronous save. */
 export function startBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
