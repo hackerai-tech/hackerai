@@ -3785,8 +3785,9 @@ mod tests {
         );
         let local = url::Url::parse("http://localhost:3000/chat/task").unwrap();
         assert_eq!(
-            desktop_authorization_endpoint(&local).unwrap(),
-            "http://localhost:3000/api/desktop/authorized-operation"
+            desktop_authorization_endpoint(&local).ok().as_deref(),
+            cfg!(debug_assertions)
+                .then_some("http://localhost:3000/api/desktop/authorized-operation")
         );
         let untrusted = url::Url::parse("https://hackerai.co.evil.invalid/").unwrap();
         assert!(desktop_authorization_endpoint(&untrusted).is_err());
@@ -4142,6 +4143,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_fence_rejection_carries_receipts_only_when_opted_in() {
         use crate::platform::TaskkillFailure;
         use crate::stream_lifecycle::CleanupFailure;
@@ -4586,6 +4588,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_keeps_dispatching_page_when_first_poll_follows_replacement() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
@@ -4986,6 +4989,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_cancel_wait_fence_carries_owner_phase_only_when_opted_in() {
         use serde_json::{json, Value};
         use std::sync::atomic::Ordering;
@@ -5131,6 +5135,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_unproven_launch_fence_carries_its_path_only_when_opted_in() {
         use crate::stream_lifecycle::ProcessErrorSource;
         use crate::stream_lifecycle::UnexpectedResumeCount::{Multiple, Zero};
@@ -5381,6 +5386,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_process_error_fence_carries_its_source_only_when_opted_in() {
         use crate::stream_lifecycle::ProcessErrorSource;
         use serde_json::{json, Value};
@@ -5520,6 +5526,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_not_found_fence_carries_its_first_stop_source_only_when_opted_in()
     {
         use crate::platform::TaskkillFailure;
@@ -5711,6 +5718,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_stream_command_darwin_stop_fence_carries_its_source_and_probe_only_when_opted_in()
     {
         use crate::platform::{GroupProbe, TaskkillFailure, TreeStopFailure};
@@ -6738,6 +6746,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn authorized_pty_create_keeps_dispatching_page_when_first_poll_follows_replacement() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};

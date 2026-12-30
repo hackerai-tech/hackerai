@@ -192,6 +192,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn task_urls_are_one_encoded_chat_segment_on_the_trusted_main_origin() {
         for (main, chat_id, expected) in [
             (
@@ -363,6 +364,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn main_opens_one_bounded_window_per_chat_on_its_live_origin() {
         let app = build_app();
         let main = window(&app, "main", "http://localhost:3000/c/current?x=1");
@@ -414,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn reopening_a_task_ignores_an_existing_message_fragment() {
         let app = build_app();
         let main = window(&app, "main", "http://localhost:3000/c/current");
