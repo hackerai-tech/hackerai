@@ -115,12 +115,6 @@ describe("goal execution denial diagnostic", () => {
 
   // Include overlapping mismatches to pin first-failure precedence.
   test.each([
-    ["fresh_free", "pro", { subscription: "free", organizationId: "org-x" }],
-    [
-      "fresh_free",
-      "free",
-      { subscription: "free", organizationId: "org-secret-3" },
-    ],
     [
       "subscription_changed",
       "ultra",
@@ -150,6 +144,45 @@ describe("goal execution denial diagnostic", () => {
         event: "goal_execution_denied",
         diagnostic_version: 1,
         reason,
+      });
+      expect(line).not.toMatch(/secret|org-x/);
+      expect(PostHogClient).not.toHaveBeenCalled();
+      expect(captureGoalLifecycle).not.toHaveBeenCalled();
+    },
+  );
+
+  // Submitted tiers vary so fresh_free keeps precedence over other mismatches.
+  test.each([
+    ["absent_both", "pro", undefined, undefined],
+    ["absent_both", "free", "", undefined],
+    ["submitted_only", "pro", "org-secret-3", undefined],
+    ["same", "pro", "org-secret-3", "org-secret-3"],
+    ["same", "free", "org-secret-3", "org-secret-3"],
+    ["different", "pro", "org-secret-3", "org-x"],
+    ["refreshed_only", "pro", undefined, "org-x"],
+  ] as const)(
+    "a fresh Free denial logs only the %s organization relation (submitted %s, %j -> %j)",
+    async (relation, subscription, submitted, refreshed) => {
+      jest.mocked(getCurrentAgentEntitlementContext).mockResolvedValue({
+        subscription: "free",
+        ...(refreshed && { organizationId: refreshed }),
+      });
+      await expectForbidden(
+        assertGoalExecutionAllowed({
+          ...secretPayload,
+          subscription,
+          organizationId: submitted,
+        }),
+      );
+      expect(getCurrentAgentEntitlementContext).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.any(String));
+      const [line] = warn.mock.calls[0];
+      expect(JSON.parse(line)).toStrictEqual({
+        event: "goal_execution_denied",
+        diagnostic_version: 1,
+        reason: "fresh_free",
+        fresh_free_organization_v1: relation,
       });
       expect(line).not.toMatch(/secret|org-x/);
       expect(PostHogClient).not.toHaveBeenCalled();
