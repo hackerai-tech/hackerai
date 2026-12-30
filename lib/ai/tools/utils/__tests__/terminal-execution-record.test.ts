@@ -1794,4 +1794,24 @@ describe("terminal execution records", () => {
       jest.useRealTimers();
     }
   });
+
+  it("compresses >=1 KiB E2B terminal checkpoint writes with gzip", async () => {
+    const { sandbox } = sandboxFixture();
+    const store = createTerminalRecordStore(sandbox, "u", "e2b-gzip-scope");
+    const savedPath = await store.save(
+      record({
+        session: "deadbeef",
+        output: "nmap scan output line 192.168.1.1 open tcp/443\n".repeat(120),
+      }),
+    );
+    expect(savedPath).toBeTruthy();
+    expect(sandbox.files.write).toHaveBeenCalledWith(
+      savedPath,
+      expect.any(String),
+      expect.objectContaining({
+        gzip: true,
+        signal: expect.any(AbortSignal),
+      }),
+    );
+  });
 });
