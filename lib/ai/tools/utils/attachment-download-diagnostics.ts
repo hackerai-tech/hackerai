@@ -103,6 +103,16 @@ export function classifyAttachmentCommandWait(
     : "beyond_deadline";
 }
 
+/** A later `test -f` and `test -w` on the destination. `unconfirmed` is only a
+ * negative `test -f`: missing, another file type or unreachable. */
+export type AttachmentDestinationFile =
+  "writable" | "not_writable" | "unconfirmed";
+const DESTINATION_FILES = new Set<unknown>([
+  "writable",
+  "not_writable",
+  "unconfirmed",
+] satisfies AttachmentDestinationFile[]);
+
 type DownloadInput = {
   platform: "windows" | "posix" | "unknown";
   shell: "bash" | "cmd";
@@ -138,6 +148,8 @@ type DownloadInput = {
   /** Whether the destination itself was a directory at diagnostic time, from
    * the existing failure diagnostic. Read only in the remote curl exit 23 scope. */
   destinationIsDirectory?: boolean;
+  /** From the same diagnostic and read only in the same scope. */
+  destinationFile?: AttachmentDestinationFile;
   /** This result's native timeout terminal had its Desktop ACK published. */
   desktopNativeCommandTimedOut?: true;
 };
@@ -608,7 +620,8 @@ const CURL23_GENERIC_WRITE_FAILURE =
  * download's `-s` can suppress that warning, so neither write hint proves the
  * file opened. Observed wording only, not the OS cause; paths, byte counts and
  * reasons are never kept. The directory flag is a later `test -d`: false also
- * covers a missing or unreadable destination, and absent means unmeasured. */
+ * covers a missing or unreadable destination, and absent means unmeasured. The
+ * file state is equally late and permission-only, not proof a write succeeds. */
 function remoteCurl23Context(
   input: DownloadInput,
   stderr: string,
@@ -635,9 +648,14 @@ function remoteCurl23Context(
   const client = observed(CURL23_CLIENT_WRITE_ERROR);
   const generic = observed(CURL23_GENERIC_WRITE_FAILURE);
   const isDirectory = ownDataValue(input, "destinationIsDirectory");
+  const file = ownDataValue(input, "destinationFile");
   return {
     ...(typeof isDirectory === "boolean" && {
       attachment_download_curl23_destination_is_directory: isDirectory,
+    }),
+    ...(DESTINATION_FILES.has(file) && {
+      attachment_download_curl23_destination_file:
+        file as AttachmentDestinationFile,
     }),
     attachment_download_curl23_hint: unwrapped.some((line) =>
       CURL23_OPEN_WARNING.test(line),

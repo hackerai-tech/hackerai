@@ -4696,9 +4696,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               httpClient === "curl" &&
               result.exitCode === 23;
             const destinationProbe = probeDestination
-              ? `test -d ${escapedPath} && echo destination_is_directory=true || echo destination_is_directory=false; `
+              ? `test -d ${escapedPath} && echo destination_is_directory=true || echo destination_is_directory=false; if test -f ${escapedPath}; then test -w ${escapedPath} && echo destination_file=writable || echo destination_file=not_writable; else echo destination_file=unconfirmed; fi; `
               : "";
             let destinationIsDirectory: boolean | undefined;
+            let destinationFile: Parameters<
+              typeof recordAttachmentDownloadFailure
+            >[1]["destinationFile"];
             const diagCmd = useBash
               ? `${destinationProbe}test -d ${diagDir} && echo target_dir_exists=true || echo target_dir_exists=false; test -w ${diagDir} && echo target_dir_writable=true || echo target_dir_writable=false; df -h /tmp 2>&1 | sed -n '1,2p'`
               : `if exist ${diagDir} (echo target_dir_exists=true) else (echo target_dir_exists=false) & (pushd ${diagDir} >nul 2>nul && (copy /Y NUL .hackerai_write_probe.tmp >nul 2>nul && del /q .hackerai_write_probe.tmp >nul 2>nul && echo target_dir_writable=true || echo target_dir_writable=false) & popd >nul 2>nul) || echo target_dir_writable=false`;
@@ -4712,14 +4715,17 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 timeoutMs: 5_000,
                 signal,
               });
-              // Only the exact complete first line counts. It is removed so the
+              // Only exact complete leading lines count. They are removed so the
               // existing output, its cap and the thrown error stay unchanged.
               const marker = probeDestination
-                ? /^destination_is_directory=(true|false)\r?\n/.exec(
+                ? /^destination_is_directory=(true|false)\r?\n(?:destination_file=(writable|not_writable|unconfirmed)\r?\n)?/.exec(
                     diag.stdout,
                   )
                 : null;
-              if (marker) destinationIsDirectory = marker[1] === "true";
+              if (marker) {
+                destinationIsDirectory = marker[1] === "true";
+                destinationFile = marker[2] as typeof destinationFile;
+              }
               const offset = marker?.[0].length ?? 0;
               diagnosticOutput = diag.stdout.slice(offset, offset + 1024);
               directoryProbe = {
@@ -4804,6 +4810,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               stderr: result.stderr,
               directoryProbe,
               destinationIsDirectory,
+              destinationFile,
               clientSelection,
               ...(curlProgress && { curlProgressStdout: result.stdout }),
               terminal: commandReceipt?.terminal,

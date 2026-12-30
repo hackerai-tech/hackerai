@@ -13004,6 +13004,8 @@ describe("CentrifugoSandbox", () => {
       describe("curl exit 23 destination observation", () => {
         const FIELD = "attachment_download_curl23_destination_is_directory";
         const MARKER = "destination_is_directory=";
+        const FILE_FIELD = "attachment_download_curl23_destination_file";
+        const FILE_MARKER = "destination_file=";
         /** Fail every transfer and answer the one existing diagnostic. */
         async function failTransfer(
           sandbox: CentrifugoSandbox,
@@ -13036,17 +13038,25 @@ describe("CentrifugoSandbox", () => {
         }
 
         (process.platform === "win32" ? it.skip : it).each([
-          ["directory", true],
-          ["file", false],
-          ["missing", false],
+          ["directory", true, "unconfirmed"],
+          ["file", false, "writable"],
+          // Root passes `test -w` whatever the mode.
+          [
+            "read-only file",
+            false,
+            process.getuid?.() === 0 ? "writable" : "not_writable",
+          ],
+          ["missing", false, "unconfirmed"],
         ] as const)(
           "observes a %s destination through the actual shell",
-          async (kind, expected) => {
+          async (kind, expected, file) => {
             const parent = mkdtempSync("/tmp/hackerai-PRIVATE-");
             const destination = `${parent}/it's PRIVATE "$(echo test)".pdf`;
+            const isFile = kind === "file" || kind === "read-only file";
             try {
               if (kind === "directory") mkdirSync(destination);
-              if (kind === "file") writeFileSync(destination, "");
+              if (isFile) writeFileSync(destination, "PRIVATE contents");
+              if (kind === "read-only file") chmodSync(destination, 0o444);
               const { sandbox } = sandboxFor(false, "linux", () => false);
               let stdout = "";
               const { message, context, probe } = await failTransfer(
@@ -13065,15 +13075,23 @@ describe("CentrifugoSandbox", () => {
               });
               expect(context).toMatchObject({
                 [FIELD]: expected,
+                [FILE_FIELD]: file,
                 attachment_download_curl23_hint: "generic_write_failure",
                 attachment_download_target_dir_exists: true,
                 attachment_download_target_dir_writable: true,
               });
-              // The error keeps exactly the output that follows the marker.
-              const kept = stdout.slice(`${MARKER}${expected}\n`.length);
+              // The error keeps exactly the output that follows the markers.
+              const kept = stdout.slice(
+                `${MARKER}${expected}\n${FILE_MARKER}${file}\n`.length,
+              );
               expect(kept).toMatch(/^target_dir_exists=true\n/);
               expect(message.endsWith(`  diagnostics: ${kept}`)).toBe(true);
               expect(message).not.toContain(MARKER);
+              expect(message).not.toContain(FILE_MARKER);
+              if (isFile)
+                expect(readFileSync(destination, "utf8")).toBe(
+                  "PRIVATE contents",
+                );
               expect(message + JSON.stringify(context)).not.toMatch(
                 /PRIVATE|\.pdf/,
               );
@@ -13083,24 +13101,57 @@ describe("CentrifugoSandbox", () => {
           },
         );
 
-        it("does not count the marker against the existing output cap", async () => {
-          const { sandbox } = sandboxFor(false, "linux", () => false);
-          const existing = "target_dir_exists=true\n".padEnd(1024, "x");
-          const { message, context } = await failTransfer(
-            sandbox,
-            DEST,
-            23,
-            () => `${MARKER}true\r\n${existing}`,
-          );
-          expect(message.endsWith(`  diagnostics: ${existing}`)).toBe(true);
-          expect(context).toMatchObject({
-            [FIELD]: true,
-            attachment_download_directory_probe_truncated: false,
-          });
-        });
+        it.each([
+          [1024, false],
+          [1025, true],
+        ])(
+          "does not count the markers against the existing output cap (%s)",
+          async (length, truncated) => {
+            const { sandbox } = sandboxFor(false, "linux", () => false);
+            const existing = "target_dir_exists=true\n".padEnd(length, "x");
+            const { message, context } = await failTransfer(
+              sandbox,
+              DEST,
+              23,
+              () =>
+                `${MARKER}false\r\n${FILE_MARKER}not_writable\r\n${existing}`,
+            );
+            expect(
+              message.endsWith(`  diagnostics: ${existing.slice(0, 1024)}`),
+            ).toBe(true);
+            expect(context).toMatchObject({
+              [FIELD]: false,
+              [FILE_FIELD]: "not_writable",
+              attachment_download_directory_probe_truncated: truncated,
+            });
+          },
+        );
 
         it.each([
           "target_dir_exists=true\n",
+          `${FILE_MARKER}writable`,
+          `${FILE_MARKER}WRITABLE\n`,
+          `${FILE_MARKER}writable \n`,
+          `noise\n${FILE_MARKER}writable\n`,
+        ])(
+          "keeps the directory signal without a valid file marker: %j",
+          async (rest) => {
+            const { sandbox } = sandboxFor(false, "linux", () => false);
+            const { message, context } = await failTransfer(
+              sandbox,
+              DEST,
+              23,
+              () => `${MARKER}true\n${rest}`,
+            );
+            expect(context).toHaveProperty(FIELD, true);
+            expect(context).not.toHaveProperty(FILE_FIELD);
+            expect(message.endsWith(`  diagnostics: ${rest}`)).toBe(true);
+          },
+        );
+
+        it.each([
+          "target_dir_exists=true\n",
+          `${FILE_MARKER}writable\n`,
           `${MARKER}true`,
           `${MARKER}TRUE\n`,
           `${MARKER}true \n`,
@@ -13117,6 +13168,7 @@ describe("CentrifugoSandbox", () => {
             );
             expect(context).toHaveProperty("attachment_download_curl23_hint");
             expect(context).not.toHaveProperty(FIELD);
+            expect(context).not.toHaveProperty(FILE_FIELD);
             expect(message.endsWith(`  diagnostics: ${stdout}`)).toBe(true);
           },
         );
@@ -13133,7 +13185,7 @@ describe("CentrifugoSandbox", () => {
           async (_label, isDesktop, platform, client, exitCode) => {
             const { sandbox } = sandboxFor(isDesktop, platform, () => false);
             (sandbox as any).httpClient = client;
-            const stdout = `${MARKER}true\ntarget_dir_exists=true\n`;
+            const stdout = `${MARKER}true\n${FILE_MARKER}writable\ntarget_dir_exists=true\n`;
             const { message, context, probe } = await failTransfer(
               sandbox,
               DEST,
@@ -13146,6 +13198,7 @@ describe("CentrifugoSandbox", () => {
             );
             expect(message.endsWith(`  diagnostics: ${stdout}`)).toBe(true);
             expect(context).not.toHaveProperty(FIELD);
+            expect(context).not.toHaveProperty(FILE_FIELD);
           },
         );
       });
