@@ -269,7 +269,7 @@ export function SidebarProjectItem({
               type="button"
               variant="ghost"
               size="icon"
-              className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100 data-[state=open]:opacity-100 touch-device:!opacity-100"
+              className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 data-[state=open]:opacity-100 touch-device:!opacity-100"
               aria-label={`Project options for ${project.name}`}
             >
               <Ellipsis className="size-[18px]" />
@@ -292,7 +292,7 @@ export function SidebarProjectItem({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100 touch-device:!opacity-100"
+          className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 touch-device:!opacity-100"
           onClick={onNewThread}
           aria-label={`New task in ${project.name}`}
         >

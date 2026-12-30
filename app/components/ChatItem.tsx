@@ -1084,7 +1084,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
               <Button
                 variant="ghost"
                 size="sm"
-                className="size-8 p-0 hover:bg-sidebar-accent"
+                className="size-8 p-0 hover:bg-sidebar-accent focus-visible:ring-2"
                 tabIndex={showActions ? 0 : -1}
                 onClick={(e) => {
                   e.stopPropagation();

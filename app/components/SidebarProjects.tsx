@@ -147,7 +147,7 @@ export function SidebarProjects({
         isPinnedList ? null : (
           <button
             type="button"
-            className="flex h-9 w-full items-center gap-2 rounded-[10px] ps-2.5 pe-2 text-left text-sm text-sidebar-foreground hover:bg-sidebar-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
+            className="flex h-9 w-full items-center gap-2 rounded-[10px] ps-2.5 pe-2 text-left text-sm text-sidebar-foreground hover:bg-sidebar-accent/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring"
             onClick={() => setIsCreateOpen(true)}
           >
             <FolderPlus className="size-[18px] shrink-0" aria-hidden="true" />
@@ -237,7 +237,7 @@ export function SidebarProjects({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="size-8 rounded-lg text-sidebar-foreground/45 hover:bg-sidebar-accent hover:text-sidebar-foreground"
+                  className="size-8 rounded-lg text-sidebar-foreground/45 hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2"
                   onClick={collapseAllProjects}
                   aria-label="Collapse all projects"
                 >
@@ -260,7 +260,7 @@ export function SidebarProjects({
                 type="button"
                 variant="ghost"
                 size="icon"
-                className="size-8 rounded-lg text-sidebar-foreground/45 hover:bg-sidebar-accent hover:text-sidebar-foreground"
+                className="size-8 rounded-lg text-sidebar-foreground/45 hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:ring-2"
                 onClick={() => setIsCreateOpen(true)}
                 aria-label="Create project"
               >

@@ -346,7 +346,7 @@ export function SidebarChatSections({
                   type="button"
                   variant="ghost"
                   size="icon"
-                  className="size-8 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/chat-section:opacity-100 group-focus-within/chat-section:opacity-100 focus-visible:opacity-100 touch-device:!opacity-100"
+                  className="size-8 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/chat-section:opacity-100 group-focus-within/chat-section:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 touch-device:!opacity-100"
                   onClick={() => startNewChat()}
                   aria-label="Start new task"
                 >

@@ -645,7 +645,7 @@ export function BillingRecoveryPanel({
       <div className="flex items-start gap-3">
         <AlertTriangle
           aria-hidden="true"
-          className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400"
+          className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400"
         />
         <div className="min-w-0 space-y-2">
           <h3 className="font-semibold text-foreground">
