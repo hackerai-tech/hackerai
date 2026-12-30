@@ -351,6 +351,7 @@ export function CloudWorkspaceRecovery({
               {busy ? "Submitting…" : "Recover workspace"}
             </Button>
             <Button
+              className="min-h-11"
               size="sm"
               variant="outline"
               disabled={busy}
