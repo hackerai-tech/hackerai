@@ -38,6 +38,7 @@ function makeSandbox(size: number, e2b = false, windows = false) {
   return {
     ...(e2b ? {} : { sandboxKind: "centrifugo" as const }),
     isWindows: jest.fn(() => windows),
+    windowsUploadSnapshotSource: () => null,
     detectShell: jest.fn(async () => (windows ? "cmd" : "bash")),
     commands: {
       run: jest.fn(async (command: string) => {

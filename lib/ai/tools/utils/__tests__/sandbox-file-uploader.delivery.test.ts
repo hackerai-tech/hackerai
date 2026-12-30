@@ -12,6 +12,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -22,6 +23,11 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
+import {
+  buildShellSpawn,
+  findGitBash,
+  windowsSystemExecutable,
+} from "@/packages/local/src/utils";
 import { CentrifugoSandbox } from "../centrifugo-sandbox";
 import { uploadSandboxFileToConvex } from "../sandbox-file-uploader";
 
@@ -97,15 +103,26 @@ function validSignature(request: IncomingMessage): boolean {
   );
 }
 
-const posixDescribe = process.platform === "win32" ? describe.skip : describe;
-posixDescribe(
-  "Desktop delivery through a real shell and SigV4 verifier",
-  () => {
+const windows = process.platform === "win32";
+const gitBash = windows ? findGitBash() : null;
+// Recent Git for Windows installs may use system curl exclusively.
+const gitCurl =
+  gitBash &&
+  ["mingw64", "clangarm64", "ucrt64", "usr"]
+    .map((prefix) => join(dirname(dirname(gitBash)), prefix, "bin", "curl.exe"))
+    .find((path) => existsSync(path));
+describe.each(
+  windows ? ["system curl", ...(gitCurl ? ["Git curl"] : [])] : ["POSIX curl"],
+)(
+  "Desktop delivery through a real shell and SigV4 verifier (%s)",
+  (clientName) => {
     let directory: string;
     let temporaryDirectory: string;
     let endpoint: string;
     let accepted: Buffer[];
     let statuses: number[];
+    let copyResult:
+      { exitCode: number; lastLine?: number; receipt: boolean } | undefined;
     let contentTypes: unknown[];
     let server: ReturnType<typeof createServer>;
     let warnings: jest.SpyInstance;
@@ -116,11 +133,12 @@ posixDescribe(
 
     beforeEach(async () => {
       directory = mkdtempSync(join(tmpdir(), "delivery-sigv4-"));
-      // The shell's own TMPDIR, so leftovers from a transfer are observable.
+      // Isolate both the POSIX temp root and the Windows per-user root.
       temporaryDirectory = join(directory, "tmp");
       mkdirSync(temporaryDirectory);
       accepted = [];
       statuses = [];
+      copyResult = undefined;
       contentTypes = [];
       warnings = jest
         .spyOn(console, "warn")
@@ -208,6 +226,13 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
     });
 
     function adapter(isDesktop = true, path = process.env.PATH) {
+      const shell = windows ? gitBash : "/bin/sh";
+      if (!shell) throw new Error("Git Bash required for Windows acceptance");
+      const curl = (
+        clientName === "Git curl" && gitCurl
+          ? gitCurl
+          : windowsSystemExecutable("curl.exe")
+      ).replaceAll("\\", "/");
       const sandbox = new CentrifugoSandbox(
         "fixture",
         {
@@ -216,7 +241,7 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
           isDesktop,
           capabilities: { commands: true, files: true },
           osInfo: {
-            platform: "darwin",
+            platform: windows ? "win32" : "darwin",
             arch: "arm64",
             release: "fixture",
             hostname: "fixture",
@@ -235,32 +260,147 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
         kind: "file",
         sizeBytes: statSync(path).size,
       }));
-      jest.spyOn(sandbox.commands, "run").mockImplementation(
-        (command) =>
-          new Promise((resolve) =>
-            execFile(
-              "/bin/sh",
-              ["-c", command],
-              {
-                cwd: directory,
-                timeout: 5000,
-                env: {
-                  ...process.env,
-                  PATH: path,
-                  TMPDIR: temporaryDirectory,
-                },
-              },
-              (error, stdout, stderr) =>
-                resolve({
-                  stdout,
-                  stderr,
-                  exitCode: error ? Number(error.code) || 1 : 0,
+      jest.spyOn(sandbox.commands, "run").mockImplementation((command) => {
+        // Only report line numbers from the fixture's copy script. Never
+        // trace the curl command or include paths or shell output in CI.
+        const copying = command.includes("__HACKERAI_UPLOAD_SNAPSHOT__:");
+        const trace = copying
+          ? `start=$LINENO; trap 'echo copy-line=$((LINENO-start)) >&2' DEBUG\n`
+          : "";
+        const program = windows
+          ? `export TMPDIR="$(/usr/bin/cygpath -u "$LOCALAPPDATA")"\n` +
+            `curl() { "${curl}" "$@"; }\n${trace}${command}`
+          : command;
+        const spec = buildShellSpawn(shell, "-c", program);
+        return new Promise((resolve) =>
+          execFile(
+            shell,
+            spec.args,
+            {
+              cwd: directory,
+              timeout: 5000,
+              env: {
+                ...process.env,
+                PATH: path,
+                TMPDIR: temporaryDirectory,
+                ...(windows && {
+                  LOCALAPPDATA: temporaryDirectory,
+                  MSYS2_ARG_CONV_EXCL: "*",
                 }),
-            ),
+              },
+            },
+            (error, stdout, stderr) => {
+              const result = {
+                stdout,
+                stderr,
+                exitCode: error ? Number(error.code) || 1 : 0,
+              };
+              if (copying) {
+                const line = [...stderr.matchAll(/^copy-line=(\d+)\r?$/gm)].at(
+                  -1,
+                );
+                copyResult = {
+                  exitCode: result.exitCode,
+                  lastLine: line && Number(line[1]),
+                  receipt: stdout.includes("__HACKERAI_UPLOAD_SNAPSHOT__:"),
+                };
+              }
+              resolve(result);
+            },
           ),
-      );
+        );
+      });
       return sandbox;
     }
+
+    it("delivers a stable snapshot when the source keeps growing after the re-sign", async () => {
+      const path = join(directory, "scan.log");
+      writeFileSync(path, "line 1\n");
+      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+      // A background writer appends between every signature and transfer, so
+      // re-signing the live path can never match what curl then reads.
+      jest.mocked(generateS3UploadUrl).mockImplementation(async (...args) => {
+        const result = await sign(...args);
+        appendFileSync(path, "more output\n");
+        return result;
+      });
+      const refreshes: unknown[] = [];
+      const saved = await uploadSandboxFileToConvex({
+        sandbox: adapter(),
+        userId: "fixture",
+        fullPath: path,
+        onSizeRefresh: (refresh) => {
+          refreshes.push(refresh);
+        },
+      }).catch((error) => {
+        throw new Error(JSON.stringify({ statuses, refreshes, copyResult }), {
+          cause: error,
+        });
+      });
+      // The copy holds the bytes present when the retry began.
+      const snapshot = Buffer.from("line 1\nmore output\n");
+      expect(statuses).toEqual(windows ? [403, 200] : [403, 403, 200]);
+      expect(accepted).toEqual([snapshot]);
+      expect(saved.sizeBytes).toBe(snapshot.length);
+      expect(getConvexClient().action).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({ name: "scan.log", size: snapshot.length }),
+      );
+      expect(refreshes).toEqual([
+        {
+          sandbox_type: expect.any(String),
+          size_refresh_result: "grew",
+          size_refresh_retry: "succeeded",
+          size_refresh_settled: true,
+          size_refresh_snapshot: "created",
+        },
+      ]);
+      // The private copy is removed and the source is left to its writer.
+      expect(readdirSync(temporaryDirectory)).toEqual([]);
+      expect(readFileSync(path, "utf8")).toBe(
+        "line 1\nmore output\nmore output\n",
+      );
+    }, 30_000);
+
+    if (windows) {
+      it("never copies an .exe sibling if the source disappears after stat", async () => {
+        const path = join(directory, "report");
+        writeFileSync(path, "first");
+        const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
+        jest
+          .mocked(generateS3UploadUrl)
+          .mockImplementationOnce(async (...args) => {
+            const result = await sign(...args);
+            appendFileSync(path, " update");
+            return result;
+          });
+        const sandbox = adapter();
+        const stat = jest.mocked(sandbox.files.stat).getMockImplementation()!;
+        let previousSize: number | undefined;
+        jest.mocked(sandbox.files.stat).mockImplementation(async (...args) => {
+          const result = await stat(...args);
+          if (result.sizeBytes === previousSize)
+            renameSync(path, path + ".exe");
+          previousSize = result.sizeBytes;
+          return result;
+        });
+
+        await expect(
+          uploadSandboxFileToConvex({
+            sandbox,
+            userId: "fixture",
+            fullPath: path,
+          }),
+        ).rejects.toThrow();
+        expect(readFileSync(path + ".exe", "utf8")).toBe("first update");
+        expect(statuses).toEqual([403]);
+        expect(getConvexClient().action).not.toHaveBeenCalled();
+        expect(readdirSync(temporaryDirectory)).toEqual([]);
+      }, 30_000);
+      return;
+    }
+
+    // The remaining cases exercise POSIX fallback commands and path semantics.
 
     it("accepts ordinary bytes and independently rejects a signed-length mismatch", async () => {
       const path = join(directory, "ordinary.txt");
@@ -361,51 +501,6 @@ UNSIGNED-PAYLOAD</CanonicalRequest></Error>`,
       expect(getConvexClient().action).toHaveBeenCalledWith(
         expect.anything(),
         expect.objectContaining({ size: updated.length }),
-      );
-    });
-
-    it("delivers a stable snapshot when the source keeps growing after the re-sign", async () => {
-      const path = join(directory, "scan.log");
-      writeFileSync(path, "line 1\n");
-      const sign = jest.mocked(generateS3UploadUrl).getMockImplementation()!;
-      // A background writer appends between every signature and transfer, so
-      // re-signing the live path can never match what curl then reads.
-      jest.mocked(generateS3UploadUrl).mockImplementation(async (...args) => {
-        const result = await sign(...args);
-        appendFileSync(path, "more output\n");
-        return result;
-      });
-      const refreshes: unknown[] = [];
-      const saved = await uploadSandboxFileToConvex({
-        sandbox: adapter(),
-        userId: "fixture",
-        fullPath: path,
-        onSizeRefresh: (refresh) => {
-          refreshes.push(refresh);
-        },
-      });
-      // The copy holds the bytes present when the retry began.
-      const snapshot = Buffer.from("line 1\nmore output\n");
-      expect(statuses).toEqual([403, 403, 200]);
-      expect(accepted).toEqual([snapshot]);
-      expect(saved.sizeBytes).toBe(snapshot.length);
-      expect(getConvexClient().action).toHaveBeenCalledWith(
-        expect.anything(),
-        expect.objectContaining({ name: "scan.log", size: snapshot.length }),
-      );
-      expect(refreshes).toEqual([
-        {
-          sandbox_type: expect.any(String),
-          size_refresh_result: "grew",
-          size_refresh_retry: "succeeded",
-          size_refresh_settled: true,
-          size_refresh_snapshot: "created",
-        },
-      ]);
-      // The private copy is removed and the source is left to its writer.
-      expect(readdirSync(temporaryDirectory)).toEqual([]);
-      expect(readFileSync(path, "utf8")).toBe(
-        "line 1\nmore output\nmore output\n",
       );
     });
 

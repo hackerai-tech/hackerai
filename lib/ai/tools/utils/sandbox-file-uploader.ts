@@ -65,6 +65,20 @@ const UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS = 30_000;
 // and its removal resolve the root this way so removal never needs the output.
 const UPLOAD_SNAPSHOT_ROOT_SHELL = `case "\${TMPDIR:-}" in /*) snapshot_root=$TMPDIR ;; *) snapshot_root=/tmp ;; esac`;
 
+// Git Bash can reject chmod even on a new directory. Inherit the current
+// user's local application data ACL instead of using an arbitrary temp mount.
+function uploadSnapshotRootShell(sandbox: AnySandbox): string {
+  if (!isCentrifugoSandbox(sandbox) || !sandbox.isWindows()) {
+    return UPLOAD_SNAPSHOT_ROOT_SHELL;
+  }
+  // Validate the mount path we will actually use. Git Bash accepts both
+  // native and MSYS paths here. Never fall back to a relative or UNC root.
+  return [
+    'snapshot_root=$(/usr/bin/cygpath -u -- "${LOCALAPPDATA:?}") || exit 1',
+    'case "$snapshot_root" in /[!/]*) ;; *) exit 1 ;; esac',
+  ].join("\n");
+}
+
 export type UploadedFileInfo = {
   url: string;
   fileId: Id<"files">;
@@ -814,11 +828,6 @@ async function waitForSettledFileSize(
   return { size: current, settled: false };
 }
 
-/** Windows connections may run cmd.exe; only POSIX shells take a snapshot. */
-function canCreateUploadSnapshot(sandbox: AnySandbox): boolean {
-  return !(isCentrifugoSandbox(sandbox) && sandbox.isWindows());
-}
-
 /**
  * Copy a changing file into a new private temporary directory, keeping its
  * name for the transfer's display, and report the copy's size. Signing and
@@ -839,12 +848,20 @@ async function createUploadSnapshot(
   const directoryName = `${UPLOAD_SNAPSHOT_DIRECTORY_PREFIX}${randomBytes(16).toString("hex")}`;
   // One byte past the limit is enough for the size check to reject a file
   // that grew too large, without copying all of it.
+  const windows = isCentrifugoSandbox(sandbox) && sandbox.isWindows();
+  const source = shellQuote(fullPath);
   const command = [
-    UPLOAD_SNAPSHOT_ROOT_SHELL,
+    uploadSnapshotRootShell(sandbox),
+    // MSYS can open a sibling .exe if the original disappeared after stat.
+    ...(windows
+      ? [`[ -f ${source} ] && ! [ ${source} -ef ${source}.exe ] || exit 1`]
+      : []),
     `snapshot_dir="$snapshot_root"/${directoryName}`,
-    `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
+    windows
+      ? `umask 077 && mkdir -- "$snapshot_dir" || exit 1`
+      : `mkdir -m 700 -- "$snapshot_dir" || exit 1`,
     `snapshot_path="$snapshot_dir"/${shellQuote(snapshotName)}`,
-    `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${shellQuote(fullPath)} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
+    `if ! head -c ${MAX_GENERATED_FILE_SIZE_BYTES + 1} < ${source} > "$snapshot_path" || ! snapshot_size=$(wc -c < "$snapshot_path"); then rm -rf -- "$snapshot_dir"; exit 1; fi`,
     `printf '${UPLOAD_SNAPSHOT_MARKER}%s %s\\n' "$snapshot_size" "$snapshot_dir"`,
   ].join("\n");
   let result: SandboxCommandResult | null = null;
@@ -895,7 +912,7 @@ async function removeUploadSnapshot(
   try {
     // Only the directory this upload named; never anything else.
     const result = await sandbox.commands.run(
-      `${UPLOAD_SNAPSHOT_ROOT_SHELL}\nrm -rf -- "$snapshot_root"/${directoryName}`,
+      `${uploadSnapshotRootShell(sandbox)}\nrm -rf -- "$snapshot_root"/${directoryName}`,
       {
         ...buildSandboxCommandOptions(sandbox),
         timeoutMs: UPLOAD_SNAPSHOT_CLEANUP_TIMEOUT_MS,
@@ -1129,8 +1146,12 @@ export async function uploadSandboxFileToConvex(args: {
             let retrySize = settled.size;
             let snapshotOutcome: ChangedSizeRefresh["size_refresh_snapshot"] =
               "unavailable";
-            if (canCreateUploadSnapshot(sandbox)) {
-              snapshot = await createUploadSnapshot(sandbox, fullPath);
+            const snapshotSource =
+              isCentrifugoSandbox(sandbox) && sandbox.isWindows()
+                ? sandbox.windowsUploadSnapshotSource(fullPath)
+                : fullPath;
+            if (snapshotSource) {
+              snapshot = await createUploadSnapshot(sandbox, snapshotSource);
               snapshotOutcome = snapshot ? "created" : "failed";
               if (snapshot) {
                 transferPath = snapshot.path;

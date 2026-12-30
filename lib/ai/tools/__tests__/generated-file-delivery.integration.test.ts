@@ -50,6 +50,11 @@ import {
 } from "../utils/local-sandbox-errors";
 import { saveSandboxGeneratedFile } from "@/convex/fileActions";
 import { getConvexClient } from "@/lib/db/convex-client";
+import { saveMessage } from "@/lib/db/actions";
+import {
+  parseSandboxLinkPath,
+  resolveSandboxAttachments,
+} from "@/lib/chat/sandbox-attachment-links";
 import * as storage from "@/convex/s3Utils";
 import type { ToolContext } from "@/types";
 
@@ -174,7 +179,12 @@ describe("generated artifact delivery over HTTP", () => {
       action: jest.fn(async (_reference, args) => {
         if (args.fileIds) {
           // Rehydrate the stable file ID, as after a saved chat is reopened.
-          if (!file || args.userId !== "test-user") return [null];
+          if (
+            !file ||
+            args.userId !== "test-user" ||
+            args.fileIds[0] !== "file-fixture"
+          )
+            return [null];
           return [await storage.generateS3DownloadUrl(file.s3Key, location)];
         }
         return (saveSandboxGeneratedFile as any).handler(ctx, args);
@@ -781,6 +791,78 @@ describe("generated artifact delivery over HTTP", () => {
       expect(await readFile(destination, "utf8")).toBe(contents);
     },
   );
+
+  it("reopens a delivered link after saving a near-limit turn with a later tool failure", async () => {
+    const path = "/home/user/report.txt";
+    const source = join(directory, "near-limit.txt");
+    await writeFile(source, contents);
+    const context = cloudContext(source);
+    const input = { files: [path] };
+    const output = await (createGetTerminalFiles(context).execute as any)(
+      input,
+      { toolCallId: "delivery" },
+    );
+    const client = getConvexClient();
+    let serialized = "";
+    client.mutation = jest.fn(async (_reference, { parts, fileIds }) => {
+      serialized = JSON.stringify({ parts, fileIds });
+      return null;
+    });
+    await saveMessage({
+      chatId: context.chatId,
+      userId: context.userID,
+      extraFileIds: context.fileAccumulator.getAllIds(),
+      message: {
+        id: "report",
+        role: "assistant",
+        parts: [
+          {
+            type: "tool-get_terminal_files",
+            state: "output-available",
+            toolCallId: "delivery",
+            input,
+            output,
+          },
+          { type: "step-start" },
+          {
+            type: "tool-shell",
+            state: "output-error",
+            toolCallId: "later",
+            input: { command: "false" },
+            errorText: "Failed: " + "é".repeat(510_000) + " (exit 1)",
+          },
+          { type: "step-start" },
+          { type: "text", text: `[Download](sandbox:${path})` },
+        ],
+      },
+    });
+    await rm(source);
+    const { parts, fileIds } = JSON.parse(serialized);
+    expect(Buffer.byteLength(JSON.stringify(parts))).toBeLessThanOrEqual(
+      850 * 1024,
+    );
+    const href = parts.at(-1).text.match(/\]\((sandbox:[^)]+)\)/)?.[1];
+    const target = parseSandboxLinkPath(href);
+    expect(target).toBe(path);
+    const details = context.fileAccumulator
+      .getAll()
+      .filter(({ fileId }) => fileIds.includes(fileId));
+    const attachment = resolveSandboxAttachments(parts, details).get(target!);
+    expect(attachment?.fileId).toBe("file-fixture");
+    expect(parts).toContainEqual(
+      expect.objectContaining({
+        state: "output-error",
+        errorText: expect.stringMatching(/^Failed: .*\(exit 1\)$/),
+      }),
+    );
+    const url = await getSandboxUploadedFileUrl({
+      fileId: attachment!.fileId,
+      userId: context.userID,
+    });
+    const downloaded = await transfer(url!);
+    expect(downloaded.status).toBe(200);
+    expect(downloaded.body).toEqual(Buffer.from(contents));
+  });
 
   it("downloads the original persisted bytes after the live notification fails", async () => {
     const { source, context, result } = await deliverAfterReconnect(

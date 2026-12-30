@@ -79,6 +79,7 @@ jobs:
         run: >-
           pnpm exec jest --runInBand --ci
           lib/ai/tools/utils/__tests__/sandbox-file-uploader.windows.test.ts
+          lib/ai/tools/utils/__tests__/sandbox-file-uploader.delivery.test.ts
           lib/ai/tools/utils/__tests__/sandbox-upload-response.windows.test.ts
           lib/ai/tools/utils/__tests__/sandbox-upload-network-diagnostics.test.ts
           lib/ai/tools/utils/__tests__/sandbox-upload-network-diagnostics.windows.test.ts
