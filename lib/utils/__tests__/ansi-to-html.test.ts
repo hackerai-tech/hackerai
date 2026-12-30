@@ -101,6 +101,14 @@ describe("renderAnsiToHtml", () => {
     expect(html).toContain("</span>reset</span>");
   });
 
+  it("dims text without a color of its own while keeping its background solid", () => {
+    const html = renderAnsiToHtml(`${ESC}[2;44mbadge${ESC}[0m`);
+
+    expect(html).toContain(
+      `<span style="color:color-mix(in srgb, currentColor 50%, transparent);background-color:${HOUSTON_ANSI_PALETTE[4]}">badge</span>`,
+    );
+  });
+
   it("preserves styles across newlines and emits well-formed line spans", () => {
     const html = renderAnsiToHtml(
       `${ESC}[32mline 1\r\nline 2\n\nline 4${ESC}[0m`,

@@ -260,7 +260,12 @@ const buildInlineStyle = (state: SgrState): string => {
   if (effectiveFg) {
     declarations.push(`color:${state.dim ? `${effectiveFg}80` : effectiveFg}`);
   } else if (state.dim) {
-    declarations.push("opacity:0.5");
+    // Opacity would fade the background too, so fade only the inherited color.
+    declarations.push(
+      effectiveBg
+        ? "color:color-mix(in srgb, currentColor 50%, transparent)"
+        : "opacity:0.5",
+    );
   }
 
   if (effectiveBg) {
