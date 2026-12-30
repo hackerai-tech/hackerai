@@ -48,6 +48,21 @@ it.each(["workspace_status", "cloud_connection_error"] as const)(
   },
 );
 
+it("reads the recovery status in Safari before 17.4", async () => {
+  // Those versions have no AbortSignal.any.
+  const native = AbortSignal.any;
+  Object.assign(AbortSignal, { any: undefined });
+  try {
+    fetchMock.mockResolvedValue(respond({ status: "support" }));
+    render(<CloudWorkspaceRecovery surface="cloud_connection_error" />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      /Your cloud workspace needs support/,
+    );
+  } finally {
+    Object.assign(AbortSignal, { any: native });
+  }
+});
+
 it("finds a new failure recorded after the initial historical recovery response", async () => {
   jest.useFakeTimers();
   try {

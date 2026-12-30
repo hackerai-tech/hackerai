@@ -29,6 +29,19 @@ beforeEach(() => {
   global.fetch = fetchMock;
 });
 
+it("offers the saved workspaces in Safari before 17.4", async () => {
+  // Those versions have no AbortSignal.any.
+  const native = AbortSignal.any;
+  Object.assign(AbortSignal, { any: undefined });
+  try {
+    fetchMock.mockResolvedValue(response(options));
+    render(<CloudWorkspaceRegionChoice onRetry={jest.fn()} />);
+    expect(await screen.findAllByRole("radio")).toHaveLength(3);
+  } finally {
+    Object.assign(AbortSignal, { any: native });
+  }
+});
+
 it("explains retained unavailable workspaces without selecting or starting anything", async () => {
   fetchMock.mockResolvedValue(response({ ...options, unavailableCount: 2 }));
   const retry = jest.fn();

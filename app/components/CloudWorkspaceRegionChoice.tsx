@@ -3,6 +3,7 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { CloudWorkspaceRecovery } from "./CloudWorkspaceRecovery";
 import { Button } from "@/components/ui/button";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import { anyAbortSignal } from "@/lib/utils/any-abort-signal";
 import type {
   CloudWorkspaceOption,
   CloudWorkspaceOptions,
@@ -149,7 +150,7 @@ export function CloudWorkspaceRegionChoice({
       if (!automatic) autoChecks.current = 0;
       const current = ++generation.current;
       const signal = () =>
-        AbortSignal.any([active.signal, AbortSignal.timeout(20_000)]);
+        anyAbortSignal([active.signal, AbortSignal.timeout(20_000)]);
       let optionsReadyWithFocus = false;
       try {
         let next: CloudWorkspaceOptions;
@@ -228,7 +229,7 @@ export function CloudWorkspaceRegionChoice({
     managing.current = manage;
     const current = ++generation.current;
     void request(
-      AbortSignal.any([active.signal, AbortSignal.timeout(20_000)]),
+      anyAbortSignal([active.signal, AbortSignal.timeout(20_000)]),
       manage,
     )
       .then((next) => {
