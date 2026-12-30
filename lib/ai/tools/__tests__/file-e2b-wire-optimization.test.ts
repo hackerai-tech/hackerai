@@ -1429,4 +1429,42 @@ describe("Cloud E2B in-sandbox edit wire optimization", () => {
       expect(write).not.toHaveBeenCalled();
     },
   );
+
+  it("caps file(action=read) wire transfer at 128 KiB and guards truncated leading-whitespace files", async () => {
+    const largePath = join(workDir, "large-log.txt");
+    const lines = Array.from(
+      { length: 4_000 },
+      (_, idx) => `line-${idx + 1}: ${"x".repeat(90)}`,
+    );
+    writeFileSync(largePath, lines.join("\n"), "utf8"); // ~400 KiB
+
+    const { sandbox, run } = makeRealBashE2BSandbox(workDir);
+    const result = (await runFileTool(createFile(makeContext(sandbox)), {
+      action: "read",
+      path: largePath,
+      brief: "Read large log file",
+    })) as { content?: string; originalContent?: string; error?: string };
+
+    expect(result.error).toBeUndefined();
+    expect(result.content).toContain("line-1:");
+    expect(result.content).toContain("of 4000. To continue, read range [");
+    expect(result.originalContent).toBeUndefined();
+    const stdout = (await run.mock.results[0].value).stdout as string;
+    expect(Buffer.byteLength(stdout, "utf8")).toBeLessThan(145 * 1024);
+
+    // Leading 140 KiB of spaces followed by real text must NOT be misreported as empty.
+    const paddedPath = join(workDir, "padded.txt");
+    writeFileSync(
+      paddedPath,
+      `${" ".repeat(140 * 1024)}\nactual payload\n`,
+      "utf8",
+    );
+    const paddedResult = (await runFileTool(createFile(makeContext(sandbox)), {
+      action: "read",
+      path: paddedPath,
+      brief: "Read leading-whitespace file",
+    })) as { content?: string; error?: string };
+    expect(paddedResult.error).toBeUndefined();
+    expect(paddedResult.content).toContain("Showing only the start of line 1");
+  });
 });

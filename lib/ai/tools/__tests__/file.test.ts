@@ -1047,7 +1047,7 @@ describe("file tool large text safety", () => {
     expect(result.content).toContain("     2|line two");
     expect(sandbox.files.readText).toHaveBeenCalledWith("C:\\repo\\app.ts", {
       maxFullBytes: 1024 * 1024,
-      maxResultBytes: 1024 * 1024,
+      maxResultBytes: 128 * 1024,
     });
     expect(commandRun).not.toHaveBeenCalled();
   });

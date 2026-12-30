@@ -22,7 +22,7 @@ import { createFile } from "../file";
 import type { ToolContext } from "@/types";
 
 // The tool's fixed result cap for text reads.
-const CAP = 1024 * 1024;
+const CAP = 128 * 1024;
 
 type ReadPayload = {
   content?: string;

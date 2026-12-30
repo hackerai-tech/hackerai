@@ -2976,10 +2976,18 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   // Bound the complete shell argument, including quoting and path, below
   // Linux per-argument and Windows Git Bash process command-line limits.
   private static readonly MAX_POSIX_FILE_COMMAND_BYTES = 16 * 1024;
+  // Cap each POSIX stdin write chunk well below fragmentCentrifugoMessage's
+  // ~2.25 MiB transport ceiling (matching owner-only-posix-file.ts).
+  private static readonly MAX_POSIX_STDIN_CHUNK_BYTES = 512 * 1024;
 
-  // Keep native file relay messages comfortably below common WebSocket frame
-  // limits after JSON overhead. Base64 chunks must stay divisible by 4.
+  // Keep legacy shared-channel native file relay messages comfortably below
+  // Centrifugo's 64 KiB frame limit. Base64 chunks must stay divisible by 4.
   private static readonly MAX_NATIVE_FILE_MESSAGE_CHARS = 48 * 1024;
+  // Isolated operation channels support transparent fragment reassembly up to
+  // ~2.25 MiB JSON and Desktop Rust accepts multi-MiB file_write requests.
+  // Capping JSON-serialized chunk payloads at 1 MiB avoids double-base64 bloat
+  // and per-48-KiB WS/JWT/presence/auth round-trips while keeping <=1 MiB atomic.
+  private static readonly MAX_ISOLATED_NATIVE_FILE_JSON_BYTES = 1024 * 1024;
 
   // cmd.exe has an ~8191 character command line limit. Reserve room for
   // `echo `, redirect operator, and file path — keep data under 7000 chars.
@@ -3842,10 +3850,57 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     return `[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${encoded}'))`;
   }
 
+  /** Split UTF-8 text on surrogate-safe boundaries so each JSON string fits maxJsonBytes. */
+  private static splitStringByJsonByteBudget(
+    content: string,
+    maxJsonBytes: number,
+  ): string[] {
+    if (content.length === 0) return [""];
+    if (
+      content.length * 6 <= maxJsonBytes ||
+      Buffer.byteLength(JSON.stringify(content), "utf8") <= maxJsonBytes
+    ) {
+      return [content];
+    }
+    const chunks: string[] = [];
+    let offset = 0;
+    while (offset < content.length) {
+      let low = 1;
+      let high = Math.min(content.length - offset, maxJsonBytes);
+      let best = 1;
+      while (low <= high) {
+        const mid = (low + high) >> 1;
+        let end = offset + mid;
+        // Keep UTF-16 surrogate pairs together when cutting mid-string.
+        if (
+          end < content.length &&
+          content.charCodeAt(end - 1) >= 0xd800 &&
+          content.charCodeAt(end - 1) <= 0xdbff
+        ) {
+          end = end + 1 <= content.length ? end + 1 : end - 1;
+        }
+        const slice = content.slice(offset, end);
+        if (Buffer.byteLength(JSON.stringify(slice), "utf8") <= maxJsonBytes) {
+          best = end - offset;
+          low = mid + 1;
+        } else {
+          high = mid - 1;
+        }
+      }
+      chunks.push(content.slice(offset, offset + best));
+      offset += best;
+    }
+    return chunks;
+  }
+
   /** Execute one file mutation without retrying partially completed writes. */
   private async runFileCommand(
     command: string,
-    options: { displayName?: string; signal?: AbortSignal },
+    options: {
+      displayName?: string;
+      signal?: AbortSignal;
+      stdin?: string | Buffer;
+    },
   ): Promise<CommandResult> {
     const { signal, ...commandOptions } = options;
     const result = await runAttachmentCommand(
@@ -3951,22 +4006,31 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     content: string | Buffer | ArrayBuffer,
     signal?: AbortSignal,
   ): Promise<void> {
-    if (
-      typeof content === "string" &&
-      Buffer.byteLength(content, "utf8") <=
+    if (typeof content === "string") {
+      if (
+        Buffer.byteLength(content, "utf8") <=
         CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS
-    ) {
-      await this.runFileRequest<FileOkMessage>(
-        {
-          type: "file_write",
-          path: rawPath,
+      ) {
+        await this.runFileRequest<FileOkMessage>(
+          {
+            type: "file_write",
+            path: rawPath,
+            content,
+          },
+          new Set(["file_ok"]),
+          120000,
+          signal,
+        );
+        return;
+      }
+      if (this.supportsOperationChannels()) {
+        const chunks = CentrifugoSandbox.splitStringByJsonByteBudget(
           content,
-        },
-        new Set(["file_ok"]),
-        120000,
-        signal,
-      );
-      return;
+          CentrifugoSandbox.MAX_ISOLATED_NATIVE_FILE_JSON_BYTES,
+        );
+        await this.sendNativeTextChunks(rawPath, chunks, "file_write", signal);
+        return;
+      }
     }
 
     const encodedContent =
@@ -3999,6 +4063,39 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     );
   }
 
+  private async sendNativeTextChunks(
+    rawPath: string,
+    chunks: readonly string[],
+    firstChunkType: "file_write" | "file_append",
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const nativePaths = new Map<string, string>();
+    const totalChunks = chunks.length;
+    for (let index = 0; index < totalChunks; index++) {
+      try {
+        await this.runFileRequest<FileOkMessage>(
+          {
+            type: index === 0 ? firstChunkType : "file_append",
+            path: rawPath,
+            content: chunks[index],
+          },
+          new Set(["file_ok"]),
+          120000,
+          signal,
+          nativePaths,
+        );
+      } catch (error) {
+        if (totalChunks === 1) throw error;
+        throw new IncompleteFileWriteError(
+          index,
+          totalChunks,
+          firstChunkType === "file_write" ? "write" : "append",
+          { cause: error },
+        );
+      }
+    }
+  }
+
   private async sendNativeBase64Chunks(
     rawPath: string,
     encodedContent: string,
@@ -4009,7 +4106,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     // This avoids per-chunk relay probes without reusing stale mounts on a later
     // operation or replacement connection, or redirecting an append mid-write.
     const nativePaths = new Map<string, string>();
-    const chunkSize = CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS;
+    const chunkSize = this.supportsOperationChannels()
+      ? CentrifugoSandbox.MAX_ISOLATED_NATIVE_FILE_JSON_BYTES
+      : CentrifugoSandbox.MAX_NATIVE_FILE_MESSAGE_CHARS;
     const totalChunks = Math.ceil(encodedContent.length / chunkSize);
     for (let index = 0; index < totalChunks; index++) {
       const offset = index * chunkSize;
@@ -4057,6 +4156,15 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         new Set(["file_ok"]),
         120000,
       );
+      return;
+    }
+
+    if (this.supportsOperationChannels()) {
+      const chunks = CentrifugoSandbox.splitStringByJsonByteBudget(
+        content,
+        CentrifugoSandbox.MAX_ISOLATED_NATIVE_FILE_JSON_BYTES,
+      );
+      await this.sendNativeTextChunks(rawPath, chunks, "file_append");
       return;
     }
 
@@ -4160,6 +4268,67 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
       // Use the resolved parent so mkdir and the write target the same mount.
       const dir = this.parentDir(nativePath);
+      if (useBash && this.supportsCommandStdin()) {
+        const mkdirPrefix = dir
+          ? await (async () => {
+              const { path: shellDir, escapePath: escapeDir } =
+                await this.shellContext(dir, signal);
+              return `mkdir -p ${escapeDir(shellDir)} && `;
+            })()
+          : "";
+        if (typeof content === "string") {
+          const chunks = CentrifugoSandbox.splitStringByJsonByteBudget(
+            content,
+            CentrifugoSandbox.MAX_POSIX_STDIN_CHUNK_BYTES,
+          );
+          for (let index = 0; index < chunks.length; index++) {
+            const command =
+              index === 0
+                ? `${mkdirPrefix}cat > ${escapedPath}`
+                : `cat >> ${escapedPath}`;
+            const result = await this.runFileCommand(command, {
+              displayName: index === 0 ? `Writing: ${fileName}` : "",
+              signal,
+              stdin: chunks[index],
+            });
+            if (result.exitCode !== 0) {
+              throw this.persistenceErrorForCommand(
+                "Failed to write file",
+                result,
+              );
+            }
+          }
+          return;
+        }
+
+        const bytes =
+          content instanceof ArrayBuffer ? Buffer.from(content) : content;
+        const step = CentrifugoSandbox.MAX_POSIX_STDIN_CHUNK_BYTES;
+        for (
+          let offset = 0;
+          offset < bytes.length || offset === 0;
+          offset += step
+        ) {
+          const slice = bytes.subarray(offset, offset + step);
+          const command =
+            offset === 0
+              ? `${mkdirPrefix}cat > ${escapedPath}`
+              : `cat >> ${escapedPath}`;
+          const result = await this.runFileCommand(command, {
+            displayName: offset === 0 ? `Writing: ${fileName}` : "",
+            signal,
+            stdin: slice,
+          });
+          if (result.exitCode !== 0) {
+            throw this.persistenceErrorForCommand(
+              "Failed to write file",
+              result,
+            );
+          }
+        }
+        return;
+      }
+
       if (dir) {
         await this.ensureDirectory(dir, signal);
       }

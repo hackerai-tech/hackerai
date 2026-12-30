@@ -9795,6 +9795,117 @@ describe("CentrifugoSandbox", () => {
       // The remaining chunk is never sent after the interruption.
       expect(mockSubscriptions).toHaveLength(2);
     });
+
+    it("batches isolated-channel Desktop writes up to 1 MiB as single UTF-8 file_write without inner base64", async () => {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          isDesktop: true,
+          capabilities: {
+            commands: true,
+            pty: true,
+            files: true,
+            operationChannels: true,
+          },
+          osInfo: {
+            platform: "win32",
+            arch: "x64",
+            release: "10.0.22631",
+            hostname: "WIN-DEV",
+          },
+        },
+        defaultConfig,
+      );
+      const content = "checkpoint-line\n".repeat(16 * 1024); // 256 KiB UTF-8
+      const promise = sandbox.files.write("C:\\repo\\checkpoint.json", content);
+
+      await jest.advanceTimersByTimeAsync(0);
+      // Isolated operationChannels creates 1 control sub + 1 operation sub.
+      const opSub =
+        mockSubscriptions.find(
+          (s) => (s.publish as jest.Mock).mock.calls.length > 0,
+        ) ?? mockSubscriptions[mockSubscriptions.length - 1];
+      for (const sub of mockSubscriptions) {
+        sub.emit("subscribed");
+      }
+      await jest.advanceTimersByTimeAsync(0);
+
+      // Find the subscription where transport_fragment / file_write frames were published.
+      const publishingSub = mockSubscriptions.find(
+        (s) => (s.publish as jest.Mock).mock.calls.length > 0,
+      );
+      expect(publishingSub).toBeDefined();
+      const publishCalls = (publishingSub!.publish as jest.Mock).mock.calls;
+      const {
+        CentrifugoMessageReassembler,
+      } = require("@/packages/local/src/centrifugo-transport");
+      const reassembler = new CentrifugoMessageReassembler();
+      let decoded: Record<string, unknown> | null = null;
+      for (const [frame] of publishCalls) {
+        decoded = reassembler.accept(frame);
+      }
+      expect(decoded).toMatchObject({
+        type: "file_write",
+        path: "C:\\repo\\checkpoint.json",
+        content,
+      });
+      expect(decoded?.isBase64).toBeUndefined();
+
+      for (const sub of mockSubscriptions) {
+        sub.emit("publication", {
+          data: { type: "file_ok", requestId: decoded?.requestId },
+        });
+      }
+      await expect(promise).resolves.toBeUndefined();
+      // Only 1 file_write operation (no 7x per-48KiB chunk round-trips).
+      expect(opSub).toBeDefined();
+    });
+
+    it("streams POSIX files.write via combined mkdir + cat stdin in 1 command when commandStdin is supported", async () => {
+      const sandbox = new CentrifugoSandbox(
+        "user-1",
+        {
+          ...defaultConnection,
+          connectionId: "conn-stdin",
+          name: "Linux CLI",
+          mode: "docker",
+          osInfo: { platform: "linux", arch: "x64", release: "6.8" },
+          capabilities: {
+            commands: true,
+            commandStdin: true,
+            operationChannels: true,
+          },
+        },
+        defaultConfig,
+      );
+      const recorded: Array<{ cmd: string; stdin?: string | Buffer }> = [];
+      (sandbox as any).commands.run = jest.fn(
+        async (cmd: string, opts?: { stdin?: string | Buffer }) => {
+          recorded.push({ cmd, stdin: opts?.stdin });
+          return { stdout: "", stderr: "", exitCode: 0 };
+        },
+      );
+
+      const textPayload = "scan-output-line\n".repeat(7_500); // ~127.5 KiB
+      await sandbox.files.write("/tmp/out/report.txt", textPayload);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0].cmd).toBe(
+        "mkdir -p '/tmp/out' && cat > '/tmp/out/report.txt'",
+      );
+      expect(recorded[0].stdin).toBe(textPayload);
+
+      // Binary buffers also pipe via stdin (512 KiB chunks) in 1 command.
+      recorded.length = 0;
+      const binPayload = Buffer.alloc(128 * 1024, 0xab);
+      await sandbox.files.write("/tmp/out/blob.bin", binPayload);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0].cmd).toBe(
+        "mkdir -p '/tmp/out' && cat > '/tmp/out/blob.bin'",
+      );
+      expect(Buffer.isBuffer(recorded[0].stdin)).toBe(true);
+      expect((recorded[0].stdin as Buffer).equals(binPayload)).toBe(true);
+    });
   });
 
   describe("close()", () => {
