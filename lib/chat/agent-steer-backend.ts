@@ -44,12 +44,14 @@ export function createRunSteerInbox({
             return peek.steers;
           }
         } catch (error) {
-          if (!isMissingConvexFunctionError(error)) {
-            throw error;
+          // Deploy-skew / rollback guard: Convex Production redacts missing
+          // public function errors to `[Request ID: ...] Server Error`, so
+          // fall through to `claimForBackend` on any peek error (bounded by
+          // the shared 2s timeout) and stick permanently when unredacted text
+          // confirms the function is absent.
+          if (isMissingConvexFunctionError(error)) {
+            useClaimFallback = true;
           }
-          // Deploy-skew guard: fall back to the mutation when Trigger deploys
-          // ahead of Convex.
-          useClaimFallback = true;
         }
       }
 

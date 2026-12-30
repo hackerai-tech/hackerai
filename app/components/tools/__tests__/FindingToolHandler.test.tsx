@@ -431,46 +431,54 @@ it("shows a rescan occurrence note when occurrence_recorded is true", () => {
   resetMockConvexQueries();
 });
 
-it("falls back cleanly from getFindingCardSummary to getFinding on Convex deploy skew", async () => {
-  const seenQueries: string[] = [];
-  setMockQueriesResolver((queries: Record<string, any>) => {
-    const fnName = getFunctionName(queries.finding.query);
-    seenQueries.push(fnName);
-    if (fnName === "findings:getFindingCardSummary") {
+it.each([
+  [
+    "unredacted missing function",
+    "Could not find public function for 'findings:getFindingCardSummary'.",
+  ],
+  [
+    "redacted Production server error",
+    "[Request ID: 0123456789abcdef] Server Error",
+  ],
+])(
+  "falls back cleanly from getFindingCardSummary to getFinding on %s",
+  async (_label, message) => {
+    const seenQueries: string[] = [];
+    setMockQueriesResolver((queries: Record<string, any>) => {
+      const fnName = getFunctionName(queries.finding.query);
+      seenQueries.push(fnName);
+      if (fnName === "findings:getFindingCardSummary") {
+        return { finding: new Error(message) };
+      }
       return {
-        finding: new Error(
-          "Could not find public function for 'findings:getFindingCardSummary'.",
-        ),
+        finding: {
+          finding_id: "finding-1",
+          title: "Recovered via full query",
+          target: "app.example.test",
+          endpoint: "/api/invoices/other",
+          severity: "high",
+          cvss_score: 7.1,
+          status: "active",
+          evidence_verification: { warning: "unverified" },
+        },
       };
-    }
-    return {
-      finding: {
-        finding_id: "finding-1",
-        title: "Recovered via full query",
-        target: "app.example.test",
-        endpoint: "/api/invoices/other",
-        severity: "high",
-        cvss_score: 7.1,
-        status: "active",
-        evidence_verification: { warning: "unverified" },
-      },
-    };
-  });
+    });
 
-  render(<FindingToolHandler status="ready" part={successPart} />);
-  await waitFor(() =>
-    expect(screen.getByText("Recovered via full query")).toBeVisible(),
-  );
-  expect(seenQueries).toEqual([
-    "findings:getFindingCardSummary",
-    "findings:getFinding",
-  ]);
-  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-  expect(screen.getByRole("note")).toHaveTextContent(
-    /Evidence verification incomplete/,
-  );
-  resetMockConvexQueries();
-});
+    render(<FindingToolHandler status="ready" part={successPart} />);
+    await waitFor(() =>
+      expect(screen.getByText("Recovered via full query")).toBeVisible(),
+    );
+    expect(seenQueries).toEqual([
+      "findings:getFindingCardSummary",
+      "findings:getFinding",
+    ]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent(
+      /Evidence verification incomplete/,
+    );
+    resetMockConvexQueries();
+  },
+);
 
 it("follows live has_evidence_warning from getFindingCardSummary over transcript output.warning", () => {
   const baseSummary = {

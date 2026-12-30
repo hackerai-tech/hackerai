@@ -9,7 +9,6 @@ import { api } from "@/convex/_generated/api";
 import type { ChatStatus, SidebarFinding } from "@/types/chat";
 import type { FindingDetailRecord } from "@/types/finding";
 import { isSidebarFinding } from "@/types/chat";
-import { isMissingConvexFunctionError } from "@/lib/utils/convex-errors";
 import ToolBlock from "@/components/ui/tool-block";
 import { useToolSidebar } from "@/app/hooks/useToolSidebar";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
@@ -80,14 +79,15 @@ export const SavedFindingCard = ({
   const { finding: result } = useQueries(queries) as {
     finding?: FindingCardSummaryRecord | FindingDetailRecord | null | Error;
   };
-  const missingSummaryQuery =
-    !fallbackToFull &&
-    result instanceof Error &&
-    isMissingConvexFunctionError(result);
-  if (missingSummaryQuery) {
+  // Deploy-skew / rollback guard: Convex Production redacts missing function
+  // errors to `[Request ID: ...] Server Error`, so fall back once to full
+  // `getFinding` on any summary query Error; if that also fails, surface the
+  // existing error alert.
+  const shouldFallbackToFull = !fallbackToFull && result instanceof Error;
+  if (shouldFallbackToFull) {
     setFallbackToFull(true);
   }
-  const queryFailed = result instanceof Error && !missingSummaryQuery;
+  const queryFailed = result instanceof Error && !shouldFallbackToFull;
   const finding = result instanceof Error ? undefined : result;
   const hasEvidenceWarning = finding
     ? "has_evidence_warning" in finding

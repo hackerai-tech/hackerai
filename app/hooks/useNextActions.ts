@@ -93,11 +93,9 @@ const DEFINITIVE_NO_BATCH_REASONS = new Set<NextActionsDeliveryReason>([
   "saved_consumed",
   "source_expired",
   "preference_disabled",
-  "not_offered",
   "goal_complete",
   "context_empty",
   "prediction_empty",
-  "chat_unavailable",
   "saved_incompatible",
 ]);
 
@@ -428,6 +426,9 @@ export function useNextActions(options: Options): NextActionsController {
         serverReason = undefined;
         failurePhase = "network";
         sent = true;
+        if (completedHere && restoreMissKey.current === eligibleKey) {
+          restoreMissKey.current = null;
+        }
         if (unsentFreshRequest.current?.controller === controller) {
           unsentFreshRequest.current = null;
         }

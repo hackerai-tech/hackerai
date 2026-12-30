@@ -106,4 +106,31 @@ describe("createRunSteerInbox", () => {
     expect(mockQuery).toHaveBeenCalledTimes(1);
     expect(mockMutation).toHaveBeenCalledTimes(2);
   });
+
+  it("falls through to claimForBackend on redacted Production Server Error without losing steers", async () => {
+    mockQuery.mockRejectedValueOnce(
+      new Error("[Request ID: 0123456789abcdef] Server Error"),
+    );
+    mockMutation.mockResolvedValueOnce([
+      { id: "steer-redacted", text: "still delivered", createdAt: 300 },
+    ]);
+
+    const inbox = createRunSteerInbox({
+      userId: "user-1",
+      chatId: "chat-1",
+      runId: "run-1",
+    });
+
+    await expect(inbox.claim()).resolves.toEqual([
+      { id: "steer-redacted", text: "still delivered", createdAt: 300 },
+    ]);
+    expect(mockQuery).toHaveBeenCalledTimes(1);
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+
+    // Non-unredacted errors retry peek on the next step once Convex recovers.
+    mockQuery.mockResolvedValueOnce({ steers: [], needsClaim: false });
+    await expect(inbox.claim()).resolves.toEqual([]);
+    expect(mockQuery).toHaveBeenCalledTimes(2);
+    expect(mockMutation).toHaveBeenCalledTimes(1);
+  });
 });
