@@ -281,4 +281,51 @@ describe("chat deletion subagent backoff and deleteAllChats isolation", () => {
     });
     expect(pass3.scheduled).toHaveLength(0);
   });
+
+  it("backs off deleteAllChatsBatch instead of spinning when 50 chats are already deferred", async () => {
+    const { deleteAllChatsBatch } = (await import("../chats")) as any;
+    const tables: Tables = {
+      chats: [
+        {
+          _id: "chat-doc-51",
+          id: "chat-51",
+          user_id: "user-1",
+          canceled_at: 1,
+          deletion_started_at: 1,
+          update_time: 100,
+        },
+      ],
+      subagent_runs: [
+        {
+          _id: "sa-51",
+          subagent_id: "sa-51",
+          chat_id: "chat-51",
+          status: "running",
+        },
+      ],
+    };
+
+    const existingSkips = Array.from({ length: 50 }, (_, i) => `deferred-${i}`);
+    const mock = createMockCtx(tables);
+    await deleteAllChatsBatch.handler(mock.ctx, {
+      userId: "user-1",
+      skipChatIds: existingSkips,
+      subagentWaitAttempt: 1,
+    });
+
+    const batches = mock.scheduled.filter(
+      (s) => s.fn !== "internal.redisPubsub.publishCancellation",
+    );
+    expect(batches).toEqual([
+      {
+        delayMs: 5_000,
+        fn: "internal.chats.deleteAllChatsBatch",
+        args: {
+          userId: "user-1",
+          skipChatIds: existingSkips,
+          subagentWaitAttempt: 2,
+        },
+      },
+    ]);
+  });
 });
