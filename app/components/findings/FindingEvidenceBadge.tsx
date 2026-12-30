@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 import {
   findingEvidenceLabel,
   type FindingEvidenceStatus,
-} from "@/lib/findings/evidence-status";
+} from "@/lib/findings/evidence-status-constants";
 
 export const FINDING_EVIDENCE_BASIS_NOTE =
   "Agent-reported evidence basis. This is not independent verification.";

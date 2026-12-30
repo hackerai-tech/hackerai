@@ -46,6 +46,11 @@ jest.mock("next/dynamic", () => ({
   __esModule: true,
   default: (loader: () => unknown) => {
     const { useEffect } = jest.requireActual<typeof import("react")>("react");
+    if (String(loader).includes("AgentBrowserPreview")) {
+      return function MockAgentBrowserPreview() {
+        return null;
+      };
+    }
     if (!String(loader).includes("ComputerWorkspace")) {
       return function MockDynamicComponent() {
         return <div data-testid="dynamic-component" />;

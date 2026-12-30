@@ -355,13 +355,56 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       "ai",
       "zod",
     ]);
-    const evidenceStatusSource = fs.readFileSync(
-      path.resolve(__dirname, "../../findings/evidence-status.ts"),
-      "utf8",
-    );
-    expect(evidenceStatusSource.match(/^import.*$/gm)).toEqual([
-      'import { z } from "zod";',
+    const moduleDependencies = (relativePath: string) => {
+      const fullPath = path.resolve(__dirname, relativePath);
+      const source = ts.createSourceFile(
+        fullPath,
+        fs.readFileSync(fullPath, "utf8"),
+        ts.ScriptTarget.Latest,
+        true,
+      );
+      const deps: string[] = [];
+      const visit = (node: ts.Node) => {
+        if (
+          ts.isImportDeclaration(node) &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          deps.push(node.moduleSpecifier.text);
+        } else if (
+          ts.isExportDeclaration(node) &&
+          node.moduleSpecifier &&
+          ts.isStringLiteral(node.moduleSpecifier)
+        ) {
+          deps.push(node.moduleSpecifier.text);
+        } else if (
+          ts.isImportEqualsDeclaration(node) &&
+          ts.isExternalModuleReference(node.moduleReference) &&
+          ts.isStringLiteral(node.moduleReference.expression)
+        ) {
+          deps.push(node.moduleReference.expression.text);
+        } else if (
+          ts.isCallExpression(node) &&
+          (node.expression.kind === ts.SyntaxKind.ImportKeyword ||
+            (ts.isIdentifier(node.expression) &&
+              node.expression.text === "require")) &&
+          node.arguments.length > 0
+        ) {
+          const arg = node.arguments[0];
+          deps.push(ts.isStringLiteralLike(arg) ? arg.text : arg.getText());
+        }
+        ts.forEachChild(node, visit);
+      };
+      visit(source);
+      return deps;
+    };
+
+    expect(moduleDependencies("../../findings/evidence-status.ts")).toEqual([
+      "zod",
+      "./evidence-status-constants",
     ]);
+    expect(
+      moduleDependencies("../../findings/evidence-status-constants.ts"),
+    ).toEqual([]);
     expect(toolSchemasSrc).not.toMatch(/from\s+"@\/[^"]+"/);
     const qualitySource = fs.readFileSync(
       path.resolve(__dirname, "../../findings/quality.ts"),

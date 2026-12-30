@@ -50,7 +50,6 @@ import {
   type ChatStatus,
   type NoteCategory,
 } from "@/types/chat";
-import { FindingDetail } from "./findings/FindingDetail";
 import { ToolErrorDetail } from "./tools/ToolErrorDetail";
 import type { Id } from "@/convex/_generated/dataModel";
 import type { FilePart } from "@/types/file";
@@ -77,16 +76,32 @@ import {
 } from "./computer-sidebar-utils";
 import { useSubagentRealtime } from "@/app/hooks/useSubagentRealtime";
 import { useS3ActionDiagnostics } from "@/app/hooks/useS3ActionDiagnostics";
-import { SUBAGENT_ACTIVE_STATUSES } from "@/lib/ai/subagents/contracts";
+import { SUBAGENT_ACTIVE_STATUSES } from "@/lib/ai/subagents/status-constants";
 import { extractAllSidebarContent } from "@/lib/utils/sidebar-utils";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
 import { getNoteMetaSegments } from "./tools/notes-tool-utils";
 import { useComputerSidebarOverlay } from "@/hooks/use-workspace-layout";
-import { AgentBrowserPreview } from "./AgentBrowserPreview";
 import {
   agentBrowserPreviewIntent,
   detectAgentBrowserUsage,
 } from "@/lib/utils/agent-browser-command";
+
+const FindingDetail = dynamic(
+  () => import("./findings/FindingDetail").then((m) => m.FindingDetail),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground outline-none">
+        Loading finding…
+      </div>
+    ),
+  },
+);
+
+const AgentBrowserPreview = dynamic(
+  () => import("./AgentBrowserPreview").then((m) => m.AgentBrowserPreview),
+  { ssr: false },
+);
 
 const ComputerWorkspace = dynamic(
   () => import("./ComputerWorkspace").then((m) => m.ComputerWorkspace),
