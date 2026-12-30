@@ -1,24 +1,11 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
-import { getDocumentSize } from "convex/values";
+import { getDocumentSize, v } from "convex/values";
 
 const mockValidateUserResearchServiceKey = jest.fn();
 
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config) => config),
   query: jest.fn((config) => config),
-}));
-
-jest.mock("convex/values", () => ({
-  getDocumentSize:
-    jest.requireActual<typeof import("convex/values")>("convex/values")
-      .getDocumentSize,
-  ConvexError: class ConvexError extends Error {},
-  v: new Proxy(
-    {},
-    {
-      get: () => jest.fn(() => "validator"),
-    },
-  ),
 }));
 
 jest.mock("../lib/userResearchAuth", () => ({
@@ -549,6 +536,22 @@ describe("userResearch.listRepresentativeChats", () => {
     ]);
   });
 });
+
+// Direct handler calls bypass Convex argument validation. Check the actual
+// model validators registered by each write during a rolling worker deploy.
+it.each(["createRun", "saveUserProfile", "completeRun"] as const)(
+  "%s accepts both legacy Grok and current DeepSeek research workers",
+  async (name) => {
+    const mutations = await import("../userResearch");
+    expect(mutations[name]).toHaveProperty(
+      "args.model.members",
+      expect.arrayContaining([
+        v.literal("x-ai/grok-4.6"),
+        v.literal("deepseek/deepseek-v4.1-flash-1214"),
+      ]),
+    );
+  },
+);
 
 describe("userResearch.createRun", () => {
   beforeEach(() => {
