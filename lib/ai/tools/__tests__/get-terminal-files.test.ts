@@ -89,6 +89,16 @@ async function runTool(
   });
 }
 
+/** Only the last event's optional abort counts, so absence is checked too. */
+function abortObservedFields() {
+  const [, fields] = jest.mocked(phLogger.event).mock.calls.at(-1)!;
+  return Object.fromEntries(
+    Object.entries(fields!).filter(([key]) =>
+      key.startsWith("abort_observed_"),
+    ),
+  );
+}
+
 describe("get_terminal_files", () => {
   beforeEach(() => {
     jest.clearAllMocks();
@@ -1246,8 +1256,11 @@ describe("get_terminal_files", () => {
       expect.objectContaining({
         delivered_file_count: 1,
         failed_file_count: 1,
+        failure_phase_counts: { unknown: 1 },
       }),
     );
+    // An unknown phase alone is not evidence of an observed abort.
+    expect(abortObservedFields()).toEqual({});
     expect(
       JSON.stringify(jest.mocked(phLogger.event).mock.calls),
     ).not.toContain("client.zip");
@@ -1526,8 +1539,79 @@ describe("get_terminal_files", () => {
           failed_file_count: 2,
         }),
       );
+      expect(abortObservedFields()).toEqual({
+        abort_observed_skipped_file_count: 1,
+        abort_observed_caught_failure_file_count: 1,
+      });
     },
   );
+
+  it.each<[string, string[], Record<string, number>]>([
+    ["one caught file", [], { abort_observed_caught_failure_file_count: 1 }],
+    [
+      "a caught file and an unvisited tail",
+      ["tail-one.txt", "tail-two.txt"],
+      {
+        abort_observed_caught_failure_file_count: 1,
+        abort_observed_skipped_file_count: 2,
+      },
+    ],
+  ])(
+    "counts %s once per file when the abort is observed",
+    async (_case, tail, expected) => {
+      const controller = new AbortController();
+      const context = makeContext();
+      jest
+        .mocked(context.sandboxManager.getSandboxInfo)
+        .mockReturnValue({ type: "cloud" });
+      mockUploadSandboxFileToConvex.mockImplementation(async (args) => {
+        if (args.fullPath === "/failed-earlier.txt") {
+          args.onPhase?.("transfer");
+          throw new Error("PRIVATE");
+        }
+        args.onPhase?.("file_metadata");
+        if (args.fullPath === "caught.txt") {
+          controller.abort(new Error("Canceled"));
+          throw new Error("PRIVATE");
+        }
+        // The first candidate path is missing before the abort arrives.
+        throw new SandboxFileNotFoundError("PRIVATE");
+      });
+
+      const result = await runTool(
+        createGetTerminalFiles(context),
+        { files: ["/failed-earlier.txt", "caught.txt", ...tail] },
+        controller.signal,
+      );
+
+      const uploadFailed = "File not found or upload failed: PRIVATE";
+      expect(result).toMatchObject({
+        files: [],
+        deliveryReceipts: [],
+        failedFiles: [
+          { path: "/failed-earlier.txt", reason: uploadFailed },
+          { path: "caught.txt", reason: uploadFailed },
+          ...tail.map((path) => ({
+            path,
+            reason: "File delivery canceled before this file was retrieved",
+          })),
+        ],
+      });
+      expect(
+        mockUploadSandboxFileToConvex.mock.calls.map(([args]) => args.fullPath),
+      ).toEqual(["/failed-earlier.txt", "/home/user/caught.txt", "caught.txt"]);
+      expect(phLogger.event).toHaveBeenLastCalledWith(
+        "agent_file_delivery_completed",
+        expect.objectContaining({
+          abort_signal_aborted: true,
+          failed_file_count: 2 + tail.length,
+          failure_phase_counts: { transfer: 1, unknown: 1 + tail.length },
+        }),
+      );
+      expect(abortObservedFields()).toEqual(expected);
+    },
+  );
+
   it("retains a durably stored in-flight upload after cancellation without starting another file", async () => {
     const controller = new AbortController();
     const context = makeContext();
@@ -1564,6 +1648,9 @@ describe("get_terminal_files", () => {
         failure_phase_counts: { unknown: 1 },
       }),
     );
+    expect(abortObservedFields()).toEqual({
+      abort_observed_skipped_file_count: 1,
+    });
   });
 
   it("times failed uploads but not the reconnect when a delivery partly fails and is stopped", async () => {
@@ -1693,6 +1780,8 @@ describe("get_terminal_files", () => {
         failed_file_count: 2,
       }),
     );
+    // The batch failed in setup, so neither per-file observation was made.
+    expect(abortObservedFields()).toEqual({});
   });
   it("does not carry a native metadata reason across a relay recovery attempt", async () => {
     const stale = { sandboxKind: "centrifugo", getConnectionId: () => "old" };
