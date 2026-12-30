@@ -127,6 +127,8 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
+import { observeCloudTaskCompletedForBackupExperiment } from "@/lib/cloud-backups/cleanup";
+import { scheduleAutomaticCloudWorkspaceBackupIfEligible } from "@/lib/cloud-backups/dispatch";
 import {
   createWaitForUserTool,
   type WaitRevalidationCheck,
@@ -2135,6 +2137,7 @@ export const agentLongTask = task({
     let cleanupBrowserSessions = async () => {};
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
+    let cloudBackupRunErrored = false;
     let cloudSandboxLifecyclePromise: Promise<void> | undefined;
     let finishE2BIdleLeaseRelease: (() => Promise<void>) | undefined;
     const finishCloudSandboxLifecycle = () => {
@@ -7584,12 +7587,14 @@ export const agentLongTask = task({
         await usageRefundTracker.refund().catch(() => {});
       }
       if (error instanceof ChatSDKError) {
+        cloudBackupRunErrored = true;
         const alreadyEmittedFromStream =
           streamPiped && isSandboxUploadError(error);
         if (!alreadyEmittedFromStream) {
           chatLogger?.emitChatError(error);
         }
       } else {
+        cloudBackupRunErrored = true;
         chatLogger?.emitUnexpectedError(error);
       }
       await ptySessionManager
@@ -7740,6 +7745,24 @@ export const agentLongTask = task({
         await compactionReporter.flush().catch(() => undefined);
       }
       await finishCloudSandboxLifecycle();
+      if (
+        (sandboxPreference === "e2b" || sandboxPreference === "cloud") &&
+        subscription !== "free" &&
+        !triggerSignal.aborted &&
+        !cancellationReporting.canceling &&
+        !cloudBackupRunErrored &&
+        !goalFailed &&
+        !getTerminalProviderStreamError(terminalAgentState)
+      ) {
+        await Promise.all([
+          observeCloudTaskCompletedForBackupExperiment({ userId }),
+          scheduleAutomaticCloudWorkspaceBackupIfEligible({
+            userId,
+            region: triggerRegion,
+          }),
+        ]).catch(() => undefined);
+        await phLogger.flush().catch(() => undefined);
+      }
       if (localConnectionLost() && !goalClaimed)
         await recordLocalAutoContinueStop({
           payload,

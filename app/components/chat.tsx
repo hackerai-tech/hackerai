@@ -2,6 +2,7 @@
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { goalResumeMessage } from "@/lib/goals/commands";
 import { CloudWorkspaceRecovery } from "./CloudWorkspaceRecovery";
+import { CloudWorkspaceBackupsSection } from "./CloudWorkspaceBackupsSection";
 import { LocalAutoContinueNotice } from "./LocalAutoContinueNotice";
 import { cancelLocalAutoContinue } from "@/app/services/local-auto-continue-client";
 import { useAttachAutoContinuedRun } from "@/app/hooks/useAttachAutoContinuedRun";
@@ -4214,6 +4215,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       : "workspace_status"
                   }
                 />
+                {cloudConnectionFailure?.chatId === chatId && (
+                  <CloudWorkspaceBackupsSection surface="recovery_panel" />
+                )}
               </div>
             )}
 
