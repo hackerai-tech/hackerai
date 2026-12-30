@@ -453,6 +453,51 @@ describe("customerBalanceCoveredRenewal", () => {
   });
 
   describe("team credit-covered renewals", () => {
+    it("accepts a balance-paid renewal whose seat credit was fully withheld", () => {
+      const prior = {
+        subscriptionId: "sub_team",
+        priceId: teamPriceId,
+        periodStartSeconds: priorStart,
+        periodEndSeconds: periodStart,
+      };
+      const lines = [
+        teamRenewalLine,
+        { ...prior, proration: true, amount: -16_000 },
+        { ...prior, proration: true, amount: 12_000 },
+        {
+          ...prior,
+          priceId: "price_one_off_adjustment",
+          proration: false,
+          amount: 4_000,
+          seatUsageAdjustment: true,
+        },
+      ];
+      const renewal = (startingBalance: number, total: number) =>
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: startingBalance,
+            ending_balance: startingBalance + total,
+          },
+          lines,
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        });
+
+      expect(renewal(-20_000, 12_000)).toEqual({ kind: "covered" });
+      // A total the lines do not explain still needs review.
+      expect(renewal(-20_000, 11_000)).toEqual({
+        kind: "not_applicable",
+        reason: "proration_credit_mismatch",
+      });
+    });
+
     const teamPriceId = "price_team_monthly";
     const priorStart = periodStart - 20 * 24 * 60 * 60;
     const teamRenewalLine: SubscriptionInvoiceLineFacts = {
@@ -529,6 +574,53 @@ describe("customerBalanceCoveredRenewal", () => {
               amount: 6_000,
               periodStartSeconds: priorStart,
               periodEndSeconds: periodStart,
+            },
+          ],
+          subscription: teamSubscription,
+          allowPriorPeriodProrationCredits: true,
+        }),
+      ).toEqual({ kind: "covered" });
+
+      // Used allowance withheld from that credit is a separate one-off line
+      expect(
+        customerBalanceCoveredRenewal({
+          invoice: {
+            billing_reason: "subscription_cycle",
+            status: "paid",
+            paid_out_of_band: false,
+            total: -1_000,
+            amount_paid: 0,
+            amount_due: 0,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ending_balance: -1_000,
+          },
+          lines: [
+            teamRenewalLine,
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: -24_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+            {
+              subscriptionId: "sub_team",
+              priceId: teamPriceId,
+              proration: true,
+              amount: 6_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+            },
+            {
+              subscriptionId: "sub_team",
+              priceId: "price_one_off_adjustment",
+              proration: false,
+              amount: 5_000,
+              periodStartSeconds: priorStart,
+              periodEndSeconds: periodStart,
+              seatUsageAdjustment: true,
             },
           ],
           subscription: teamSubscription,

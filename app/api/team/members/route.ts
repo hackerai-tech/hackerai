@@ -1,7 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
 import { workos } from "../../workos";
 import { stripe } from "../../stripe";
-import { getTeamMemberConsumed, addOrgRemovedUsage } from "@/lib/rate-limit";
+import { getTeamMemberUsage, addOrgRemovedUsage } from "@/lib/rate-limit";
+import {
+  acquireTeamInvitationLock,
+  TeamInvitationLockUnavailableError,
+} from "@/lib/billing/team-invitation-lock";
 import { requireTeamOrg } from "../team-auth";
 
 function isNotFoundError(error: unknown): boolean {
@@ -260,16 +264,35 @@ export const DELETE = async (req: NextRequest) => {
       }
     }
 
-    // Snapshot consumed credits before deletion (bucket is still accessible)
-    const consumed = await getTeamMemberConsumed(membershipToDelete.userId);
+    // A seat change prices vacant seats from recorded usage, so it must not run
+    // between the removal and the record. Removing access never waits on Redis:
+    // seat changes refuse to run while the lock is unavailable.
+    const teamLock = await acquireTeamInvitationLock(organizationId).catch(
+      (error) => {
+        if (error instanceof TeamInvitationLockUnavailableError) return;
+        throw error;
+      },
+    );
+    if (teamLock === null) {
+      return NextResponse.json(
+        { error: "Another team change is in progress. Please try again." },
+        { status: 409 },
+      );
+    }
+    try {
+      // Snapshot consumed credits before deletion (bucket is still accessible)
+      const usage = await getTeamMemberUsage(membershipToDelete.userId);
 
-    // Delete the membership first — only record debt if deletion succeeds
-    await workos.userManagement.deleteOrganizationMembership(membershipId);
+      // Delete the membership first — only record debt if deletion succeeds
+      await workos.userManagement.deleteOrganizationMembership(membershipId);
 
-    // Record removed member's consumed credits to org counter
-    // so the next new member inherits the "used seat" debt
-    if (consumed > 0) {
-      await addOrgRemovedUsage(organizationId, consumed);
+      // Record removed member's consumed credits to org counter
+      // so the next new member inherits the "used seat" debt
+      await addOrgRemovedUsage(organizationId, usage);
+    } finally {
+      await teamLock?.release().catch((error) => {
+        console.error("Failed to release team lock:", error);
+      });
     }
 
     return NextResponse.json({ success: true });

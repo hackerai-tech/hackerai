@@ -60,6 +60,8 @@ export type SubscriptionInvoiceLineFacts = {
   periodEndSeconds?: number;
   /** For a credit proration, the invoice whose debit it reverses. */
   creditedInvoiceId?: string;
+  /** Offsets part of a seat-reduction credit; see `seatReductionAdjustment`. */
+  seatUsageAdjustment?: boolean;
 };
 
 export type ReplacedSubscriptionPeriod =
@@ -243,6 +245,8 @@ export function customerBalanceCoveredRenewal({
     return notApplicable("invoice_not_paid_by_stripe");
   }
   const total = invoice.total;
+  const isPriorPeriodLine = (line: SubscriptionInvoiceLineFacts) =>
+    line.proration || line.seatUsageAdjustment === true;
   const hasPriorProrationLines =
     allowPriorPeriodProrationCredits && lines.some((line) => line.proration);
   if (
@@ -318,12 +322,12 @@ export function customerBalanceCoveredRenewal({
     return notApplicable("period_not_current");
   }
 
-  const nonProrationLines = lines.filter((line) => !line.proration);
-  const prorationLines = lines.filter((line) => line.proration);
-  if (nonProrationLines.length !== 1) {
+  const renewalLines = lines.filter((line) => !isPriorPeriodLine(line));
+  const priorPeriodLines = lines.filter(isPriorPeriodLine);
+  if (renewalLines.length !== 1) {
     return notApplicable("unexpected_invoice_lines");
   }
-  const [renewalLine] = nonProrationLines;
+  const [renewalLine] = renewalLines;
   const expectedRenewalAmount = unitAmount * quantity;
   if (
     renewalLine.subscriptionId !== subscription.id ||
@@ -341,10 +345,11 @@ export function customerBalanceCoveredRenewal({
   }
 
   let prorationSum = 0;
-  for (const line of prorationLines) {
+  for (const line of priorPeriodLines) {
     if (
       line.subscriptionId !== subscription.id ||
-      line.priceId !== subscription.priceId ||
+      // An adjustment has a one-off Price instead of the subscription's.
+      (!line.seatUsageAdjustment && line.priceId !== subscription.priceId) ||
       !Number.isInteger(line.amount) ||
       !isPositiveInteger(line.periodStartSeconds) ||
       !isPositiveInteger(line.periodEndSeconds) ||
@@ -356,7 +361,12 @@ export function customerBalanceCoveredRenewal({
     prorationSum += line.amount;
   }
 
-  if (prorationSum >= 0 || expectedRenewalAmount + prorationSum !== total) {
+  // An adjustment can cancel the whole credit, leaving a full-price renewal.
+  const adjusted = priorPeriodLines.some((line) => line.seatUsageAdjustment);
+  if (
+    (prorationSum >= 0 && !adjusted) ||
+    expectedRenewalAmount + prorationSum !== total
+  ) {
     return notApplicable("proration_credit_mismatch");
   }
 

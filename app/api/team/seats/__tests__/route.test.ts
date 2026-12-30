@@ -4,6 +4,11 @@ import { workos } from "../../../workos";
 import { stripe } from "../../../stripe";
 import { requireAdminOrg } from "../../team-auth";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
+import {
+  acquireTeamInvitationLock,
+  TeamInvitationLockUnavailableError,
+} from "@/lib/billing/team-invitation-lock";
+import { getOrgRemovedUsage, settleOrgRemovedUsage } from "@/lib/rate-limit";
 
 jest.mock("next/server", () => ({
   NextResponse: {
@@ -37,7 +42,19 @@ jest.mock("../../../stripe", () => ({
     subscriptions: { list: jest.fn(), update: jest.fn() },
     prices: { retrieve: jest.fn() },
     invoices: { createPreview: jest.fn() },
+    invoiceItems: { list: jest.fn(), update: jest.fn() },
   },
+}));
+
+jest.mock("@/lib/billing/team-invitation-lock", () => ({
+  acquireTeamInvitationLock: jest.fn(),
+  TeamInvitationLockUnavailableError: class extends Error {},
+}));
+
+jest.mock("@/lib/rate-limit", () => ({
+  getBudgetLimits: () => ({ monthly: 400_000 }),
+  getOrgRemovedUsage: jest.fn(),
+  settleOrgRemovedUsage: jest.fn(),
 }));
 
 // Jest maps @workos-inc/node to an app mock; use the installed SDK paginator so
@@ -94,6 +111,29 @@ const mockCreatePreview = stripe.invoices.createPreview as jest.MockedFunction<
   typeof stripe.invoices.createPreview
 >;
 
+const mockListInvoiceItems = stripe.invoiceItems.list as jest.MockedFunction<
+  typeof stripe.invoiceItems.list
+>;
+const mockUpdateInvoiceItem = stripe.invoiceItems.update as jest.MockedFunction<
+  typeof stripe.invoiceItems.update
+>;
+const mockAcquireLock = acquireTeamInvitationLock as jest.MockedFunction<
+  typeof acquireTeamInvitationLock
+>;
+const mockGetRemovedUsage = getOrgRemovedUsage as jest.MockedFunction<
+  typeof getOrgRemovedUsage
+>;
+const mockSettleRemovedUsage = settleOrgRemovedUsage as jest.MockedFunction<
+  typeof settleOrgRemovedUsage
+>;
+const teamLock = { assertOwned: jest.fn(), release: jest.fn() };
+
+// Ten days into a 30-day period.
+const DAY_SECONDS = 24 * 60 * 60;
+const PERIOD_START = 1_790_000_000;
+const PERIOD_END = PERIOD_START + 30 * DAY_SECONDS;
+const NOW_SECONDS = PERIOD_START + 10 * DAY_SECONDS;
+
 const request = (quantity: number) =>
   ({ json: async () => ({ quantity }) }) as never;
 
@@ -112,6 +152,13 @@ const invitationsAcrossPages = [
 describe("/api/team/seats", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    jest.spyOn(Date, "now").mockReturnValue(NOW_SECONDS * 1000);
+    mockAcquireLock.mockResolvedValue(teamLock);
+    teamLock.assertOwned.mockResolvedValue(undefined);
+    teamLock.release.mockResolvedValue(undefined);
+    mockGetRemovedUsage.mockResolvedValue({ points: 0 });
+    mockSettleRemovedUsage.mockResolvedValue(undefined);
+    mockListInvoiceItems.mockResolvedValue({ data: [] } as never);
     mockRequireAdminOrg.mockResolvedValue({
       ok: true,
       userId: "user_admin",
@@ -133,6 +180,8 @@ describe("/api/team/seats", () => {
               {
                 id: "si_team",
                 quantity: SUBSCRIBED_SEATS,
+                current_period_start: PERIOD_START,
+                current_period_end: PERIOD_END,
                 price: { id: "price_team" },
               },
             ],
@@ -147,14 +196,16 @@ describe("/api/team/seats", () => {
       workosList(invitationsAcrossPages) as never,
     );
     mockRetrievePrice.mockResolvedValue({
-      unit_amount: 2000,
+      unit_amount: 4000,
+      currency: "usd",
+      product: "prod_team",
       recurring: { interval: "month" },
     } as never);
-    mockCreatePreview.mockResolvedValue({
-      amount_due: 0,
-      total: -2000,
-    } as never);
     mockUpdateSubscription.mockResolvedValue({ latest_invoice: null } as never);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
   });
 
   it("POST rejects a preview below members and invitations on later pages", async () => {
@@ -194,6 +245,198 @@ describe("/api/team/seats", () => {
         proration_behavior: "create_prorations",
       }),
     );
+    expect(mockUpdateSubscription.mock.calls[0][1]).not.toHaveProperty(
+      "add_invoice_items",
+    );
+  });
+
+  describe("when a removed member had already used the vacant seat", () => {
+    // Half the allowance used in a third of the month: five days are withheld.
+    const withheld = {
+      quantity: 1,
+      metadata: { type: "seat_usage_adjustment" },
+      price_data: { currency: "usd", product: "prod_team", unit_amount: 666 },
+    };
+
+    beforeEach(() => {
+      mockGetRemovedUsage.mockResolvedValue({
+        points: 200_000,
+        cycleEndMs: PERIOD_END * 1000,
+      });
+    });
+
+    it("PATCH withholds the used part in the same Stripe update and settles it", async () => {
+      mockListInvoiceItems.mockResolvedValue({
+        data: [
+          { id: "ii_proration", metadata: {} },
+          { id: "ii_adjustment", metadata: withheld.metadata },
+        ],
+      } as never);
+
+      const response = await PATCH(request(5));
+
+      expect(response.status).toBe(200);
+      expect(mockUpdateSubscription).toHaveBeenCalledTimes(1);
+      expect(mockUpdateSubscription).toHaveBeenCalledWith("sub_team", {
+        items: [{ id: "si_team", quantity: 5 }],
+        proration_behavior: "create_prorations",
+        proration_date: NOW_SECONDS,
+        add_invoice_items: [
+          {
+            ...withheld,
+            period: {
+              start: { type: "timestamp", timestamp: NOW_SECONDS },
+              end: { type: "timestamp", timestamp: PERIOD_END },
+            },
+          },
+        ],
+      });
+      expect(mockSettleRemovedUsage).toHaveBeenCalledWith(
+        "org_team",
+        expect.objectContaining({
+          settledPoints: 66_667,
+          coveredPoints: 133_333,
+        }),
+      );
+      expect(mockUpdateInvoiceItem).toHaveBeenCalledWith("ii_adjustment", {
+        description: "Included usage already used on removed seats",
+      });
+      expect(teamLock.release).toHaveBeenCalledTimes(1);
+    });
+
+    it("PATCH leaves the usage unsettled when Stripe rejects the reduction", async () => {
+      mockUpdateSubscription.mockRejectedValue(new Error("Stripe unavailable"));
+      jest.spyOn(console, "error").mockImplementation(() => {});
+
+      const response = await PATCH(request(5));
+
+      expect(response.status).toBe(500);
+      expect(mockSettleRemovedUsage).not.toHaveBeenCalled();
+      expect(teamLock.release).toHaveBeenCalledTimes(1);
+    });
+
+    it("PATCH reports a completed reduction even when settling fails", async () => {
+      mockSettleRemovedUsage.mockRejectedValue(new Error("Redis unavailable"));
+      const errorSpy = jest
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+
+      const response = await PATCH(request(5));
+
+      expect(response.status).toBe(200);
+      await expect(response.json()).resolves.toMatchObject({
+        success: true,
+        newQuantity: 5,
+      });
+      expect(errorSpy).toHaveBeenCalled();
+    });
+
+    it("POST previews this change without credits still pending from an earlier one", async () => {
+      mockCreatePreview.mockResolvedValue({
+        amount_due: 0,
+        starting_balance: 0,
+        total: -11_000,
+        lines: {
+          data: [
+            { amount: -16_000, period: { start: NOW_SECONDS } },
+            { amount: 13_333, period: { start: NOW_SECONDS } },
+            {
+              amount: 666,
+              metadata: withheld.metadata,
+              period: { start: NOW_SECONDS },
+            },
+            { amount: -9_000, period: { start: PERIOD_START } },
+          ],
+        },
+      } as never);
+
+      const response = await POST(request(5));
+
+      expect(response.status).toBe(200);
+      expect(mockCreatePreview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          invoice_items: [
+            { ...withheld, period: { start: NOW_SECONDS, end: PERIOD_END } },
+          ],
+        }),
+      );
+      await expect(response.json()).resolves.toMatchObject({
+        proratedCredit: 20.01,
+        usedSeatAllowance: 6.66,
+        proratedPerSeat: 26.67,
+      });
+    });
+
+    it.each([
+      ["POST", POST],
+      ["PATCH", PATCH],
+    ])(
+      "%s refuses to price the credit when usage is unreadable",
+      async (_, handler) => {
+        mockGetRemovedUsage.mockRejectedValue(new Error("Redis unavailable"));
+        jest.spyOn(console, "error").mockImplementation(() => {});
+
+        const response = await handler(request(5));
+
+        expect(response.status).toBe(500);
+        await expect(response.json()).resolves.toEqual({
+          error: "Unable to calculate the seat credit. Please try again.",
+        });
+        expect(mockCreatePreview).not.toHaveBeenCalled();
+        expect(mockUpdateSubscription).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it("POST shows what adding a seat collects while a reduction credit is pending", async () => {
+    // The pending credit waits for the renewal, so it does not cover this.
+    mockCreatePreview.mockResolvedValue({
+      amount_due: 0,
+      starting_balance: -500,
+      total: -6_333,
+      lines: {
+        data: [
+          { amount: -16_000, period: { start: NOW_SECONDS } },
+          {
+            amount: 18_667,
+            discount_amounts: [{ amount: 0 }],
+            period: { start: NOW_SECONDS },
+          },
+          { amount: -9_000, period: { start: PERIOD_START } },
+        ],
+      },
+    } as never);
+
+    const response = await POST(request(7));
+
+    await expect(response.json()).resolves.toMatchObject({
+      isIncrease: true,
+      totalDue: 21.67,
+      proratedCredit: 0,
+    });
+  });
+
+  it.each([
+    {
+      name: "another team change holds the lock",
+      lock: async () => null,
+      status: 409,
+    },
+    {
+      name: "the lock service is down",
+      lock: async () => {
+        throw new TeamInvitationLockUnavailableError();
+      },
+      status: 503,
+    },
+  ])("PATCH changes nothing while $name", async ({ lock, status }) => {
+    mockAcquireLock.mockImplementation(lock);
+
+    const response = await PATCH(request(5));
+
+    expect(response.status).toBe(status);
+    expect(mockListMemberships).not.toHaveBeenCalled();
+    expect(mockUpdateSubscription).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -307,6 +307,8 @@ interface SeatPreview {
   seatsDelta: number;
   proratedCharge: number;
   proratedCredit: number;
+  /** Withheld from the credit because removed members already used it. */
+  usedSeatAllowance?: number;
   totalDue: number;
   pricePerSeat: number;
   proratedPerSeat: number;
@@ -347,6 +349,7 @@ export const ManageSeatsDialog = ({
   const isDecrease = seatsDelta < 0;
   const maxSeats = 999;
   const minSeats = Math.max(2, totalUsedSeats);
+  const usedSeatAllowance = preview?.usedSeatAllowance ?? 0;
 
   // Fetch preview when dialog opens or targetSeats changes
   useEffect(() => {
@@ -443,7 +446,8 @@ export const ManageSeatsDialog = ({
           <DialogTitle>Manage seats</DialogTitle>
           <DialogDescription>
             Adjust the number of seats for your team. Adding seats charges a
-            prorated amount; removing seats applies a credit to your account.
+            prorated amount; removing seats credits their unused part to your
+            account.
           </DialogDescription>
         </DialogHeader>
 
@@ -531,9 +535,22 @@ export const ManageSeatsDialog = ({
                 >
                   {isIncrease
                     ? `$${preview.proratedCharge.toFixed(2)}`
-                    : `+$${preview.proratedCredit.toFixed(2)}`}
+                    : `+$${(preview.proratedCredit + usedSeatAllowance).toFixed(2)}`}
                 </span>
               </div>
+              {usedSeatAllowance > 0 && (
+                <div className="flex justify-between gap-4 text-sm">
+                  <span>
+                    Included usage already used
+                    <span className="block text-xs text-muted-foreground">
+                      By members who left these seats
+                    </span>
+                  </span>
+                  <span className="font-medium">
+                    -${usedSeatAllowance.toFixed(2)}
+                  </span>
+                </div>
+              )}
               <div className="border-t pt-3 flex justify-between">
                 <span className="font-medium">
                   {isIncrease ? "Total due today" : "Credit to account"}

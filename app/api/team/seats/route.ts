@@ -5,6 +5,24 @@ import { stripe } from "../../stripe";
 import { requireAdminOrg } from "../team-auth";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
+import {
+  isSeatUsageAdjustmentLine,
+  previewedSeatChange,
+  SEAT_USAGE_ADJUSTMENT_DESCRIPTION,
+  SEAT_USAGE_ADJUSTMENT_METADATA,
+  seatReductionAdjustment,
+} from "@/lib/billing/seat-reduction-credit";
+import { stripeObjectId } from "@/lib/billing/subscription-payment-failure";
+import {
+  acquireTeamInvitationLock,
+  type TeamInvitationLock,
+  TeamInvitationLockUnavailableError,
+} from "@/lib/billing/team-invitation-lock";
+import {
+  getBudgetLimits,
+  getOrgRemovedUsage,
+  settleOrgRemovedUsage,
+} from "@/lib/rate-limit";
 
 const MAX_SEATS = 999;
 
@@ -51,24 +69,14 @@ interface SeatOperationSuccess {
 
 type SeatOperationContext = SeatOperationError | SeatOperationSuccess;
 
-// Helper to get common data (user, org, subscription) for seat operations
-async function getSeatOperationContext(
-  req: NextRequest,
-): Promise<SeatOperationContext> {
-  const guard = await requireAdminOrg(req);
-  if (!guard.ok) {
-    // Re-derive {message, status} from the NextResponse so the existing
-    // SeatOperationError shape (and call sites) don't need to change.
-    const body = await guard.response.json();
-    return {
-      error: {
-        message: body.error ?? "Forbidden",
-        status: guard.response.status,
-      },
-    };
-  }
-  const { userId, organizationId } = guard;
-
+// Helper to get common data (org, subscription, seats in use) for seat operations
+async function getSeatOperationContext({
+  userId,
+  organizationId,
+}: {
+  userId: string;
+  organizationId: string;
+}): Promise<SeatOperationContext> {
   const [suspendedResult, orgResult, membersResult, invitationsResult] =
     await Promise.allSettled([
       hasActiveSuspensionForUser(userId),
@@ -170,10 +178,92 @@ async function getSeatOperationContext(
   };
 }
 
+/** Prefer the Price embedded on the item; retrieve it only when incomplete. */
+async function subscriptionItemPrice(
+  item: Stripe.SubscriptionItem,
+): Promise<Stripe.Price> {
+  const { price } = item;
+  return price.unit_amount !== undefined &&
+    price.recurring?.interval !== undefined
+    ? price
+    : stripe.prices.retrieve(price.id);
+}
+
+/**
+ * How much of a seat reduction's time-based credit the removed members already
+ * used up, and the invoice item that offsets it alongside Stripe's prorations.
+ */
+async function getSeatReductionTerms(
+  { organizationId, subscriptionItem, totalUsed }: SeatOperationSuccess,
+  price: Stripe.Price,
+  newQuantity: number,
+  prorationDate: number,
+) {
+  let removedUsage: Awaited<ReturnType<typeof getOrgRemovedUsage>>;
+  try {
+    removedUsage = await getOrgRemovedUsage(organizationId);
+  } catch (error) {
+    console.error("Failed to read removed-member usage:", error);
+    throw new Error("Unable to calculate the seat credit. Please try again.");
+  }
+
+  const currentQuantity = subscriptionItem.quantity || 1;
+  const adjustment = seatReductionAdjustment({
+    currentQuantity,
+    newQuantity,
+    vacantSeats: currentQuantity - totalUsed,
+    unitAmount: price.unit_amount ?? 0,
+    isYearly: price.recurring?.interval === "year",
+    periodStartMs: subscriptionItem.current_period_start * 1000,
+    periodEndMs: subscriptionItem.current_period_end * 1000,
+    nowMs: prorationDate * 1000,
+    seatAllowancePoints: getBudgetLimits("team").monthly,
+    removedUsagePoints: removedUsage.points,
+    removedUsageCycleEndMs: removedUsage.cycleEndMs,
+  });
+  const product = stripeObjectId(price.product);
+  if (adjustment.amount > 0 && !product) {
+    throw new Error("Unable to calculate the seat credit. Please try again.");
+  }
+
+  return {
+    adjustment,
+    invoiceItem:
+      adjustment.amount > 0 && product
+        ? {
+            quantity: 1,
+            metadata: SEAT_USAGE_ADJUSTMENT_METADATA,
+            price_data: {
+              currency: price.currency,
+              product,
+              unit_amount: adjustment.amount,
+            },
+          }
+        : undefined,
+  };
+}
+
+/** Replace the plan name Stripe gives the adjustment on the next invoice. */
+async function describeSeatUsageAdjustment(customerId: string) {
+  const { data } = await stripe.invoiceItems.list({
+    customer: customerId,
+    pending: true,
+    limit: 10,
+  });
+  const item = data.find(isSeatUsageAdjustmentLine);
+  if (item) {
+    await stripe.invoiceItems.update(item.id, {
+      description: SEAT_USAGE_ADJUSTMENT_DESCRIPTION,
+    });
+  }
+}
+
 // POST: Preview seat change (increase or decrease)
 export const POST = async (req: NextRequest) => {
   try {
-    const context = await getSeatOperationContext(req);
+    const guard = await requireAdminOrg(req);
+    if (!guard.ok) return guard.response;
+    const context = await getSeatOperationContext(guard);
 
     if ("error" in context) {
       return NextResponse.json(
@@ -214,14 +304,7 @@ export const POST = async (req: NextRequest) => {
       );
     }
 
-    // Get price info: use embedded price metadata on the subscription item
-    // when available, falling back to stripe.prices.retrieve if incomplete.
-    const embeddedPrice = subscriptionItem.price;
-    const price =
-      embeddedPrice.unit_amount !== undefined &&
-      embeddedPrice.recurring?.interval !== undefined
-        ? embeddedPrice
-        : await stripe.prices.retrieve(embeddedPrice.id);
+    const price = await subscriptionItemPrice(subscriptionItem);
     const pricePerSeatFullPeriod = price.unit_amount
       ? price.unit_amount / 100
       : 0;
@@ -231,6 +314,13 @@ export const POST = async (req: NextRequest) => {
     const pricePerSeatMonthly = isYearly
       ? pricePerSeatFullPeriod / 12
       : pricePerSeatFullPeriod;
+
+    const prorationDate = Math.floor(Date.now() / 1000);
+    const adjustmentItem =
+      quantity < currentQuantity
+        ? (await getSeatReductionTerms(context, price, quantity, prorationDate))
+            .invoiceItem
+        : undefined;
 
     // Use Stripe's invoice preview for accurate proration
     // Always use "always_invoice" for preview to get accurate line items
@@ -245,35 +335,33 @@ export const POST = async (req: NextRequest) => {
           },
         ],
         proration_behavior: "always_invoice",
-        proration_date: Math.floor(Date.now() / 1000),
+        proration_date: prorationDate,
       },
+      ...(adjustmentItem && {
+        invoice_items: [
+          {
+            ...adjustmentItem,
+            period: {
+              start: prorationDate,
+              end: subscriptionItem.current_period_end,
+            },
+          },
+        ],
+      }),
     });
 
-    // Stripe invoice total: positive = charge, negative = credit
-    // amount_due: what customer pays (0 when credit, positive when charge)
-    let proratedCharge = 0;
-    let proratedCredit = 0;
-
-    if (isIncrease) {
-      // For increases: customer pays amount_due
-      proratedCharge = Math.max(0, (previewInvoice.amount_due || 0) / 100);
-    } else {
-      // For decreases: total is negative, representing credit to customer
-      // Use Math.abs of total to get the credit amount
-      const invoiceTotal = previewInvoice.total || 0;
-      proratedCredit = invoiceTotal < 0 ? Math.abs(invoiceTotal) / 100 : 0;
-    }
+    const change = previewedSeatChange(previewInvoice, prorationDate);
+    const proratedCharge = isIncrease ? change.amountDue / 100 : 0;
+    const proratedCredit = isIncrease ? 0 : change.credit / 100;
+    const usedSeatAllowance = change.withheld / 100;
 
     const totalDue = isIncrease ? proratedCharge : 0;
     const seatsDelta = Math.abs(quantity - currentQuantity);
 
-    // Calculate per-seat prorated amount for display
-    const proratedPerSeat = isIncrease
-      ? seatsDelta > 0
-        ? proratedCharge / seatsDelta
-        : 0
-      : seatsDelta > 0
-        ? proratedCredit / seatsDelta
+    // Per-seat amount for the time left, before any used allowance, for display
+    const proratedPerSeat =
+      seatsDelta > 0
+        ? (proratedCharge + proratedCredit + usedSeatAllowance) / seatsDelta
         : 0;
 
     // Stripe's flexible billing mode doesn't expose current_period_end directly
@@ -311,6 +399,7 @@ export const POST = async (req: NextRequest) => {
       seatsDelta: quantity - currentQuantity,
       proratedCharge: Number(proratedCharge.toFixed(2)),
       proratedCredit: Number(proratedCredit.toFixed(2)),
+      usedSeatAllowance: Number(usedSeatAllowance.toFixed(2)),
       totalDue: Number(totalDue.toFixed(2)),
       pricePerSeat: Number(pricePerSeatMonthly.toFixed(2)),
       proratedPerSeat: Number(proratedPerSeat.toFixed(2)),
@@ -331,8 +420,21 @@ export const POST = async (req: NextRequest) => {
 
 // PATCH: Execute seat change (increase or decrease)
 export const PATCH = async (req: NextRequest) => {
+  let teamLock: TeamInvitationLock | null = null;
   try {
-    const context = await getSeatOperationContext(req);
+    const guard = await requireAdminOrg(req);
+    if (!guard.ok) return guard.response;
+
+    // Seats in use and removed-member usage must not change while a seat
+    // change is priced, so take the lock before reading either.
+    teamLock = await acquireTeamInvitationLock(guard.organizationId);
+    if (!teamLock) {
+      return NextResponse.json(
+        { error: "Another team change is in progress. Please try again." },
+        { status: 409 },
+      );
+    }
+    const context = await getSeatOperationContext(guard);
 
     if ("error" in context) {
       return NextResponse.json(
@@ -342,6 +444,8 @@ export const PATCH = async (req: NextRequest) => {
     }
 
     const {
+      organizationId,
+      organization,
       activeSubscription,
       subscriptionItem,
       totalUsed,
@@ -513,7 +617,15 @@ export const PATCH = async (req: NextRequest) => {
         );
       }
     } else {
-      // Seat DECREASE: Issue prorated credit
+      // Seat DECREASE: Credit the time left, less included usage already used
+      const prorationDate = Math.floor(Date.now() / 1000);
+      const { adjustment, invoiceItem } = await getSeatReductionTerms(
+        context,
+        await subscriptionItemPrice(subscriptionItem),
+        quantity,
+        prorationDate,
+      );
+      await teamLock.assertOwned();
       try {
         await stripe.subscriptions.update(activeSubscription.id, {
           items: [
@@ -523,13 +635,21 @@ export const PATCH = async (req: NextRequest) => {
             },
           ],
           proration_behavior: "create_prorations",
-          proration_date: Math.floor(Date.now() / 1000),
-        });
-
-        return NextResponse.json({
-          success: true,
-          message: `Seats reduced to ${quantity}. A prorated credit has been applied to your account.`,
-          newQuantity: quantity,
+          proration_date: prorationDate,
+          ...(invoiceItem && {
+            add_invoice_items: [
+              {
+                ...invoiceItem,
+                period: {
+                  start: { type: "timestamp", timestamp: prorationDate },
+                  end: {
+                    type: "timestamp",
+                    timestamp: subscriptionItem.current_period_end,
+                  },
+                },
+              },
+            ],
+          }),
         });
       } catch (updateError) {
         console.error("Error updating subscription for seat decrease:", {
@@ -550,11 +670,43 @@ export const PATCH = async (req: NextRequest) => {
           { status: 500 },
         );
       }
+
+      // The reduction is complete; neither follow-up may report it as failed.
+      const followUps = await Promise.allSettled([
+        settleOrgRemovedUsage(organizationId, adjustment),
+        invoiceItem &&
+          describeSeatUsageAdjustment(organization.stripeCustomerId!),
+      ]);
+      for (const followUp of followUps) {
+        if (followUp.status === "rejected") {
+          console.error("Seat reduction follow-up failed:", {
+            error: followUp.reason,
+            organizationId,
+            subscriptionId: activeSubscription.id,
+          });
+        }
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: `Seats reduced to ${quantity}. Any unused part of the removed seats has been credited to your account.`,
+        newQuantity: quantity,
+      });
     }
   } catch (error: unknown) {
+    if (error instanceof TeamInvitationLockUnavailableError) {
+      return NextResponse.json(
+        { error: "Seats can't be changed right now. Please try again." },
+        { status: 503 },
+      );
+    }
     const errorMessage =
       error instanceof Error ? error.message : "An error occurred";
     console.error("Failed to update seats:", error);
     return NextResponse.json({ error: errorMessage }, { status: 500 });
+  } finally {
+    await teamLock?.release().catch((error) => {
+      console.error("Failed to release team lock:", error);
+    });
   }
 };

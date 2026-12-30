@@ -44,6 +44,11 @@ const applyTierChangeLua = script(
 );
 const seatDebtLua = script(bucketSource, "APPLY_TEAM_SEAT_DEBT_SCRIPT");
 const clearOrgDebtLua = script(bucketSource, "CLEAR_ORG_REMOVED_USAGE_SCRIPT");
+const addOrgUsageLua = script(bucketSource, "ADD_ORG_REMOVED_USAGE_SCRIPT");
+const settleOrgUsageLua = script(
+  bucketSource,
+  "SETTLE_ORG_REMOVED_USAGE_SCRIPT",
+);
 const directory = mkdtempSync(join(tmpdir(), "paid-ledger-"));
 const socket = join(directory, "redis.sock");
 const redisCli = process.env.REDIS_CLI_BIN ?? "redis-cli";
@@ -372,10 +377,11 @@ try {
         command(
           "EVAL",
           seatDebtLua,
-          3,
+          4,
           "seat:bucket",
           "seat:debt",
           "seat:flag",
+          "seat:usage-state",
           400000,
           start,
           30 * 86400,
@@ -402,10 +408,11 @@ try {
         command(
           "EVAL",
           seatDebtLua,
-          3,
+          4,
           bucket,
           debt,
           flag,
+          "unopened-seat:usage-state",
           400000,
           start,
           30 * 86400,
@@ -434,10 +441,11 @@ try {
       command(
         "EVAL",
         seatDebtLua,
-        3,
+        4,
         "partial-seat:bucket",
         "partial-seat:debt",
         "partial-seat:flag",
+        "partial-seat:usage-state",
         400000,
         start,
         30 * 86400,
@@ -798,13 +806,25 @@ try {
     () => {
       const debtKey = "team:removed_usage:org_credit_test";
       const stateKey = "team:removed_usage_reset:org_credit_test";
+      const usageKey = "team:removed_usage_state:org_credit_test";
       const clearDebt = (at, sub, inv) =>
-        command("EVAL", clearOrgDebtLua, 2, debtKey, stateKey, at, sub, inv);
+        command(
+          "EVAL",
+          clearOrgDebtLua,
+          3,
+          debtKey,
+          stateKey,
+          usageKey,
+          at,
+          sub,
+          inv,
+        );
 
       // Cycle 1 accumulated seat debt is cleared by renewal invoice in_jan.
       command("SET", debtKey, 250000);
+      command("HSET", usageKey, "accountedPoints", 100000);
       assert.equal(clearDebt(start + 30 * day, "sub_team", "in_jan"), 1);
-      assert.equal(command("EXISTS", debtKey), 0);
+      assert.equal(command("EXISTS", debtKey, usageKey), 0);
       assert.equal(command("TTL", stateKey), -1);
 
       // A member departs in the new cycle, accumulating fresh debt.
@@ -823,6 +843,112 @@ try {
       assert.equal(command("EXISTS", debtKey), 0);
     },
   );
+  const seatUsage = (name) => {
+    const keys = [`${name}:debt`, `${name}:usage-state`];
+    return {
+      keys,
+      add: (points, cycleEndMs, at) =>
+        command(
+          "EVAL",
+          addOrgUsageLua,
+          2,
+          ...keys,
+          points,
+          cycleEndMs,
+          at,
+          30 * 86400,
+        ),
+      settle: (settled, covered) =>
+        command("EVAL", settleOrgUsageLua, 2, ...keys, settled, covered),
+      state: () => ({
+        debt: Number(command("GET", keys[0])),
+        cycleEndMs: Number(command("HGET", keys[1], "cycleEndMs")),
+        accounted: Number(command("HGET", keys[1], "accountedPoints")),
+      }),
+    };
+  };
+  await check("removed-seat usage keeps its earliest unfinished cycle", () => {
+    const usage = seatUsage("cycle");
+    usage.add(100000, start + 20 * day, start);
+    usage.add(50000, start + 5 * day, start + day);
+    usage.add(10000, start + 25 * day, start + 2 * day);
+    assert.deepEqual(usage.state(), {
+      debt: 160000,
+      cycleEndMs: start + 5 * day,
+      accounted: 0,
+    });
+    for (const key of usage.keys) {
+      const ttl = command("TTL", key);
+      assert.ok(ttl > 0 && ttl <= 30 * 86400, `${key} must expire`);
+    }
+
+    // Day 6 is past the counted cycle, so only the new usage limits a seat.
+    usage.add(70000, start + 25 * day, start + 6 * day);
+    assert.deepEqual(usage.state(), {
+      debt: 70000,
+      cycleEndMs: start + 25 * day,
+      accounted: 0,
+    });
+  });
+  await check("a held Team keeps finished-cycle usage until it pays", () => {
+    const usage = seatUsage("held");
+    usage.add(100000, start + 30 * day, start + 29 * day);
+    usage.add(50000, start + 30 * day, start + 33 * day);
+    assert.equal(usage.state().debt, 150000);
+  });
+  await check(
+    "usage recorded without a cycle never gains a guessed one",
+    () => {
+      const usage = seatUsage("legacy");
+      command("SET", usage.keys[0], 100000, "EX", 86400);
+      usage.add(50000, start + 20 * day, start);
+      assert.equal(usage.state().debt, 150000);
+      assert.equal(command("HEXISTS", usage.keys[1], "cycleEndMs"), 0);
+    },
+  );
+  await check("a seat reduction accounts for removed usage once", () => {
+    const usage = seatUsage("settle");
+    const [debt, state] = usage.keys;
+    usage.add(400000, start + 30 * day, start);
+    usage.settle(150000, 250000);
+    assert.deepEqual(usage.state(), {
+      debt: 250000,
+      cycleEndMs: start + 30 * day,
+      accounted: 250000,
+    });
+
+    // The next member still inherits it. Once they do, their own usage counts.
+    const inherit = (user, allowance) =>
+      command(
+        "EVAL",
+        seatDebtLua,
+        4,
+        `settle:${user}`,
+        debt,
+        `settle:${user}:flag`,
+        state,
+        allowance,
+        start,
+        30 * 86400,
+      );
+    assert.equal(inherit("user_a", 200000), 200000);
+    assert.equal(usage.state().accounted, 50000);
+    assert.equal(inherit("user_b", 400000), 50000);
+    assert.equal(usage.state().accounted, 0);
+    usage.add(400000, start + 30 * day, start + day);
+    assert.deepEqual(usage.state(), {
+      debt: 400000,
+      cycleEndMs: start + 30 * day,
+      accounted: 0,
+    });
+
+    // Settling more than is left never drives the counter below zero.
+    usage.settle(500000, 500000);
+    assert.equal(usage.state().debt, 0);
+    assert.equal(usage.state().accounted, 0);
+    usage.settle(100000, 100000);
+    assert.equal(usage.state().debt, 0);
+  });
   console.log(`${cases} real Redis ledger scenarios passed`);
 } finally {
   try {

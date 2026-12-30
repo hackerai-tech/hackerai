@@ -25,6 +25,7 @@ import {
   replacedSubscriptionPeriodFromUpdateInvoice,
   type SubscriptionInvoiceLineFacts,
 } from "@/lib/billing/subscription-invoice-reset";
+import { isSeatUsageAdjustmentLine } from "@/lib/billing/seat-reduction-credit";
 import {
   priceBillingInterval,
   subscriptionMrrDollars,
@@ -218,6 +219,7 @@ function invoiceLineFacts(
     creditedInvoiceId:
       line.parent?.subscription_item_details?.proration_details?.credited_items
         ?.invoice ?? undefined,
+    ...(isSeatUsageAdjustmentLine(line) && { seatUsageAdjustment: true }),
   };
 }
 
@@ -236,7 +238,9 @@ async function invoiceSubscriptionBillingDetails(
 > {
   const lines = await invoiceLineItems(invoice);
   const candidates = lines.filter(
-    (line) => invoiceLineSubscriptionId(line) === subscriptionId,
+    (line) =>
+      invoiceLineSubscriptionId(line) === subscriptionId &&
+      !isSeatUsageAdjustmentLine(line),
   );
 
   const recurringLine = candidates.find(
@@ -276,7 +280,10 @@ async function subscriptionRefundPriceId(
   targetLineCount: number;
 }> {
   const billableLines = (await invoiceLineItems(invoice)).filter(
-    (line) => line.amount > 0 && invoiceLinePriceId(line),
+    (line) =>
+      line.amount > 0 &&
+      invoiceLinePriceId(line) &&
+      !isSeatUsageAdjustmentLine(line),
   );
   const targetLines = billableLines.filter(
     (line) => invoiceLineSubscriptionId(line) === subscriptionId,
