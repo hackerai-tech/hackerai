@@ -482,7 +482,6 @@ export function ModelSelector({ value, onChange, mode }: ModelSelectorProps) {
     {
       revalidateOnFocus: true,
       revalidateOnReconnect: true,
-      shouldRetryOnError: false,
     },
   );
   const isTeamNonAdmin =

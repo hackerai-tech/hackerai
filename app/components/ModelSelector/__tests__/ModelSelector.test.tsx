@@ -489,17 +489,17 @@ describe("ModelSelector", () => {
         />,
       );
 
-      await waitFor(() =>
-        expect(
-          screen.getByRole("button", { name: /^HackerAI Max$/i }),
-        ).toBeVisible(),
-      );
-
       fireEvent.click(screen.getByRole("button", { name: /^HackerAI Max$/i }));
-      const maxButton = screen
-        .getAllByRole("button", { name: /HackerAI Max/i })
-        .find((button) => button.hasAttribute("aria-pressed"));
-      expect(maxButton).toHaveAttribute("aria-pressed", "true");
+
+      await waitFor(() => {
+        const maxButton = screen
+          .getAllByRole("button", { name: /HackerAI Max/i })
+          .find((button) => button.hasAttribute("aria-pressed"));
+        expect(maxButton).toBeDefined();
+        expect(maxButton).toBeEnabled();
+        expect(maxButton).not.toHaveAccessibleName(/Checking Extra Usage/i);
+        expect(maxButton).toHaveAttribute("aria-pressed", "true");
+      });
     });
 
     it("locks HackerAI Max for Team admins when team extra usage is disabled and opens Extra Usage settings", async () => {
