@@ -41,7 +41,7 @@ import {
   listUserBackupRecords,
   readBackupRestoreState,
   recordRestoredCopyLineage,
-  saveBackupRestoreState,
+  updateBackupRestoreStateIfTokenMatches,
 } from "./store";
 import {
   trackBackupRestoreCompleted,
@@ -232,11 +232,13 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
   );
   if (!claim.claimed) {
     if (claim.existing?.token === restoreToken) {
-      // Reconcile an interrupted same-token restore whose restored copy was
-      // already created and verified/paused before the final state write failed.
+      // Reconcile an interrupted same-token restore ONLY if hygiene cleanup,
+      // network verification, and /home/user readability checks already passed
+      // (`checksPassedAtMs` recorded) and the paused copy matches owner/token.
       if (
         claim.existing.status === "restoring" &&
-        claim.existing.restoredSandboxId
+        claim.existing.restoredSandboxId &&
+        claim.existing.checksPassedAtMs !== undefined
       ) {
         const reconciledInfo = await Sandbox.getInfo(
           claim.existing.restoredSandboxId,
@@ -259,7 +261,18 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
             updatedAtMs: reconciledAtMs,
             restoredAtMs: claim.existing.restoredAtMs ?? reconciledAtMs,
           };
-          await saveBackupRestoreState(args.userId, reconciledState);
+          const updated = await updateBackupRestoreStateIfTokenMatches(
+            args.userId,
+            restoreToken,
+            reconciledState,
+          );
+          if (!updated) {
+            throw new BackupRestoreError(
+              "restore_in_progress",
+              409,
+              "Another workspace restore has replaced this request. Refresh and try again.",
+            );
+          }
           await recordRestoredCopyLineage(args.userId, {
             restoredSandboxId: claim.existing.restoredSandboxId,
             restoreToken,
@@ -282,34 +295,42 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
   }
 
   // If this claim replaced a stale interrupted restore that left an unverified
-  // copy behind, clean up the abandoned copy best-effort before creating a new one.
+  // copy behind, confirm it is not the active selected workspace and then clean
+  // up owned, token-matching abandoned copies in either running or paused state.
   if (claim.replacedStale?.restoredSandboxId) {
-    const staleCluster = (() => {
-      try {
-        return getE2BClusterRouting(claim.replacedStale.region).createCluster;
-      } catch {
-        return null;
-      }
-    })();
-    if (staleCluster) {
-      const staleInfo = await Sandbox.getInfo(
-        claim.replacedStale.restoredSandboxId,
-        {
+    const staleCopyId = claim.replacedStale.restoredSandboxId;
+    const currentBinding = await readCloudWorkspaceState(args.userId).catch(
+      () => null,
+    );
+    const isSelectedWorkspace =
+      currentBinding?.phase === "e2b" &&
+      currentBinding.destinationId === staleCopyId;
+    if (!isSelectedWorkspace) {
+      const staleCluster = (() => {
+        try {
+          return getE2BClusterRouting(claim.replacedStale.region).createCluster;
+        } catch {
+          return null;
+        }
+      })();
+      if (staleCluster) {
+        const staleInfo = await Sandbox.getInfo(staleCopyId, {
           ...staleCluster.connectionOptions,
           retries: 0,
           requestTimeoutMs: 5_000,
-        },
-      ).catch(() => null);
-      if (
-        staleInfo &&
-        staleInfo.state === "running" &&
-        staleInfo.metadata?.userID === args.userId &&
-        staleInfo.metadata?.workspaceCreationToken === claim.replacedStale.token
-      ) {
-        await Sandbox.kill(claim.replacedStale.restoredSandboxId, {
-          ...staleCluster.connectionOptions,
-          requestTimeoutMs: 5_000,
-        }).catch(() => {});
+        }).catch(() => null);
+        if (
+          staleInfo &&
+          (staleInfo.state === "running" || staleInfo.state === "paused") &&
+          staleInfo.metadata?.userID === args.userId &&
+          staleInfo.metadata?.workspaceCreationToken ===
+            claim.replacedStale.token
+        ) {
+          await Sandbox.kill(staleCopyId, {
+            ...staleCluster.connectionOptions,
+            requestTimeoutMs: 5_000,
+          }).catch(() => {});
+        }
       }
     }
   }
@@ -335,7 +356,11 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       updatedAtMs: failedAtMs,
       failureReason: reason,
     };
-    await saveBackupRestoreState(args.userId, failedState).catch(() => {});
+    await updateBackupRestoreStateIfTokenMatches(
+      args.userId,
+      restoreToken,
+      failedState,
+    ).catch(() => {});
     trackBackupRestoreCompleted({
       userId: args.userId,
       restoreToken,
@@ -421,7 +446,7 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     restoredSandbox = created.sandbox;
     // Persist the created sandbox ID while still `restoring` so an interrupted
     // request or transient final-write error can safely reconcile the copy.
-    await saveBackupRestoreState(args.userId, {
+    await updateBackupRestoreStateIfTokenMatches(args.userId, restoreToken, {
       ...initialState,
       restoredSandboxId: restoredSandbox.sandboxId,
       updatedAtMs: Date.now(),
@@ -470,6 +495,17 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       throw new Error("verification_failed");
     }
 
+    // Record checksPassedAtMs in Redis (never in E2B sandbox metadata) right
+    // before pausing so same-token reconciliation only ever promotes copies
+    // whose ownership, network, hygiene, and readability checks succeeded.
+    const checksPassedAtMs = Date.now();
+    await updateBackupRestoreStateIfTokenMatches(args.userId, restoreToken, {
+      ...initialState,
+      restoredSandboxId: restoredSandbox!.sandboxId,
+      checksPassedAtMs,
+      updatedAtMs: checksPassedAtMs,
+    }).catch(() => {});
+
     const paused = await restoredSandbox!.pause({
       retries: 0,
       requestTimeoutMs: PAUSE_TIMEOUT_MS,
@@ -504,16 +540,26 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     status: "verified",
     updatedAtMs: verifiedAtMs,
     restoredSandboxId: restoredSandbox!.sandboxId,
+    checksPassedAtMs: verifiedAtMs,
     restoredAtMs: verifiedAtMs,
   };
 
+  let verifiedSaved = false;
   try {
-    await saveBackupRestoreState(args.userId, verifiedState);
+    verifiedSaved = await updateBackupRestoreStateIfTokenMatches(
+      args.userId,
+      restoreToken,
+      verifiedState,
+    );
   } catch {
     // One immediate retry for transient Redis blips before surfacing a clear
-    // retryable error; `restoredSandboxId` is already persisted for reconciliation.
+    // retryable error; `restoredSandboxId` + `checksPassedAtMs` are persisted.
     try {
-      await saveBackupRestoreState(args.userId, verifiedState);
+      verifiedSaved = await updateBackupRestoreStateIfTokenMatches(
+        args.userId,
+        restoreToken,
+        verifiedState,
+      );
     } catch {
       throw new BackupRestoreError(
         "verification_failed",
@@ -521,6 +567,19 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
         "Your restored copy was created, but we could not save its status yet. Retry to finish.",
       );
     }
+  }
+  if (!verifiedSaved) {
+    // A newer restore claim superseded this token; discard the superseded
+    // unswitched copy best-effort and never overwrite the newer claim.
+    await Sandbox.kill(restoredSandbox!.sandboxId, {
+      ...cluster.connectionOptions,
+      requestTimeoutMs: VERIFY_TIMEOUT_MS,
+    }).catch(() => {});
+    throw new BackupRestoreError(
+      "restore_in_progress",
+      409,
+      "Another workspace restore has replaced this request. Refresh and try again.",
+    );
   }
   await recordRestoredCopyLineage(args.userId, {
     restoredSandboxId: restoredSandbox!.sandboxId,
@@ -721,7 +780,11 @@ export async function switchToRestoredWorkspace(args: {
     switchedAtMs,
     updatedAtMs: switchedAtMs,
   };
-  await saveBackupRestoreState(args.userId, updatedRestore).catch(() => {});
+  await updateBackupRestoreStateIfTokenMatches(
+    args.userId,
+    restore.token,
+    updatedRestore,
+  ).catch(() => {});
 
   trackBackupWorkspaceSwitched({
     userId: args.userId,

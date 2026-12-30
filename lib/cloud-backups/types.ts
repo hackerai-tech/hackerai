@@ -59,6 +59,28 @@ export type WorkspaceBackupRecord = {
   status: CloudBackupStatus;
 };
 
+/**
+ * Durable record written BEFORE `Sandbox.createSnapshot` so crashed, timed-out,
+ * or unverified snapshot attempts remain discoverable for both scheduled sweep
+ * cleanup and workspace/account deletion even if the snapshot ID is unknown or
+ * the source sandbox has already been deleted.
+ */
+export type PendingBackupAttemptRecord = {
+  attemptId: string;
+  kind: "automatic_filesystem";
+  snapshotName: string;
+  snapshotId?: string;
+  sourceSandboxId: string;
+  region: TriggerRunRegion;
+  cluster: E2BCluster;
+  utcDay: string;
+  status: "in_progress" | "uncertain";
+  startedAtMs: number;
+  updatedAtMs: number;
+  cleanupAfterMs: number;
+  expiresAtMs: number;
+};
+
 /** Public client-safe view of a single backup (never exposes raw snapshotId). */
 export type PublicWorkspaceBackup = {
   backupId: string;
@@ -84,6 +106,7 @@ export type WorkspaceBackupRestoreState = {
   startedAtMs: number;
   updatedAtMs: number;
   restoredSandboxId?: string;
+  checksPassedAtMs?: number;
   restoredAtMs?: number;
   switchedAtMs?: number;
   sourceUnavailableAtRequest: boolean;

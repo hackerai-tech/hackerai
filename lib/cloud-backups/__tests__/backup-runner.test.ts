@@ -81,10 +81,12 @@ import {
 import { runAutomaticWorkspaceBackup } from "../backup-runner";
 import { scheduleAutomaticCloudWorkspaceBackupIfEligible } from "../dispatch";
 import {
+  CLOUD_WORKSPACE_BACKUP_PENDING_ZSET,
   buildBackupSnapshotName,
   cloudWorkspaceBackupDayKey,
   cloudWorkspaceBackupsConfigKey,
   cloudWorkspaceBackupsKey,
+  listPendingBackupAttemptsStrict,
   listUserBackupRecords,
   markBackupRecordPendingDelete,
   removeBackupRecordFromStore,
@@ -98,9 +100,11 @@ import {
 
 function createFakeRedis() {
   const kv = new Map<string, string>();
+  const hashes = new Map<string, Map<string, string>>();
   const zsets = new Map<string, Map<string, number>>();
   return {
     kv,
+    hashes,
     zsets,
     get: jest.fn(async (key: string) => kv.get(key) ?? null),
     mget: jest.fn(async (...keys: string[]) =>
@@ -119,8 +123,28 @@ function createFakeRedis() {
     ),
     del: jest.fn(async (...keys: string[]) => {
       let n = 0;
-      for (const k of keys) if (kv.delete(k)) n++;
+      for (const k of keys) {
+        if (kv.delete(k)) n++;
+        if (hashes.delete(k)) n++;
+      }
       return n;
+    }),
+    hset: jest.fn(async (key: string, obj: Record<string, string>) => {
+      let h = hashes.get(key);
+      if (!h) {
+        h = new Map();
+        hashes.set(key, h);
+      }
+      for (const [f, v] of Object.entries(obj)) h.set(f, v);
+      return 1;
+    }),
+    hdel: jest.fn(async (key: string, field: string) => {
+      return hashes.get(key)?.delete(field) ? 1 : 0;
+    }),
+    hgetall: jest.fn(async (key: string) => {
+      const h = hashes.get(key);
+      if (!h || h.size === 0) return null;
+      return Object.fromEntries(h.entries());
     }),
     zadd: jest.fn(
       async (key: string, entry: { score: number; member: string }) => {
@@ -717,5 +741,130 @@ describe("runAutomaticWorkspaceBackup", () => {
       expect.objectContaining({ userId, sandboxId, region }),
       expect.objectContaining({ region, delay: "20s" }),
     );
+  });
+
+  test("durably registers uncertain timeout and verification-failed attempts for cleanup and clears pending on verification", async () => {
+    const snapName = buildBackupSnapshotName(userId, sandboxId, utcDay);
+
+    // 1. Timeout on createSnapshot records a durable uncertain pending attempt without snapshotId.
+    (Sandbox.createSnapshot as jest.Mock).mockRejectedValueOnce(
+      new Error("request timed out"),
+    );
+    const timeoutRes = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay,
+      nowMs,
+    });
+    expect(timeoutRes.outcome).toBe("failed_uncertain_timeout");
+
+    const afterTimeout = await listPendingBackupAttemptsStrict(userId);
+    expect(afterTimeout).toHaveLength(1);
+    expect(afterTimeout[0]).toMatchObject({
+      snapshotName: snapName,
+      status: "uncertain",
+      sourceSandboxId: sandboxId,
+      region,
+    });
+    expect(afterTimeout[0].snapshotId).toBeUndefined();
+    expect(
+      redis.zsets
+        .get(CLOUD_WORKSPACE_BACKUP_PENDING_ZSET)
+        ?.has(`${userId}|${snapName}`),
+    ).toBe(true);
+
+    // 2. Verification failure after snapshotId is returned persists that exact snapshotId durably.
+    const day2 = "2026-12-31";
+    const snapName2 = buildBackupSnapshotName(userId, sandboxId, day2);
+    (Sandbox.createSnapshot as jest.Mock).mockResolvedValueOnce({
+      snapshotId: "snap_unverified_id",
+      names: [snapName2],
+    });
+    (Sandbox.listSnapshots as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => []),
+    });
+    const unverifiedRes = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay: day2,
+      nowMs: nowMs + 86_400_000,
+    });
+    expect(unverifiedRes.outcome).toBe("failed_verification");
+
+    const afterUnverified = await listPendingBackupAttemptsStrict(userId);
+    expect(
+      afterUnverified.find((a) => a.snapshotName === snapName2),
+    ).toMatchObject({
+      snapshotName: snapName2,
+      snapshotId: "snap_unverified_id",
+      status: "uncertain",
+    });
+
+    // 3. Successful verified backup removes its pending attempt cleanly.
+    const day3 = "2027-01-01";
+    const snapName3 = buildBackupSnapshotName(userId, sandboxId, day3);
+    (Sandbox.createSnapshot as jest.Mock).mockResolvedValueOnce({
+      snapshotId: "snap_verified_ok",
+      names: [snapName3],
+    });
+    (Sandbox.listSnapshots as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => [
+        { snapshotId: "snap_verified_ok", names: [snapName3] },
+      ]),
+    });
+    const okRes = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay: day3,
+      nowMs: nowMs + 2 * 86_400_000,
+    });
+    expect(okRes.outcome).toBe("verified");
+    const afterVerified = await listPendingBackupAttemptsStrict(userId);
+    expect(
+      afterVerified.find((a) => a.snapshotName === snapName3),
+    ).toBeUndefined();
+  });
+
+  test("does not delete rejected snapshot without an evidence-deletion claim and keeps a durable pending cleanup record", async () => {
+    const day4 = "2027-01-02";
+    const snapName4 = buildBackupSnapshotName(userId, sandboxId, day4);
+    (claimEvidenceDeletion as jest.Mock).mockRejectedValueOnce(
+      new Error("evidence hold active"),
+    );
+    (Sandbox.createSnapshot as jest.Mock).mockImplementationOnce(async () => {
+      // Simulate workspace binding changing during snapshot creation.
+      redis.kv.delete(cloudWorkspaceStateKey(userId));
+      return { snapshotId: "snap_held_rejected", names: [snapName4] };
+    });
+    (Sandbox.listSnapshots as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => [
+        { snapshotId: "snap_held_rejected", names: [snapName4] },
+      ]),
+    });
+
+    const res = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay: day4,
+      nowMs: nowMs + 3 * 86_400_000,
+    });
+    expect(res.outcome).toBe("skipped_recovery_or_cleanup");
+    // Must NOT delete without an active evidence-deletion claim.
+    expect(Sandbox.deleteSnapshot).not.toHaveBeenCalled();
+    // Must keep a durable pending cleanup record with snapshotId for the hold-aware sweep.
+    const pending = await listPendingBackupAttemptsStrict(userId);
+    expect(pending.find((a) => a.snapshotName === snapName4)).toMatchObject({
+      snapshotName: snapName4,
+      snapshotId: "snap_held_rejected",
+      status: "uncertain",
+      cleanupAfterMs: 0,
+    });
   });
 });

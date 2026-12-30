@@ -12,26 +12,33 @@ import {
   CLOUD_BACKUP_FAILURE_RECOVERY_WINDOW_MS,
   isAutomaticBackupSnapshotName,
   toBackupExperimentArm,
+  type PendingBackupAttemptRecord,
   type WorkspaceBackupRecord,
 } from "./types";
 import {
   CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET,
+  CLOUD_WORKSPACE_BACKUP_PENDING_ZSET,
   claimBackupAssignmentOnce,
   clearAllUserBackupKeys,
+  cloudWorkspaceBackupLockKey,
   deferExpiryZsetMember,
+  deferPendingAttemptZsetMember,
   evaluateCloudBackupsFlagDecision,
   getActiveVerifiedBackups,
+  listPendingBackupAttemptsStrict,
   listUserBackupRecords,
   listUserBackupRecordsStrict,
   markBackupRecordPendingDelete,
   markPostFailureTaskCompleted,
   markRestoredCopyTaskCompleted,
   parseExpiryZsetMember,
+  parsePendingAttemptZsetMember,
   readBackupConfig,
   readBackupExperimentFailureState,
   readRestoredCopyLineage,
   recordFirstQualifyingFailureForExperiment,
   removeBackupRecordFromStore,
+  removePendingBackupAttempt,
 } from "./store";
 import {
   trackBackupAssignment,
@@ -42,6 +49,8 @@ import {
 } from "./analytics";
 
 const DELETE_TIMEOUT_MS = 30_000;
+const LIST_TIMEOUT_MS = 20_000;
+const MAX_SNAPSHOT_LOOKUP_PAGES = 10;
 const DEFAULT_SWEEP_LIMIT = 100;
 const TIMEOUT_WINDOW_SECONDS = 2 * 60 * 60;
 const HOLD_RETRY_DEFER_MS = 60 * 60 * 1000;
@@ -65,19 +74,17 @@ async function isHeldAccount(userId: string): Promise<boolean> {
   }
 }
 
-async function deleteProviderSnapshotSafely(
-  record: WorkspaceBackupRecord,
+async function deleteProviderSnapshotById(
+  region: TriggerRunRegion,
+  snapshotId: string,
+  snapshotName: string,
 ): Promise<boolean> {
-  // Never delete anything that is not a verified HAC-363 automatic backup.
-  if (
-    record.kind !== "automatic_filesystem" ||
-    !isAutomaticBackupSnapshotName(record.snapshotName)
-  ) {
+  if (!isAutomaticBackupSnapshotName(snapshotName)) {
     return false;
   }
-  const cluster = getE2BClusterRouting(record.region).createCluster;
+  const cluster = getE2BClusterRouting(region).createCluster;
   try {
-    await Sandbox.deleteSnapshot(record.snapshotId, {
+    await Sandbox.deleteSnapshot(snapshotId, {
       ...cluster.connectionOptions,
       retries: 1,
       requestTimeoutMs: DELETE_TIMEOUT_MS,
@@ -89,6 +96,104 @@ async function deleteProviderSnapshotSafely(
     }
     throw error;
   }
+}
+
+async function deleteProviderSnapshotSafely(
+  record: WorkspaceBackupRecord,
+): Promise<boolean> {
+  // Never delete anything that is not a verified HAC-363 automatic backup.
+  if (
+    record.kind !== "automatic_filesystem" ||
+    !isAutomaticBackupSnapshotName(record.snapshotName)
+  ) {
+    return false;
+  }
+  return deleteProviderSnapshotById(
+    record.region,
+    record.snapshotId,
+    record.snapshotName,
+  );
+}
+
+/**
+ * Look up any provider snapshot matching a deterministic `hac-wsb-*` backup
+ * name without requiring `sandboxId`, so orphaned snapshots remain discoverable
+ * even after a worker crash, createSnapshot timeout, or sandbox deletion.
+ */
+async function findProviderSnapshotIdsByBackupName(
+  region: TriggerRunRegion,
+  snapshotName: string,
+): Promise<string[]> {
+  if (!isAutomaticBackupSnapshotName(snapshotName)) {
+    return [];
+  }
+  const cluster = getE2BClusterRouting(region).createCluster;
+  const paginator = Sandbox.listSnapshots({
+    ...cluster.connectionOptions,
+    name: snapshotName,
+    retries: 2,
+    requestTimeoutMs: LIST_TIMEOUT_MS,
+  });
+  const matched = new Set<string>();
+  let pages = 0;
+  do {
+    if (++pages > MAX_SNAPSHOT_LOOKUP_PAGES) break;
+    const items = await paginator.nextItems();
+    for (const item of items) {
+      const nameMatch =
+        item.snapshotId.includes(snapshotName) ||
+        item.names.some((n) => n.includes(snapshotName));
+      if (nameMatch) {
+        matched.add(item.snapshotId);
+      }
+    }
+  } while (paginator.hasNext);
+  return Array.from(matched);
+}
+
+/**
+ * Clean up one durably registered `in_progress` or `uncertain` snapshot
+ * attempt. Uses the recorded `snapshotId` when known, or falls back to a
+ * name-based `Sandbox.listSnapshots({ name })` lookup that still works after
+ * the source sandbox has been deleted.
+ */
+async function cleanupPendingBackupAttempt(
+  userId: string,
+  attempt: PendingBackupAttemptRecord,
+): Promise<{ deletedProviderSnapshots: number }> {
+  if (
+    attempt.kind !== "automatic_filesystem" ||
+    !isAutomaticBackupSnapshotName(attempt.snapshotName)
+  ) {
+    await removePendingBackupAttempt(userId, attempt.snapshotName);
+    return { deletedProviderSnapshots: 0 };
+  }
+
+  let deletedProviderSnapshots = 0;
+  if (attempt.snapshotId) {
+    const ok = await deleteProviderSnapshotById(
+      attempt.region,
+      attempt.snapshotId,
+      attempt.snapshotName,
+    );
+    if (ok) deletedProviderSnapshots += 1;
+  } else {
+    const matchedIds = await findProviderSnapshotIdsByBackupName(
+      attempt.region,
+      attempt.snapshotName,
+    );
+    for (const snapshotId of matchedIds) {
+      const ok = await deleteProviderSnapshotById(
+        attempt.region,
+        snapshotId,
+        attempt.snapshotName,
+      );
+      if (ok) deletedProviderSnapshots += 1;
+    }
+  }
+
+  await removePendingBackupAttempt(userId, attempt.snapshotName);
+  return { deletedProviderSnapshots };
 }
 
 /**
@@ -139,17 +244,22 @@ export async function deleteSingleUserBackup(args: {
  */
 export async function deleteAllCloudWorkspaceBackupsForUser(
   userId: string,
-  options: { permanent?: boolean } = {},
+  options: { permanent?: boolean; clearKeys?: boolean } = {},
 ): Promise<{ deleted: number; failed: number }> {
-  const records = await listUserBackupRecordsStrict(userId);
+  const [records, pendingAttempts] = await Promise.all([
+    listUserBackupRecordsStrict(userId),
+    listPendingBackupAttemptsStrict(userId),
+  ]);
   let deleted = 0;
   let failed = 0;
+  const deletedSnapshotNames = new Set<string>();
 
   for (const record of records) {
     try {
       const ok = await deleteProviderSnapshotSafely(record);
       if (ok) {
         await removeBackupRecordFromStore(userId, record.backupId);
+        deletedSnapshotNames.add(record.snapshotName);
         deleted += 1;
       }
     } catch {
@@ -160,7 +270,27 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
     }
   }
 
-  if (failed === 0) {
+  for (const attempt of pendingAttempts) {
+    try {
+      if (deletedSnapshotNames.has(attempt.snapshotName)) {
+        await removePendingBackupAttempt(userId, attempt.snapshotName);
+        continue;
+      }
+      const res = await cleanupPendingBackupAttempt(userId, attempt);
+      deleted += res.deletedProviderSnapshots;
+    } catch {
+      failed += 1;
+      await deferPendingAttemptZsetMember(userId, attempt.snapshotName, 0);
+    }
+  }
+
+  // Whole-key clearing runs ONLY during workspace or account finalization
+  // (`clearKeys: true` or `permanent: true`). User-requested "Delete all
+  // backups" leaves the workspace binding active, so removing only the
+  // individually deleted records prevents wiping a backup registered
+  // concurrently during the delete loop.
+  const shouldClearKeys = options.clearKeys ?? Boolean(options.permanent);
+  if (failed === 0 && shouldClearKeys) {
     await clearAllUserBackupKeys(userId, { permanent: options.permanent });
   }
 
@@ -303,8 +433,148 @@ export async function sweepExpiredAndOrphanBackups(
     }
   }
 
+  // Also sweep durably recorded in-progress / uncertain snapshot attempts so
+  // crashed or timed-out creations cannot persist past retention or leave
+  // untracked provider snapshots behind.
+  const duePendingMembers = await redis.zrange<string[]>(
+    CLOUD_WORKSPACE_BACKUP_PENDING_ZSET,
+    0,
+    nowMs,
+    { byScore: true, offset: 0, count: limit },
+  );
+
+  for (const member of duePendingMembers) {
+    const parsed = parsePendingAttemptZsetMember(member);
+    if (!parsed) {
+      await redis
+        .zrem(CLOUD_WORKSPACE_BACKUP_PENDING_ZSET, member)
+        .catch(() => {});
+      continue;
+    }
+    const { userId, snapshotName } = parsed;
+
+    let attempts: PendingBackupAttemptRecord[];
+    let verifiedRecords: WorkspaceBackupRecord[];
+    try {
+      [attempts, verifiedRecords] = await Promise.all([
+        listPendingBackupAttemptsStrict(userId),
+        listUserBackupRecordsStrict(userId),
+      ]);
+    } catch {
+      failed += 1;
+      await deferPendingAttemptZsetMember(
+        userId,
+        snapshotName,
+        nowMs + FAILURE_RETRY_DEFER_MS,
+      );
+      continue;
+    }
+
+    const attempt = attempts.find((item) => item.snapshotName === snapshotName);
+    if (!attempt) {
+      await redis
+        .zrem(CLOUD_WORKSPACE_BACKUP_PENDING_ZSET, member)
+        .catch(() => {});
+      continue;
+    }
+
+    // If the snapshot was already promoted to a verified backup record, just
+    // clear the pending attempt marker without touching the verified snapshot.
+    if (
+      verifiedRecords.some(
+        (rec) => rec.snapshotName === snapshotName && rec.status === "verified",
+      )
+    ) {
+      await removePendingBackupAttempt(userId, snapshotName).catch(() => {});
+      continue;
+    }
+
+    if (attempt.cleanupAfterMs > nowMs && attempt.expiresAtMs > nowMs) {
+      await deferPendingAttemptZsetMember(
+        userId,
+        snapshotName,
+        Math.min(attempt.cleanupAfterMs, attempt.expiresAtMs),
+      );
+      continue;
+    }
+
+    // Never race an actively locked backup job on the same workspace.
+    const lockActive = await redis
+      .get<unknown>(
+        cloudWorkspaceBackupLockKey(userId, attempt.sourceSandboxId),
+      )
+      .catch(() => "active");
+    if (lockActive !== null) {
+      await deferPendingAttemptZsetMember(
+        userId,
+        snapshotName,
+        nowMs + FAILURE_RETRY_DEFER_MS,
+      );
+      continue;
+    }
+
+    let held = holdCache.get(userId);
+    if (held === undefined) {
+      held = await isHeldAccount(userId);
+      holdCache.set(userId, held);
+    }
+    if (held) {
+      skippedHeld += 1;
+      await deferPendingAttemptZsetMember(
+        userId,
+        snapshotName,
+        nowMs + HOLD_RETRY_DEFER_MS,
+      );
+      continue;
+    }
+
+    let claim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null = null;
+    try {
+      claim = await claimEvidenceDeletion(userId);
+    } catch (error) {
+      if (isEvidenceHoldError(error)) {
+        holdCache.set(userId, true);
+        skippedHeld += 1;
+        await deferPendingAttemptZsetMember(
+          userId,
+          snapshotName,
+          nowMs + HOLD_RETRY_DEFER_MS,
+        );
+      } else {
+        failed += 1;
+        await deferPendingAttemptZsetMember(
+          userId,
+          snapshotName,
+          nowMs + FAILURE_RETRY_DEFER_MS,
+        );
+      }
+      continue;
+    }
+
+    try {
+      const res = await cleanupPendingBackupAttempt(userId, attempt);
+      if (res.deletedProviderSnapshots > 0) {
+        trackBackupDeleted({
+          userId,
+          reason: "expired",
+          count: res.deletedProviderSnapshots,
+        });
+        deleted += res.deletedProviderSnapshots;
+      }
+    } catch {
+      failed += 1;
+      await deferPendingAttemptZsetMember(
+        userId,
+        snapshotName,
+        nowMs + FAILURE_RETRY_DEFER_MS,
+      );
+    } finally {
+      await claim.release().catch(() => {});
+    }
+  }
+
   return {
-    scanned: dueMembers.length,
+    scanned: dueMembers.length + duePendingMembers.length,
     deleted,
     skippedHeld,
     failed,

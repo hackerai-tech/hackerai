@@ -25,6 +25,7 @@ import {
   type WorkspaceBackupRecord,
 } from "./types";
 import {
+  PENDING_ATTEMPT_SWEEP_GRACE_MS,
   acquireWorkspaceBackupLock,
   areBackupWritesDisabled,
   buildBackupSnapshotName,
@@ -35,8 +36,10 @@ import {
   markBackupRecordPendingDelete,
   readBackupConfig,
   readBackupDayAttempt,
+  recordPendingBackupAttempt,
   recordVerifiedBackupAndFindExcess,
   removeBackupRecordFromStore,
+  removePendingBackupAttempt,
   writeBackupDayAttempt,
 } from "./store";
 import { trackBackupAttemptCompleted } from "./analytics";
@@ -257,15 +260,51 @@ async function registerAndRotateWithHoldCheck(args: {
 
     if (!registration.registered) {
       // Cleanup or account deletion started while the snapshot was being
-      // created: delete the newly created snapshot immediately and skip
-      // registering it so cleanup never leaves an orphan behind.
-      await Sandbox.deleteSnapshot(args.record.snapshotId, {
-        ...args.connectionOptions,
-        retries: 1,
-        requestTimeoutMs: SNAPSHOT_DELETE_TIMEOUT_MS,
-      }).catch(() => {});
+      // created. Only delete the newly created snapshot immediately while an
+      // active evidence-deletion claim is held; otherwise preserve a durable,
+      // non-restorable pending cleanup record for the hold-aware sweep.
+      let deletedNow = false;
+      if (deletionClaim !== null) {
+        try {
+          await Sandbox.deleteSnapshot(args.record.snapshotId, {
+            ...args.connectionOptions,
+            retries: 1,
+            requestTimeoutMs: SNAPSHOT_DELETE_TIMEOUT_MS,
+          });
+          deletedNow = true;
+        } catch {
+          deletedNow = false;
+        }
+      }
+      if (deletedNow) {
+        await removePendingBackupAttempt(
+          args.userId,
+          args.record.snapshotName,
+        ).catch(() => {});
+      } else {
+        await recordPendingBackupAttempt(args.userId, {
+          attemptId: randomUUID(),
+          kind: "automatic_filesystem",
+          snapshotName: args.record.snapshotName,
+          snapshotId: args.record.snapshotId,
+          sourceSandboxId: args.record.sourceSandboxId,
+          region: args.record.region,
+          cluster: args.record.cluster,
+          utcDay: args.record.utcDay,
+          status: "uncertain",
+          startedAtMs: args.record.createdAtMs,
+          updatedAtMs: Date.now(),
+          cleanupAfterMs: 0,
+          expiresAtMs: args.record.expiresAtMs,
+        }).catch(() => {});
+      }
       return { registered: false };
     }
+
+    await removePendingBackupAttempt(
+      args.userId,
+      args.record.snapshotName,
+    ).catch(() => {});
 
     const rotatedCount =
       deletionClaim !== null && registration.excessToRotate.length > 0
@@ -586,6 +625,35 @@ export async function runAutomaticWorkspaceBackup(
       return finish("skipped_busy_active_tasks");
     }
 
+    const attemptExpiresAtMs = startedAtMs + CLOUD_BACKUP_RETENTION_MS;
+    const basePendingAttempt = {
+      attemptId,
+      kind: "automatic_filesystem" as const,
+      snapshotName,
+      sourceSandboxId: args.sandboxId,
+      region: args.region,
+      cluster: cluster.cluster,
+      utcDay,
+      startedAtMs,
+      expiresAtMs: attemptExpiresAtMs,
+    };
+
+    // Durably register the in-progress attempt BEFORE calling createSnapshot
+    // so crashed or timed-out creations remain discoverable by the sweep and
+    // account/workspace deletion even if snapshotId is unknown or the sandbox
+    // is later deleted. Fail closed if durable registration fails.
+    try {
+      const registeredAtMs = Date.now();
+      await recordPendingBackupAttempt(args.userId, {
+        ...basePendingAttempt,
+        status: "in_progress",
+        updatedAtMs: registeredAtMs,
+        cleanupAfterMs: registeredAtMs + PENDING_ATTEMPT_SWEEP_GRACE_MS,
+      });
+    } catch {
+      return finish("failed_provider_error");
+    }
+
     await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
       attemptId,
       status: "in_progress",
@@ -607,6 +675,22 @@ export async function runAutomaticWorkspaceBackup(
       });
     } catch (error) {
       const failureOutcome = classifyCreateSnapshotFailure(error);
+      const failedAtMs = Date.now();
+      const definitelyNotCreated =
+        failureOutcome === "failed_filesystem_snapshot_disabled" ||
+        failureOutcome === "failed_unsupported_node";
+      if (definitelyNotCreated) {
+        await removePendingBackupAttempt(args.userId, snapshotName).catch(
+          () => {},
+        );
+      } else {
+        await recordPendingBackupAttempt(args.userId, {
+          ...basePendingAttempt,
+          status: "uncertain",
+          updatedAtMs: failedAtMs,
+          cleanupAfterMs: failedAtMs + PENDING_ATTEMPT_SWEEP_GRACE_MS,
+        }).catch(() => {});
+      }
       await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
         attemptId,
         status:
@@ -615,23 +699,40 @@ export async function runAutomaticWorkspaceBackup(
             : "failed",
         snapshotName,
         startedAtMs,
-        updatedAtMs: Date.now(),
+        updatedAtMs: failedAtMs,
         failureReason: failureOutcome,
       });
       return finish(failureOutcome);
     }
 
     if (!created?.snapshotId) {
+      const failedAtMs = Date.now();
+      await recordPendingBackupAttempt(args.userId, {
+        ...basePendingAttempt,
+        status: "uncertain",
+        updatedAtMs: failedAtMs,
+        cleanupAfterMs: failedAtMs + PENDING_ATTEMPT_SWEEP_GRACE_MS,
+      }).catch(() => {});
       await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
         attemptId,
         status: "uncertain",
         snapshotName,
         startedAtMs,
-        updatedAtMs: Date.now(),
+        updatedAtMs: failedAtMs,
         failureReason: "missing_snapshot_id",
       });
       return finish("failed_verification");
     }
+
+    // Record the newly returned snapshotId durably before verification so even
+    // a worker crash during verification leaves an exact snapshotId for cleanup.
+    await recordPendingBackupAttempt(args.userId, {
+      ...basePendingAttempt,
+      snapshotId: created.snapshotId,
+      status: "in_progress",
+      updatedAtMs: Date.now(),
+      cleanupAfterMs: Date.now() + PENDING_ATTEMPT_SWEEP_GRACE_MS,
+    }).catch(() => {});
 
     // Verify snapshot independently in E2B BEFORE rotating any older good backup out.
     const verified = await findSnapshotByName({
@@ -642,13 +743,21 @@ export async function runAutomaticWorkspaceBackup(
     }).catch(() => null);
 
     if (!verified) {
+      const failedAtMs = Date.now();
+      await recordPendingBackupAttempt(args.userId, {
+        ...basePendingAttempt,
+        snapshotId: created.snapshotId,
+        status: "uncertain",
+        updatedAtMs: failedAtMs,
+        cleanupAfterMs: failedAtMs + PENDING_ATTEMPT_SWEEP_GRACE_MS,
+      }).catch(() => {});
       await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
         attemptId,
         status: "uncertain",
         snapshotName,
         snapshotId: created.snapshotId,
         startedAtMs,
-        updatedAtMs: Date.now(),
+        updatedAtMs: failedAtMs,
         failureReason: "verification_not_found",
       });
       return finish("failed_verification");

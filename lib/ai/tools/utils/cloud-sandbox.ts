@@ -539,6 +539,7 @@ export async function terminateCloudSandboxesForUser(
     // incident/support snapshots strictly untouched.
     await deleteAllCloudWorkspaceBackupsForUser(userId, {
       permanent: !!options.permanent,
+      clearKeys: true,
     }).catch(() => {});
     success = true;
     return totals;

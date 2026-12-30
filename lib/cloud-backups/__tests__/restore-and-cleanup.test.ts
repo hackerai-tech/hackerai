@@ -93,7 +93,9 @@ import {
   cloudWorkspaceBackupRestoreKey,
   cloudWorkspaceBackupsKey,
   expiryZsetMember,
+  listPendingBackupAttemptsStrict,
   listUserBackupRecords,
+  recordPendingBackupAttempt,
   saveUserBackupRecords,
 } from "../store";
 import {
@@ -127,7 +129,10 @@ function createFakeRedis() {
     ),
     del: jest.fn(async (...keys: string[]) => {
       let n = 0;
-      for (const k of keys) if (kv.delete(k)) n++;
+      for (const k of keys) {
+        if (kv.delete(k)) n++;
+        if (hashes.delete(k)) n++;
+      }
       return n;
     }),
     hset: jest.fn(async (key: string, obj: Record<string, string>) => {
@@ -141,6 +146,14 @@ function createFakeRedis() {
     }),
     hget: jest.fn(async (key: string, field: string) => {
       return hashes.get(key)?.get(field) ?? null;
+    }),
+    hdel: jest.fn(async (key: string, field: string) => {
+      return hashes.get(key)?.delete(field) ? 1 : 0;
+    }),
+    hgetall: jest.fn(async (key: string) => {
+      const h = hashes.get(key);
+      if (!h || h.size === 0) return null;
+      return Object.fromEntries(h.entries());
     }),
     expire: jest.fn(async () => 1),
     zadd: jest.fn(
@@ -235,9 +248,21 @@ function createFakeRedis() {
         kv.set(keys[0], args[0]);
         return JSON.stringify({ status: "claimed", replaced });
       }
-      // switchToRestoredWorkspace (with activity marker check)
+      // updateBackupRestoreStateIfTokenMatches (CAS by token)
+      if (script.includes("cur.token ~= ARGV[2]")) {
+        const raw = kv.get(keys[0]);
+        if (!raw) return 0;
+        const cur = JSON.parse(raw);
+        if (cur.token !== args[1]) return 0;
+        kv.set(keys[0], args[0]);
+        return 1;
+      }
+      // switchToRestoredWorkspace (enforces production Lua KEYS[7] activity guard)
       if (script.includes("priorFailure")) {
-        if (keys[6] && kv.has(keys[6])) {
+        const hasActivityGuard =
+          /redis\.call\(\s*['"]EXISTS['"]\s*,\s*KEYS\[7\]\s*\)/.test(script) &&
+          /return\s+-1\b/.test(script);
+        if (hasActivityGuard && keys[6] && kv.has(keys[6])) {
           return -1;
         }
         const consentRaw = kv.get(keys[3]);
@@ -733,6 +758,34 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
         sourceUnavailableAtRequest: false,
       }),
     );
+
+    // 1. Without `checksPassedAtMs`, same-token retry MUST NOT mark an unchecked copy verified.
+    const uncheckedRetry = await restoreWorkspaceBackupAsNewCopy({
+      userId,
+      backupId: sampleBackup.backupId,
+      restoreToken: token,
+      nowMs,
+    });
+    expect(uncheckedRetry.status).toBe("restoring");
+    expect(Sandbox.getInfo).not.toHaveBeenCalled();
+
+    // 2. With `checksPassedAtMs` recorded after hygiene/readability checks, reconciliation promotes to verified.
+    redis.kv.set(
+      cloudWorkspaceBackupRestoreKey(userId),
+      JSON.stringify({
+        token,
+        backupId: sampleBackup.backupId,
+        sourceSandboxId: originalSandboxId,
+        region,
+        cluster: "us",
+        status: "restoring",
+        startedAtMs: nowMs - 10_000,
+        updatedAtMs: nowMs - 5_000,
+        restoredSandboxId,
+        checksPassedAtMs: nowMs - 6_000,
+        sourceUnavailableAtRequest: false,
+      }),
+    );
     (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
       sandboxId: restoredSandboxId,
       state: "paused",
@@ -756,9 +809,70 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
     expect(reconciled.restoredSandboxId).toBe(restoredSandboxId);
     expect(Sandbox.create).not.toHaveBeenCalled();
 
-    // Now simulate a stale restoring claim (>5m old) with a different token taking over.
+    // 3. If a newer restore claim supersedes the token while reconciliation waits on getInfo, CAS refuses to overwrite it.
+    const supersededToken = "88888888-8888-4888-8888-888888888881";
+    const newerToken = "88888888-8888-4888-8888-888888888882";
+    redis.kv.set(
+      cloudWorkspaceBackupRestoreKey(userId),
+      JSON.stringify({
+        token: supersededToken,
+        backupId: sampleBackup.backupId,
+        sourceSandboxId: originalSandboxId,
+        region,
+        cluster: "us",
+        status: "restoring",
+        startedAtMs: nowMs - 10_000,
+        updatedAtMs: nowMs - 5_000,
+        restoredSandboxId,
+        checksPassedAtMs: nowMs - 6_000,
+        sourceUnavailableAtRequest: false,
+      }),
+    );
+    (Sandbox.getInfo as jest.Mock).mockImplementationOnce(async () => {
+      // Simulate a newer restore taking over while getInfo was in flight.
+      redis.kv.set(
+        cloudWorkspaceBackupRestoreKey(userId),
+        JSON.stringify({
+          token: newerToken,
+          backupId: sampleBackup.backupId,
+          sourceSandboxId: originalSandboxId,
+          region,
+          cluster: "us",
+          status: "restoring",
+          startedAtMs: nowMs,
+          updatedAtMs: nowMs,
+          sourceUnavailableAtRequest: false,
+        }),
+      );
+      return {
+        sandboxId: restoredSandboxId,
+        state: "paused",
+        metadata: {
+          userID: userId,
+          template: "terminal-agent-sandbox",
+          e2bCluster: "us",
+          sandboxVersion: "v13",
+          secure: "true",
+          workspaceCreationToken: supersededToken,
+        },
+      };
+    });
+    await expect(
+      restoreWorkspaceBackupAsNewCopy({
+        userId,
+        backupId: sampleBackup.backupId,
+        restoreToken: supersededToken,
+        nowMs,
+      }),
+    ).rejects.toBeInstanceOf(BackupRestoreError);
+    expect(
+      JSON.parse(redis.kv.get(cloudWorkspaceBackupRestoreKey(userId))!).token,
+    ).toBe(newerToken);
+
+    // 4. Stale restoring claim (>5m old) with an abandoned PAUSED copy is cleaned up during takeover.
     const staleToken = "99999999-9999-4999-8999-999999999999";
     const freshToken = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const abandonedPausedCopyId = "sbx-abandoned-paused";
     redis.kv.set(
       cloudWorkspaceBackupRestoreKey(userId),
       JSON.stringify({
@@ -770,9 +884,23 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
         status: "restoring",
         startedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 60_000,
         updatedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 30_000,
+        restoredSandboxId: abandonedPausedCopyId,
         sourceUnavailableAtRequest: false,
       }),
     );
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: abandonedPausedCopyId,
+      state: "paused",
+      metadata: {
+        userID: userId,
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+        sandboxVersion: "v13",
+        secure: "true",
+        workspaceCreationToken: staleToken,
+      },
+    });
+    (Sandbox.kill as jest.Mock).mockResolvedValue(undefined);
     const freshCopy = {
       sandboxId: "sbx-fresh-copy",
       getInfo: jest.fn(async () => ({
@@ -807,6 +935,10 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
     });
     expect(takenOver.status).toBe("verified");
     expect(takenOver.restoredSandboxId).toBe("sbx-fresh-copy");
+    expect(Sandbox.kill).toHaveBeenCalledWith(
+      abandonedPausedCopyId,
+      expect.any(Object),
+    );
   });
 
   test("rejects workspace switch when Cloud activity marker is active in Redis", async () => {
@@ -912,5 +1044,161 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
       deleteAllCloudWorkspaceBackupsForUser(userId, { permanent: true }),
     ).rejects.toThrow("redis timeout");
     expect(redis.kv.has(cloudWorkspaceBackupsKey(userId))).toBe(true);
+  });
+
+  test("sweeps and deletes uncertain/crashed pending snapshot attempts by name or snapshotId even when source sandbox is gone", async () => {
+    const unknownIdSnapName = buildBackupSnapshotName(
+      userId,
+      "sbx-already-deleted",
+      "2026-12-28",
+    );
+    const knownIdSnapName = buildBackupSnapshotName(
+      userId,
+      "sbx-already-deleted",
+      "2026-12-29",
+    );
+
+    // 1. Uncertain timed-out attempt with NO snapshotId -> sweep resolves by name (without sandboxId) and deletes.
+    await recordPendingBackupAttempt(userId, {
+      attemptId: "99999999-9999-4999-8999-999999999991",
+      kind: "automatic_filesystem",
+      snapshotName: unknownIdSnapName,
+      sourceSandboxId: "sbx-already-deleted",
+      region,
+      cluster: "us",
+      utcDay: "2026-12-28",
+      status: "uncertain",
+      startedAtMs: nowMs - 30 * 60_000,
+      updatedAtMs: nowMs - 30 * 60_000,
+      cleanupAfterMs: nowMs - 1_000,
+      expiresAtMs: nowMs + CLOUD_BACKUP_RETENTION_MS,
+    });
+
+    (Sandbox.listSnapshots as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => [
+        {
+          snapshotId: "snap_orphan_discovered_by_name",
+          names: [`proj/${unknownIdSnapName}:latest`],
+        },
+      ]),
+    });
+    (Sandbox.deleteSnapshot as jest.Mock).mockResolvedValue(true);
+
+    const sweepRes = await sweepExpiredAndOrphanBackups({ nowMs });
+    expect(sweepRes.deleted).toBe(1);
+    expect(Sandbox.listSnapshots).toHaveBeenCalledWith(
+      expect.objectContaining({ name: unknownIdSnapName }),
+    );
+    // Lookup must NOT require sandboxId so deleted sandboxes still clean up.
+    expect(
+      (Sandbox.listSnapshots as jest.Mock).mock.calls[0][0].sandboxId,
+    ).toBeUndefined();
+    expect(Sandbox.deleteSnapshot).toHaveBeenCalledWith(
+      "snap_orphan_discovered_by_name",
+      expect.any(Object),
+    );
+    expect(await listPendingBackupAttemptsStrict(userId)).toHaveLength(0);
+
+    // 2. Account deletion cleans up verified backups AND both known-id and unknown-id pending attempts.
+    await recordPendingBackupAttempt(userId, {
+      attemptId: "99999999-9999-4999-8999-999999999992",
+      kind: "automatic_filesystem",
+      snapshotName: knownIdSnapName,
+      snapshotId: "snap_crashed_known_id",
+      sourceSandboxId: "sbx-already-deleted",
+      region,
+      cluster: "us",
+      utcDay: "2026-12-29",
+      status: "in_progress",
+      startedAtMs: nowMs - 60_000,
+      updatedAtMs: nowMs - 60_000,
+      cleanupAfterMs: nowMs + 14 * 60_000,
+      expiresAtMs: nowMs + CLOUD_BACKUP_RETENTION_MS,
+    });
+    await recordPendingBackupAttempt(userId, {
+      attemptId: "99999999-9999-4999-8999-999999999993",
+      kind: "automatic_filesystem",
+      snapshotName: unknownIdSnapName,
+      sourceSandboxId: "sbx-already-deleted",
+      region,
+      cluster: "us",
+      utcDay: "2026-12-28",
+      status: "uncertain",
+      startedAtMs: nowMs - 60_000,
+      updatedAtMs: nowMs - 60_000,
+      cleanupAfterMs: nowMs + 14 * 60_000,
+      expiresAtMs: nowMs + CLOUD_BACKUP_RETENTION_MS,
+    });
+
+    (Sandbox.deleteSnapshot as jest.Mock).mockClear();
+    (Sandbox.listSnapshots as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => [
+        {
+          snapshotId: "snap_crashed_unknown_id",
+          names: [unknownIdSnapName],
+        },
+      ]),
+    });
+
+    const delAll = await deleteAllCloudWorkspaceBackupsForUser(userId, {
+      permanent: true,
+    });
+    expect(delAll).toEqual({ deleted: 3, failed: 0 });
+    expect(Sandbox.deleteSnapshot).toHaveBeenCalledWith(
+      sampleBackup.snapshotId,
+      expect.any(Object),
+    );
+    expect(Sandbox.deleteSnapshot).toHaveBeenCalledWith(
+      "snap_crashed_known_id",
+      expect.any(Object),
+    );
+    expect(Sandbox.deleteSnapshot).toHaveBeenCalledWith(
+      "snap_crashed_unknown_id",
+      expect.any(Object),
+    );
+    expect(await listPendingBackupAttemptsStrict(userId)).toHaveLength(0);
+  });
+
+  test("backup-only delete-all preserves a concurrent backup registered during deletion", async () => {
+    const concurrentBackup: WorkspaceBackupRecord = {
+      ...sampleBackup,
+      backupId: "wsb_ffffffffffffffffffffffffffffffff",
+      snapshotId: "snap_concurrent_new",
+      snapshotName: buildBackupSnapshotName(
+        userId,
+        originalSandboxId,
+        "2026-12-31",
+      ),
+      utcDay: "2026-12-31",
+      createdAtMs: nowMs + 1_000,
+      verifiedAtMs: nowMs + 1_000,
+    };
+
+    // Simulate a new backup registering while the older backup is being deleted.
+    (Sandbox.deleteSnapshot as jest.Mock).mockImplementationOnce(async () => {
+      await saveUserBackupRecords(userId, [sampleBackup, concurrentBackup]);
+      await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
+        score: concurrentBackup.expiresAtMs,
+        member: expiryZsetMember(userId, concurrentBackup.backupId),
+      });
+      return true;
+    });
+
+    const res = await deleteAllCloudWorkspaceBackupsForUser(userId, {
+      permanent: false,
+      clearKeys: false,
+    });
+    expect(res).toEqual({ deleted: 1, failed: 0 });
+    const remaining = await listUserBackupRecords(userId);
+    expect(remaining.map((r) => r.backupId)).toEqual([
+      concurrentBackup.backupId,
+    ]);
+    expect(
+      redis.zsets
+        .get(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET)
+        ?.has(expiryZsetMember(userId, concurrentBackup.backupId)),
+    ).toBe(true);
   });
 });

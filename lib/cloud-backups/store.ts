@@ -14,6 +14,7 @@ import {
   shortWorkspaceId,
   type CloudBackupConfig,
   type CloudBackupExperimentArm,
+  type PendingBackupAttemptRecord,
   type PublicBackupRestoreState,
   type PublicWorkspaceBackup,
   type WorkspaceBackupRecord,
@@ -64,6 +65,14 @@ export const cloudWorkspaceBackupAssignedKey = (userId: string) =>
 
 export const CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET =
   "cloud_workspace_backup_expiry:v1";
+
+export const cloudWorkspaceBackupPendingKey = (userId: string) =>
+  `cloud_workspace_backup_pending:v1:${userId}`;
+
+export const CLOUD_WORKSPACE_BACKUP_PENDING_ZSET =
+  "cloud_workspace_backup_pending_expiry:v1";
+
+export const PENDING_ATTEMPT_SWEEP_GRACE_MS = 15 * 60 * 1000;
 
 const DAY_CLAIM_TTL_SECONDS = 36 * 60 * 60;
 const WORKSPACE_LOCK_TTL_SECONDS = 10 * 60;
@@ -117,6 +126,7 @@ const restoreStateSchema = z
     startedAtMs: z.number().int().nonnegative(),
     updatedAtMs: z.number().int().nonnegative(),
     restoredSandboxId: z.string().min(1).max(128).optional(),
+    checksPassedAtMs: z.number().int().nonnegative().optional(),
     restoredAtMs: z.number().int().nonnegative().optional(),
     switchedAtMs: z.number().int().nonnegative().optional(),
     sourceUnavailableAtRequest: z.boolean(),
@@ -158,6 +168,26 @@ const dayAttemptSchema = z
     startedAtMs: z.number().int().nonnegative(),
     updatedAtMs: z.number().int().nonnegative(),
     failureReason: z.string().max(128).optional(),
+  })
+  .strict();
+
+const pendingAttemptSchema = z
+  .object({
+    attemptId: z.string().uuid(),
+    kind: z.literal("automatic_filesystem"),
+    snapshotName: z
+      .string()
+      .refine(isAutomaticBackupSnapshotName, "Invalid backup snapshot name"),
+    snapshotId: z.string().min(1).max(256).optional(),
+    sourceSandboxId: z.string().min(1).max(128),
+    region: regionSchema,
+    cluster: clusterSchema,
+    utcDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    status: z.enum(["in_progress", "uncertain"]),
+    startedAtMs: z.number().int().nonnegative(),
+    updatedAtMs: z.number().int().nonnegative(),
+    cleanupAfterMs: z.number().int().nonnegative(),
+    expiresAtMs: z.number().int().nonnegative(),
   })
   .strict();
 
@@ -408,6 +438,100 @@ export async function deferExpiryZsetMember(
     .zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
       score: nextAttemptAtMs,
       member: expiryZsetMember(userId, backupId),
+    })
+    .catch(() => {});
+}
+
+export function pendingAttemptZsetMember(
+  userId: string,
+  snapshotName: string,
+): string {
+  return `${userId}|${snapshotName}`;
+}
+
+export function parsePendingAttemptZsetMember(
+  member: string,
+): { userId: string; snapshotName: string } | null {
+  const sep = member.lastIndexOf("|");
+  if (sep <= 0 || sep >= member.length - 1) return null;
+  const snapshotName = member.slice(sep + 1);
+  if (!isAutomaticBackupSnapshotName(snapshotName)) return null;
+  return {
+    userId: member.slice(0, sep),
+    snapshotName,
+  };
+}
+
+/**
+ * Durably persist an in-progress or uncertain snapshot creation attempt
+ * (without a short TTL) and index it in the pending sweep ZSET so crashed,
+ * timed-out, or unverified snapshots are always cleaned up on expiry or
+ * account/workspace deletion.
+ */
+export async function recordPendingBackupAttempt(
+  userId: string,
+  attempt: PendingBackupAttemptRecord,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Backup store unavailable");
+  const validated = pendingAttemptSchema.parse(attempt);
+  await redis.hset(cloudWorkspaceBackupPendingKey(userId), {
+    [validated.snapshotName]: JSON.stringify(validated),
+  });
+  await redis.zadd(CLOUD_WORKSPACE_BACKUP_PENDING_ZSET, {
+    score: validated.cleanupAfterMs,
+    member: pendingAttemptZsetMember(userId, validated.snapshotName),
+  });
+}
+
+export async function removePendingBackupAttempt(
+  userId: string,
+  snapshotName: string,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Backup store unavailable");
+  await redis.hdel(cloudWorkspaceBackupPendingKey(userId), snapshotName);
+  await redis.zrem(
+    CLOUD_WORKSPACE_BACKUP_PENDING_ZSET,
+    pendingAttemptZsetMember(userId, snapshotName),
+  );
+}
+
+/**
+ * Strict reader for pending/uncertain backup attempts used by deletion and
+ * sweep flows. Throws if Redis is unavailable or any stored record is corrupt.
+ */
+export async function listPendingBackupAttemptsStrict(
+  userId: string,
+): Promise<PendingBackupAttemptRecord[]> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Backup store unavailable");
+  const raw = await redis.hgetall<Record<string, unknown>>(
+    cloudWorkspaceBackupPendingKey(userId),
+  );
+  if (!raw || typeof raw !== "object") return [];
+  const attempts: PendingBackupAttemptRecord[] = [];
+  for (const value of Object.values(raw)) {
+    const check = pendingAttemptSchema.safeParse(parseJsonValue(value));
+    if (!check.success) {
+      throw new Error("Pending backup attempt payload corrupt");
+    }
+    attempts.push(check.data);
+  }
+  return attempts.sort((a, b) => b.startedAtMs - a.startedAtMs);
+}
+
+export async function deferPendingAttemptZsetMember(
+  userId: string,
+  snapshotName: string,
+  nextAttemptAtMs: number,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) return;
+  await redis
+    .zadd(CLOUD_WORKSPACE_BACKUP_PENDING_ZSET, {
+      score: nextAttemptAtMs,
+      member: pendingAttemptZsetMember(userId, snapshotName),
     })
     .catch(() => {});
 }
@@ -730,6 +854,33 @@ export async function saveBackupRestoreState(
 }
 
 /**
+ * Atomically update the persisted restore state ONLY if the stored token still
+ * matches `expectedToken`. Prevents an older or retried restore from
+ * overwriting a newer restore claim after stale-claim takeover.
+ */
+export async function updateBackupRestoreStateIfTokenMatches(
+  userId: string,
+  expectedToken: string,
+  next: WorkspaceBackupRestoreState,
+): Promise<boolean> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Backup restore store unavailable");
+  const updated = await redis.eval(
+    `local raw = redis.call('GET', KEYS[1])
+     if not raw then return 0 end
+     local ok, cur = pcall(cjson.decode, raw)
+     if not ok or type(cur) ~= 'table' or cur.token ~= ARGV[2] then
+       return 0
+     end
+     redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+     return 1`,
+    [cloudWorkspaceBackupRestoreKey(userId)],
+    [JSON.stringify(next), expectedToken, String(RESTORE_RECORD_TTL_SECONDS)],
+  );
+  return Number(updated) === 1;
+}
+
+/**
  * Atomically claim a restore attempt when no fresh restore is active.
  * Stale `restoring` claims older than `RESTORE_CLAIM_STALE_MS` (5 min, exceeding
  * the 180s route timeout) can be taken over so interrupted restores never lock
@@ -1002,6 +1153,7 @@ export async function clearAllUserBackupKeys(
   }
   const keysToDelete = [
     cloudWorkspaceBackupsKey(userId),
+    cloudWorkspaceBackupPendingKey(userId),
     cloudWorkspaceBackupRestoreKey(userId),
     cloudWorkspaceBackupRestoredCopiesKey(userId),
     ...(options.permanent
