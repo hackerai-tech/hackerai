@@ -1842,3 +1842,27 @@ describe("getTeamExtraUsageStateForBackend", () => {
     expect(result.memberDisabled).toBe(true);
   });
 });
+
+describe("member spending limits", () => {
+  beforeEach(() => jest.clearAllMocks());
+
+  it.each([
+    { saved: 0, shown: 0 },
+    { saved: null, shown: undefined },
+  ])("shows admins the limit they saved: $saved", async ({ saved, shown }) => {
+    const { ctx } = makeMockCtx({ team: [enabledTeamRow()] });
+    const { updateTeamMemberUsage, getTeamExtraUsageAdminView } =
+      (await import("../teamExtraUsage")) as any;
+    const org = { serviceKey: SERVICE_KEY, organizationId: ORG_ID };
+
+    await updateTeamMemberUsage.handler(ctx, {
+      ...org,
+      userId: USER_ID,
+      monthlyLimitDollars: saved,
+    });
+
+    const view = await getTeamExtraUsageAdminView.handler(ctx, org);
+    expect(view.members).toHaveLength(1);
+    expect(view.members[0].monthlyLimitDollars).toBe(shown);
+  });
+});

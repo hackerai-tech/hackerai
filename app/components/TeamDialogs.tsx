@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { SeatCountInput } from "./SeatCountInput";
 import {
   Dialog,
   DialogContent,
@@ -356,16 +357,19 @@ export const ManageSeatsDialog = ({
   const newSeatAllowance = preview?.newSeatAllowance ?? 0;
   const fullSeatAllowance = preview?.fullSeatAllowance ?? 0;
 
-  // Fetch preview when dialog opens or targetSeats changes
+  // Price the selected seat count. A price for an earlier selection is dropped,
+  // even when its response arrives late, so the button never offers it.
   useEffect(() => {
+    setPreview(null);
+    setError("");
     if (!open || targetSeats === currentSeats) {
-      setPreview(null);
+      setLoadingPreview(false);
       return;
     }
 
+    let superseded = false;
+    setLoadingPreview(true);
     const fetchPreview = async () => {
-      setLoadingPreview(true);
-      setError("");
       try {
         const res = await fetch("/api/team/seats", {
           method: "POST",
@@ -379,17 +383,20 @@ export const ManageSeatsDialog = ({
         }
 
         const data = await res.json();
-        setPreview(data);
+        if (!superseded) setPreview(data);
       } catch (err) {
+        if (superseded) return;
         setError(err instanceof Error ? err.message : "Failed to load preview");
-        setPreview(null);
       } finally {
-        setLoadingPreview(false);
+        if (!superseded) setLoadingPreview(false);
       }
     };
 
     const debounce = setTimeout(fetchPreview, 300);
-    return () => clearTimeout(debounce);
+    return () => {
+      superseded = true;
+      clearTimeout(debounce);
+    };
   }, [open, targetSeats, currentSeats]);
 
   // Reset state when dialog opens
@@ -475,16 +482,12 @@ export const ManageSeatsDialog = ({
               >
                 <Minus className="h-4 w-4" />
               </Button>
-              <Input
+              <SeatCountInput
                 id="target-seats"
-                type="number"
                 min={minSeats}
                 max={maxSeats}
                 value={targetSeats}
-                onChange={(e) => {
-                  const val = parseInt(e.target.value) || currentSeats;
-                  setTargetSeats(Math.min(maxSeats, Math.max(minSeats, val)));
-                }}
+                onValueChange={setTargetSeats}
                 className="w-24 text-center"
                 disabled={confirming}
               />
