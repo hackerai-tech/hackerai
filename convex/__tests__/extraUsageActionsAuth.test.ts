@@ -127,12 +127,17 @@ afterAll(() => {
   }
 });
 
-function makeCtx(userId = "user_member", organizationId?: string) {
+function makeCtx(
+  userId = "user_member",
+  organizationId?: string,
+  entitlements?: string[],
+) {
   return {
     auth: {
       getUserIdentity: jest.fn(async () => ({
         subject: userId,
         org_id: organizationId,
+        entitlements,
       })),
     },
     runQuery: jest.fn(async () => null),
@@ -549,6 +554,28 @@ describe("extraUsageActions billing authorization", () => {
       url: "https://checkout.stripe.test/session",
       checkoutSessionId: "cs_test",
     });
+  });
+
+  it("never sells personal credits to a Team session", async () => {
+    mockListOrganizationMemberships.mockResolvedValue({
+      data: [
+        {
+          organizationId: "org_team",
+          status: "active",
+          role: { slug: "admin" },
+        },
+      ],
+    } as never);
+
+    const result = await callCreatePurchaseSession(
+      makeCtx("user_admin", "org_team", ["team-plan"]),
+    );
+
+    expect(result).toEqual({
+      url: null,
+      error: expect.stringContaining("team admin"),
+    });
+    expect(mockCheckoutSessionCreate).not.toHaveBeenCalled();
   });
 
   it("records the purchase row after creating a Checkout session", async () => {

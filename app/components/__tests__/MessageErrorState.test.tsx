@@ -31,7 +31,7 @@ import {
   __setDesktopWindowVisibleForTests,
 } from "@/lib/utils/visual-activity";
 
-let mockSubscription: "free" | "pro" = "pro";
+let mockSubscription: "free" | "pro" | "team" = "pro";
 const mockSetSelectedModel = jest.fn();
 const mockInitializeNewChat = jest.fn();
 const mockRouterPush = jest.fn();
@@ -478,6 +478,28 @@ describe("MessageErrorState", () => {
       ),
     );
     expect(openSettingsDialog).not.toHaveBeenCalled();
+  });
+
+  it("sends Team admins to team credits instead of a personal purchase", async () => {
+    mockSubscription = "team";
+    const user = userEvent.setup();
+    render(
+      <TestWrapper>
+        <MessageErrorState
+          error={
+            new ChatSDKError("rate_limit:chat", "Limit reached", {
+              capReason: "monthly_exhausted",
+            })
+          }
+          onRetry={jest.fn()}
+        />
+      </TestWrapper>,
+    );
+
+    await user.click(screen.getByRole("button", { name: "Add Credits" }));
+
+    expect(openSettingsDialog).toHaveBeenCalledWith("Extra Usage");
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   });
 
   it("opens payment-method recovery directly for auto-reload failures", async () => {

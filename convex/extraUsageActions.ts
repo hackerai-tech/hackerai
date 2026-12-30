@@ -22,6 +22,8 @@ import { GRANDFATHERED_PRO_MONTHLY_PRICE_ID } from "../lib/pricing/pro-monthly";
 import { GRANDFATHERED_PRO_YEARLY_PRICE_ID } from "../lib/pricing/pro-yearly";
 import { includedUsagePointsForStripePrice } from "../lib/billing/included-usage";
 import { BILLING_ERRORS } from "../lib/billing/billing-errors";
+import { resolveSignedIdentityEntitlements } from "../lib/auth/entitlement-recovery-record";
+import { resolveSubscriptionTier } from "../lib/auth/entitlements";
 import {
   createAutoReloadInvoice,
   extractInvoicePaymentIntentId,
@@ -920,6 +922,18 @@ export const createPurchaseSession = action({
     );
     if (activeSuspension?.status === "active") {
       return { url: null, error: BILLING_ERRORS.accountSuspended };
+    }
+
+    // This purchase credits a personal balance, which Team chats never spend.
+    const tier = resolveSubscriptionTier(
+      await resolveSignedIdentityEntitlements(identity),
+    );
+    if (tier === "team") {
+      return {
+        url: null,
+        error:
+          "Your team uses shared credits. A team admin can add them in Settings > Extra Usage.",
+      };
     }
 
     let bundle;
