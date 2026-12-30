@@ -2476,14 +2476,17 @@ describe("userDeletion", () => {
     expect(dryRunStats.deleted.agent_queue_settings).toBe(1);
     expect(dryRunStats.deleted.file_upload_reservations).toBe(1);
 
-    // Seed many queued messages on the chat so the read budget runs out before
-    // the chat's child rows are fully drained, proving the parent chat row stays
-    // intact until a subsequent pass finishes draining them.
-    tables.queued_messages = Array.from({ length: 120 }, (_, i) => ({
-      _id: `queued-${i}`,
-      chat_id: "chat-1",
-      user_id: "user_123",
-    }));
+    // Seed many queued messages on the chat while keeping the other user's row
+    // so the read budget runs out before the chat's child rows are drained,
+    // proving the parent chat row stays intact and other users' rows survive.
+    tables.queued_messages = [
+      ...tables.queued_messages.filter((r) => r.user_id !== "user_123"),
+      ...Array.from({ length: 120 }, (_, i) => ({
+        _id: `queued-${i}`,
+        chat_id: "chat-1",
+        user_id: "user_123",
+      })),
+    ];
     const execCtx = createMockCtx(tables);
     const firstPass = await deleteAllUserDataByService.handler(
       execCtx.ctx as any,
@@ -2505,7 +2508,7 @@ describe("userDeletion", () => {
       passes++;
     }
     expect(stats.hasMore).toBe(false);
-    expect(tables.queued_messages).toEqual([]);
+    expect(tables.queued_messages.map((r) => r._id)).toEqual(["queued-other"]);
     expect(tables.agent_steers.every((r) => r.user_id !== "user_123")).toBe(
       true,
     );
@@ -2521,4 +2524,121 @@ describe("userDeletion", () => {
     ).toBe(true);
     expect(row(tables, "chats", "chat-doc")).toBeUndefined();
   });
+
+  it("sweeps orphan file_upload_reservations only after deleteFiles releases file-linked reservations", async () => {
+    const { deleteAllUserDataByService } = await import("../userDeletion");
+    const tables = seedTables();
+    // Attach one reservation to the user's file and leave a second reservation orphaned.
+    tables.files[0].upload_reservation_id = "reservation-linked";
+    tables.file_upload_reservations.push({
+      _id: "reservation-linked",
+      user_id: "user_123",
+    });
+
+    const mock = createMockCtx(tables);
+    const originalDelete = mock.db.delete.getMockImplementation()!;
+    // Mirror contentDeletionGuard + Convex missing-doc rejection: deleting a file
+    // deletes its linked reservation, and deleting any missing id throws.
+    mock.db.delete.mockImplementation(async (id: string) => {
+      const existingFile = tables.files.find((f) => f._id === id);
+      const existsAnywhere = Object.values(tables).some((rows) =>
+        rows.some((r) => r._id === id),
+      );
+      if (!existsAnywhere) {
+        throw new Error(`Deleting nonexistent document ${id}`);
+      }
+      if (existingFile?.upload_reservation_id) {
+        await mock.db.delete(existingFile.upload_reservation_id);
+      }
+      return originalDelete(id);
+    });
+
+    const stats = await deleteAllUserDataByService.handler(mock.ctx as any, {
+      serviceKey: "service_key",
+      userId: "user_123",
+    });
+    expect(stats.hasMore).toBe(false);
+    expect(tables.file_upload_reservations.map((r) => r._id)).toEqual([
+      "upload-res-other",
+    ]);
+    expect(
+      mock.deletedIds.filter((id) => id === "reservation-linked"),
+    ).toHaveLength(1);
+    expect(
+      mock.deletedIds.filter((id) => id === "upload-res-user"),
+    ).toHaveLength(1);
+  });
+
+  it.each(["model_history", "agent_steers", "queued_messages"] as const)(
+    "dry-runs and executes bounded orphan %s cleanup when owning chats are already gone",
+    async (table) => {
+      const { cleanupDeletedUserResidue } = await import("../userDeletion");
+      const tables: Tables = {
+        chats: [{ _id: "chat-live", id: "live-chat", user_id: "other_user" }],
+        [table]: [
+          { _id: "orphan-1", chat_id: "deleted-chat-1" },
+          { _id: "live-1", chat_id: "live-chat" },
+          { _id: "orphan-2", chat_id: "deleted-chat-2" },
+          { _id: "orphan-3", chat_id: "deleted-chat-3" },
+          { _id: "orphan-4", chat_id: "deleted-chat-4" },
+          { _id: "orphan-5", chat_id: "deleted-chat-5" },
+        ],
+      };
+
+      const dryRunCtx = createMockCtx(tables);
+      const dryRun1 = await cleanupDeletedUserResidue.handler(
+        dryRunCtx.ctx as any,
+        {
+          serviceKey: "service_key",
+          orphanChatChildTable: table,
+          orphanNumItems: 100,
+          dryRun: true,
+        },
+      );
+      expect(dryRun1.orphanChatChildRowsTable).toBe(table);
+      expect(dryRun1.orphanChatChildRowsScanned).toBe(4);
+      expect(dryRun1.orphanChatChildRowsDeleted).toBe(3);
+      expect(dryRun1.hasMore).toBe(true);
+      const dryRun2 = await cleanupDeletedUserResidue.handler(
+        dryRunCtx.ctx as any,
+        {
+          serviceKey: "service_key",
+          orphanChatChildTable: table,
+          orphanCursor: dryRun1.orphanChatChildRowsContinueCursor,
+          orphanNumItems: 100,
+          dryRun: true,
+        },
+      );
+      expect(dryRun2.orphanChatChildRowsScanned).toBe(2);
+      expect(dryRun2.orphanChatChildRowsDeleted).toBe(2);
+      expect(dryRun2.hasMore).toBe(false);
+      expect(tables[table]).toHaveLength(6);
+
+      const execCtx = createMockCtx(tables);
+      // Execute sweeps until every orphan is deleted (re-querying from the
+      // start in the offset-based mock because deletions shrink the array).
+      const pass1 = await cleanupDeletedUserResidue.handler(
+        execCtx.ctx as any,
+        {
+          serviceKey: "service_key",
+          orphanChatChildTable: table,
+          orphanNumItems: 100,
+          dryRun: false,
+        },
+      );
+      expect(pass1.orphanChatChildRowsDeleted).toBe(3);
+      const pass2 = await cleanupDeletedUserResidue.handler(
+        execCtx.ctx as any,
+        {
+          serviceKey: "service_key",
+          orphanChatChildTable: table,
+          orphanNumItems: 100,
+          dryRun: false,
+        },
+      );
+      expect(pass2.orphanChatChildRowsDeleted).toBe(2);
+      expect(pass2.hasMore).toBe(false);
+      expect(tables[table].map((r) => r._id)).toEqual(["live-1"]);
+    },
+  );
 });
