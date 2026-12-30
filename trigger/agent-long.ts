@@ -3816,11 +3816,16 @@ export const agentLongTask = task({
               ((sandboxPreference ?? "e2b") === "e2b" ||
                 sandboxPreference === "cloud");
             let effectivePayloadTaskNetwork = payload.taskNetwork;
-            if (
-              !effectivePayloadTaskNetwork &&
+            const shouldRefreshTaskNetworkFromStore =
               isPaidCloudTaskNetworkEligible &&
-              isTaskNetworkStoreConfigured()
-            ) {
+              isTaskNetworkStoreConfigured() &&
+              (!effectivePayloadTaskNetwork ||
+                (isIsolatedTaskNetworkMode(
+                  effectivePayloadTaskNetwork.policy.mode,
+                ) &&
+                  (!effectivePayloadTaskNetwork.activeSandboxId ||
+                    Boolean(isAutoContinue || isAutomaticContinuation))));
+            if (shouldRefreshTaskNetworkFromStore) {
               try {
                 const resolvedFromStore =
                   await resolveServerRunTaskNetworkPayload({

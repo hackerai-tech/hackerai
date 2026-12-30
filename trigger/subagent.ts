@@ -48,9 +48,16 @@ import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-re
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
 import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
-import { AttachedIsolatedTaskSandboxManager } from "@/lib/ai/tools/utils/isolated-task-sandbox";
+import {
+  AttachedIsolatedTaskSandboxManager,
+  IsolatedTaskSandboxManager,
+} from "@/lib/ai/tools/utils/isolated-task-sandbox";
 import { shouldDisableServerWebToolsForTaskPolicy } from "@/lib/cloud-network/task-policy";
-import { readIsolatedTaskRunSandbox } from "@/lib/cloud-network/task-store";
+import {
+  isTaskNetworkStoreConfigured,
+  readIsolatedTaskRunSandbox,
+} from "@/lib/cloud-network/task-store";
+import { resolveServerRunTaskNetworkPayload } from "@/lib/cloud-network/task-inheritance";
 import {
   createTrackedProvider,
   supportsMultimodalToolResults,
@@ -541,6 +548,7 @@ export const subagentTask = task({
     );
 
     let cleanupBrowserSessions = async () => {};
+    let releaseSubagentIsolatedTaskSandbox = async () => {};
     cancellationCleanup.set(ctx.run.id, {
       subagentId: row.subagent_id,
       userId: row.user_id,
@@ -1470,28 +1478,98 @@ export const subagentTask = task({
                 row.capability_bundles ?? [],
                 permissionMode,
               );
+            const isPaidCloudSubagent =
+              row.subscription !== "free" &&
+              ((row.sandbox_preference ?? "e2b") === "e2b" ||
+                row.sandbox_preference === "cloud");
             const parentIsolatedTaskSandbox = row.parent_trigger_run_id
               ? await readIsolatedTaskRunSandbox(row.parent_trigger_run_id)
               : null;
-            const attachedIsolatedManager =
+            const validParentRunSandbox =
               parentIsolatedTaskSandbox &&
               parentIsolatedTaskSandbox.userId === row.user_id &&
               parentIsolatedTaskSandbox.chatId === row.chat_id
+                ? parentIsolatedTaskSandbox
+                : null;
+            let chatIsolatedTaskNetwork: Awaited<
+              ReturnType<typeof resolveServerRunTaskNetworkPayload>
+            > | null = null;
+            if (isPaidCloudSubagent && isTaskNetworkStoreConfigured()) {
+              chatIsolatedTaskNetwork =
+                await resolveServerRunTaskNetworkPayload({
+                  chatId: row.chat_id,
+                  userId: row.user_id,
+                });
+            }
+            const attachSandboxId =
+              validParentRunSandbox?.sandboxId ??
+              chatIsolatedTaskNetwork?.activeSandboxId;
+            const attachTaskKey =
+              validParentRunSandbox?.taskKey ??
+              chatIsolatedTaskNetwork?.taskKey;
+            const attachMode =
+              validParentRunSandbox?.mode ??
+              (chatIsolatedTaskNetwork &&
+              chatIsolatedTaskNetwork.policy.mode !== "workspace_default"
+                ? chatIsolatedTaskNetwork.policy.mode
+                : undefined);
+            const attachRegion =
+              validParentRunSandbox?.region ??
+              chatIsolatedTaskNetwork?.activeSandboxRegion ??
+              triggerRegion;
+
+            let subagentIsolatedController:
+              IsolatedTaskSandboxManager | undefined;
+            const attachedIsolatedManager =
+              attachSandboxId && attachTaskKey
                 ? new AttachedIsolatedTaskSandboxManager({
-                    sandboxId: parentIsolatedTaskSandbox.sandboxId,
+                    sandboxId: attachSandboxId,
                     userId: row.user_id,
-                    taskKey: parentIsolatedTaskSandbox.taskKey,
-                    mode: parentIsolatedTaskSandbox.mode,
-                    region: parentIsolatedTaskSandbox.region ?? triggerRegion,
+                    taskKey: attachTaskKey,
+                    mode: attachMode,
+                    region: attachRegion,
                     signal: activeAbort.signal,
                   })
-                : undefined;
-            const disableSubagentWebTools = parentIsolatedTaskSandbox
-              ? shouldDisableServerWebToolsForTaskPolicy({
-                  mode: parentIsolatedTaskSandbox.mode,
-                  allow: [],
-                })
-              : false;
+                : chatIsolatedTaskNetwork &&
+                    chatIsolatedTaskNetwork.policy.mode !== "workspace_default"
+                  ? (() => {
+                      subagentIsolatedController =
+                        new IsolatedTaskSandboxManager({
+                          userId: row.user_id,
+                          chatId: row.chat_id,
+                          runId: row.parent_trigger_run_id ?? ctx.run.id,
+                          taskKey: chatIsolatedTaskNetwork.taskKey,
+                          policy: {
+                            mode: chatIsolatedTaskNetwork.policy.mode,
+                            allow: chatIsolatedTaskNetwork.policy.allow,
+                          },
+                          workspacePolicy:
+                            chatIsolatedTaskNetwork.workspacePolicySnapshot,
+                          initialApprovedDestinations:
+                            chatIsolatedTaskNetwork.approvedDestinations,
+                          initialDeniedDestinations:
+                            chatIsolatedTaskNetwork.deniedDestinations,
+                          triggerRegion,
+                          subscription: row.subscription,
+                          signal: activeAbort.signal,
+                        });
+                      releaseSubagentIsolatedTaskSandbox = () =>
+                        subagentIsolatedController!
+                          .releaseIdle()
+                          .catch(() => undefined);
+                      return subagentIsolatedController.sandboxManager;
+                    })()
+                  : undefined;
+            const disableSubagentWebTools = chatIsolatedTaskNetwork
+              ? shouldDisableServerWebToolsForTaskPolicy(
+                  chatIsolatedTaskNetwork.policy,
+                )
+              : validParentRunSandbox
+                ? shouldDisableServerWebToolsForTaskPolicy({
+                    mode: validParentRunSandbox.mode,
+                    allow: [],
+                  })
+                : false;
             const {
               cloudNetworkPrompt,
               sandboxManager,
@@ -2931,6 +3009,7 @@ export const subagentTask = task({
           .catch(() => undefined);
         hardCapCleanupStep = "browser_sessions";
         await cleanupBrowserSessions();
+        await releaseSubagentIsolatedTaskSandbox();
         hardCapCleanupStep = "analytics_flush";
         await phLogger.flush().catch(() => undefined);
         await posthog?.shutdown().catch(() => undefined);

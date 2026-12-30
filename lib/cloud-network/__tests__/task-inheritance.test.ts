@@ -134,6 +134,46 @@ describe("Per-task network inheritance across branches and server runs (HAC-361)
     expect(foreign).toBeNull();
   });
 
+  test("branching an ask_before_connecting chat keeps Ask mode without copying parent runtime approvals or denials", async () => {
+    const redis = createFakeRedis();
+    (createRedisClient as jest.Mock).mockReturnValue(redis);
+
+    await saveChatTaskNetworkState({
+      userId: "user-ask-1",
+      chatId: "chat-ask-parent",
+      taskKey: "tn_askparentaskparent111111",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+      approvedDestinations: ["example.com"],
+      deniedDestinations: ["blocked.example.net"],
+      explicitSelection: true,
+      locked: true,
+      verified: true,
+      activeSandboxId: "sbx-ask-parent",
+      activeSandboxCluster: "us",
+      activeSandboxRegion: "us-east-1",
+      updatedAtMs: 1_000,
+    });
+
+    (getChatById as jest.Mock).mockResolvedValueOnce({
+      user_id: "user-ask-1",
+      branched_from_chat_id: "chat-ask-parent",
+    });
+
+    const inherited = await resolveOrInheritChatTaskNetworkState({
+      chatId: "chat-ask-branch",
+      userId: "user-ask-1",
+    });
+    expect(inherited).not.toBeNull();
+    expect(inherited?.policy).toEqual({
+      mode: "ask_before_connecting",
+      allow: [],
+    });
+    expect(inherited?.approvedDestinations).toEqual([]);
+    expect(inherited?.deniedDestinations).toEqual([]);
+    expect(inherited?.activeSandboxId).toBeUndefined();
+  });
+
   test("resolves and revalidates isolated task network payload for scheduled and queued server runs", async () => {
     const redis = createFakeRedis();
     (createRedisClient as jest.Mock).mockReturnValue(redis);

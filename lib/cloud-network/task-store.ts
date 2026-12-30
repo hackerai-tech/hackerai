@@ -27,6 +27,9 @@ export const cloudTaskNetworkChatKey = (chatId: string) =>
 export const cloudTaskNetworkPendingKey = (chatId: string) =>
   `cloud_task_network:v1:pending:${chatId}`;
 
+export const cloudTaskNetworkUserChatsKey = (userId: string) =>
+  `cloud_task_network:v1:user_chats:${userId}`;
+
 export const cloudTaskNetworkRunSandboxKey = (runId: string) =>
   `cloud_task_network:v1:run:${runId}`;
 
@@ -194,6 +197,11 @@ export async function saveChatTaskNetworkState(
     cloudTaskNetworkChatKey(validated.chatId),
     JSON.stringify(validated),
   );
+  if (typeof redis.sadd === "function") {
+    await redis
+      .sadd(cloudTaskNetworkUserChatsKey(validated.userId), validated.chatId)
+      .catch(() => {});
+  }
 }
 
 /**
@@ -212,6 +220,11 @@ export async function saveChatTaskNetworkStateIfAbsent(
     JSON.stringify(validated),
     { nx: true },
   );
+  if (res === "OK" && typeof redis.sadd === "function") {
+    await redis
+      .sadd(cloudTaskNetworkUserChatsKey(validated.userId), validated.chatId)
+      .catch(() => {});
+  }
   return res === "OK";
 }
 
@@ -415,12 +428,43 @@ export async function cancelPendingTaskNetworkApprovalForRun(args: {
 
 export async function deleteChatTaskNetworkState(
   chatId: string,
+  userId?: string,
 ): Promise<void> {
   const redis = createRedisClient();
   if (!redis) return;
   await redis
     .del(cloudTaskNetworkChatKey(chatId), cloudTaskNetworkPendingKey(chatId))
     .catch(() => {});
+  if (userId && typeof redis.srem === "function") {
+    await redis
+      .srem(cloudTaskNetworkUserChatsKey(userId), chatId)
+      .catch(() => {});
+  }
+}
+
+export async function listUserTaskNetworkChatIds(
+  userId: string,
+): Promise<string[]> {
+  const redis = createRedisClient();
+  if (!redis || typeof redis.smembers !== "function") return [];
+  try {
+    const members = await redis.smembers(cloudTaskNetworkUserChatsKey(userId));
+    return Array.isArray(members)
+      ? members.filter(
+          (id): id is string => typeof id === "string" && id.length > 0,
+        )
+      : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function deleteUserTaskNetworkChatsIndex(
+  userId: string,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) return;
+  await redis.del(cloudTaskNetworkUserChatsKey(userId)).catch(() => {});
 }
 
 export async function readPendingTaskNetworkApproval(

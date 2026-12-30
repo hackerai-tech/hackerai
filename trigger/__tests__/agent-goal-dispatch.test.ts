@@ -16,6 +16,15 @@ jest.mock("@/lib/goals/server", () => ({
   goalServiceKey: () => "synthetic",
   assertGoalExecutionAllowed: (...args: unknown[]) => mockAllowed(...args),
 }));
+const mockIsTaskNetworkStoreConfigured = jest.fn(() => false);
+const mockResolveServerRunTaskNetworkPayload = jest.fn(async () => null);
+jest.mock("@/lib/cloud-network/task-store", () => ({
+  isTaskNetworkStoreConfigured: () => mockIsTaskNetworkStoreConfigured(),
+}));
+jest.mock("@/lib/cloud-network/task-inheritance", () => ({
+  resolveServerRunTaskNetworkPayload: (args: unknown) =>
+    mockResolveServerRunTaskNetworkPayload(args),
+}));
 import { sessions, tasks } from "@trigger.dev/sdk";
 import {
   agentGoalDispatch,
@@ -52,6 +61,8 @@ const run = (p = payload) =>
 describe("bounded goal continuation dispatch", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockIsTaskNetworkStoreConfigured.mockReturnValue(false);
+    mockResolveServerRunTaskNetworkPayload.mockResolvedValue(null);
     mockMutation.mockResolvedValue(true);
     mockAllowed.mockResolvedValue(undefined);
     mockGetGoal.mockResolvedValue({
@@ -309,5 +320,38 @@ describe("bounded goal continuation dispatch", () => {
     mockGetGoal.mockResolvedValue({ state: "paused" });
     await scheduleGoalContinuation(payload, "finished-run");
     expect(tasks.trigger).not.toHaveBeenCalled();
+  });
+
+  it("refreshes isolated taskNetwork activeSandboxId from Redis on goal continuation turns", async () => {
+    mockIsTaskNetworkStoreConfigured.mockReturnValue(true);
+    mockResolveServerRunTaskNetworkPayload.mockResolvedValue({
+      taskKey: "tn_goal111111111111111111",
+      policy: { mode: "offline", allow: [] },
+      workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+      approvedDestinations: [],
+      deniedDestinations: [],
+      explicitSelection: true,
+      activeSandboxId: "sbx-goal-turn1",
+      activeSandboxCluster: "us",
+      activeSandboxRegion: "us-east-1",
+    });
+
+    await run({
+      ...payload,
+      taskNetwork: {
+        taskKey: "tn_goal111111111111111111",
+        policy: { mode: "offline", allow: [] },
+        workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+        approvedDestinations: [],
+        deniedDestinations: [],
+        explicitSelection: true,
+      },
+    } as AgentLongPayload);
+
+    const dispatchedPayload = (tasks.trigger as jest.Mock).mock.calls[0][1];
+    expect(dispatchedPayload.taskNetwork?.activeSandboxId).toBe(
+      "sbx-goal-turn1",
+    );
+    expect(dispatchedPayload.taskNetwork?.activeSandboxCluster).toBe("us");
   });
 });

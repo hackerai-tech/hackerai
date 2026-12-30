@@ -103,8 +103,11 @@ export async function resolveOrInheritChatTaskNetworkState(args: {
           mode: parentState.workspacePolicySnapshot.mode,
           allow: [...parentState.workspacePolicySnapshot.allow],
         },
-        approvedDestinations: [...parentState.approvedDestinations],
-        deniedDestinations: [...parentState.deniedDestinations],
+        // Never carry over per-task runtime approvals or denials from a parent
+        // chat: a branched chat starts as its own task with only the parent's
+        // base mode and static allowlist.
+        approvedDestinations: [...parentState.policy.allow],
+        deniedDestinations: [],
         explicitSelection: true,
         locked: true,
         verified: false,

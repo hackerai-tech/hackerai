@@ -806,6 +806,147 @@ async function uploadContentToUrl(args: {
   }
 }
 
+function isReadableByteStream(
+  value: unknown,
+): value is ReadableStream<Uint8Array> {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    typeof (value as ReadableStream<Uint8Array>).getReader === "function" &&
+    typeof (value as ReadableStream<Uint8Array>).pipeThrough === "function"
+  );
+}
+
+/**
+ * Stream a file from an isolated E2B sandbox directly to the presigned S3 PUT
+ * URL without buffering the full payload in worker memory (supports files up
+ * to the 250 MB limit without OOM).
+ */
+async function uploadGeneratedFileViaWorkerRelay(args: {
+  sandbox: AnySandbox;
+  fullPath: string;
+  fileName: string;
+  uploadUrl: string;
+  mediaType: string;
+  signedContentLength: number;
+  onFailure?: (
+    failure: GeneratedFileTransferAttemptFailure,
+  ) => void | Promise<void>;
+}): Promise<void> {
+  const {
+    sandbox,
+    fullPath,
+    fileName,
+    uploadUrl,
+    mediaType,
+    signedContentLength,
+  } = args;
+  if (!isE2BSandbox(sandbox) || typeof sandbox.files?.read !== "function") {
+    throw new Error("Worker file relay requires an E2B sandbox file client");
+  }
+  const raw = await sandbox.files.read(fullPath, {
+    format: "stream",
+    streamIdleTimeoutMs: 60_000,
+    requestTimeoutMs: SANDBOX_UPLOAD_TIMEOUT_MS,
+  });
+
+  let body: BodyInit;
+  let headers: Record<string, string>;
+  let needsDuplex = false;
+
+  if (isReadableByteStream(raw)) {
+    let streamedBytes = 0;
+    const boundedStream = raw.pipeThrough(
+      new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          streamedBytes += chunk.byteLength;
+          if (streamedBytes > MAX_GENERATED_FILE_SIZE_BYTES) {
+            try {
+              assertSandboxFileSizeAllowed(fileName, streamedBytes);
+            } catch (limitError) {
+              controller.error(limitError);
+            }
+            return;
+          }
+          controller.enqueue(chunk);
+        },
+      }),
+    );
+    body = boundedStream;
+    headers = {
+      "Content-Type": mediaType,
+      "Content-Length": String(signedContentLength),
+    };
+    needsDuplex = true;
+  } else {
+    // Fallback for test doubles returning raw Uint8Array without copying twice.
+    const bytes = raw as Uint8Array;
+    assertSandboxFileSizeAllowed(fileName, bytes.byteLength);
+    body = bytes as unknown as BodyInit;
+    headers = {
+      "Content-Type": mediaType,
+      "Content-Length": String(bytes.byteLength),
+    };
+  }
+
+  const init: RequestInit & { duplex?: "half" } = {
+    method: "PUT",
+    headers,
+    body,
+    signal: AbortSignal.timeout(SANDBOX_UPLOAD_TIMEOUT_MS),
+    ...(needsDuplex ? { duplex: "half" } : {}),
+  };
+
+  let response: Response;
+  try {
+    response = await fetch(uploadUrl, init);
+  } catch (error) {
+    if (args.onFailure) {
+      try {
+        void Promise.resolve(
+          args.onFailure({
+            transfer_attempt_kind: "native",
+            sandbox_type: getSandboxLogFields(sandbox).sandbox_type,
+            transfer_exit_code: null,
+            ...getUploadFailureDiagnostics(uploadUrl, error),
+          }),
+        ).catch(() => {});
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+    throw error;
+  }
+
+  if (!response.ok) {
+    const responseText = await response.text().catch(() => "");
+    const isSigMismatch =
+      response.status === 403 && /SignatureDoesNotMatch/i.test(responseText);
+    const error = new Error(
+      `Failed to upload file content: HTTP ${response.status}`,
+    );
+    if (args.onFailure) {
+      try {
+        void Promise.resolve(
+          args.onFailure({
+            transfer_attempt_kind: "native",
+            sandbox_type: getSandboxLogFields(sandbox).sandbox_type,
+            transfer_exit_code: null,
+            ...getUploadFailureDiagnostics(uploadUrl, error),
+            upload_reported_http_status: response.status,
+            ...(isSigMismatch
+              ? { upload_reported_storage_code: "SignatureDoesNotMatch" }
+              : {}),
+          }),
+        ).catch(() => {});
+      } catch {
+        // Ignore observer errors.
+      }
+    }
+    throw error;
+  }
+}
+
 function isSignatureRejection(
   failure: GeneratedFileTransferAttemptFailure,
 ): boolean {
@@ -1029,37 +1170,11 @@ export async function uploadSandboxFileToConvex(args: {
     });
   }
   assertSandboxFileSizeAllowed(name, fileSize);
-  let effectiveContent: Uint8Array<ArrayBuffer> | undefined = content;
-  if (
-    !effectiveContent &&
+  const useWorkerFileRelay =
+    !content &&
     isE2BSandbox(sandbox) &&
     shouldUseWorkerFileRelayForSandbox(sandbox) &&
-    typeof sandbox.files?.read === "function"
-  ) {
-    // Restricted/offline isolated task sandboxes block direct outbound S3 curl,
-    // so read the validated file over E2B's control API and upload from the worker.
-    const rawBytes = await sandbox.files.read(fullPath, {
-      format: "bytes",
-      requestTimeoutMs: SANDBOX_UPLOAD_TIMEOUT_MS,
-    });
-    const copied = new Uint8Array(new ArrayBuffer(rawBytes.byteLength));
-    copied.set(rawBytes);
-    if (copied.byteLength > MAX_GENERATED_FILE_SIZE_BYTES) {
-      logger.warn("sandbox_generated_file_too_large", {
-        event: "sandbox_generated_file_too_large",
-        service: "chat-handler",
-        user_id: userId,
-        file_name: name,
-        media_type: mediaType,
-        size_bytes: copied.byteLength,
-        limit_bytes: MAX_GENERATED_FILE_SIZE_BYTES,
-        ...getSandboxLogFields(sandbox),
-      });
-    }
-    assertSandboxFileSizeAllowed(name, copied.byteLength);
-    fileSize = copied.byteLength;
-    effectiveContent = copied;
-  }
+    typeof sandbox.files?.read === "function";
   const convex = getConvexClient();
 
   let uploadUrl: string;
@@ -1148,11 +1263,24 @@ export async function uploadSandboxFileToConvex(args: {
       const transferFailures: GeneratedFileTransferAttemptFailure[] = [];
       try {
         recordPhase("transfer");
-        if (effectiveContent) {
+        if (content) {
           await uploadContentToUrl({
-            content: effectiveContent,
+            content,
             uploadUrl,
             mediaType,
+          });
+        } else if (useWorkerFileRelay) {
+          await uploadGeneratedFileViaWorkerRelay({
+            sandbox,
+            fullPath: transferPath,
+            fileName: name,
+            uploadUrl,
+            mediaType,
+            signedContentLength: fileSize,
+            onFailure: (failure) => {
+              transferFailures.push(failure);
+              return args.onTransferAttemptFailure?.(failure);
+            },
           });
         } else {
           desktopUploadExit = await uploadGeneratedFileFromSandboxToUrl({

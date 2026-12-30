@@ -11,7 +11,27 @@ import {
   assertGoalExecutionAllowed,
 } from "@/lib/goals/server";
 import { agentRunNeedsApprovalSession } from "@/lib/chat/agent-approval-session-policy";
+import { isTaskNetworkStoreConfigured } from "@/lib/cloud-network/task-store";
+import { resolveServerRunTaskNetworkPayload } from "@/lib/cloud-network/task-inheritance";
 import type { AgentLongPayload } from "./agent-long";
+
+async function refreshGoalTaskNetworkPayload(
+  payload: AgentLongPayload,
+): Promise<AgentLongPayload["taskNetwork"] | undefined> {
+  if (
+    payload.subscription === "free" ||
+    ((payload.sandboxPreference ?? "e2b") !== "e2b" &&
+      payload.sandboxPreference !== "cloud") ||
+    !isTaskNetworkStoreConfigured()
+  ) {
+    return payload.taskNetwork;
+  }
+  const fresh = await resolveServerRunTaskNetworkPayload({
+    chatId: payload.chatId,
+    userId: payload.userId,
+  });
+  return fresh ?? payload.taskNetwork;
+}
 
 /** A short dispatcher, not another model loop. The normal worker owns all billing and cleanup. */
 export const agentGoalDispatch = task({
@@ -46,8 +66,10 @@ export const agentGoalDispatch = task({
         goal.generation !== payload.goalGeneration
       )
         return;
+      const refreshedTaskNetwork = await refreshGoalTaskNetworkPayload(payload);
       const nextPayload: AgentLongPayload = {
         ...payload,
+        ...(refreshedTaskNetwork ? { taskNetwork: refreshedTaskNetwork } : {}),
         messages: [],
         localDesktopAttachmentsPrepared: false,
         isAutoContinue: true,
@@ -163,9 +185,17 @@ export async function scheduleGoalContinuation(
     )
       return;
     generation = goal.generation;
+    const refreshedTaskNetwork = await refreshGoalTaskNetworkPayload(
+      payload,
+    ).catch(() => payload.taskNetwork);
     await tasks.trigger(
       "agent-goal-dispatch",
-      { ...payload, goalGeneration: goal.generation, messages: [] },
+      {
+        ...payload,
+        ...(refreshedTaskNetwork ? { taskNetwork: refreshedTaskNetwork } : {}),
+        goalGeneration: goal.generation,
+        messages: [],
+      },
       {
         idempotencyKey: `goal-dispatch:${goal._id}:${goal.generation}`,
         idempotencyKeyTTL: "30d",

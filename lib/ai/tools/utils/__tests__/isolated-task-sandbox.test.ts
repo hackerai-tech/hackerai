@@ -8,6 +8,10 @@ jest.mock("@e2b/code-interpreter", () => ({
     getInfo: jest.fn(),
     connect: jest.fn(),
     kill: jest.fn(),
+    list: jest.fn(() => ({
+      hasNext: false,
+      nextItems: jest.fn(async () => []),
+    })),
   },
 }));
 
@@ -39,8 +43,10 @@ import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
 import {
   AttachedIsolatedTaskSandboxManager,
   cancelPendingTaskNetworkApprovalAndToken,
+  cleanupAllIsolatedTaskStatesForUser,
   cleanupIsolatedTaskStateForDeletedChat,
   ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+  ISOLATED_TASK_SANDBOX_PAUSED_RETENTION_MS,
   IsolatedTaskSandboxManager,
   TaskNetworkVerificationError,
 } from "../isolated-task-sandbox";
@@ -52,13 +58,32 @@ import type { ToolContext } from "@/types";
 
 function createFakeRedis() {
   const kv = new Map<string, string>();
+  const sets = new Map<string, Set<string>>();
   return {
     kv,
+    sets,
     get: jest.fn(async (k: string) => kv.get(k) ?? null),
     set: jest.fn(async (k: string, v: string) => {
       kv.set(k, typeof v === "string" ? v : JSON.stringify(v));
       return "OK";
     }),
+    sadd: jest.fn(async (k: string, ...members: string[]) => {
+      let s = sets.get(k);
+      if (!s) {
+        s = new Set();
+        sets.set(k, s);
+      }
+      for (const m of members) s.add(m);
+      return members.length;
+    }),
+    srem: jest.fn(async (k: string, ...members: string[]) => {
+      const s = sets.get(k);
+      if (!s) return 0;
+      let removed = 0;
+      for (const m of members) if (s.delete(m)) removed += 1;
+      return removed;
+    }),
+    smembers: jest.fn(async (k: string) => Array.from(sets.get(k) ?? [])),
     del: jest.fn(async (...keys: string[]) => {
       let n = 0;
       for (const k of keys) if (kv.delete(k)) n++;
@@ -906,6 +931,7 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     expect(createCalls[0].lifecycle).toEqual({
       onTimeout: "pause",
       autoResume: true,
+      pausedRetentionMs: ISOLATED_TASK_SANDBOX_PAUSED_RETENTION_MS,
     });
     // Offline isolated sandbox uses worker file relay instead of blocked in-VM curl.
     expect(shouldUseWorkerFileRelayForSandbox(first.sandbox)).toBe(true);
@@ -1122,6 +1148,132 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     expect(wait.completeToken).toHaveBeenCalledWith(
       "tok-stop-1",
       expect.objectContaining({ decision: "canceled" }),
+    );
+  });
+
+  test("sets pausedRetentionMs on creation, kills all listed sandboxes on single-chat delete, and cleans all chats on Delete all chats", async () => {
+    const fakeRedis = createFakeRedis();
+    (createRedisClient as jest.Mock).mockReturnValue(fakeRedis);
+
+    let capturedCreateOpts: Record<string, unknown> | undefined;
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-cleanup-all",
+      chatId: "chat-multi-1",
+      runId: "run-cleanup-all",
+      taskKey: "tn_cleanupall11111111111111",
+      policy: { mode: "offline", allow: [] },
+      workspacePolicy: { mode: "unrestricted", allow: [] },
+      triggerRegion: "us-east-1",
+      createSandbox: async (_template, opts) => {
+        capturedCreateOpts = opts as Record<string, unknown>;
+        return {
+          sandboxId: "sbx-retention-1",
+          getInfo: jest.fn(async () => ({
+            sandboxId: "sbx-retention-1",
+            state: "running",
+            metadata: opts.metadata,
+            network: {
+              ...(opts.network as Record<string, unknown>),
+              rules: {},
+            },
+          })),
+          setTimeout: jest.fn(async () => undefined),
+          kill: jest.fn(async () => undefined),
+        } as never;
+      },
+      killSandbox: async () => undefined,
+    });
+    await mgr.getSandbox();
+    expect(capturedCreateOpts?.lifecycle).toEqual({
+      onTimeout: "pause",
+      autoResume: true,
+      pausedRetentionMs: ISOLATED_TASK_SANDBOX_PAUSED_RETENTION_MS,
+    });
+    await mgr.releaseIdle();
+
+    // Multi-sandbox chat delete kills BOTH sandboxes matching chatId (running + paused).
+    fakeRedis.kv.set(
+      "cloud_task_network:v1:chat:chat-goal-2sbx",
+      JSON.stringify({
+        userId: "user-cleanup-all",
+        chatId: "chat-goal-2sbx",
+        taskKey: "tn_goal2sbxgoal2sbx11111111",
+        policy: { mode: "offline", allow: [] },
+        workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+        approvedDestinations: [],
+        deniedDestinations: [],
+        explicitSelection: true,
+        locked: true,
+        verified: true,
+        activeSandboxId: "sbx-goal-new",
+        activeSandboxCluster: "us",
+        updatedAtMs: Date.now(),
+      }),
+    );
+    (Sandbox.list as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => [
+        { sandboxId: "sbx-goal-old" },
+        { sandboxId: "sbx-goal-new" },
+      ]),
+    });
+    (Sandbox.kill as jest.Mock).mockClear();
+    (Sandbox.kill as jest.Mock).mockResolvedValue(undefined);
+
+    await cleanupIsolatedTaskStateForDeletedChat({
+      chatId: "chat-goal-2sbx",
+      userId: "user-cleanup-all",
+    });
+    expect(Sandbox.kill).toHaveBeenCalledWith("sbx-goal-old");
+    expect(Sandbox.kill).toHaveBeenCalledWith("sbx-goal-new");
+    expect(fakeRedis.kv.has("cloud_task_network:v1:chat:chat-goal-2sbx")).toBe(
+      false,
+    );
+
+    // Delete all chats kills all paused/running isolated sandboxes for the user and removes all saved Redis settings.
+    for (const cid of ["chat-bulk-1", "chat-bulk-2"]) {
+      fakeRedis.kv.set(
+        `cloud_task_network:v1:chat:${cid}`,
+        JSON.stringify({
+          userId: "user-cleanup-all",
+          chatId: cid,
+          taskKey: `tn_${cid}`,
+          policy: { mode: "offline", allow: [] },
+          workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+          approvedDestinations: [],
+          deniedDestinations: [],
+          explicitSelection: true,
+          locked: true,
+          verified: true,
+          activeSandboxId: `sbx-${cid}`,
+          activeSandboxCluster: "us",
+          updatedAtMs: Date.now(),
+        }),
+      );
+      await fakeRedis.sadd(
+        "cloud_task_network:v1:user_chats:user-cleanup-all",
+        cid,
+      );
+    }
+    (Sandbox.list as jest.Mock).mockReturnValueOnce({
+      hasNext: false,
+      nextItems: jest.fn(async () => [
+        { sandboxId: "sbx-chat-bulk-1" },
+        { sandboxId: "sbx-chat-bulk-2" },
+        { sandboxId: "sbx-orphan-paused-3" },
+      ]),
+    });
+    (Sandbox.kill as jest.Mock).mockClear();
+
+    await cleanupAllIsolatedTaskStatesForUser({ userId: "user-cleanup-all" });
+    expect(Sandbox.kill).toHaveBeenCalledWith("sbx-chat-bulk-1");
+    expect(Sandbox.kill).toHaveBeenCalledWith("sbx-chat-bulk-2");
+    expect(Sandbox.kill).toHaveBeenCalledWith("sbx-orphan-paused-3");
+    expect(fakeRedis.kv.has("cloud_task_network:v1:chat:chat-bulk-1")).toBe(
+      false,
+    );
+    expect(fakeRedis.kv.has("cloud_task_network:v1:chat:chat-bulk-2")).toBe(
+      false,
     );
   });
 });

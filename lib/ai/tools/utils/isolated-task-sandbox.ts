@@ -37,6 +37,8 @@ import {
   cancelPendingTaskNetworkApprovalForRun,
   clearIsolatedTaskRunSandbox,
   deleteChatTaskNetworkState,
+  deleteUserTaskNetworkChatsIndex,
+  listUserTaskNetworkChatIds,
   readChatTaskNetworkStateStrict,
   recordTaskNetworkDecisionInChatState,
   saveIsolatedTaskRunSandbox,
@@ -77,6 +79,9 @@ import { isExpectedMissingResourceCleanupError } from "@/lib/utils/cleanup-error
 export const ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE = "isolated_cloud_task";
 
 export const ISOLATED_TASK_SANDBOX_TTL_MS = 15 * 60 * 1000;
+/** Safety-net retention so orphaned paused isolated sandboxes expire automatically. */
+export const ISOLATED_TASK_SANDBOX_PAUSED_RETENTION_MS =
+  7 * 24 * 60 * 60 * 1000;
 const ISOLATED_TASK_HEARTBEAT_INTERVAL_MS = 4 * 60 * 1000;
 const PROVIDER_REQUEST_TIMEOUT_MS = 20_000;
 const CREATE_REQUEST_TIMEOUT_MS = 60_000;
@@ -1004,7 +1009,11 @@ export class IsolatedTaskSandboxManager
       retries: 0,
       requestTimeoutMs: CREATE_REQUEST_TIMEOUT_MS,
       timeoutMs: ISOLATED_TASK_SANDBOX_TTL_MS,
-      lifecycle: { onTimeout: "pause" as const, autoResume: true },
+      lifecycle: {
+        onTimeout: "pause" as const,
+        autoResume: true,
+        pausedRetentionMs: ISOLATED_TASK_SANDBOX_PAUSED_RETENTION_MS,
+      },
       secure: true,
       metadata,
     };
@@ -1653,10 +1662,88 @@ export async function cancelPendingTaskNetworkApprovalAndToken(args: {
   return true;
 }
 
+async function killSandboxByIdAcrossClusters(
+  sandboxId: string,
+  preferredCluster?: E2BCluster,
+): Promise<boolean> {
+  const configured = getConfiguredE2BClustersForCleanup();
+  const preferred = preferredCluster
+    ? configured.filter((c) => c.cluster === preferredCluster)
+    : configured;
+  const targets = preferred.length > 0 ? preferred : configured;
+  for (const cluster of targets) {
+    try {
+      if (cluster.connectionOptions) {
+        await Sandbox.kill(sandboxId, cluster.connectionOptions);
+      } else {
+        await Sandbox.kill(sandboxId);
+      }
+      return true;
+    } catch (error) {
+      if (isExpectedMissingResourceCleanupError(error)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+async function listAndKillIsolatedTaskSandboxes(args: {
+  userId: string;
+  chatId?: string;
+}): Promise<{ allSucceeded: boolean; killedIds: Set<string> }> {
+  const killedIds = new Set<string>();
+  if (typeof Sandbox.list !== "function") {
+    return { allSucceeded: true, killedIds };
+  }
+  let allSucceeded = true;
+  const metadata: Record<string, string> = {
+    purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+    taskUserID: args.userId,
+    ...(args.chatId ? { chatId: args.chatId } : {}),
+  };
+  for (const cluster of getConfiguredE2BClustersForCleanup()) {
+    try {
+      const paginator = Sandbox.list({
+        ...cluster.connectionOptions,
+        query: {
+          metadata,
+          state: ["running", "paused"],
+        },
+      });
+      const seen = new Set<string>();
+      do {
+        const items = await paginator.nextItems();
+        for (const item of items) {
+          if (!item?.sandboxId || seen.has(item.sandboxId)) continue;
+          seen.add(item.sandboxId);
+          try {
+            if (cluster.connectionOptions) {
+              await Sandbox.kill(item.sandboxId, cluster.connectionOptions);
+            } else {
+              await Sandbox.kill(item.sandboxId);
+            }
+            killedIds.add(item.sandboxId);
+          } catch (error) {
+            if (isExpectedMissingResourceCleanupError(error)) {
+              killedIds.add(item.sandboxId);
+            } else {
+              allSucceeded = false;
+            }
+          }
+        }
+      } while (paginator.hasNext);
+    } catch {
+      allSucceeded = false;
+    }
+  }
+  return { allSucceeded, killedIds };
+}
+
 /**
- * Best-effort server cleanup when a chat is deleted: terminates any persisted
- * isolated task sandbox owned by that chat/user, cancels any pending approval,
- * and deletes the chat's task-network Redis keys.
+ * Best-effort server cleanup when a chat is deleted: terminates all persisted
+ * or paused isolated task sandboxes owned by that chat/user, cancels any
+ * pending approval, and deletes the chat's task-network Redis keys.
  */
 export async function cleanupIsolatedTaskStateForDeletedChat(args: {
   chatId: string;
@@ -1679,34 +1766,78 @@ export async function cleanupIsolatedTaskStateForDeletedChat(args: {
     return;
   }
 
-  let sandboxTerminationConfirmed = true;
-  if (state?.activeSandboxId) {
-    sandboxTerminationConfirmed = false;
-    const configured = getConfiguredE2BClustersForCleanup();
-    const preferred = state.activeSandboxCluster
-      ? configured.filter((c) => c.cluster === state.activeSandboxCluster)
-      : configured;
-    const targets = preferred.length > 0 ? preferred : configured;
-    for (const cluster of targets) {
-      try {
-        if (cluster.connectionOptions) {
-          await Sandbox.kill(state.activeSandboxId, cluster.connectionOptions);
-        } else {
-          await Sandbox.kill(state.activeSandboxId);
-        }
-        sandboxTerminationConfirmed = true;
-        break;
-      } catch (error) {
-        if (isExpectedMissingResourceCleanupError(error)) {
-          sandboxTerminationConfirmed = true;
-          break;
-        }
-      }
+  const listCleanup = await listAndKillIsolatedTaskSandboxes({
+    userId: args.userId,
+    chatId: args.chatId,
+  });
+
+  let activeSandboxTerminated = true;
+  if (
+    state?.activeSandboxId &&
+    !listCleanup.killedIds.has(state.activeSandboxId)
+  ) {
+    activeSandboxTerminated = await killSandboxByIdAcrossClusters(
+      state.activeSandboxId,
+      state.activeSandboxCluster,
+    );
+  }
+
+  if (listCleanup.allSucceeded && activeSandboxTerminated) {
+    await deleteChatTaskNetworkState(args.chatId, args.userId);
+  }
+}
+
+/**
+ * Server cleanup for bulk "Delete all chats": terminates every running or
+ * paused isolated task sandbox owned by `userId`, cancels pending approvals,
+ * and removes all saved per-chat task-network Redis records for that user.
+ */
+export async function cleanupAllIsolatedTaskStatesForUser(args: {
+  userId: string;
+}): Promise<void> {
+  const trackedChatIds = await listUserTaskNetworkChatIds(args.userId);
+  for (const chatId of trackedChatIds) {
+    await cancelPendingTaskNetworkApprovalAndToken({
+      chatId,
+      userId: args.userId,
+    }).catch(() => undefined);
+  }
+
+  const listCleanup = await listAndKillIsolatedTaskSandboxes({
+    userId: args.userId,
+  });
+
+  let allChatsCleared = listCleanup.allSucceeded;
+  for (const chatId of trackedChatIds) {
+    let state: Awaited<ReturnType<typeof readChatTaskNetworkStateStrict>>;
+    try {
+      state = await readChatTaskNetworkStateStrict(chatId);
+    } catch {
+      allChatsCleared = false;
+      continue;
+    }
+    if (state && state.userId !== args.userId) {
+      continue;
+    }
+    let chatSandboxTerminated = true;
+    if (
+      state?.activeSandboxId &&
+      !listCleanup.killedIds.has(state.activeSandboxId)
+    ) {
+      chatSandboxTerminated = await killSandboxByIdAcrossClusters(
+        state.activeSandboxId,
+        state.activeSandboxCluster,
+      );
+    }
+    if (listCleanup.allSucceeded && chatSandboxTerminated) {
+      await deleteChatTaskNetworkState(chatId, args.userId);
+    } else {
+      allChatsCleared = false;
     }
   }
 
-  if (sandboxTerminationConfirmed) {
-    await deleteChatTaskNetworkState(args.chatId);
+  if (allChatsCleared) {
+    await deleteUserTaskNetworkChatsIndex(args.userId);
   }
 }
 

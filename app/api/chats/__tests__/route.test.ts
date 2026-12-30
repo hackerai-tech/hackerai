@@ -7,6 +7,8 @@ const mockDeleteAllChatsForBackend = jest.fn();
 const mockCloseAndCancelAgentResources = jest.fn();
 const mockAssertUserCanAccessChatHistory = jest.fn();
 const mockCancelSubagentsForUserDeletion = jest.fn();
+const mockIsTaskNetworkStoreConfigured = jest.fn(() => false);
+const mockCleanupAllIsolatedTaskStatesForUser = jest.fn(async () => undefined);
 
 jest.mock("next/server", () => ({
   NextResponse: class MockNextResponse {
@@ -56,6 +58,14 @@ jest.mock("@/lib/suspensions", () => ({
   assertUserCanAccessChatHistory: mockAssertUserCanAccessChatHistory,
 }));
 
+jest.mock("@/lib/cloud-network/task-store", () => ({
+  isTaskNetworkStoreConfigured: mockIsTaskNetworkStoreConfigured,
+}));
+
+jest.mock("@/lib/ai/tools/utils/isolated-task-sandbox", () => ({
+  cleanupAllIsolatedTaskStatesForUser: mockCleanupAllIsolatedTaskStatesForUser,
+}));
+
 const request = {} as any;
 
 function installResponseShim() {
@@ -99,6 +109,8 @@ describe("DELETE /api/chats", () => {
       triggerRunIds: [],
       hasMore: false,
     } as never);
+    mockIsTaskNetworkStoreConfigured.mockReturnValue(false);
+    mockCleanupAllIsolatedTaskStatesForUser.mockResolvedValue(undefined);
   });
 
   afterEach(() => {
@@ -266,6 +278,24 @@ describe("DELETE /api/chats", () => {
       "chat-deleted",
     );
     expect(mockDeleteAllChatsForBackend).toHaveBeenCalledWith({
+      userId: "user-1",
+    });
+  });
+
+  it("cleans up all isolated task sandboxes and saved network settings when task-network store is configured", async () => {
+    const { DELETE } = await import("../route");
+    mockIsTaskNetworkStoreConfigured.mockReturnValue(true);
+    mockFenceAndGetActiveAgentResourcesForUser.mockResolvedValue(
+      activeResources() as never,
+    );
+    mockCloseAndCancelAgentResources.mockResolvedValue({
+      canceledTriggerRuns: 0,
+      closedApprovalSessions: 0,
+    } as never);
+
+    const response = await DELETE(request);
+    expect(response.status).toBe(202);
+    expect(mockCleanupAllIsolatedTaskStatesForUser).toHaveBeenCalledWith({
       userId: "user-1",
     });
   });

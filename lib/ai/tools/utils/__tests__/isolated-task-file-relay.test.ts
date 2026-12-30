@@ -92,7 +92,7 @@ describe("Worker-side file relay for Offline and Restricted isolated Cloud sandb
 
     expect(filesRead).toHaveBeenCalledWith(
       "/home/user/report.txt",
-      expect.objectContaining({ format: "bytes" }),
+      expect.objectContaining({ format: "stream" }),
     );
     expect(putBodies).toHaveLength(1);
     expect(new TextDecoder().decode(putBodies[0])).toBe("offline report ok\n");
@@ -105,6 +105,83 @@ describe("Worker-side file relay for Offline and Restricted isolated Cloud sandb
       name: "report.txt",
       sizeBytes: payload.byteLength,
     });
+  });
+
+  test("streams large generated files via format: stream with duplex: half and Content-Length without buffering twice", async () => {
+    const chunkA = new TextEncoder().encode("chunk-one-");
+    const chunkB = new TextEncoder().encode("chunk-two-ok");
+    const totalLength = chunkA.byteLength + chunkB.byteLength;
+    const sourceStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunkA);
+        controller.enqueue(chunkB);
+        controller.close();
+      },
+    });
+    const commandsRun = jest.fn(async (cmd: string) => {
+      if (cmd.includes("stat")) {
+        return { stdout: `${totalLength}\n`, stderr: "", exitCode: 0 };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    const filesRead = jest.fn(async () => sourceStream);
+    const sandbox = {
+      sandboxId: "sbx-offline-large-stream",
+      commands: { run: commandsRun },
+      files: { read: filesRead, write: jest.fn() },
+    } as any;
+    markE2BSandboxRequiresWorkerFileRelay(sandbox, true);
+
+    (generateS3UploadUrl as jest.Mock).mockResolvedValueOnce({
+      uploadUrl:
+        "https://s3.example.test/generated/large.bin?X-Amz-Signature=1",
+      s3Key: "generated/large.bin",
+      storageLocation: { region: "us-east-1", bucket: "test-bucket" },
+    });
+
+    let seenDuplex: unknown;
+    let seenContentLength: string | null = null;
+    let collected = "";
+    global.fetch = jest.fn(
+      async (_url: unknown, init?: RequestInit & { duplex?: string }) => {
+        seenDuplex = init?.duplex;
+        seenContentLength = new Headers(init?.headers).get("content-length");
+        const stream = init?.body as ReadableStream<Uint8Array>;
+        expect(typeof stream?.getReader).toBe("function");
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          collected += decoder.decode(value, { stream: true });
+        }
+        return { ok: true, status: 200 } as Response;
+      },
+    ) as unknown as typeof fetch;
+
+    (getConvexClient as jest.Mock).mockReturnValue({
+      action: jest.fn(async () => ({
+        url: "https://files.example.test/large.bin",
+        fileId: "file_large",
+        tokens: 0,
+      })),
+    });
+
+    const uploaded = await uploadSandboxFileToConvex({
+      sandbox,
+      userId: "user-offline-stream",
+      fullPath: "/home/user/large.bin",
+      mediaType: "application/octet-stream",
+    });
+
+    expect(filesRead).toHaveBeenCalledWith(
+      "/home/user/large.bin",
+      expect.objectContaining({ format: "stream" }),
+    );
+    expect(seenDuplex).toBe("half");
+    expect(seenContentLength).toBe(String(totalLength));
+    expect(collected).toBe("chunk-one-chunk-two-ok");
+    expect(uploaded.fileId).toBe("file_large");
   });
 
   test("stages input URL attachments into an Offline/Restricted E2B sandbox via worker fetch + sandbox.files.write without in-VM curl", async () => {
