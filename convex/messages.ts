@@ -54,6 +54,10 @@ import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sa
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
 import { scheduleUntrackedFileObjectDeletion } from "./lib/fileDeletion";
+import {
+  filterUnreferencedMessageFileIds,
+  reparentBranchedChildrenOnDelete,
+} from "./lib/messageFileReferences";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import {
@@ -1826,16 +1830,20 @@ async function readTrailingResponseChain(
 }
 
 /**
- * Delete files a message no longer uses. A copied message only references the
- * original task's files, so those stay.
+ * Delete files a message no longer uses once no other surviving message in the
+ * same branch family still references them.
  */
 async function deleteMessageFiles(
   ctx: MutationCtx,
   message: Doc<"messages">,
   fileIds: Id<"files">[] = message.file_ids ?? [],
 ): Promise<void> {
-  if (message.source_message_id) return;
-  for (const fileId of fileIds) {
+  const unreferencedFileIds = await filterUnreferencedMessageFileIds(
+    ctx,
+    message,
+    fileIds,
+  );
+  for (const fileId of unreferencedFileIds) {
     try {
       const file = await ctx.db.get(fileId);
       if (file) {
@@ -1890,6 +1898,7 @@ async function deleteTrailingResponseChain(
         console.error(`Failed to delete feedback ${msg.feedback_id}:`, error);
       }
     }
+    await reparentBranchedChildrenOnDelete(ctx, msg);
     await deleteLoadedDocument(ctx.db, "messages", msg);
   }
 }
@@ -3176,7 +3185,7 @@ export const branchChat = mutation({
           parts: msg.parts,
           content: msg.content,
           file_ids: msg.file_ids,
-          source_message_id: msg.id,
+          source_message_id: msg.source_message_id ?? msg.id,
           is_hidden: msg.is_hidden,
           is_browser_handoff: msg.is_browser_handoff,
           update_time: Date.now(),
@@ -3440,6 +3449,7 @@ export const regenerateWithNewContent = mutation({
           }
         }
 
+        await reparentBranchedChildrenOnDelete(ctx, msg);
         await deleteLoadedDocument(ctx.db, "messages", msg);
       }
 

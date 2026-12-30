@@ -9,6 +9,10 @@ import { deleteAgentSteersForChat } from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
+import {
+  filterUnreferencedMessageFileIds,
+  reparentBranchedChildrenOnDelete,
+} from "./lib/messageFileReferences";
 import { deleteModelHistory } from "./lib/modelHistoryHelpers";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
@@ -293,11 +297,9 @@ async function deleteMessageForChatDeletion(
   ctx: MutationCtx,
   message: Doc<"messages">,
 ) {
-  // Copied messages reference the original task's files.
-  const fileIdsToDelete =
-    !message.source_message_id && message.file_ids?.length
-      ? [...new Set(message.file_ids)]
-      : [];
+  const fileIdsToDelete = message.file_ids?.length
+    ? await filterUnreferencedMessageFileIds(ctx, message, message.file_ids)
+    : [];
   const [files, feedback] = await Promise.all([
     fileIdsToDelete.length > 0
       ? Promise.all(fileIdsToDelete.map((fileId) => ctx.db.get(fileId)))
@@ -318,6 +320,7 @@ async function deleteMessageForChatDeletion(
     await ctx.db.delete(message.feedback_id);
   }
 
+  await reparentBranchedChildrenOnDelete(ctx, message);
   await deleteLoadedDocument(ctx.db, "messages", message);
 }
 

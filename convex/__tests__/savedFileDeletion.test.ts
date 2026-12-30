@@ -234,3 +234,109 @@ it.each([
     await expect(chat.downloads("original")).resolves.toEqual(["report"]);
   },
 );
+
+it("preserves shared files when the original chat is deleted first and cleans them up when the last branch is deleted", async () => {
+  const chat = await savedChat();
+  await chat.save("user", [await chat.upload("question-file")]);
+  await chat.save("assistant", [await chat.upload("report")]);
+  const branchId = await run(branchChat, chat.ctx, { messageId: "assistant" });
+
+  // Delete the original chat while the branch still references both files.
+  await run(deleteChat, chat.ctx, { chatId: "original" });
+  expect(chat.tables.chats.map((row) => row.id)).toEqual([branchId]);
+  expect(chat.fileNames()).toEqual(["question-file", "report"]);
+  expect(chat.deletedObjects()).toEqual([]);
+  await expect(chat.downloads(branchId)).resolves.toEqual(["report"]);
+
+  // Deleting the last surviving branch now deletes the file rows and S3 objects.
+  await run(deleteChat, chat.ctx, { chatId: branchId });
+  expect(chat.tables.chats).toEqual([]);
+  expect(chat.fileNames()).toEqual([]);
+  expect(chat.deletedObjects()).toEqual(["question-file", "report"]);
+});
+
+it("preserves files dropped by an edit in the original chat while a branch still references them", async () => {
+  const chat = await savedChat();
+  const questionFile = await chat.upload("question-file");
+  await chat.save("user", [questionFile]);
+  await chat.save("assistant", [await chat.upload("report")]);
+  const branchId = await run(branchChat, chat.ctx, { messageId: "assistant" });
+
+  // Editing the original message removes its attachment and deletes the assistant reply.
+  await run(regenerateWithNewContent, chat.ctx, {
+    messageId: "user",
+    newContent: "Edited original",
+    fileIds: [],
+  });
+  expect(chat.fileNames()).toEqual(["question-file", "report"]);
+  expect(chat.deletedObjects()).toEqual([]);
+  await expect(chat.downloads(branchId)).resolves.toEqual(["report"]);
+
+  // Once the branch is deleted, neither message references the files anymore.
+  await run(deleteChat, chat.ctx, { chatId: branchId });
+  expect(chat.fileNames()).toEqual([]);
+  expect(chat.deletedObjects()).toEqual(["question-file", "report"]);
+});
+
+it("preserves files across multi-hop branches and legacy chained branches until the last copy is deleted", async () => {
+  const chat = await savedChat();
+  await chat.save("user", [await chat.upload("question-file")]);
+  await chat.save("assistant", [await chat.upload("report")]);
+
+  const branch1 = await run(branchChat, chat.ctx, { messageId: "assistant" });
+  const branch1Assistant = chat.tables.messages.find(
+    (msg) => msg.chat_id === branch1 && msg.role === "assistant",
+  )!;
+  const branch2 = await run(branchChat, chat.ctx, {
+    messageId: branch1Assistant.id,
+  });
+
+  // Also simulate a legacy branch-of-a-branch row pointing directly to branch1's message id.
+  const branch2Assistant = chat.tables.messages.find(
+    (msg) => msg.chat_id === branch2 && msg.role === "assistant",
+  )!;
+  branch2Assistant.source_message_id = branch1Assistant.id;
+
+  // Deleting intermediate branch1 reparents legacy branch2 to the root before removing branch1.
+  await run(deleteChat, chat.ctx, { chatId: branch1 });
+  expect(branch2Assistant.source_message_id).toBe("assistant");
+  expect(chat.fileNames()).toEqual(["question-file", "report"]);
+  expect(chat.deletedObjects()).toEqual([]);
+
+  // Deleting the original still preserves files because branch2 survives.
+  await run(deleteChat, chat.ctx, { chatId: "original" });
+  expect(chat.fileNames()).toEqual(["question-file", "report"]);
+  expect(chat.deletedObjects()).toEqual([]);
+  await expect(chat.downloads(branch2)).resolves.toEqual(["report"]);
+
+  // Deleting the final surviving branch cleans up every file and schedules S3 deletion.
+  await run(deleteChat, chat.ctx, { chatId: branch2 });
+  expect(chat.fileNames()).toEqual([]);
+  expect(chat.deletedObjects()).toEqual(["question-file", "report"]);
+});
+
+it("fails safe and keeps shared files when surviving copies exceed the reference scan cap", async () => {
+  const chat = await savedChat();
+  const reportId = await chat.upload("report");
+  await chat.save("user", []);
+  await chat.save("assistant", [reportId]);
+
+  // Seed 26 copies pointing to the root assistant message where only the 26th
+  // still references the file (first 25 dropped their files).
+  for (let i = 0; i < 26; i++) {
+    await chat.ctx.db.insert("messages", {
+      id: `branch-msg-${i}`,
+      chat_id: `branch-chat-${i}`,
+      user_id: OWNER,
+      role: "assistant",
+      parts: [{ type: "text", text: "copy" }],
+      source_message_id: "assistant",
+      ...(i === 25 ? { file_ids: [reportId] } : {}),
+      update_time: i + 10,
+    });
+  }
+
+  await run(deleteChat, chat.ctx, { chatId: "original" });
+  expect(chat.fileNames()).toEqual(["report"]);
+  expect(chat.deletedObjects()).toEqual([]);
+});
