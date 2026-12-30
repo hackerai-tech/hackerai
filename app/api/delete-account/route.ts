@@ -553,7 +553,12 @@ export const POST = async (req: NextRequest) => {
           if (!deleteOrganization) {
             const usage = await getTeamMemberUsage(userId);
             await removeMembership(membership);
-            await addOrgRemovedUsage(orgId, usage);
+            // The seat outlives the account, so do not keep the user's ID.
+            await addOrgRemovedUsage(
+              orgId,
+              `deleted:${crypto.randomUUID()}`,
+              usage,
+            );
             return;
           }
 

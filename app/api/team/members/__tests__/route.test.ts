@@ -367,7 +367,7 @@ describe("DELETE /api/team/members", () => {
   });
 
   describe("used-seat recording", () => {
-    const usage = { consumedPoints: 350_000, cycleEndMs: 1_800_000_000_000 };
+    const usage = { consumedPoints: 350_000 };
     let steps: string[];
 
     beforeEach(() => {
@@ -399,7 +399,12 @@ describe("DELETE /api/team/members", () => {
       const response = await DELETE(makeRequest("membership_user_a"));
 
       expect(response.status).toBe(200);
-      expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith("org_team", usage);
+      expect(mockGetTeamMemberUsage).toHaveBeenCalledWith("user_a");
+      expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith(
+        "org_team",
+        "user_a",
+        usage,
+      );
       expect(steps).toEqual(["snapshot", "remove", "record", "release"]);
     });
 

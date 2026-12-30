@@ -21,7 +21,6 @@ describe("token-bucket async functions", () => {
   const mockLimitFn = jest.fn();
   const mockHgetFn = jest.fn();
   const mockHgetallFn = jest.fn();
-  const mockGetFn = jest.fn();
   const mockHsetFn = jest.fn();
   const mockExistsFn = jest.fn();
   const mockEvalFn = jest.fn();
@@ -80,7 +79,6 @@ describe("token-bucket async functions", () => {
       newBalanceDollars: 10,
     });
     mockCreateRedisClient.mockReturnValue({
-      get: mockGetFn,
       hget: mockHgetFn,
       hgetall: mockHgetallFn,
       hset: mockHsetFn,
@@ -133,7 +131,6 @@ describe("token-bucket async functions", () => {
 
       jest.doMock("@upstash/redis", () => ({
         Redis: jest.fn().mockImplementation(() => ({
-          get: mockGetFn,
           hget: mockHgetFn,
           hgetall: mockHgetallFn,
           hset: mockHsetFn,
@@ -2808,7 +2805,7 @@ describe("token-bucket async functions", () => {
           "usage:monthly:user-123:team",
           "team:removed_usage:org-123",
           "team:debt_applied:org-123:user-123",
-          "team:removed_usage_state:org-123",
+          "team:removed_seats:org-123",
         ],
         [400_000, expect.any(Number), 30 * 24 * 60 * 60],
       );
@@ -2938,7 +2935,7 @@ describe("token-bucket async functions", () => {
         getTeamMemberUsage("user-annual-active", refilledAt + 1_000),
       ).resolves.toEqual({
         consumedPoints: 150_000,
-        cycleEndMs: refilledAt + THIRTY_DAYS_MS,
+        refreshesAtMs: refilledAt + THIRTY_DAYS_MS,
       });
 
       mockHgetallFn.mockResolvedValueOnce({
@@ -2954,7 +2951,7 @@ describe("token-bucket async functions", () => {
         ),
       ).resolves.toEqual({
         consumedPoints: 300_000,
-        cycleEndMs: refilledAt + THIRTY_DAYS_MS + 10_000,
+        periodEndMs: refilledAt + THIRTY_DAYS_MS + 10_000,
       });
 
       mockHgetallFn.mockResolvedValueOnce({
@@ -2998,26 +2995,61 @@ describe("token-bucket async functions", () => {
     });
   });
 
-  describe("getOrgRemovedUsage", () => {
-    it("excludes usage that an earlier seat reduction accounted for", async () => {
-      const { getOrgRemovedUsage } = getIsolatedModule();
-      mockGetFn.mockResolvedValueOnce(250_000);
-      mockHgetallFn.mockResolvedValueOnce({
-        cycleEndMs: 1_800_000_000_000,
-        accountedPoints: "100000",
+  describe("addOrgRemovedUsage", () => {
+    it("dates usage by the paid period it belongs to when that already ended", async () => {
+      const { addOrgRemovedUsage } = getIsolatedModule();
+      const ended = Date.now() - 60_000;
+
+      await addOrgRemovedUsage("org_1", "user_1", {
+        consumedPoints: 400_000,
+        periodEndMs: ended,
       });
 
-      await expect(getOrgRemovedUsage("org_1")).resolves.toEqual({
-        points: 150_000,
-        cycleEndMs: 1_800_000_000_000,
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.stringContaining("usedUntilMs"),
+        ["team:removed_usage:org_1", "team:removed_seats:org_1"],
+        ["user_1", 400_000, 0, ended, 30 * 24 * 60 * 60],
+      );
+    });
+  });
+
+  describe("getOrgRemovedSeats", () => {
+    it("lists only vacant seats with usage nobody has accounted for", async () => {
+      const { getOrgRemovedSeats } = getIsolatedModule();
+      const record = {
+        points: 250_000,
+        cleared: 0,
+        refreshesAtMs: 0,
+        usedUntilMs: 1_790_000_000_000,
+        vacant: true,
+      };
+      mockHgetallFn.mockResolvedValueOnce({
+        monthly: { ...record, cleared: 100_000 },
+        yearly: { ...record, refreshesAtMs: 1_800_000_000_000 },
+        inherited: { ...record, cleared: 250_000 },
+        given_up: { ...record, vacant: false },
       });
+
+      await expect(getOrgRemovedSeats("org_1")).resolves.toEqual([
+        {
+          userId: "monthly",
+          usedPoints: 150_000,
+          usedUntilMs: 1_790_000_000_000,
+        },
+        {
+          userId: "yearly",
+          usedPoints: 250_000,
+          usedUntilMs: 1_790_000_000_000,
+          refreshesAtMs: 1_800_000_000_000,
+        },
+      ]);
     });
 
     it("rejects instead of reporting no usage when Redis is unavailable", async () => {
-      const { getOrgRemovedUsage } = getIsolatedModule();
-      mockGetFn.mockRejectedValueOnce(new Error("Redis unavailable"));
+      const { getOrgRemovedSeats } = getIsolatedModule();
+      mockHgetallFn.mockRejectedValueOnce(new Error("Redis unavailable"));
 
-      await expect(getOrgRemovedUsage("org_1")).rejects.toThrow(
+      await expect(getOrgRemovedSeats("org_1")).rejects.toThrow(
         "Redis unavailable",
       );
     });
@@ -3041,7 +3073,7 @@ describe("token-bucket async functions", () => {
         [
           "team:removed_usage:org_1",
           "team:removed_usage_reset:org_1",
-          "team:removed_usage_state:org_1",
+          "team:removed_seats:org_1",
         ],
         [1_790_000_000_000, "sub_team", "in_jan"],
       );

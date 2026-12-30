@@ -288,7 +288,11 @@ export const DELETE = async (req: NextRequest) => {
 
       // Record removed member's consumed credits to org counter
       // so the next new member inherits the "used seat" debt
-      await addOrgRemovedUsage(organizationId, usage);
+      await addOrgRemovedUsage(
+        organizationId,
+        membershipToDelete.userId,
+        usage,
+      );
     } finally {
       await teamLock?.release().catch((error) => {
         console.error("Failed to release team lock:", error);

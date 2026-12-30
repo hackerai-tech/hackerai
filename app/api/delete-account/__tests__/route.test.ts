@@ -1314,7 +1314,7 @@ describe("POST /api/delete-account", () => {
       } as never);
     mockGetTeamMemberUsage.mockImplementation(async () => {
       callOrder.push("getTeamMemberUsage");
-      return { consumedPoints: 350_000, cycleEndMs: 1_800_000_000_000 };
+      return { consumedPoints: 350_000 };
     });
     mockDeleteOrganizationMembership.mockImplementation(async () => {
       callOrder.push("deleteOrganizationMembership");
@@ -1331,10 +1331,12 @@ describe("POST /api/delete-account", () => {
 
     expect(response.status).toBe(200);
     expect(mockGetTeamMemberUsage).toHaveBeenCalledWith("user_123");
-    expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith("org_team", {
-      consumedPoints: 350_000,
-      cycleEndMs: 1_800_000_000_000,
-    });
+    // The org keeps the usage, not the deleted user's ID.
+    expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith(
+      "org_team",
+      expect.not.stringContaining("user_123"),
+      { consumedPoints: 350_000 },
+    );
     expect(callOrder).toEqual([
       "getTeamMemberUsage",
       "deleteOrganizationMembership",
