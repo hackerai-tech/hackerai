@@ -360,9 +360,37 @@ export function useServerMessageQueue({
     };
   }, []);
 
+  // When each server send's claim ends on this device's clock. The server
+  // lists only live claims, so one that looks over or not yet started here
+  // means this clock is wrong. It then gets a full lease from its first sight.
+  const claimsRef = useRef(
+    new Map<string, { claimedAt: number; endsAt: number }>(),
+  );
+  const claimEndsAt = useCallback(
+    (row: { id: string; dispatchClaimedAt?: number }, now: number) => {
+      const claimedAt = row.dispatchClaimedAt;
+      if (claimedAt === undefined) return 0;
+      let claim = claimsRef.current.get(row.id);
+      if (claim?.claimedAt !== claimedAt) {
+        const age = now - claimedAt;
+        const clockAgrees =
+          age >= 0 && age < QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS;
+        const startedAt = clockAgrees ? claimedAt : now;
+        claim = {
+          claimedAt,
+          endsAt: startedAt + QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS,
+        };
+        claimsRef.current.set(row.id, claim);
+      }
+      return claim.endsAt;
+    },
+    [],
+  );
+
   const entries = entriesFor(key);
   const messageQueue = useMemo<QueuedMessage[]>(() => {
     if (!active) return [];
+    const now = Date.now();
     const queue: QueuedMessage[] = [];
     const stored = new Set<string>();
     for (const row of rows ?? []) {
@@ -381,12 +409,8 @@ export function useServerMessageQueue({
             }
           : {}),
         ...(row.fromSteer ? { fromSteer: true } : {}),
-        // The lease ends on the server's clock; a timer below re-renders then.
-        ...(row.dispatchClaimedAt !== undefined &&
-        Date.now() - row.dispatchClaimedAt <
-          QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS
-          ? { dispatching: true }
-          : {}),
+        // A timer below re-renders when the claim ends.
+        ...(now < claimEndsAt(row, now) ? { dispatching: true } : {}),
         onServer: true,
         ...(row.editId ? { editId: row.editId } : {}),
         ...(!row.editId &&
@@ -423,7 +447,7 @@ export function useServerMessageQueue({
     return queue.sort((a, b) => a.timestamp - b.timestamp);
     // `entries` mutates in place; `version` changes with each update.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, authReady, rows, entries, version]);
+  }, [active, authReady, claimEndsAt, rows, entries, version]);
 
   // A send that died never writes its row again, so end "Sending…" when its
   // lease expires instead of waiting for another queue change. Deadlines come
@@ -435,18 +459,17 @@ export function useServerMessageQueue({
         .filter((message) => message.dispatching)
         .map((message) => message.id),
     );
+    const now = Date.now();
     const leaseEnds = (rows ?? []).flatMap((row) =>
-      shownSending.has(row.id) && row.dispatchClaimedAt !== undefined
-        ? [row.dispatchClaimedAt + QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS]
-        : [],
+      shownSending.has(row.id) ? [claimEndsAt(row, now)] : [],
     );
     if (!leaseEnds.length) return;
     const timer = setTimeout(
       () => refresh((current) => current + 1),
-      Math.max(0, Math.min(...leaseEnds) - Date.now()) + 50,
+      Math.max(0, Math.min(...leaseEnds) - now) + 50,
     );
     return () => clearTimeout(timer);
-  }, [messageQueue, rows]);
+  }, [claimEndsAt, messageQueue, rows]);
 
   // Track which of this tab's drafts the server has stored, and drop local
   // state for rows that left the queue.

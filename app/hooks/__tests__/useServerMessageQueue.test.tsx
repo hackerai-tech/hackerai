@@ -658,6 +658,38 @@ describe("useServerMessageQueue", () => {
     }
   });
 
+  it.each([
+    ["ahead", 10 * 60 * 1000],
+    ["behind", -10 * 60 * 1000],
+  ])(
+    "shows a server send for one lease when this device's clock is %s",
+    (_direction, offset) => {
+      jest.useFakeTimers();
+      try {
+        const serverNow = 1_000_000;
+        jest.setSystemTime(serverNow + offset);
+        mockRows = [
+          {
+            id: "a",
+            text: "Sent by the server",
+            sentAt: 1,
+            fromSteer: false,
+            dispatchClaimedAt: serverNow,
+          },
+        ];
+        const { result } = render();
+        expect(result.current.messageQueue[0].dispatching).toBe(true);
+        act(() => {
+          jest.advanceTimersByTime(2 * 60 * 1000 + 100);
+        });
+        expect(result.current.messageQueue[0].dispatching).toBeUndefined();
+        expect(jest.getTimerCount()).toBe(0);
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
   it("still clears Sending when the claim expires between render and effect", () => {
     jest.useFakeTimers();
     try {
