@@ -307,6 +307,11 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
     expect(
       sanitizeProcessDisplayName("PASSWORD='unclosed secret python3 task.py"),
     ).toBe("process");
+    expect(
+      sanitizeProcessDisplayName(
+        "env -S 'curl --user demo-secret example.invalid'",
+      ),
+    ).toBe("process");
     expect(sanitizeProcessDisplayName("   ")).toBe("process");
 
     const parsed = parseSandboxHealthGuestProbe(
@@ -392,6 +397,13 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       "node",
       "nmap",
     ]);
+
+    // Retain per-entry observation age: after 310s, entries from t0 drop off instead of staying fresh.
+    const agedState = await readWorkspaceHealthCompanionState(
+      "sbx-bg-merge",
+      t0 + 302_000,
+    );
+    expect(agedState.processSnapshot?.items.map((p) => p.pid)).toEqual([103]);
   });
 
   test("tracks one qualifying pressure episode symmetrically across treatment and control arms with 30m outcome window", async () => {

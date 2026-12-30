@@ -12,6 +12,7 @@ import { fingerprintE2BTarget } from "@/lib/ai/tools/utils/e2b-target-fingerprin
 import { NotFoundError, TimeoutError } from "@/lib/ai/tools/utils/e2b-errors";
 import {
   CLOUD_HEALTH_STALE_SAMPLE_MS,
+  CLOUD_HEALTH_TEMP_STORAGE_STALE_MS,
   CLOUD_HEALTH_THRESHOLDS,
   createUnavailableTempStorageSnapshot,
   evaluateCloudHealthMetricsAndWarnings,
@@ -477,6 +478,25 @@ async function fetchCloudSandboxHealthUncoalesced(
       const stale =
         cached.state === "running" &&
         (sampleAgeMs === null || sampleAgeMs > CLOUD_HEALTH_STALE_SAMPLE_MS);
+
+      const tempAgeMs =
+        cached.tempStorage.observedAtMs !== null
+          ? Math.max(0, nowMs - cached.tempStorage.observedAtMs)
+          : cached.tempStorage.ageMs;
+      const tempStale =
+        cached.tempStorage.status === "stale" ||
+        (cached.tempStorage.status === "available" &&
+          tempAgeMs !== null &&
+          tempAgeMs > CLOUD_HEALTH_TEMP_STORAGE_STALE_MS);
+      const refreshedTempStorage =
+        cached.tempStorage.status === "unavailable"
+          ? cached.tempStorage
+          : {
+              ...cached.tempStorage,
+              ageMs: tempAgeMs,
+              status: tempStale ? ("stale" as const) : ("available" as const),
+            };
+
       const refreshedSnapshot: CloudHealthSnapshot = {
         ...cached,
         observedAtMs: nowMs,
@@ -485,10 +505,12 @@ async function fetchCloudSandboxHealthUncoalesced(
           sampleAgeMs,
           stale,
         },
-        // Never keep active metric warnings if a cached sample crossed the stale boundary.
-        warnings: stale
-          ? cached.warnings.filter((w) => w.resource === "temp_storage")
-          : cached.warnings,
+        tempStorage: refreshedTempStorage,
+        // Drop expired metric warnings when metrics crossed 90s, and drop
+        // expired temp_storage warnings when tempStorage crossed 90s.
+        warnings: cached.warnings.filter((w) =>
+          w.resource === "temp_storage" ? !tempStale : !stale,
+        ),
       };
       return {
         ok: true,

@@ -326,16 +326,35 @@ export function sanitizeProcessDisplayName(raw: string): string {
   if (!tokens) return "process";
 
   let candidate = "";
+  let prevToken = "";
   for (const token of tokens) {
     if (!token) continue;
-    if (ENV_ASSIGNMENT_TOKEN.test(token)) continue;
-    if (token.startsWith("-")) continue;
-    if (token.includes("://")) continue;
+    if (ENV_ASSIGNMENT_TOKEN.test(token)) {
+      prevToken = token;
+      continue;
+    }
+    if (token.startsWith("-")) {
+      prevToken = token;
+      continue;
+    }
+    if (token.includes("://")) {
+      prevToken = token;
+      continue;
+    }
+    // Reject quoted multi-word command strings (e.g. `env -S 'curl --user ...'`)
+    // so arguments and embedded secrets can never be concatenated into displayName.
+    if (
+      /\s/.test(token) ||
+      (prevToken === "-S" && candidate.toLowerCase() === "env")
+    ) {
+      return "process";
+    }
     const base = token.split(/[\\/]/).pop() ?? "";
     const cleaned = base
       .replace(/^['"`(]+|['"`),;]+$/g, "")
       .replace(SAFE_PROCESS_NAME_CHARS, "")
       .slice(0, 32);
+    prevToken = token;
     if (!cleaned) continue;
     if (SHELL_WRAPPER_NAMES.has(cleaned.toLowerCase())) {
       candidate = cleaned;

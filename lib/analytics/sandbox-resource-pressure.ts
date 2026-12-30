@@ -290,7 +290,7 @@ export function createCloudHealthExperimentTracker(args: {
   let observationChain: Promise<void> = Promise.resolve();
   const activePressuredSince = new Map<
     CloudHealthResource,
-    { startedAtMs: number; affectedMount?: "/tmp" | "/dev/shm" }
+    { startedAtMs: number; affectedMounts: Set<"/tmp" | "/dev/shm"> }
   >();
 
   phLogger.event("cloud_sandbox_health_task_eligible", baseProps);
@@ -311,11 +311,16 @@ export function createCloudHealthExperimentTracker(args: {
     const activeResources = new Set<CloudHealthResource>();
     for (const warning of warnings) {
       activeResources.add(warning.resource);
-      if (!activePressuredSince.has(warning.resource)) {
+      const existing = activePressuredSince.get(warning.resource);
+      if (!existing) {
+        const affectedMounts = new Set<"/tmp" | "/dev/shm">();
+        if (warning.affectedMount) affectedMounts.add(warning.affectedMount);
         activePressuredSince.set(warning.resource, {
           startedAtMs: nowMs,
-          affectedMount: warning.affectedMount,
+          affectedMounts,
         });
+      } else if (warning.affectedMount) {
+        existing.affectedMounts.add(warning.affectedMount);
       }
     }
 
@@ -337,14 +342,13 @@ export function createCloudHealthExperimentTracker(args: {
 
     for (const [resource, active] of activePressuredSince.entries()) {
       if (activeResources.has(resource)) continue;
-      if (
-        hasResourceRecovered(
-          resource,
-          metrics,
-          tempStorage,
-          active.affectedMount,
-        )
-      ) {
+      const recovered =
+        resource === "temp_storage" && active.affectedMounts.size > 0
+          ? Array.from(active.affectedMounts).every((mount) =>
+              hasResourceRecovered(resource, metrics, tempStorage, mount),
+            )
+          : hasResourceRecovered(resource, metrics, tempStorage);
+      if (recovered) {
         activePressuredSince.delete(resource);
         phLogger.event("cloud_sandbox_health_pressure_recovered", {
           ...baseProps,

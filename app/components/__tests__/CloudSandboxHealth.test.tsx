@@ -395,6 +395,54 @@ describe("CloudSandboxHealth UI (HAC-362)", () => {
     }
   });
 
+  test("keeps fresh readings visible even when browser clock is 2 minutes ahead of server clock", async () => {
+    const serverNowMs = Date.parse("2026-12-30T15:30:00.000Z");
+    const browserAheadMs = serverNowMs + 120_000;
+    const dateNowSpy = jest.spyOn(Date, "now").mockReturnValue(browserAheadMs);
+    try {
+      const freshServerSnapshot = makeSnapshot({
+        observedAtMs: serverNowMs,
+        metrics: {
+          ...makeSnapshot().metrics,
+          sampledAtMs: serverNowMs - 4_000,
+          sampleAgeMs: 4_000,
+          cpuUsedPct: 94,
+          stale: false,
+        },
+        warnings: [
+          {
+            dedupeId: "cpu:warning",
+            resource: "cpu",
+            severity: "warning",
+            title: "High CPU usage",
+            detail: "94% sustained.",
+            nextStep: "Stop busy tasks.",
+            usagePct: 94,
+            usageBucket: "90_94",
+          },
+        ],
+      });
+      fetchMock.mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => freshServerSnapshot,
+      });
+
+      render(<Harness open />);
+      const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
+      await act(async () => {
+        trigger.click();
+      });
+
+      expect(await screen.findByText(/High CPU usage/i)).toBeInTheDocument();
+      expect(screen.getByTestId("cloud-health-cpu-value")).toHaveTextContent(
+        "94%",
+      );
+    } finally {
+      dateNowSpy.mockRestore();
+    }
+  });
+
   test("stops active polling and aborts pending fetches when hidden or unmounted", async () => {
     jest.useFakeTimers();
     try {

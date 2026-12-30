@@ -71,7 +71,7 @@ type TrackedWarningEpisode = {
   resource: CloudHealthResource;
   shownAtMs: number;
   episodeId: string;
-  affectedMount?: "/tmp" | "/dev/shm";
+  affectedMounts: Set<"/tmp" | "/dev/shm">;
 };
 
 function isWarningReadingFresh(
@@ -163,6 +163,7 @@ export function useCloudSandboxHealth({
     label: string;
   } | null>(null);
   const [freshnessNowMs, setFreshnessNowMs] = useState<number>(0);
+  const [snapshotReceivedAtMs, setSnapshotReceivedAtMs] = useState<number>(0);
 
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
@@ -353,17 +354,22 @@ export function useCloudSandboxHealth({
           payload.warnings.map((warning) => warning.resource),
         );
         const nowMs = Date.now();
+        setSnapshotReceivedAtMs(nowMs);
         setFreshnessNowMs(nowMs);
 
         for (const warning of payload.warnings) {
           const existing = shownEpisodesRef.current.get(warning.resource);
           if (!existing) {
             const episodeId = `${nextKey ?? "none"}:${warning.resource}:${Math.floor(nowMs / 60_000)}`;
+            const affectedMounts = new Set<"/tmp" | "/dev/shm">();
+            if (warning.affectedMount) {
+              affectedMounts.add(warning.affectedMount);
+            }
             shownEpisodesRef.current.set(warning.resource, {
               resource: warning.resource,
               shownAtMs: nowMs,
               episodeId,
-              affectedMount: warning.affectedMount,
+              affectedMounts,
             });
             captureQueuedAuthenticatedEvent({
               event: "cloud_sandbox_health_warning_shown",
@@ -378,20 +384,29 @@ export function useCloudSandboxHealth({
               },
               dedupeKey: `${CLOUD_SANDBOX_HEALTH_FLAG}:warn:${episodeId}`,
             });
+          } else if (warning.affectedMount) {
+            existing.affectedMounts.add(warning.affectedMount);
           }
         }
 
         for (const [resource, episode] of shownEpisodesRef.current.entries()) {
           if (activeResources.has(resource)) continue;
-          if (
-            payload.state === "running" &&
-            hasResourceRecovered(
-              resource,
-              payload.metrics,
-              payload.tempStorage,
-              episode.affectedMount,
-            )
-          ) {
+          const recovered =
+            resource === "temp_storage" && episode.affectedMounts.size > 0
+              ? Array.from(episode.affectedMounts).every((mount) =>
+                  hasResourceRecovered(
+                    resource,
+                    payload.metrics,
+                    payload.tempStorage,
+                    mount,
+                  ),
+                )
+              : hasResourceRecovered(
+                  resource,
+                  payload.metrics,
+                  payload.tempStorage,
+                );
+          if (payload.state === "running" && recovered) {
             const timeToRecoveryMs = Math.max(0, nowMs - episode.shownAtMs);
             shownEpisodesRef.current.delete(resource);
             setRecoveredNotice({
@@ -534,18 +549,27 @@ export function useCloudSandboxHealth({
     return () => clearInterval(id);
   }, [isCloudWorkspace, open, visuallyActive, snapshot]);
 
+  // Anchor elapsed freshness to local receipt time rather than comparing
+  // browser Date.now() directly against server/E2B timestamps, so skewed
+  // client clocks never misclassify fresh readings as stale.
+  const effectiveFreshnessNowMs = useMemo(() => {
+    if (!snapshot) return 0;
+    const elapsedSinceReceiptMs =
+      snapshotReceivedAtMs > 0 && freshnessNowMs >= snapshotReceivedAtMs
+        ? freshnessNowMs - snapshotReceivedAtMs
+        : 0;
+    return snapshot.observedAtMs + elapsedSinceReceiptMs;
+  }, [snapshot, snapshotReceivedAtMs, freshnessNowMs]);
+
   const activeWarnings = useMemo(() => {
     if (!snapshot) return [];
-    const evalNow = freshnessNowMs > 0 ? freshnessNowMs : snapshot.observedAtMs;
     return snapshot.warnings.filter(
       (warning) =>
         !dismissedWarningIds.has(warning.dedupeId) &&
-        isWarningReadingFresh(warning, snapshot, evalNow),
+        isWarningReadingFresh(warning, snapshot, effectiveFreshnessNowMs),
     );
-  }, [snapshot, dismissedWarningIds, freshnessNowMs]);
+  }, [snapshot, dismissedWarningIds, effectiveFreshnessNowMs]);
 
-  const effectiveFreshnessNowMs =
-    freshnessNowMs > 0 ? freshnessNowMs : (snapshot?.observedAtMs ?? 0);
   const staleLimitMs =
     snapshot?.thresholds?.staleSampleMs ?? CLOUD_HEALTH_STALE_SAMPLE_MS;
   const isMetricsStale = Boolean(
@@ -815,11 +839,13 @@ export function CloudSandboxHealthPanel({
     activeWarnings,
     recoveredNotice,
   } = controller;
-  const nowMs = Math.max(
-    tickNow,
-    controller.freshnessNowMs,
-    snapshot?.observedAtMs ?? 0,
-  );
+  // Use clock-skew-safe server-anchored elapsed time from the controller.
+  const nowMs =
+    controller.freshnessNowMs > 0
+      ? controller.freshnessNowMs
+      : tickNow > 0
+        ? tickNow
+        : (snapshot?.observedAtMs ?? 0);
 
   const warningByResource = new Map<CloudHealthResource, CloudHealthWarning>();
   for (const warning of activeWarnings) {

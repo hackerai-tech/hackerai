@@ -132,7 +132,7 @@ export type StoredTempStorageState = {
 export type StoredProcessSnapshot = {
   observedAtMs: number;
   scope: "sandbox_processes" | "background_tasks";
-  items: SafeProcessEntry[];
+  items: Array<SafeProcessEntry & { observedAtMs?: number }>;
   totalCount: number;
 };
 
@@ -297,13 +297,13 @@ export async function recordBackgroundProcessesSnapshot(
   try {
     const redis = createRedisClient();
     if (!redis) return;
-    const incoming: SafeProcessEntry[] = processes
-      .slice(0, MAX_STORED_PROCESSES)
-      .map((proc) => ({
+    const incoming: Array<SafeProcessEntry & { observedAtMs?: number }> =
+      processes.slice(0, MAX_STORED_PROCESSES).map((proc) => ({
         id: `bg:${proc.pid}`,
         displayName: sanitizeProcessDisplayName(proc.label),
         status: "running" as const,
         pid: proc.pid,
+        observedAtMs: nowMs,
         ...(typeof proc.cpuPct === "number" && Number.isFinite(proc.cpuPct)
           ? { cpuPct: Math.round(proc.cpuPct * 10) / 10 }
           : {}),
@@ -330,15 +330,27 @@ export async function recordBackgroundProcessesSnapshot(
         Array.isArray(existing.items) &&
         nowMs - existing.observedAtMs <= CLOUD_HEALTH_PROCESS_STALE_MS
       ) {
-        const byId = new Map<string, SafeProcessEntry>();
+        const byId = new Map<
+          string,
+          SafeProcessEntry & { observedAtMs?: number }
+        >();
         for (const item of existing.items) {
-          if (item && typeof item.id === "string") byId.set(item.id, item);
+          if (!item || typeof item.id !== "string") continue;
+          const itemObservedAt =
+            typeof item.observedAtMs === "number"
+              ? item.observedAtMs
+              : existing.observedAtMs;
+          // Preserve each retained entry's original observation age so stale
+          // entries are dropped instead of silently renewed.
+          if (nowMs - itemObservedAt <= CLOUD_HEALTH_PROCESS_STALE_MS) {
+            byId.set(item.id, { ...item, observedAtMs: itemObservedAt });
+          }
         }
         for (const item of incoming) {
           byId.set(item.id, item);
         }
         mergedItems = Array.from(byId.values()).slice(0, MAX_STORED_PROCESSES);
-        totalCount = Math.max(byId.size, existing.totalCount);
+        totalCount = byId.size;
       }
     }
 
@@ -553,10 +565,28 @@ export async function readWorkspaceHealthCompanionState(
         procStored.scope === "background_tasks") &&
       Array.isArray(procStored.items)
     ) {
+      const freshItems = procStored.items.filter((item) => {
+        const itemObs =
+          typeof item.observedAtMs === "number"
+            ? item.observedAtMs
+            : procStored.observedAtMs;
+        return nowMs - itemObs <= CLOUD_HEALTH_PROCESS_STALE_MS;
+      });
+      const sourceItems = freshItems.length > 0 ? freshItems : procStored.items;
+      const effectiveObservedAtMs =
+        freshItems.length > 0
+          ? Math.min(
+              ...freshItems.map((i) =>
+                typeof i.observedAtMs === "number"
+                  ? i.observedAtMs
+                  : procStored.observedAtMs,
+              ),
+            )
+          : procStored.observedAtMs;
       processSnapshot = {
-        observedAtMs: procStored.observedAtMs,
+        observedAtMs: effectiveObservedAtMs,
         scope: procStored.scope,
-        items: procStored.items.slice(0, MAX_STORED_PROCESSES).map((item) => ({
+        items: sourceItems.slice(0, MAX_STORED_PROCESSES).map((item) => ({
           id: String(item.id ?? "proc"),
           displayName: sanitizeProcessDisplayName(item.displayName),
           status:
