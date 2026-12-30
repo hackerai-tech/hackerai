@@ -683,15 +683,27 @@ describe("projectAgentWorkTimelineItems", () => {
   });
 
   it.each([
-    ["was refused", { approvalDenied: true, error: "Declined" }, false],
-    ["ran and exited with an error", { exitCode: 1, error: "failed" }, true],
-  ])("describes a command that %s", (_case, result, ran) => {
+    [
+      "was refused",
+      {
+        state: "output-available",
+        output: { result: { approvalDenied: true, error: "Declined" } },
+      },
+      false,
+    ],
+    ["was refused without a result", { state: "output-denied" }, false],
+    [
+      "ran and exited with an error",
+      {
+        state: "output-available",
+        output: { result: { exitCode: 1, error: "failed" } },
+      },
+      true,
+    ],
+  ])("describes a command that %s", (_case, fields, ran) => {
     const command = {
       id: "command",
-      part: part("tool-run_terminal_cmd", {
-        state: "output-available",
-        output: { result },
-      }),
+      part: part("tool-run_terminal_cmd", fields),
       partIndex: 0,
     };
 
