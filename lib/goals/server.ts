@@ -38,6 +38,17 @@ export async function getGoal(
     },
   );
 }
+/**
+ * How the submitted and refreshed organizations compare; never their IDs. This
+ * is only what was observed, not why access changed. The current resolver
+ * should not return `different` or `refreshed_only`, so they stay distinct.
+ * An empty ID counts as absent, as it does in the entitlement lookup.
+ */
+const freeOrganizationRelation = (submitted?: string, refreshed?: string) => {
+  if (!submitted) return refreshed ? "refreshed_only" : "absent_both";
+  if (!refreshed) return "submitted_only";
+  return submitted === refreshed ? "same" : "different";
+};
 export async function assertGoalExecutionAllowed(
   payload: GoalExecutionContext,
 ) {
@@ -62,6 +73,12 @@ export async function assertGoalExecutionAllowed(
               : fresh.subscription !== payload.subscription
                 ? "subscription_changed"
                 : "organization_changed",
+          ...(fresh.subscription === "free" && {
+            fresh_free_organization_v1: freeOrganizationRelation(
+              payload.organizationId,
+              fresh.organizationId,
+            ),
+          }),
         }),
       );
     } catch {
