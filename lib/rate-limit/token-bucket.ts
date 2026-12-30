@@ -2889,21 +2889,57 @@ const debtAppliedKey = (orgId: string, userId: string) =>
   `team:debt_applied:${orgId}:${userId}`;
 
 /**
- * Get how many points a team member has consumed from their bucket.
+ * Get how many points a team member has consumed from their current cycle
+ * bucket without mutating Redis. Respects expired annual timer refills so
+ * usage from a finished cycle is never carried onto a replacement seat.
  * Returns 0 if no bucket exists.
  */
 export const getTeamMemberConsumed = async (
   userId: string,
+  nowMs: number = Date.now(),
 ): Promise<number> => {
   const redis = createRedisClient();
   if (!redis) return 0;
 
   try {
-    const tokens = await redis.hget<number>(
+    const bucket = await redis.hgetall<Record<string, unknown>>(
       getMonthlyBucketKey(userId, "team"),
-      "tokens",
     );
-    return Math.max(0, TEAM_CREDITS - (tokens ?? TEAM_CREDITS));
+    if (!bucket || bucket.tokens === undefined || bucket.tokens === null) {
+      return 0;
+    }
+
+    const rawTokens = Number(bucket.tokens);
+    if (!Number.isFinite(rawTokens)) {
+      return 0;
+    }
+
+    const held = bucket.billingTransitionType === "payment_failed";
+    const rawAllocation = Number(
+      held
+        ? (bucket.preHoldAllocation ?? bucket.cycleAllocation)
+        : bucket.cycleAllocation,
+    );
+    const allocation = Number.isFinite(rawAllocation)
+      ? Math.max(0, Math.min(TEAM_CREDITS, rawAllocation))
+      : TEAM_CREDITS;
+    const tokens = Math.max(0, Math.min(allocation, rawTokens));
+
+    const periodEnd = Number(bucket.billingPeriodEndMs);
+    const hasPeriodEnd = Number.isFinite(periodEnd) && periodEnd > 0;
+    const refilledAt = Number(bucket.refilledAt);
+
+    // Annual and timer-based buckets refill after 30 days without a webhook.
+    if (
+      !held &&
+      !hasPeriodEnd &&
+      Number.isFinite(refilledAt) &&
+      nowMs >= refilledAt + THIRTY_DAYS_MS
+    ) {
+      return 0;
+    }
+
+    return Math.max(0, allocation - tokens);
   } catch (error) {
     console.error(`[getTeamMemberConsumed] Failed for user ${userId}:`, error);
     return 0;
