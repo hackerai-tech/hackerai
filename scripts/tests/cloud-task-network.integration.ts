@@ -8,14 +8,18 @@ import { once } from "node:events";
 
 let mockSocket: string;
 const encode = (v: unknown) => (typeof v === "string" ? v : JSON.stringify(v));
-const mockCommand = (...args: unknown[]) =>
-  JSON.parse(
-    execFileSync(
-      "redis-cli",
-      ["-s", mockSocket, "--json", ...args.map(encode)],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
-    ),
+const mockCommand = (...args: unknown[]) => {
+  const out = execFileSync(
+    "redis-cli",
+    ["-s", mockSocket, "--json", ...args.map(encode)],
+    { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] },
   );
+  try {
+    return JSON.parse(out);
+  } catch {
+    throw new Error(`redis-cli returned non-JSON output: ${out}`);
+  }
+};
 const mockDecode = (v: unknown) => {
   if (typeof v !== "string") return v;
   try {
@@ -180,8 +184,5 @@ describe("HAC-361 task-store real Redis Lua integration", () => {
       await readChatTaskNetworkStateStrict("chat-redis-ask-2");
     expect(strictRead2?.approvedDestinations).toEqual([]);
     expect(strictRead2?.deniedDestinations).toEqual(["blocked.example.com"]);
-
-    // Verify shared Redis cjson default (empty table -> {}) was restored.
-    expect(mockCommand("EVAL", "return cjson.encode({})", 0)).toBe("{}");
   });
 });

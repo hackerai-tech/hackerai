@@ -212,14 +212,16 @@ export async function recordTaskNetworkDecisionInChatState(args: {
      if not ok or type(state) ~= 'table' or state.userId ~= ARGV[1] then
        return nil
      end
-     local function ensure_table(v)
-       if type(v) ~= 'table' then
-         return {}
-       end
+     local function ensure_list(v)
+       if type(v) ~= 'table' then return {} end
        return v
      end
+     local function encode_array(v)
+       if type(v) ~= 'table' or #v == 0 then return '[]' end
+       return cjson.encode(v)
+     end
      local field = ARGV[3] == 'approved' and 'approvedDestinations' or 'deniedDestinations'
-     local list = ensure_table(state[field])
+     local list = ensure_list(state[field])
      local exists = false
      for _, item in ipairs(list) do
        if item == ARGV[2] then exists = true break end
@@ -229,22 +231,28 @@ export async function recordTaskNetworkDecisionInChatState(args: {
        table.sort(list)
      end
      state[field] = list
-     state.approvedDestinations = ensure_table(state.approvedDestinations)
-     state.deniedDestinations = ensure_table(state.deniedDestinations)
-     if type(state.policy) == 'table' then
-       state.policy.allow = ensure_table(state.policy.allow)
+     local updatedAtMs = tonumber(ARGV[4])
+     if not updatedAtMs or type(state.policy) ~= 'table' or type(state.workspacePolicySnapshot) ~= 'table' then
+       return nil
      end
-     if type(state.workspacePolicySnapshot) == 'table' then
-       state.workspacePolicySnapshot.allow = ensure_table(state.workspacePolicySnapshot.allow)
+     local activeField = ''
+     if type(state.activeSandboxId) == 'string' and #state.activeSandboxId > 0 then
+       activeField = ',"activeSandboxId":' .. cjson.encode(state.activeSandboxId)
      end
-     state.updatedAtMs = tonumber(ARGV[4])
-     -- Redis ships lua-cjson 2.1.0 where cjson.empty_array is unavailable;
-     -- every empty table in StoredChatTaskNetworkState is a JSON array.
-     -- Always restore the shared cjson setting immediately after encoding.
-     cjson.encode_empty_table_as_object(false)
-     local enc_ok, encoded = pcall(cjson.encode, state)
-     cjson.encode_empty_table_as_object(true)
-     if not enc_ok then return nil end
+     local encoded = '{'
+       .. '"userId":' .. cjson.encode(state.userId)
+       .. ',"chatId":' .. cjson.encode(state.chatId)
+       .. ',"taskKey":' .. cjson.encode(state.taskKey)
+       .. ',"policy":{"mode":' .. cjson.encode(state.policy.mode) .. ',"allow":' .. encode_array(state.policy.allow) .. '}'
+       .. ',"workspacePolicySnapshot":{"mode":' .. cjson.encode(state.workspacePolicySnapshot.mode) .. ',"allow":' .. encode_array(state.workspacePolicySnapshot.allow) .. '}'
+       .. ',"approvedDestinations":' .. encode_array(state.approvedDestinations)
+       .. ',"deniedDestinations":' .. encode_array(state.deniedDestinations)
+       .. ',"explicitSelection":' .. (state.explicitSelection and 'true' or 'false')
+       .. ',"locked":' .. (state.locked and 'true' or 'false')
+       .. ',"verified":' .. (state.verified and 'true' or 'false')
+       .. activeField
+       .. ',"updatedAtMs":' .. string.format('%.0f', updatedAtMs)
+       .. '}'
      redis.call('SET', KEYS[1], encoded)
      return encoded`,
     [cloudTaskNetworkChatKey(args.chatId)],
