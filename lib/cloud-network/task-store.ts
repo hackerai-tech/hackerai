@@ -212,15 +212,14 @@ export async function recordTaskNetworkDecisionInChatState(args: {
      if not ok or type(state) ~= 'table' or state.userId ~= ARGV[1] then
        return nil
      end
-     local function as_array(v)
-       if type(v) ~= 'table' or #v == 0 then
-         return cjson.empty_array
+     local function ensure_table(v)
+       if type(v) ~= 'table' then
+         return {}
        end
        return v
      end
      local field = ARGV[3] == 'approved' and 'approvedDestinations' or 'deniedDestinations'
-     local list = state[field]
-     if type(list) ~= 'table' then list = {} end
+     local list = ensure_table(state[field])
      local exists = false
      for _, item in ipairs(list) do
        if item == ARGV[2] then exists = true break end
@@ -230,16 +229,22 @@ export async function recordTaskNetworkDecisionInChatState(args: {
        table.sort(list)
      end
      state[field] = list
-     state.approvedDestinations = as_array(state.approvedDestinations)
-     state.deniedDestinations = as_array(state.deniedDestinations)
+     state.approvedDestinations = ensure_table(state.approvedDestinations)
+     state.deniedDestinations = ensure_table(state.deniedDestinations)
      if type(state.policy) == 'table' then
-       state.policy.allow = as_array(state.policy.allow)
+       state.policy.allow = ensure_table(state.policy.allow)
      end
      if type(state.workspacePolicySnapshot) == 'table' then
-       state.workspacePolicySnapshot.allow = as_array(state.workspacePolicySnapshot.allow)
+       state.workspacePolicySnapshot.allow = ensure_table(state.workspacePolicySnapshot.allow)
      end
      state.updatedAtMs = tonumber(ARGV[4])
-     local encoded = cjson.encode(state)
+     -- Redis ships lua-cjson 2.1.0 where cjson.empty_array is unavailable;
+     -- every empty table in StoredChatTaskNetworkState is a JSON array.
+     -- Always restore the shared cjson setting immediately after encoding.
+     cjson.encode_empty_table_as_object(false)
+     local enc_ok, encoded = pcall(cjson.encode, state)
+     cjson.encode_empty_table_as_object(true)
+     if not enc_ok then return nil end
      redis.call('SET', KEYS[1], encoded)
      return encoded`,
     [cloudTaskNetworkChatKey(args.chatId)],

@@ -2171,7 +2171,7 @@ export const agentLongTask = task({
     let taskNetworkArm: CloudTaskNetworkExperimentArm = "unknown";
     let taskNetworkEligible = false;
     let taskNetworkOutcomeRecorded = false;
-    let runTerminalFailure = false;
+    let goalFailed = false;
     let isolatedTaskNetworkCleanupPromise: Promise<void> | undefined;
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
@@ -2204,7 +2204,7 @@ export const agentLongTask = task({
             const outcome: "completed" | "canceled" | "failed" =
               triggerSignal.aborted || userStopSignal.signal.aborted
                 ? "canceled"
-                : runTerminalFailure
+                : goalFailed
                   ? "failed"
                   : "completed";
             trackTaskNetworkTaskCompleted({
@@ -2366,7 +2366,6 @@ export const agentLongTask = task({
     let goalFinalMessageId = ctx.run.id;
     let goalJudgePromise: Promise<void> | undefined;
     let goalClaimed = false;
-    let goalFailed = false;
     let goalUsageExhausted = false;
     let goalFinishReason: string | undefined;
     let activeGoal: Awaited<ReturnType<typeof getGoal>> = null;
@@ -7703,7 +7702,6 @@ export const agentLongTask = task({
       await phLogger.flush().catch(() => {});
     } catch (error) {
       goalFailed = true;
-      runTerminalFailure = true;
       goalUsageExhausted = isHandledUserRateLimitError(error);
       runReporting.fail(
         error,

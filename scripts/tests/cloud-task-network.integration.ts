@@ -180,5 +180,8 @@ describe("HAC-361 task-store real Redis Lua integration", () => {
       await readChatTaskNetworkStateStrict("chat-redis-ask-2");
     expect(strictRead2?.approvedDestinations).toEqual([]);
     expect(strictRead2?.deniedDestinations).toEqual(["blocked.example.com"]);
+
+    // Verify shared Redis cjson default (empty table -> {}) was restored.
+    expect(mockCommand("EVAL", "return cjson.encode({})", 0)).toBe("{}");
   });
 });
