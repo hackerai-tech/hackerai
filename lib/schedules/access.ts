@@ -5,6 +5,7 @@ import {
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import type { SubscriptionTier } from "@/types";
 
+import { canUseSchedules } from "./plan-access";
 import { SCHEDULED_AGENT_RUNS_FLAG } from "./agent-run";
 import {
   RETEST_REMINDERS_FLAG,
@@ -12,10 +13,8 @@ import {
   isRetestReminderArm,
   type RetestReminderArm,
 } from "./retest-reminder";
-/** Schedules are available on every paid plan. */
-export function canUseSchedules(subscription: SubscriptionTier): boolean {
-  return subscription !== "free";
-}
+
+export { canUseSchedules };
 
 const RETEST_REMINDERS_TIMEOUT_MS = 1_000;
 const AGENT_RUNS_TIMEOUT_MS = 1_000;

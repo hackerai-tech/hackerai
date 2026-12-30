@@ -760,7 +760,7 @@ export function FindingBountyReport({
             {report.sections ? (
               <BountyReportBody sections={report.sections} />
             ) : (
-              <MemoizedMarkdown content={report.markdown} />
+              <MemoizedMarkdown content={report.markdown ?? ""} />
             )}
             {report.independentCheck?.markdown ? (
               <section

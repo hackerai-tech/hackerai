@@ -253,16 +253,21 @@ export const getCheckStates = query({
       });
     const states = await Promise.all(
       [...new Set(args.findingIds)].map(async (findingId) => {
-        const check = await readLatestCheck(ctx, identity.subject, findingId);
-        return check && "origin" in check
-          ? [
-              {
-                finding_id: findingId,
-                status: check.status,
-                outdated: check.outdated,
-              },
-            ]
-          : [];
+        // Check the sparse independent-checks index before reading the full
+        // findings document so unchecked findings incur 0 findings DB reads
+        // and register no reactive dependencies.
+        const check = await latestCheck(ctx, findingId);
+        if (!check || check.user_id !== identity.subject) return [];
+        const finding = await findFinding(ctx, findingId);
+        if (!finding || finding.user_id !== identity.subject) return [];
+        return [
+          {
+            finding_id: findingId,
+            status: check.status,
+            outdated:
+              (await findingClaimRevision(finding)) !== check.claim_revision,
+          },
+        ];
       }),
     );
     return states.flat();

@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { getFunctionName } from "convex/server";
 import {
   resetMockConvexQueries,
+  setMockQueriesResolver,
   setMockQueryResult,
   useConvex as useConvexMock,
 } from "convex/react";
@@ -426,5 +428,108 @@ it("shows a rescan occurrence note when occurrence_recorded is true", () => {
   expect(screen.getByRole("note")).toHaveTextContent(
     /Seen again in this scan \(3 occurrences in project\)/,
   );
+  resetMockConvexQueries();
+});
+
+it.each([
+  [
+    "unredacted missing function",
+    "Could not find public function for 'findings:getFindingCardSummary'.",
+  ],
+  [
+    "redacted Production server error",
+    "[Request ID: 0123456789abcdef] Server Error",
+  ],
+])(
+  "falls back cleanly from getFindingCardSummary to getFinding on %s",
+  async (_label, message) => {
+    const seenQueries: string[] = [];
+    setMockQueriesResolver((queries: Record<string, any>) => {
+      const fnName = getFunctionName(queries.finding.query);
+      seenQueries.push(fnName);
+      if (fnName === "findings:getFindingCardSummary") {
+        return { finding: new Error(message) };
+      }
+      return {
+        finding: {
+          finding_id: "finding-1",
+          title: "Recovered via full query",
+          target: "app.example.test",
+          endpoint: "/api/invoices/other",
+          severity: "high",
+          cvss_score: 7.1,
+          status: "active",
+          evidence_verification: { warning: "unverified" },
+        },
+      };
+    });
+
+    render(<FindingToolHandler status="ready" part={successPart} />);
+    await waitFor(() =>
+      expect(screen.getByText("Recovered via full query")).toBeVisible(),
+    );
+    expect(seenQueries).toEqual([
+      "findings:getFindingCardSummary",
+      "findings:getFinding",
+    ]);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(screen.getByRole("note")).toHaveTextContent(
+      /Evidence verification incomplete/,
+    );
+    resetMockConvexQueries();
+  },
+);
+
+it("follows live has_evidence_warning from getFindingCardSummary over transcript output.warning", () => {
+  const baseSummary = {
+    finding_id: "finding-1",
+    title: "Confirmed IDOR",
+    target: "app.example.test",
+    endpoint: "/api/invoices/other",
+    severity: "high" as const,
+    cvss_score: 7.1,
+    status: "active" as const,
+    seen_count: 1,
+  };
+
+  // Summary reports warning when transcript snapshot had none.
+  setMockQueriesResolver((queries: Record<string, any>) => {
+    expect(getFunctionName(queries.finding.query)).toBe(
+      "findings:getFindingCardSummary",
+    );
+    return {
+      finding: { ...baseSummary, has_evidence_warning: true },
+    };
+  });
+  const first = render(
+    <FindingToolHandler status="ready" part={successPart} />,
+  );
+  expect(screen.getByRole("note")).toHaveTextContent(
+    /Evidence verification incomplete/,
+  );
+  first.unmount();
+
+  // Summary clears warning even when transcript snapshot carries a stale warning.
+  setMockQueriesResolver((queries: Record<string, any>) => {
+    expect(getFunctionName(queries.finding.query)).toBe(
+      "findings:getFindingCardSummary",
+    );
+    return {
+      finding: { ...baseSummary, has_evidence_warning: false },
+    };
+  });
+  render(
+    <FindingToolHandler
+      status="ready"
+      part={{
+        ...successPart,
+        output: {
+          ...successPart.output,
+          warning: "stale warning from transcript snapshot",
+        },
+      }}
+    />,
+  );
+  expect(screen.queryByRole("note")).not.toBeInTheDocument();
   resetMockConvexQueries();
 });

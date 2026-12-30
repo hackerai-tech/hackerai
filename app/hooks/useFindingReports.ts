@@ -30,12 +30,31 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return body;
 }
 
-export function useFindingReports() {
+export interface UseFindingReportsOptions {
+  enabled?: boolean;
+  revalidateOnFocus?: boolean;
+  revalidateOnReconnect?: boolean;
+  revalidateIfStale?: boolean;
+}
+
+export function useFindingReports(options?: UseFindingReportsOptions) {
   const { user } = useAuth();
+  const enabled = options?.enabled ?? true;
   return useSWR<ReportsPayload>(
-    user ? ["/api/schedules", user.id] : null,
+    user && enabled ? ["/api/schedules", user.id] : null,
     ([url]: [string, string]) => request(url),
-    { dedupingInterval: 5_000 },
+    {
+      dedupingInterval: 5_000,
+      ...(options?.revalidateOnFocus !== undefined && {
+        revalidateOnFocus: options.revalidateOnFocus,
+      }),
+      ...(options?.revalidateOnReconnect !== undefined && {
+        revalidateOnReconnect: options.revalidateOnReconnect,
+      }),
+      ...(options?.revalidateIfStale !== undefined && {
+        revalidateIfStale: options.revalidateIfStale,
+      }),
+    },
   );
 }
 
