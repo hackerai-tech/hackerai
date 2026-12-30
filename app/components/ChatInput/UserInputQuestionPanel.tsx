@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import dynamic from "next/dynamic";
 import {
   ChevronDown,
   ChevronUp,
@@ -22,7 +23,10 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { isShortcutTargetBlocked } from "@/lib/keyboard-shortcuts";
-import { MemoizedMarkdown } from "../MemoizedMarkdown";
+const MemoizedMarkdown = dynamic(
+  () => import("../MemoizedMarkdown").then((module) => module.MemoizedMarkdown),
+  { loading: () => null },
+);
 
 export function UserInputQuestionPanel({
   question,

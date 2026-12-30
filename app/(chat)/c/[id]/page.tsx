@@ -1,7 +1,6 @@
 "use client";
 
 import dynamic from "next/dynamic";
-import { Chat } from "../../../components/chat";
 import { useConvexAuth } from "convex/react";
 import Loading from "@/components/ui/loading";
 import { usePricingDialog } from "../../../hooks/usePricingDialog";
@@ -10,7 +9,20 @@ import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore";
-import { useHasPersistentChatHost } from "@/app/components/ChatLayout";
+import { useHasPersistentChatHost } from "@/app/contexts/PersistentChatHostContext";
+
+const Chat = dynamic(
+  () => import("../../../components/chat").then((module) => module.Chat),
+  {
+    loading: () => (
+      <div className="h-full bg-background flex flex-col overflow-hidden">
+        <div className="flex-1 flex items-center justify-center">
+          <Loading />
+        </div>
+      </div>
+    ),
+  },
+);
 
 const PricingDialog = dynamic(
   () => import("../../../components/PricingDialog"),
