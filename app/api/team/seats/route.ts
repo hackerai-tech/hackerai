@@ -20,10 +20,17 @@ import {
   TeamInvitationLockUnavailableError,
 } from "@/lib/billing/team-invitation-lock";
 import {
-  claimOrgRemovedSeats,
-  getBudgetLimits,
-  getOrgRemovedSeats,
-  releaseOrgRemovedSeats,
+  proratedSeatPoints,
+  type SeatBillingPeriod,
+} from "@/lib/billing/team-seat-allowance";
+import {
+  getVacantSeats,
+  POINTS_PER_DOLLAR,
+  removeVacantSeats,
+  restoreVacantSeats,
+  takeTeamSeats,
+  TEAM_SEAT_POINTS,
+  type VacantSeat,
 } from "@/lib/rate-limit";
 
 const MAX_SEATS = 999;
@@ -193,36 +200,43 @@ async function subscriptionItemPrice(
     : stripe.prices.retrieve(price.id);
 }
 
+const seatBillingPeriod = (
+  item: Stripe.SubscriptionItem,
+  price: Stripe.Price,
+): SeatBillingPeriod => ({
+  isYearly: price.recurring?.interval === "year",
+  periodStartMs: item.current_period_start * 1000,
+  periodEndMs: item.current_period_end * 1000,
+});
+
 const SEAT_CREDIT_UNAVAILABLE =
   "Unable to calculate the seat credit. Please try again.";
 
-/** How much of a reduction's time-based credit departed members already used. */
+/** How much of a reduction's time-based credit the removed seats already used. */
 async function getSeatReductionPricing(
   { organizationId, subscriptionItem, memberUserIds }: SeatOperationSuccess,
-  isYearly: boolean,
+  period: SeatBillingPeriod,
   newQuantity: number,
   prorationDate: number,
 ) {
-  let removedSeats: Awaited<ReturnType<typeof getOrgRemovedSeats>>;
+  let usedSeats: VacantSeat[];
   try {
-    removedSeats = await getOrgRemovedSeats(organizationId);
+    // Seats of members who have not started yet are not vacant.
+    await takeTeamSeats(organizationId, memberUserIds);
+    usedSeats = await getVacantSeats(organizationId);
   } catch (error) {
-    console.error("Failed to read removed-member usage:", error);
+    console.error("Failed to read vacant seats:", error);
     throw new Error(SEAT_CREDIT_UNAVAILABLE);
   }
 
   const currentQuantity = subscriptionItem.quantity || 1;
-  const returned = new Set(memberUserIds);
   return priceSeatReduction({
+    ...period,
     seatsRemoved: currentQuantity - newQuantity,
     vacantSeats: currentQuantity - memberUserIds.length,
-    // A member who came back carries their usage in their own allowance.
-    removedSeats: removedSeats.filter(({ userId }) => !returned.has(userId)),
-    isYearly,
-    periodStartMs: subscriptionItem.current_period_start * 1000,
-    periodEndMs: subscriptionItem.current_period_end * 1000,
+    usedSeats,
     nowMs: prorationDate * 1000,
-    seatAllowancePoints: getBudgetLimits("team").monthly,
+    seatAllowancePoints: TEAM_SEAT_POINTS,
   });
 }
 
@@ -344,7 +358,8 @@ export const POST = async (req: NextRequest) => {
       : 0;
 
     // Calculate monthly equivalent for display
-    const isYearly = price.recurring?.interval === "year";
+    const period = seatBillingPeriod(subscriptionItem, price);
+    const { isYearly } = period;
     const pricePerSeatMonthly = isYearly
       ? pricePerSeatFullPeriod / 12
       : pricePerSeatFullPeriod;
@@ -355,7 +370,7 @@ export const POST = async (req: NextRequest) => {
       quantity < currentQuantity
         ? await getSeatReductionPricing(
             context,
-            isYearly,
+            period,
             quantity,
             prorationDate,
           )
@@ -364,6 +379,10 @@ export const POST = async (req: NextRequest) => {
     const proratedCharge = isIncrease ? change.amountDue / 100 : 0;
     const proratedCredit = isIncrease ? 0 : (change.credit - withheld) / 100;
     const usedSeatAllowance = withheld / 100;
+    // What a new seat includes until the renewal, for the time it is paid for
+    const newSeatAllowance =
+      proratedSeatPoints(period, prorationDate * 1000, TEAM_SEAT_POINTS) /
+      POINTS_PER_DOLLAR;
 
     const totalDue = isIncrease ? proratedCharge : 0;
     const seatsDelta = Math.abs(quantity - currentQuantity);
@@ -410,6 +429,10 @@ export const POST = async (req: NextRequest) => {
       proratedCharge: Number(proratedCharge.toFixed(2)),
       proratedCredit: Number(proratedCredit.toFixed(2)),
       usedSeatAllowance: Number(usedSeatAllowance.toFixed(2)),
+      ...(isIncrease && {
+        newSeatAllowance: Number(newSeatAllowance.toFixed(2)),
+        fullSeatAllowance: TEAM_SEAT_POINTS / POINTS_PER_DOLLAR,
+      }),
       totalDue: Number(totalDue.toFixed(2)),
       pricePerSeat: Number(pricePerSeatMonthly.toFixed(2)),
       proratedPerSeat: Number(proratedPerSeat.toFixed(2)),
@@ -435,8 +458,8 @@ export const PATCH = async (req: NextRequest) => {
     const guard = await requireAdminOrg(req);
     if (!guard.ok) return guard.response;
 
-    // Seats in use and removed-member usage must not change while a seat
-    // change is priced, so take the lock before reading either.
+    // Seats in use and what they have left must not change while a seat change
+    // is priced, so take the lock before reading either.
     teamLock = await acquireTeamInvitationLock(guard.organizationId);
     if (!teamLock) {
       return NextResponse.json(
@@ -630,9 +653,9 @@ export const PATCH = async (req: NextRequest) => {
       // Seat DECREASE: Credit the time left, less included usage already used
       const prorationDate = Math.floor(Date.now() / 1000);
       const price = await subscriptionItemPrice(subscriptionItem);
-      const { withheldShare, claims } = await getSeatReductionPricing(
+      const { withheldShare, givenUp } = await getSeatReductionPricing(
         context,
-        price.recurring?.interval === "year",
+        seatBillingPeriod(subscriptionItem, price),
         quantity,
         prorationDate,
       );
@@ -645,7 +668,7 @@ export const PATCH = async (req: NextRequest) => {
       );
 
       await teamLock.assertOwned();
-      if (!(await claimOrgRemovedSeats(organizationId, claims))) {
+      if (!(await removeVacantSeats(organizationId, givenUp))) {
         return NextResponse.json(
           { error: "Team usage just changed. Please try again." },
           { status: 409 },
@@ -670,16 +693,14 @@ export const PATCH = async (req: NextRequest) => {
           requestedQuantity: quantity,
         });
 
-        // After an unknown outcome the seats may be gone, so stay claimed.
+        // After an unknown outcome the seats may be gone, so leave them out.
         if (isDefinitiveStripeRejection(updateError)) {
-          await releaseOrgRemovedSeats(organizationId, claims).catch(
-            (error) => {
-              console.error("Failed to restore removed-member usage:", {
-                error,
-                organizationId,
-              });
-            },
-          );
+          await restoreVacantSeats(organizationId, givenUp).catch((error) => {
+            console.error("Failed to restore vacant seats:", {
+              error,
+              organizationId,
+            });
+          });
         }
 
         const errorMessage =

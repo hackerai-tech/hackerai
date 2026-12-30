@@ -44,13 +44,6 @@ export {
   applyProratedTierChangeBucket,
   calculateTierChangeCredits,
   initProratedBucket,
-  getTeamMemberUsage,
-  addOrgRemovedUsage,
-  getOrgRemovedSeats,
-  claimOrgRemovedSeats,
-  releaseOrgRemovedSeats,
-  clearOrgRemovedUsage,
-  applyTeamSeatDebt,
   billableCostDollarsToPoints,
   calculateRawModelUsageCostDollars,
   usesCanonicalTokenBilling,
@@ -70,13 +63,27 @@ export {
   type BillingCreditTransitionIdentity,
   type DelinquencyCreditHoldResult,
   type PaidCreditResetResult,
-  type OrgRemovedUsageResetOutcome,
   type AnnualAllowanceScheduleOutcome,
   type TierChangeBucketState,
   type TierChangeCredits,
   type AppliedTierChangeBucket,
   type TierChangeIdentity,
 } from "./token-bucket";
+
+// Re-export Team seat functions
+export {
+  TEAM_SEAT_POINTS,
+  addTeamSeats,
+  getVacantSeats,
+  nextTeamSeat,
+  removeVacantSeats,
+  restoreVacantSeats,
+  startTeamSeatCycle,
+  takeTeamSeats,
+  vacateTeamSeat,
+  type AddedTeamSeats,
+  type VacantSeat,
+} from "./team-seats";
 
 // Re-export sliding window functions
 export {

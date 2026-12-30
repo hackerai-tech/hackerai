@@ -6,12 +6,15 @@ import { api } from "@/convex/_generated/api";
 import Stripe from "stripe";
 import { v5 as uuidv5 } from "uuid";
 import {
+  addTeamSeats,
   freezeRateLimitBucketForDelinquency,
   resetRateLimitBucketAfterPayment,
   restoreAnnualAllowanceSchedule,
   stashTierChangeBucketState,
   applyProratedTierChangeBucket,
-  clearOrgRemovedUsage,
+  startTeamSeatCycle,
+  takeTeamSeats,
+  TEAM_SEAT_POINTS,
 } from "@/lib/rate-limit";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -26,6 +29,7 @@ import {
   type SubscriptionInvoiceLineFacts,
 } from "@/lib/billing/subscription-invoice-reset";
 import { isSeatUsageAdjustmentLine } from "@/lib/billing/seat-reduction-credit";
+import { addedTeamSeats } from "@/lib/billing/team-seat-allowance";
 import {
   priceBillingInterval,
   subscriptionMrrDollars,
@@ -1483,6 +1487,36 @@ function observePaymentRiskShadow(invoice: Stripe.Invoice): void {
   );
 }
 
+/**
+ * Record seats bought partway through a period with the included usage their
+ * prorated price paid for. Repeat deliveries change nothing.
+ */
+async function recordAddedTeamSeats(
+  invoice: Stripe.Invoice,
+  subscription: Stripe.Subscription,
+  orgId: string,
+  memberUserIds: string[],
+): Promise<void> {
+  const item = subscription.items.data[0];
+  if (!item || item.current_period_end * 1000 <= Date.now()) return;
+
+  const added = addedTeamSeats(
+    (await invoiceLineItems(invoice)).map(invoiceLineFacts),
+    {
+      priceId: item.price.id,
+      isYearly: priceBillingInterval(item.price) === "year",
+      periodStartMs: item.current_period_start * 1000,
+      periodEndMs: item.current_period_end * 1000,
+    },
+    TEAM_SEAT_POINTS,
+  );
+  if (!added) return;
+
+  // Members who have not sent a request yet are on the seats bought earlier.
+  await takeTeamSeats(orgId, memberUserIds);
+  await addTeamSeats(orgId, invoice.id, added);
+}
+
 async function handleInvoicePaid(
   invoice: Stripe.Invoice,
   stripeEventId: string,
@@ -1633,6 +1667,17 @@ async function handleInvoicePaid(
         reconciliation: pauseResume,
       });
     }
+  }
+
+  // Seats stay bought when another change has already replaced this invoice as
+  // the latest one.
+  if (
+    tier === "team" &&
+    orgId &&
+    isEntitledSubscription &&
+    resetMode.mode === "subscription_update_proration"
+  ) {
+    await recordAddedTeamSeats(invoice, subscription, orgId, userIds);
   }
 
   if (!isEntitledSubscription || !isCurrentInvoice) {
@@ -1849,16 +1894,20 @@ async function handleInvoicePaid(
   const paidTransitionAtMs = invoice.status_transitions?.paid_at
     ? invoice.status_transitions.paid_at * 1000
     : eventOccurredAtMs;
-  // Clear prior-cycle team seat debt atomically before resetting member
-  // buckets. If this step fails and Stripe retries, no member has received
-  // new-cycle credits yet; once it commits, the persisted invoice marker
-  // ensures retries or concurrent deliveries never clear new-cycle debt.
+  // Forget the seats vacated last cycle before resetting member buckets. If
+  // this step fails and Stripe retries, no member has received new-cycle
+  // credits yet; once it commits, the persisted invoice marker ensures retries
+  // or concurrent deliveries never forget seats vacated in the new cycle.
   if (tier === "team" && orgId) {
-    await clearOrgRemovedUsage(orgId, {
-      subscriptionId,
-      invoiceId: invoice.id,
-      occurredAtMs: paidTransitionAtMs,
-    });
+    await startTeamSeatCycle(
+      orgId,
+      {
+        subscriptionId,
+        invoiceId: invoice.id,
+        occurredAtMs: paidTransitionAtMs,
+      },
+      usagePeriodEnd,
+    );
   }
   const resetResults = await Promise.all(
     userIds.map((uid) =>

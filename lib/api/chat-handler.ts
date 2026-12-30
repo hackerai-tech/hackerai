@@ -22,6 +22,7 @@ import {
   enforceRegionalSubscriptionFirst,
   subscriptionFirstCountryFromRequest,
 } from "@/lib/experiments/regional-subscription-first.server";
+import { ensureTeamSeat } from "@/lib/billing/team-seat-admission";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
 import {
@@ -453,6 +454,9 @@ export const createChatHandler = () => {
         country: subscriptionFirstCountryFromRequest(req),
         surface: "ask",
       });
+      if (subscription === "team" && organizationId) {
+        await ensureTeamSeat(userId, organizationId);
+      }
       usageRefundTracker.setUser(userId, subscription, organizationId);
       assertChatModeAccess({ mode, subscription });
       if (deferredRegenerateAssistantIds && subscription !== "free") {

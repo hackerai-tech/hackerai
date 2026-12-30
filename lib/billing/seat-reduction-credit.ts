@@ -1,11 +1,11 @@
 import type Stripe from "stripe";
-import type {
-  RemovedSeatClaim,
-  RemovedSeatUsage,
-} from "@/lib/rate-limit/token-bucket";
+import {
+  type SeatBillingPeriod,
+  seatUsageCycleMs,
+  TIMED_USAGE_CYCLE_MS,
+} from "@/lib/billing/team-seat-allowance";
+import type { VacantSeat } from "@/lib/rate-limit/team-seats";
 
-/** Included usage that no paid renewal refreshes, as on yearly plans. */
-const TIMED_USAGE_CYCLE_MS = 30 * 24 * 60 * 60 * 1000;
 const SEAT_USAGE_ADJUSTMENT = "seat_usage_adjustment";
 
 /** Identifies the adjustment line added next to a seat credit. */
@@ -24,15 +24,12 @@ export const isSeatUsageAdjustmentLine = (line: {
   metadata?: Stripe.Metadata | null;
 }): boolean => line.metadata?.type === SEAT_USAGE_ADJUSTMENT;
 
-type SeatReductionInput = {
+type SeatReductionInput = SeatBillingPeriod & {
   seatsRemoved: number;
   /** Seats without a current member, including any held for an invitation. */
   vacantSeats: number;
-  /** What departed members, none of them current, used on vacant seats. */
-  removedSeats: RemovedSeatUsage[];
-  isYearly: boolean;
-  periodStartMs: number;
-  periodEndMs: number;
+  /** The vacant seats that have less than a full allowance left. */
+  usedSeats: VacantSeat[];
   nowMs: number;
   /** Included usage one seat receives per usage cycle. */
   seatAllowancePoints: number;
@@ -41,14 +38,14 @@ type SeatReductionInput = {
 export type SeatReductionPricing = {
   /** Part of Stripe's time-based credit to withhold, from 0 to 1. */
   withheldShare: number;
-  /** Departed members' seats this reduction gives up. */
-  claims: RemovedSeatClaim[];
+  /** The used seats this reduction gives up. */
+  givenUp: VacantSeat[];
 };
 
 /**
- * Stripe credits removed seats for the time left in the billing period. When a
- * departed member used more of a seat's included usage than the elapsed time
- * paid for, withhold the difference so the credit covers only what is unused.
+ * Stripe credits removed seats for the time left in the billing period. When
+ * more of a seat's included usage is gone than the elapsed time paid for,
+ * withhold the difference so the credit covers only what is unused.
  *
  * Each seat is priced on its own and the least used seats go first, so the
  * total is the same whether seats are removed together or one at a time.
@@ -56,36 +53,36 @@ export type SeatReductionPricing = {
 export function priceSeatReduction({
   seatsRemoved,
   vacantSeats,
-  removedSeats,
+  usedSeats,
   isYearly,
   periodStartMs,
   periodEndMs,
   nowMs,
   seatAllowancePoints,
 }: SeatReductionInput): SeatReductionPricing {
-  const cycleMs = isYearly ? TIMED_USAGE_CYCLE_MS : periodEndMs - periodStartMs;
+  const cycleMs = seatUsageCycleMs({ isYearly, periodStartMs, periodEndMs });
   // Until a renewal is paid, monthly records may describe the period before it.
-  const isFromEarlierPeriod = (seat: RemovedSeatUsage): boolean =>
+  const isFromEarlierPeriod = (seat: VacantSeat): boolean =>
     seat.usedUntilMs <= periodStartMs ||
-    (seat.refreshesAtMs !== undefined &&
+    (seat.refreshesAtMs > 0 &&
       seat.refreshesAtMs - TIMED_USAGE_CYCLE_MS < periodStartMs);
-  const withheldMs = (seat: RemovedSeatUsage): number => {
+  const withheldMs = (seat: VacantSeat): number => {
     if (!isYearly && isFromEarlierPeriod(seat)) return 0;
     // Without a known yearly refresh, give the full time-based credit.
     const cycleEndMs = isYearly
-      ? Math.min(seat.refreshesAtMs ?? nowMs, periodEndMs)
+      ? Math.min(seat.refreshesAtMs || nowMs, periodEndMs)
       : periodEndMs;
-    const unusedMs =
-      (1 - Math.min(1, seat.usedPoints / seatAllowancePoints)) * cycleMs;
+    const unusedMs = (seat.remainingPoints / seatAllowancePoints) * cycleMs;
     return Math.max(0, cycleEndMs - nowMs - unusedMs);
   };
 
-  const unusedSeats = Math.max(0, vacantSeats - removedSeats.length);
-  const givenUp = removedSeats
+  const unusedSeats = Math.max(0, vacantSeats - usedSeats.length);
+  const givenUp = usedSeats
     .map((seat) => ({ seat, withheldMs: withheldMs(seat) }))
     .sort(
       (a, b) =>
-        a.withheldMs - b.withheldMs || a.seat.usedPoints - b.seat.usedPoints,
+        a.withheldMs - b.withheldMs ||
+        b.seat.remainingPoints - a.seat.remainingPoints,
     )
     .slice(0, Math.max(0, seatsRemoved - unusedSeats));
 
@@ -94,14 +91,7 @@ export function priceSeatReduction({
   return {
     withheldShare:
       timeLeftMs > 0 ? Math.min(1, totalWithheldMs / timeLeftMs) : 0,
-    claims: givenUp.map(({ seat, withheldMs }) => ({
-      userId: seat.userId,
-      usedPoints: seat.usedPoints,
-      settledPoints: Math.min(
-        seat.usedPoints,
-        Math.round((seatAllowancePoints * withheldMs) / cycleMs),
-      ),
-    })),
+    givenUp: givenUp.map(({ seat }) => seat),
   };
 }
 

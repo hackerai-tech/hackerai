@@ -27,6 +27,11 @@ jest.mock("@/lib/experiments/regional-subscription-first.server", () => ({
   subscriptionFirstCountryFromRequest: () => undefined,
 }));
 
+const mockEnsureTeamSeat = jest.fn();
+jest.mock("@/lib/billing/team-seat-admission", () => ({
+  ensureTeamSeat: (...args: unknown[]) => mockEnsureTeamSeat(...args),
+}));
+
 const mockGetFeatureFlagResult = jest.fn();
 jest.mock("@/app/posthog", () => ({
   __esModule: true,
@@ -348,6 +353,29 @@ function arrangeAdmittedFreeAsk() {
     throw PROVIDER_NOT_STARTED;
   });
 }
+
+describe("Team seat on the Ask route", () => {
+  beforeEach(arrangeAdmittedFreeAsk);
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("starts nothing for someone the Team removed", async () => {
+    mockGetUserIDAndPro.mockResolvedValue({
+      userId: "user_removed",
+      subscription: "team",
+      organizationId: "org_team",
+    });
+    mockEnsureTeamSeat.mockRejectedValueOnce(
+      new ChatSDKError("forbidden:chat", "No longer a member"),
+    );
+
+    expect((await send()).status).toBe(403);
+    expect(mockEnsureTeamSeat).toHaveBeenCalledWith("user_removed", "org_team");
+    expectNoQuotaOrModelWork();
+  });
+});
 
 describe("client continuation flags on the Ask route", () => {
   beforeEach(arrangeAdmittedFreeAsk);
