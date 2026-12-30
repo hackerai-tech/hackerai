@@ -326,35 +326,44 @@ export function sanitizeProcessDisplayName(raw: string): string {
   if (!tokens) return "process";
 
   let candidate = "";
-  let prevToken = "";
+  let sawFlagAfterWrapper = false;
   for (const token of tokens) {
     if (!token) continue;
     if (ENV_ASSIGNMENT_TOKEN.test(token)) {
-      prevToken = token;
       continue;
     }
     if (token.startsWith("-")) {
-      prevToken = token;
+      if (candidate) {
+        // Wrapper flags can take a separate value argument (e.g. `sudo -p secret`,
+        // `env -S 'cmd ...'`, `timeout -s KILL 30`). Return the wrapper safely
+        // instead of guessing whether the next token is a flag value or binary.
+        sawFlagAfterWrapper = true;
+      }
       continue;
     }
     if (token.includes("://")) {
-      prevToken = token;
       continue;
     }
-    // Reject quoted multi-word command strings (e.g. `env -S 'curl --user ...'`)
-    // so arguments and embedded secrets can never be concatenated into displayName.
+    if (/\s/.test(token)) {
+      return candidate || "process";
+    }
+    // Wrapper option values (such as `timeout 30 python3` or `sudo -p secret`)
+    // must never be returned as executable display names.
     if (
-      /\s/.test(token) ||
-      (prevToken === "-S" && candidate.toLowerCase() === "env")
+      sawFlagAfterWrapper ||
+      (candidate.toLowerCase() === "timeout" &&
+        /^\d+(?:\.\d+)?[smhd]?$/i.test(token))
     ) {
-      return "process";
+      if (candidate.toLowerCase() === "timeout" && !sawFlagAfterWrapper) {
+        continue;
+      }
+      return candidate || "process";
     }
     const base = token.split(/[\\/]/).pop() ?? "";
     const cleaned = base
       .replace(/^['"`(]+|['"`),;]+$/g, "")
       .replace(SAFE_PROCESS_NAME_CHARS, "")
       .slice(0, 32);
-    prevToken = token;
     if (!cleaned) continue;
     if (SHELL_WRAPPER_NAMES.has(cleaned.toLowerCase())) {
       candidate = cleaned;

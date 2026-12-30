@@ -583,6 +583,16 @@ export async function readWorkspaceHealthCompanionState(
               ),
             )
           : procStored.observedAtMs;
+      const droppedCount = Math.max(
+        0,
+        procStored.items.length - freshItems.length,
+      );
+      const rawTotal =
+        parsePositiveInt(procStored.totalCount) ?? procStored.items.length;
+      const adjustedTotal =
+        freshItems.length > 0
+          ? Math.max(freshItems.length, rawTotal - droppedCount)
+          : rawTotal;
       processSnapshot = {
         observedAtMs: effectiveObservedAtMs,
         scope: procStored.scope,
@@ -608,8 +618,7 @@ export async function readWorkspaceHealthCompanionState(
             ? { startedAtMs: parsePositiveInt(item.startedAtMs)! }
             : {}),
         })),
-        totalCount:
-          parsePositiveInt(procStored.totalCount) ?? procStored.items.length,
+        totalCount: adjustedTotal,
       };
     }
 
