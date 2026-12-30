@@ -678,9 +678,12 @@ describe("useServerMessageQueue", () => {
           },
         ];
         const { result } = render();
+        act(() => {
+          jest.advanceTimersByTime(2 * 60 * 1000 - 100);
+        });
         expect(result.current.messageQueue[0].dispatching).toBe(true);
         act(() => {
-          jest.advanceTimersByTime(2 * 60 * 1000 + 100);
+          jest.advanceTimersByTime(200);
         });
         expect(result.current.messageQueue[0].dispatching).toBeUndefined();
         expect(jest.getTimerCount()).toBe(0);
@@ -689,6 +692,38 @@ describe("useServerMessageQueue", () => {
       }
     },
   );
+
+  it("does not keep Sending for longer when a fast clock is corrected", () => {
+    jest.useFakeTimers();
+    try {
+      const serverNow = 1_000_000;
+      jest.setSystemTime(serverNow + 10 * 60 * 1000);
+      mockRows = [
+        {
+          id: "a",
+          text: "Sent by the server",
+          sentAt: 1,
+          fromSteer: false,
+          dispatchClaimedAt: serverNow,
+        },
+      ];
+      const { result, rerender } = render();
+      expect(result.current.messageQueue[0].dispatching).toBe(true);
+      act(() => {
+        jest.advanceTimersByTime(10_000);
+      });
+      jest.setSystemTime(serverNow + 10_000);
+      mockRows = [...mockRows];
+      rerender();
+      act(() => {
+        jest.advanceTimersByTime(110_000 + 100);
+      });
+      expect(result.current.messageQueue[0].dispatching).toBeUndefined();
+      expect(jest.getTimerCount()).toBe(0);
+    } finally {
+      jest.useRealTimers();
+    }
+  });
 
   it("still clears Sending when the claim expires between render and effect", () => {
     jest.useFakeTimers();

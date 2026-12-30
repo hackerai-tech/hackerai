@@ -363,6 +363,7 @@ export function useServerMessageQueue({
   // When each server send's claim ends on this device's clock. The server
   // lists only live claims, so one that looks over or not yet started here
   // means this clock is wrong. It then gets a full lease from its first sight.
+  // A deadline further away than one lease means the clock was set back since.
   const claimsRef = useRef(
     new Map<string, { claimedAt: number; endsAt: number }>(),
   );
@@ -371,7 +372,10 @@ export function useServerMessageQueue({
       const claimedAt = row.dispatchClaimedAt;
       if (claimedAt === undefined) return 0;
       let claim = claimsRef.current.get(row.id);
-      if (claim?.claimedAt !== claimedAt) {
+      if (
+        claim?.claimedAt !== claimedAt ||
+        claim.endsAt - now > QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS
+      ) {
         const age = now - claimedAt;
         const clockAgrees =
           age >= 0 && age < QUEUED_MESSAGE_DISPATCH_CLAIM_TTL_MS;
