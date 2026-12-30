@@ -79,6 +79,12 @@ type RetentionScan = {
   laterValidRecords: number;
   stopReads: AbortController;
   afterStopRefusal?: { reads: number; validRecords: number };
+  /** Set by the first stop-refused removal. Measures only; never gates work. */
+  removeStop?: {
+    firstCommandId: string;
+    laterRemovals: number;
+    laterResolved: number;
+  };
 };
 
 function desktopPathFailureId(sandbox: AnySandbox, error: unknown) {
@@ -371,6 +377,30 @@ export function createTerminalRecordStore(
     }
   };
 
+  const removeNativeRecord = async (
+    session: string,
+    scan: RetentionScan,
+  ): Promise<void> => {
+    // Snapshot at removal start so an in-flight peer cannot count as later work.
+    const priorStop = scan.removeStop;
+    if (priorStop) priorStop.laterRemovals++;
+    try {
+      await files.remove(pathFor(session));
+      if (priorStop) priorStop.laterResolved++;
+    } catch (error) {
+      if (!scan.removeStop && desktopStopUnconfirmedFailure(sandbox, error)) {
+        const firstCommandId = desktopPathFailureId(sandbox, error);
+        if (firstCommandId)
+          scan.removeStop = {
+            firstCommandId,
+            laterRemovals: 0,
+            laterResolved: 0,
+          };
+      }
+      throw error;
+    }
+  };
+
   return {
     /** Keep server logging behind the adapter used by the shared session manager. */
     reportCheckpointIssue(issue: RecordCheckpointIssue): void {
@@ -620,7 +650,7 @@ export function createTerminalRecordStore(
                   directory,
                   pathFor(r.session),
                 )
-              : files.remove(pathFor(r.session)),
+              : removeNativeRecord(r.session, scan),
           signal,
         );
         fallbackOutcome = "success";
@@ -646,6 +676,18 @@ export function createTerminalRecordStore(
                 valid_records_after_stop_refusal_v1:
                   scan.afterStopRefusal.validRecords,
               }),
+            });
+          } catch {
+            // Optional summary must not affect cleanup or its existing metrics.
+          }
+        }
+        if (scan.removeStop) {
+          try {
+            phLogger.info("terminal_retention_remove_stop", {
+              diagnostic_version: 1,
+              first_command_id: scan.removeStop.firstCommandId,
+              later_removals: scan.removeStop.laterRemovals,
+              later_resolved: scan.removeStop.laterResolved,
             });
           } catch {
             // Optional summary must not affect cleanup or its existing metrics.
