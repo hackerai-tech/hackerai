@@ -441,6 +441,25 @@ const reportToolSucceeded = (part: MessagePart) => {
   );
 };
 
+/** A refused command never ran. One that ran and exited with an error did. */
+const commandWasRefused = (part: MessagePart) => {
+  const { state, output } = part as {
+    state?: unknown;
+    output?: { result?: { approvalDenied?: unknown } | null } | null;
+  };
+  return state === "output-denied" || output?.result?.approvalDenied === true;
+};
+
+/** Whether the completed wording would claim something that did not happen. */
+const toolWasOnlyAttempted = (
+  category: CompletedToolSummaryCategory,
+  part: MessagePart,
+) => {
+  if (isReportCategory(category)) return !reportToolSucceeded(part);
+  if (category === "edit") return toolPartHasKnownFailure(part);
+  return category === "command" && commandWasRefused(part);
+};
+
 const toolSummaryPhrase = (
   category: CompletedToolSummaryCategory,
   count: number,
@@ -477,7 +496,13 @@ const toolSummaryPhrase = (
     case "browse":
       return plural ? "opened pages" : "opened a page";
     case "command":
-      return plural ? "ran commands" : "ran a command";
+      return succeeded
+        ? plural
+          ? "ran commands"
+          : "ran a command"
+        : plural
+          ? "attempted to run commands"
+          : "attempted to run a command";
     case "delete":
       return plural ? "deleted files" : "deleted a file";
     case "download":
@@ -485,7 +510,13 @@ const toolSummaryPhrase = (
     case "read":
       return plural ? "read files" : "read a file";
     case "edit":
-      return plural ? "edited files" : "edited a file";
+      return succeeded
+        ? plural
+          ? "edited files"
+          : "edited a file"
+        : plural
+          ? "attempted to edit files"
+          : "attempted to edit a file";
     case "search":
       return "searched the web";
     case "request":
@@ -535,8 +566,7 @@ export function summarizeCompletedToolActivities(
   for (const activity of activities) {
     const category = toolSummaryCategory(activity.part);
     const count = counts.get(category) ?? { completed: 0, attempted: 0 };
-    if (isReportCategory(category) && !reportToolSucceeded(activity.part))
-      count.attempted += 1;
+    if (toolWasOnlyAttempted(category, activity.part)) count.attempted += 1;
     else count.completed += 1;
     counts.set(category, count);
   }
