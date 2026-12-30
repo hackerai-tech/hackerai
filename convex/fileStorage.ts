@@ -502,6 +502,7 @@ export const createPendingS3File = internalMutation({
       size: args.size,
       file_token_size: 0,
       is_attached: false,
+      ref_tracked: true,
       upload_reservation_id: await ctx.db.insert("file_upload_reservations", {
         user_id: args.userId,
       }),
@@ -610,6 +611,7 @@ export const saveFileToDb = internalMutation({
       file_token_size: args.fileTokenSize,
       content: args.content,
       is_attached: false,
+      ref_tracked: true,
       ...(args.imageValidated !== undefined
         ? { image_validated: args.imageValidated }
         : {}),

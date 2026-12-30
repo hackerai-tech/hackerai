@@ -1229,6 +1229,8 @@ describe("userDeletion", () => {
     ).toBeTruthy();
     expect(row(tables, "feedback", "feedback-other")).toBeTruthy();
     expect(row(tables, "files", "file-other")).toBeTruthy();
+    expect(row(tables, "message_file_refs", "file-ref-user")).toBeUndefined();
+    expect(row(tables, "message_file_refs", "file-ref-other")).toBeTruthy();
     expect(row(tables, "subscription_pauses", "pause-user")).toBeUndefined();
     expect(row(tables, "subscription_pauses", "pause-other")).toBeTruthy();
     expect(

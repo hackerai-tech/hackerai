@@ -81,12 +81,17 @@ async function savedChat() {
     ctx,
     tables: fake.tables,
     save,
-    upload: (name: string, createdAt?: number) =>
+    upload: (
+      name: string,
+      createdAt?: number,
+      options?: { legacy?: boolean },
+    ) =>
       fake.db.insert("files", {
         user_id: OWNER,
         name,
         s3_key: name,
         is_attached: false,
+        ...(options?.legacy ? {} : { ref_tracked: true }),
         file_token_size: 1,
         ...(createdAt === undefined ? {} : { _creationTime: createdAt }),
       }),
@@ -311,7 +316,9 @@ it("preserves files across multi-hop tracked branches in any edit or delete orde
 it("preserves legacy chained-branch files when the middle branch drops a file and either the deepest branch or root is deleted", async () => {
   // Case A: deepest legacy branch M2 deleted first after middle branch M1 dropped F; M0 still uses F.
   const chatA = await savedChat();
-  const fileA = await chatA.upload("legacy-report-a");
+  const fileA = await chatA.upload("legacy-report-a", undefined, {
+    legacy: true,
+  });
   await chatA.ctx.db.patch(fileA, { is_attached: true }); // Legacy untracked file (ref_tracked unset)
   await chatA.ctx.db.insert("messages", {
     id: "m0",
@@ -360,7 +367,9 @@ it("preserves legacy chained-branch files when the middle branch drops a file an
 
   // Case B: middle legacy branch M1 dropped F, then root M0 is deleted while grandchild M2 still uses F.
   const chatB = await savedChat();
-  const fileB = await chatB.upload("legacy-report-b");
+  const fileB = await chatB.upload("legacy-report-b", undefined, {
+    legacy: true,
+  });
   await chatB.ctx.db.patch(fileB, { is_attached: true }); // Legacy untracked file
   await chatB.ctx.db.insert("messages", {
     id: "m0",
@@ -410,7 +419,9 @@ it("preserves legacy chained-branch files when the middle branch drops a file an
 
 it("fails safe within the legacy byte budget on large branched messages without reading the full set", async () => {
   const chat = await savedChat();
-  const reportId = await chat.upload("large-legacy-report");
+  const reportId = await chat.upload("large-legacy-report", undefined, {
+    legacy: true,
+  });
   await chat.ctx.db.patch(reportId, { is_attached: true }); // Legacy untracked file
   await chat.ctx.db.insert("messages", {
     id: "root-msg",
@@ -441,4 +452,102 @@ it("fails safe within the legacy byte budget on large branched messages without 
   await run(deleteChat, chat.ctx, { chatId: "original" });
   expect(chat.fileNames()).toEqual(["large-legacy-report"]);
   expect(chat.deletedObjects()).toEqual([]);
+});
+
+it("keeps unattached legacy previews on the conservative path across saveMessage and branch deletion", async () => {
+  const chat = await savedChat();
+  const legacyFileId = await chat.upload(
+    "legacy-unattached-preview",
+    undefined,
+    {
+      legacy: true,
+    },
+  );
+  // Legacy assistant already references the unattached preview without a ref row.
+  await chat.ctx.db.insert("messages", {
+    id: "legacy-orig-assistant",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "legacy preview" }],
+    file_ids: [legacyFileId],
+    update_time: 1,
+  });
+  await chat.ctx.db.insert("chats", {
+    id: "branch-legacy",
+    title: "Branch",
+    user_id: OWNER,
+    update_time: 2,
+  });
+  await chat.ctx.db.insert("messages", {
+    id: "branch-copy-msg",
+    chat_id: "branch-legacy",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "text", text: "copied" }],
+    source_message_id: "legacy-orig-assistant",
+    update_time: 2,
+  });
+
+  // Saving the legacy unattached file onto the copied message must NOT set ref_tracked: true.
+  await run(saveMessage, chat.ctx, {
+    serviceKey: "service",
+    id: "branch-copy-msg",
+    chatId: "branch-legacy",
+    userId: OWNER,
+    role: "user",
+    parts: [{ type: "file", fileId: legacyFileId }],
+    fileIds: [legacyFileId],
+  });
+
+  const patched = await chat.ctx.db.get(legacyFileId);
+  expect(patched.is_attached).toBe(true);
+  expect(patched.ref_tracked).toBeUndefined();
+
+  await run(deleteChat, chat.ctx, { chatId: "branch-legacy" });
+  expect(chat.fileNames()).toEqual(["legacy-unattached-preview"]);
+  expect(chat.deletedObjects()).toEqual([]);
+});
+
+it("drops a deleted message's reference rows even for files protected from physical deletion", async () => {
+  const { filterUnreferencedMessageFileIds } =
+    await import("../lib/messageFileReferences");
+  const chat = await savedChat();
+  const sharedFileId = await chat.upload("shared-answer-report");
+  await run(saveMessage, chat.ctx, {
+    serviceKey: "service",
+    id: "old-answer",
+    chatId: "original",
+    userId: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "old" }],
+    fileIds: [sharedFileId],
+  });
+  await run(saveMessage, chat.ctx, {
+    serviceKey: "service",
+    id: "new-answer",
+    chatId: "original",
+    userId: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "new" }],
+    fileIds: [sharedFileId],
+  });
+
+  const oldMsg = chat.tables.messages.find((m: any) => m.id === "old-answer");
+  // Simulate deleteTrailingResponseChain excluding sharedFileId as protected (empty candidates).
+  const unreferencedOld = await filterUnreferencedMessageFileIds(
+    chat.ctx,
+    oldMsg,
+    [],
+  );
+  expect(unreferencedOld).toEqual([]);
+  // Old answer's reference row is removed immediately; only new-answer's row remains.
+  expect(chat.tables.message_file_refs.map((r: any) => r.message_id)).toEqual([
+    "new-answer",
+  ]);
+
+  // Now deleting the chat deletes the file because no stale ref row remains.
+  await run(deleteChat, chat.ctx, { chatId: "original" });
+  expect(chat.fileNames()).toEqual([]);
+  expect(chat.deletedObjects()).toEqual(["shared-answer-report"]);
 });

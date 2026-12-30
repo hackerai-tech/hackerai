@@ -975,7 +975,6 @@ export const saveMessage = mutation({
                 failureStage = "patch_existing_message_file_attachment";
                 await ctx.db.patch(file._id, {
                   is_attached: true,
-                  ref_tracked: true,
                 });
               }
             }
@@ -1263,7 +1262,6 @@ export const saveMessage = mutation({
           failureStage = "patch_new_message_file_attachment";
           await ctx.db.patch(file._id, {
             is_attached: true,
-            ref_tracked: true,
           });
         }
       }
