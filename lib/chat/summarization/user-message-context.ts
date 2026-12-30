@@ -114,13 +114,15 @@ const PLATFORM_AUTHORIZATION_BLOCK_PATTERN =
   /<platform_authorization(?:\s[^>]*)?>[\s\S]*?<\/platform_authorization\s*>/gi;
 
 /**
- * Strip platform-appended reminder and authorization blocks from model-side
- * user text before exact comparison with untouched UI user entries.
+ * Strip platform-appended reminder and authorization blocks and collapse
+ * whitespace before exact comparison so injected suffixes or literal markup do
+ * not break matching while keeping untouched UI text in the preserved quote.
  */
-const normalizeModelUserTextForMatch = (text: string): string =>
+const normalizeUserTextForMatch = (text: string): string =>
   text
     .replace(SYSTEM_REMINDER_BLOCK_PATTERN, "")
     .replace(PLATFORM_AUTHORIZATION_BLOCK_PATTERN, "")
+    .replace(/\s+/g, " ")
     .trim();
 
 const modelMessageText = (message: ModelMessage): string =>
@@ -361,7 +363,7 @@ export const buildUserMessageContext = (
     for (let i = modelStartIndex; i < modelMessages.length; i++) {
       const message = modelMessages[i];
       if (message.role === "user") {
-        const text = normalizeModelUserTextForMatch(modelMessageText(message));
+        const text = normalizeUserTextForMatch(modelMessageText(message));
         if (text) postCheckpointUserTexts.push(text);
       } else if (message.role === "tool" && Array.isArray(message.content)) {
         for (const part of message.content) {
@@ -388,7 +390,7 @@ export const buildUserMessageContext = (
       for (let j = searchEnd; j > lastBaselineEntryIndex; j--) {
         const entry = entries[j];
         if (entry.id.startsWith("wait:") || baselineIds.has(entry.id)) continue;
-        if (entry.text.trim() === modelText) {
+        if (normalizeUserTextForMatch(entry.text) === modelText) {
           matchedPostCheckpointIndexes.add(j);
           searchEnd = j - 1;
           break;

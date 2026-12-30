@@ -721,4 +721,34 @@ test("matches restored post-checkpoint newest turns with appended system-reminde
       (q: { messageId: string }) => q.messageId,
     ),
   ).toEqual(["scope", "turn-reminder"]);
+
+  // Attachment tag + injected reminder between text and tag, literal
+  // <system-reminder> in user text, and reminder-only synthetic model turn.
+  const withAttachmentAndLiteral = user(
+    "turn-attach-literal",
+    "Check <system-reminder>literal</system-reminder> report\n<attachment>scan.txt</attachment>",
+  );
+  const attachContext = buildUserMessageContext(
+    [scope, withAttachmentAndLiteral],
+    [
+      {
+        role: "user",
+        content: `<context_summary>\n${appendUserMessageContext("Restored checkpoint", checkpoint)}\n</context_summary>`,
+      },
+      {
+        role: "user",
+        content: "<system-reminder>Standalone reminder only.</system-reminder>",
+      },
+      {
+        role: "user",
+        content:
+          "Check <system-reminder>literal</system-reminder> report\n\n<system-reminder>Injected reminder.</system-reminder>\n\n<attachment>scan.txt</attachment>",
+      },
+    ],
+  );
+  const parsedAttach = read(attachContext);
+  expect(parsedAttach.messageId).toBe("turn-attach-literal");
+  expect(parsedAttach.text).toBe(
+    "Check <system-reminder>literal</system-reminder> report\n<attachment>scan.txt</attachment>",
+  );
 });
