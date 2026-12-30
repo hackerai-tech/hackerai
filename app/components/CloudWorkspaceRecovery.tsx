@@ -3,6 +3,7 @@ import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { ExternalLink, LifeBuoy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
+import { anyAbortSignal } from "@/lib/utils/any-abort-signal";
 import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { openIntercomSupportMessage } from "@/lib/intercom/client";
 import type { RecoveryView } from "@/lib/cloud-recovery/service";
@@ -108,7 +109,7 @@ export function CloudWorkspaceRecovery({
         const response = await fetch("/api/sandbox/recovery", {
           cache: "no-store",
           signal: signal
-            ? AbortSignal.any([signal, AbortSignal.timeout(20000)])
+            ? anyAbortSignal([signal, AbortSignal.timeout(20000)])
             : AbortSignal.timeout(20000),
         });
         if (!response.ok) throw new Error("Recovery status unavailable");

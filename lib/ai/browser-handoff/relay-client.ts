@@ -1,3 +1,5 @@
+import { anyAbortSignal } from "@/lib/utils/any-abort-signal";
+
 export type RelayFrame = {
   image: string;
   width: number;
@@ -15,7 +17,7 @@ export async function readBrowserRelay(
   onReady: () => void,
 ) {
   const connection = new AbortController();
-  const connectionSignal = AbortSignal.any([signal, connection.signal]);
+  const connectionSignal = anyAbortSignal([signal, connection.signal]);
   let idleTimer: ReturnType<typeof setTimeout>;
   const resetDeadline = () => {
     clearTimeout(idleTimer);
