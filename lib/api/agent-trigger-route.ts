@@ -1380,6 +1380,7 @@ export const createAgentTriggerPost = ({
           toTaskNetworkExperimentArm,
         } = await import("@/lib/cloud-network/task-flag");
         const {
+          assertDestinationWithinLimits,
           computeOpaqueTaskKey,
           isIsolatedTaskNetworkMode,
           normalizeTaskNetworkPolicy,
@@ -1534,10 +1535,28 @@ export const createAgentTriggerPost = ({
           if (isIsolatedTaskNetworkMode(normalizedPolicy.mode)) {
             const taskKey =
               ownedStoredNetwork?.taskKey ?? computeOpaqueTaskKey(chatId);
+            // Revalidate previously approved destinations against the fresh
+            // workspace and managed-egress limits so narrowed workspace rules
+            // immediately revoke out-of-bounds approvals on follow-up runs.
+            const revalidatedPriorApprovals = (
+              ownedStoredNetwork?.approvedDestinations ?? []
+            ).flatMap((dest) => {
+              try {
+                return [
+                  assertDestinationWithinLimits(
+                    dest,
+                    workspacePolicySnapshot,
+                    managedEgress,
+                  ),
+                ];
+              } catch {
+                return [];
+              }
+            });
             const approvedDestinations = [
               ...new Set([
                 ...normalizedPolicy.allow,
-                ...(ownedStoredNetwork?.approvedDestinations ?? []),
+                ...revalidatedPriorApprovals,
               ]),
             ].sort();
             const deniedDestinations =

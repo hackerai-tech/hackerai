@@ -86,7 +86,8 @@ export type CloudTaskNetworkController = {
   receiveStreamApproval: (approval: PendingTaskNetworkApprovalView) => void;
 };
 
-const MAX_TRANSIENT_POLL_FAILURES = 8;
+const BASE_POLL_INTERVAL_MS = 4_000;
+const MAX_POLL_BACKOFF_MS = 30_000;
 
 function utcDayKey(nowMs = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -157,7 +158,10 @@ export function useCloudTaskNetwork(args: {
 
   const exposedDayRef = useRef<string | null>(null);
   const activeChatIdRef = useRef<string | null | undefined>(chatId);
-  const requestSeqRef = useRef(0);
+  const chatScopeSeqRef = useRef(0);
+  const refreshSeqRef = useRef(0);
+  const selectSeqRef = useRef(0);
+  const decisionSeqRef = useRef(0);
   const transientErrorCountRef = useRef(0);
 
   const resetChatOwnedState = useCallback(() => {
@@ -181,9 +185,12 @@ export function useCloudTaskNetwork(args: {
   const refresh = useCallback(async () => {
     if (!isPaidCloudAgent) return;
     const reqChatId = chatId;
-    const reqSeq = ++requestSeqRef.current;
+    const reqScope = chatScopeSeqRef.current;
+    const reqSeq = ++refreshSeqRef.current;
     const isStale = () =>
-      activeChatIdRef.current !== reqChatId || requestSeqRef.current !== reqSeq;
+      activeChatIdRef.current !== reqChatId ||
+      chatScopeSeqRef.current !== reqScope ||
+      refreshSeqRef.current !== reqSeq;
 
     setLoading(true);
     try {
@@ -201,7 +208,7 @@ export function useCloudTaskNetwork(args: {
           setEnabled(false);
         } else {
           // Transient availability failure (5xx / 429): keep current `enabled`
-          // state so active Ask-mode polling can recover on subsequent ticks.
+          // state so active Ask-mode polling can recover with bounded backoff.
           transientErrorCountRef.current += 1;
         }
         return;
@@ -252,7 +259,7 @@ export function useCloudTaskNetwork(args: {
       );
     } catch {
       if (!isStale()) {
-        // Transient network error: preserve `enabled` for bounded poll retries.
+        // Transient network error: preserve `enabled` for bounded backoff retries.
         transientErrorCountRef.current += 1;
       }
     } finally {
@@ -264,7 +271,10 @@ export function useCloudTaskNetwork(args: {
 
   useEffect(() => {
     activeChatIdRef.current = chatId;
-    requestSeqRef.current += 1;
+    chatScopeSeqRef.current += 1;
+    refreshSeqRef.current += 1;
+    selectSeqRef.current += 1;
+    decisionSeqRef.current += 1;
     resetChatOwnedState();
     if (!isPaidCloudAgent) {
       setEnabled(false);
@@ -275,7 +285,8 @@ export function useCloudTaskNetwork(args: {
   }, [isPaidCloudAgent, chatId, refresh, resetChatOwnedState]);
 
   // Poll for pending `Ask before connecting` approvals while an isolated
-  // Ask-mode run is actively executing so reload/reconnect always catches up.
+  // Ask-mode run is actively executing. Uses bounded exponential backoff on
+  // transient 5xx/network outages so polling always recovers automatically.
   useEffect(() => {
     if (
       !isPaidCloudAgent ||
@@ -286,13 +297,33 @@ export function useCloudTaskNetwork(args: {
     ) {
       return;
     }
-    const timer = setInterval(() => {
-      if (transientErrorCountRef.current >= MAX_TRANSIENT_POLL_FAILURES) {
-        return;
-      }
-      void refresh();
-    }, 4_000);
-    return () => clearInterval(timer);
+    // Reset any prior backoff when a new generation starts in this chat.
+    transientErrorCountRef.current = 0;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled) return;
+      const failures = transientErrorCountRef.current;
+      const delayMs =
+        failures === 0
+          ? BASE_POLL_INTERVAL_MS
+          : Math.min(
+              MAX_POLL_BACKOFF_MS,
+              BASE_POLL_INTERVAL_MS * 2 ** Math.min(failures, 4),
+            );
+      timer = setTimeout(async () => {
+        if (cancelled) return;
+        await refresh();
+        scheduleNext();
+      }, delayMs);
+    };
+
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, [isPaidCloudAgent, enabled, chatId, isGenerating, policy.mode, refresh]);
 
   // Log visible exposure ONCE per user per UTC day ONLY when actually shown.
@@ -318,10 +349,12 @@ export function useCloudTaskNetwork(args: {
     async (next: TaskNetworkPolicy): Promise<boolean> => {
       if (!isPaidCloudAgent || !enabled || locked) return false;
       const reqChatId = chatId;
-      const reqSeq = ++requestSeqRef.current;
+      const reqScope = chatScopeSeqRef.current;
+      const reqSeq = ++selectSeqRef.current;
       const isStale = () =>
         activeChatIdRef.current !== reqChatId ||
-        requestSeqRef.current !== reqSeq;
+        chatScopeSeqRef.current !== reqScope ||
+        selectSeqRef.current !== reqSeq;
 
       setSaving(true);
       setError(null);
@@ -346,6 +379,8 @@ export function useCloudTaskNetwork(args: {
           setError(data.error ?? "Could not update task network policy.");
           return false;
         }
+        // Invalidate any older in-flight refresh so it cannot overwrite the saved policy.
+        refreshSeqRef.current += 1;
         setPolicy(data.policy ?? next);
         if (data.taskKey) setTaskKey(data.taskKey);
         return true;
@@ -370,10 +405,12 @@ export function useCloudTaskNetwork(args: {
     ): Promise<boolean> => {
       if (!chatId) return false;
       const reqChatId = chatId;
-      const reqSeq = ++requestSeqRef.current;
+      const reqScope = chatScopeSeqRef.current;
+      const reqSeq = ++decisionSeqRef.current;
       const isStale = () =>
         activeChatIdRef.current !== reqChatId ||
-        requestSeqRef.current !== reqSeq;
+        chatScopeSeqRef.current !== reqScope ||
+        decisionSeqRef.current !== reqSeq;
 
       setSubmittingDecision(true);
       setDecisionError(null);
@@ -396,6 +433,8 @@ export function useCloudTaskNetwork(args: {
           await refresh();
           return false;
         }
+        // Invalidate any older in-flight refresh so it cannot resurrect the decided prompt.
+        refreshSeqRef.current += 1;
         setPendingApproval(null);
         if (decision === "approve" && data.destination) {
           setApprovedDestinations((prev) =>

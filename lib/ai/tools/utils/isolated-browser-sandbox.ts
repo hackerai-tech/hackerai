@@ -352,18 +352,22 @@ export class IsolatedBrowserSandboxManager {
       rememberE2BSandboxBilledResources(created, this.resources);
 
       if (prepared.expectedTaskNetwork) {
-        const readback = await created
-          .getInfo({ signal, requestTimeoutMs: 15_000 })
-          .catch(() => null);
-        if (
-          !readback ||
-          !verifyTaskNetworkReadback(
+        let verified = false;
+        try {
+          const readback = await created.getInfo({
+            signal,
+            requestTimeoutMs: 15_000,
+          });
+          verified = verifyTaskNetworkReadback(
             readback.network,
             prepared.expectedTaskNetwork,
             prepared.expectedTaskEgress ?? null,
             cluster.cluster,
-          )
-        ) {
+          );
+        } catch {
+          verified = false;
+        }
+        if (!verified) {
           this.settledRuntimeMs += Math.max(0, this.nowPerf() - createdAtPerf);
           await this.killSandboxFn(created, cluster).catch(() => undefined);
           throw new Error(

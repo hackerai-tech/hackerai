@@ -131,10 +131,13 @@ describe("createTools isolated task sandbox publication and billing", () => {
       },
     );
 
-    // 1. Acquiring the isolated VM publishes it through sandboxManager while
-    // keeping persistent-workspace lease release completely disabled.
+    // 1. Acquiring the isolated VM publishes it through sandboxManager into
+    // current-sandbox state (`getSandbox()`) while keeping persistent-workspace
+    // lease release completely disabled.
+    expect(created.getSandbox()).toBeNull();
     const acquired = await created.ensureSandbox();
     expect(acquired).toBe(fakeSandbox);
+    expect(created.getSandbox()).toBe(fakeSandbox);
     expect(await created.releaseE2BSandboxIdleLease()).toBe(false);
 
     // 2. Task VM billing (1,000 ms) is NOT suppressed by browser VM usage (100 ms).

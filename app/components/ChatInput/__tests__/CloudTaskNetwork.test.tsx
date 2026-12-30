@@ -300,7 +300,7 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
       });
       expect(calls).toBe(1);
 
-      // First poll hits transient 503; polling must stay enabled.
+      // First poll hits transient 503; polling must stay enabled with backoff (8s).
       await act(async () => {
         jest.advanceTimersByTime(4_000);
       });
@@ -308,9 +308,9 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
         expect(calls).toBe(2);
       });
 
-      // Next poll recovers and surfaces the pending approval.
+      // Next poll runs after 8s backoff and recovers with the pending approval.
       await act(async () => {
-        jest.advanceTimersByTime(4_000);
+        jest.advanceTimersByTime(8_000);
       });
       expect(
         await screen.findByTestId("cloud-task-network-approval-prompt"),
@@ -322,6 +322,74 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
     } finally {
       jest.useRealTimers();
     }
+  });
+
+  test("re-enables approval buttons after a failed decision POST triggers refresh", async () => {
+    const user = userEvent.setup();
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (
+        url === "/api/agent/task-network/decision" &&
+        init?.method === "POST"
+      ) {
+        return {
+          ok: false,
+          status: 503,
+          json: async () => ({ error: "Temporary outage" }),
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          enabled: true,
+          workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+          allowedModes: [
+            "workspace_default",
+            "internet",
+            "restricted",
+            "offline",
+            "ask_before_connecting",
+          ],
+          cappedByWorkspace: false,
+          cappedByManagedEgress: false,
+          limitationsCopy:
+            "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+          taskPolicy: {
+            policy: { mode: "ask_before_connecting", allow: [] },
+            locked: true,
+            verified: true,
+            explicitSelection: true,
+            approvedDestinations: [],
+            deniedDestinations: [],
+            taskKey: "tn_dddddddddddddddddddddddd",
+            helpfulnessSampled: false,
+          },
+          pendingApproval: {
+            requestId: "req-retry-1",
+            chatId: "chat-retry-dec",
+            destination: "retry.example.com",
+            destinationKind: "hostname",
+            reason: "Verify retryable decision button",
+            status: "pending",
+            createdAtMs: Date.now() - 1_000,
+            expiresAtMs: Date.now() + 300_000,
+          },
+        }),
+      };
+    });
+
+    render(<Harness chatId="chat-retry-dec" isGenerating hasMessages />);
+
+    const approveBtn = await screen.findByTestId(
+      "cloud-task-network-approve-button",
+    );
+    const denyBtn = screen.getByTestId("cloud-task-network-deny-button");
+    await user.click(approveBtn);
+
+    await waitFor(() => {
+      expect(approveBtn).not.toBeDisabled();
+      expect(denyBtn).not.toBeDisabled();
+    });
   });
 
   test("ignores stale chat A responses after switching to chat B", async () => {

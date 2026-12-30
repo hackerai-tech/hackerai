@@ -852,14 +852,12 @@ export class IsolatedTaskSandboxManager
       };
 
       // If the main sandbox is already live, apply atomic update + readback verify.
-      let mainUpdated = false;
       if (this.sandbox) {
         try {
           await this.sandbox.updateNetwork(nextNetwork, {
             signal: this.options.signal,
             requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
           });
-          mainUpdated = true;
           const readback = await this.sandbox.getInfo({
             signal: this.options.signal,
             requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
@@ -878,11 +876,10 @@ export class IsolatedTaskSandboxManager
             );
           }
         } catch (error) {
-          if (mainUpdated) {
-            await failClosedRestoreOrKillMain();
-          } else {
-            this.verified = false;
-          }
+          // Even when updateNetwork rejects (for example a network timeout after
+          // the provider applied the change), roll back and verify or hard-kill
+          // the running VM so it can never be orphaned with expanded rules.
+          await failClosedRestoreOrKillMain();
           this.recordInfraError();
           trackTaskNetworkApplied({
             userId: this.userId,
@@ -929,7 +926,7 @@ export class IsolatedTaskSandboxManager
           await this.browserSync
             .killOnNetworkFailure?.()
             .catch(() => undefined);
-          if (mainUpdated) {
+          if (this.sandbox) {
             await failClosedRestoreOrKillMain();
           } else {
             this.verified = false;

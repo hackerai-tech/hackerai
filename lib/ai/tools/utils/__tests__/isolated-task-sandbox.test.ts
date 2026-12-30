@@ -605,11 +605,62 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     const failRes = await mgr.expandApprovedDestination("evil.example.com");
     expect(failRes.verified).toBe(false);
     expect(killBrowser).toHaveBeenCalledTimes(1);
-    // Main VM was rolled back so evil.example.com is NOT allowed.
-    expect((mainNetwork.allowOut as string[]) ?? []).not.toContain(
-      "evil.example.com",
-    );
+    // Main VM was rolled back preserving previously granted docs.example.com.
+    expect(mainNetwork.allowOut).toEqual(["docs.example.com"]);
     expect(mgr.getApprovedDestinations()).toEqual(["docs.example.com"]);
+
+    await mgr.cleanup();
+  });
+
+  test("rolls back or kills the running VM when updateNetwork itself rejects", async () => {
+    const killedIds: string[] = [];
+    let currentNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+    };
+    let updateCalls = 0;
+    const createSandbox = jest.fn(async (_t: string, opts: any) => {
+      currentNetwork = { ...opts.network };
+      return {
+        sandboxId: "sbx-reject-update",
+        getInfo: jest.fn(async () => ({
+          metadata: opts.metadata,
+          network: currentNetwork,
+        })),
+        updateNetwork: jest.fn(async (next: any) => {
+          updateCalls += 1;
+          if (updateCalls === 1) {
+            // Simulate provider applying update then timing out before replying.
+            currentNetwork = { ...next };
+            throw new Error("provider timeout after write");
+          }
+          // Rollback also fails so the helper must kill the VM instead of orphaning it.
+          throw new Error("rollback failed");
+        }),
+        kill: jest.fn(async () => {
+          killedIds.push("sbx-reject-update");
+        }),
+      } as any;
+    });
+
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-rej",
+      chatId: "chat-rej",
+      runId: "run-rej",
+      taskKey: "tn_eeeeeeeeeeeeeeeeeeeeeeee",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      workspacePolicy: { mode: "unrestricted", allow: [] },
+      createSandbox,
+      killSandbox: async (sb) => {
+        killedIds.push(sb.sandboxId);
+      },
+    });
+
+    await mgr.getSandbox();
+    const res = await mgr.expandApprovedDestination("api.example.com");
+    expect(res.verified).toBe(false);
+    expect(mgr.isPolicyVerified()).toBe(false);
+    expect(killedIds).toContain("sbx-reject-update");
 
     await mgr.cleanup();
   });
