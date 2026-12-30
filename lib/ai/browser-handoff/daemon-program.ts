@@ -708,6 +708,8 @@ function wrapperReceipt() {
               if (oneHeld) result.g = kept === 1 ? 1 : 2;
               else {
                 result.m = kept === 0 ? 1 : kept < queue.held.size ? 2 : 3;
+                // mk: that same count, only where some (2) of three or four leaves it open.
+                if (result.m === 2 && queue.held.size >= 3) result.mk = kept;
                 // Only if all four existing reads agree on the declaration. No stdin or argv.
                 if (deferOpen && live.stdinEval && receipt.e1 === 2 && latest.e1 === 2) result.e1 = 2;
               }
@@ -1070,6 +1072,9 @@ function finish(code, value) {
     // stdin eval is lower priority than the existing packet, including overlap.
     const stdinEval = value?.e1 === 2;
     if (stdinEval) delete value.e1;
+    // mk is lowest of all: it only refines m and is appended after stdin eval.
+    const multiHeldKept = value?.mk;
+    if (multiHeldKept !== undefined) delete value.mk;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -1111,6 +1116,9 @@ function finish(code, value) {
     if (stdinEval && value?.m !== undefined &&
         Buffer.byteLength(JSON.stringify({ ...value, e1: 2 })) <= 544)
       value = { ...value, e1: 2 };
+    if (multiHeldKept !== undefined && value?.m === 2 &&
+        Buffer.byteLength(JSON.stringify({ ...value, mk: multiHeldKept })) <= 544)
+      value = { ...value, mk: multiHeldKept };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.

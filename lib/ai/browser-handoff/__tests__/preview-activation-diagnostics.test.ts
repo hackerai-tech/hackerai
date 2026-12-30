@@ -1314,9 +1314,10 @@ const LIVE_OTHER_PRECONNECT_KEYS = [
   "capture_live_other_preconnect_held_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // Exclusive to that same live-other scope with none pending (so never beside the code
-// above); the route appends it after that code, last.
+// above); the route appends it after that code, last. The kept count only refines "some".
 const MULTIHELD_PRECONNECT_KEYS = [
   "capture_multiheld_preconnect_overlap_v1",
+  "capture_multiheld_preconnect_kept_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 const EXIT_3_OR_5_CAPTURE_KEYS: ReadonlyArray<string> = [
   "capture_deadline_diagnostic_version",
