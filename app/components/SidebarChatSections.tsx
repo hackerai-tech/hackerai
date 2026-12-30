@@ -56,6 +56,7 @@ import {
   type SidebarChatDragData,
   type SidebarChatDropData,
 } from "./sidebar-chat-drag";
+import { SIDEBAR_STICKY_HEADER_CLASS } from "./sidebar-sticky-header";
 
 interface SidebarChat {
   _id: string;
@@ -124,10 +125,10 @@ function CollapsibleChatSection({
       data-drop-active={isOver ? "true" : undefined}
     >
       <div
-        className={`group/chat-section sticky top-0 z-[3] flex h-9 w-full items-center bg-sidebar py-0.5 ps-2.5 pe-0.5 hover:rounded-[10px] hover:bg-sidebar-accent/40 ${
+        className={`group/chat-section ${SIDEBAR_STICKY_HEADER_CLASS} top-0 z-[3] flex h-9 w-full items-center py-0.5 ps-2.5 pe-0.5 ${
           isOver
-            ? "rounded-[10px] bg-sidebar-accent/70 ring-1 ring-sidebar-ring"
-            : ""
+            ? "before:bg-sidebar-accent/70 before:ring-1 before:ring-sidebar-ring"
+            : "hover:before:bg-sidebar-accent/40"
         }`}
       >
         <button

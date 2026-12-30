@@ -57,6 +57,7 @@ import {
   type SidebarChatDragData,
   type SidebarChatDropData,
 } from "./sidebar-chat-drag";
+import { SIDEBAR_STICKY_HEADER_CLASS } from "./sidebar-sticky-header";
 
 interface SidebarProjectItemProps {
   project: Doc<"projects">;
@@ -212,7 +213,7 @@ export function SidebarProjectItem({
       data-drop-active={isOver ? "true" : undefined}
     >
       <div
-        className={`group/project sticky top-9 z-[1] flex h-9 items-center gap-3 bg-sidebar ps-2 pe-0.5 hover:rounded-[10px] hover:bg-sidebar-accent/50 ${isOver ? "rounded-[10px] bg-sidebar-accent ring-1 ring-sidebar-ring" : ""} ${menuPoint ? "rounded-[10px] ring-1 ring-inset ring-sidebar-ring" : ""}`}
+        className={`group/project ${SIDEBAR_STICKY_HEADER_CLASS} top-9 z-[1] flex h-9 items-center gap-3 ps-2 pe-0.5 ${isOver ? "before:bg-sidebar-accent before:ring-1 before:ring-sidebar-ring" : "hover:before:bg-sidebar-accent/50"} ${menuPoint ? "before:ring-1 before:ring-inset before:ring-sidebar-ring" : ""}`}
         onContextMenu={
           desktopInteractions
             ? (event) => {

@@ -22,6 +22,7 @@ import { useStartNewChat } from "@/app/hooks/useStartNewChat";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
 import { SidebarProjectItem } from "./SidebarProjectItem";
+import { SIDEBAR_STICKY_HEADER_CLASS } from "./sidebar-sticky-header";
 
 interface SidebarProjectsProps {
   projects: Doc<"projects">[] | undefined;
@@ -201,7 +202,9 @@ export function SidebarProjects({
       aria-labelledby="sidebar-projects-heading"
       className="relative flex flex-col gap-px bg-sidebar pb-2"
     >
-      <div className="group/projects-header sticky top-0 z-[3] flex h-9 items-center gap-3 bg-sidebar py-0.5 ps-2.5 pe-0.5 hover:rounded-[10px] hover:bg-sidebar-accent/40">
+      <div
+        className={`group/projects-header ${SIDEBAR_STICKY_HEADER_CLASS} top-0 z-[3] flex h-9 items-center gap-3 py-0.5 ps-2.5 pe-0.5 hover:before:bg-sidebar-accent/40`}
+      >
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-0.5 rounded-md text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
