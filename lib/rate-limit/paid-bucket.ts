@@ -18,6 +18,15 @@ local debit = tonumber(ARGV[4])
 local allowPartial = ARGV[5] == "1"
 local tierMax = tonumber(ARGV[7]) or defaultAllocation
 if tierMax < defaultAllocation then tierMax = defaultAllocation end
+-- Read-only balance checks must not materialize a missing bucket hash.
+if debit == 0 and redis.call("EXISTS", key) == 0 then
+  local defaultCap = math.max(0, defaultAllocation)
+  local defaultReset = now + interval
+  if allowPartial then
+    return {1, defaultCap, defaultReset, defaultCap, 0}
+  end
+  return {1, defaultCap, defaultReset, defaultCap}
+end
 local allocation = tonumber(redis.call("HGET", key, "cycleAllocation")) or defaultAllocation
 allocation = math.max(0, math.min(tierMax, allocation))
 local tokens = tonumber(redis.call("HGET", key, "tokens"))
