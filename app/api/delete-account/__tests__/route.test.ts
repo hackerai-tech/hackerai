@@ -1334,8 +1334,9 @@ describe("POST /api/delete-account", () => {
     // The org keeps the usage, not the deleted user's ID.
     expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith(
       "org_team",
-      expect.not.stringContaining("user_123"),
+      "user_123",
       { consumedPoints: 350_000 },
+      expect.stringMatching(/^deleted:(?!.*user_123)/),
     );
     expect(callOrder).toEqual([
       "getTeamMemberUsage",

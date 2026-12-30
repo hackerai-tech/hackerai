@@ -383,6 +383,7 @@ try {
           400000,
           start,
           30 * 86400,
+          30 * day,
         );
       assert.equal(apply(), 400000);
       assert.equal(apply(), 0);
@@ -414,6 +415,7 @@ try {
           400000,
           start,
           30 * 86400,
+          30 * day,
         ),
         400000,
       );
@@ -447,6 +449,7 @@ try {
         400000,
         start,
         30 * 86400,
+        30 * day,
       ),
       10000,
     );
@@ -853,7 +856,7 @@ try {
       );
     return {
       keys,
-      leave: (user, points, refreshesAtMs = 0, at = start) =>
+      leave: (user, points, refreshesAtMs = 0, recordId = user) =>
         command(
           "EVAL",
           addOrgUsageLua,
@@ -862,8 +865,9 @@ try {
           user,
           points,
           refreshesAtMs,
-          at,
+          start,
           30 * 86400,
+          recordId,
         ),
       claim: (...list) =>
         command("EVAL", claimSeatsLua, 2, ...keys, claims(...list)),
@@ -881,6 +885,7 @@ try {
           allowance,
           start,
           30 * 86400,
+          30 * day,
         ),
       debt: () => Number(command("GET", keys[0])),
       open: (user) => {
@@ -905,6 +910,14 @@ try {
       const ttl = command("TTL", key);
       assert.ok(ttl > 0 && ttl <= 30 * 86400, `${key} must expire`);
     }
+  });
+  await check("a deleted account's earlier usage is not counted again", () => {
+    const usage = seatUsage("deleted");
+    usage.leave("bob", 300000);
+    usage.leave("bob", 400000, 0, "deleted:1");
+    assert.equal(usage.debt(), 400000);
+    assert.deepEqual(command("HKEYS", usage.keys[1]), ["deleted:1"]);
+    assert.deepEqual(usage.open("deleted:1"), [400000, true]);
   });
   await check("a seat reduction settles used seats once", () => {
     const usage = seatUsage("claim");
@@ -960,6 +973,22 @@ try {
     assert.equal(usage.debt(), 0);
     assert.deepEqual(usage.open("light"), [0, true]);
     assert.deepEqual(usage.open("given_up"), [0, false]);
+  });
+  await check("inherited usage keeps the refresh date it already had", () => {
+    const usage = seatUsage("refresh");
+    usage.leave("bob", 400000, start + 2 * day);
+    assert.equal(usage.inherit("carol"), 400000);
+    assert.equal(
+      Number(command("HGET", "refresh:carol", "refilledAt")),
+      start - 28 * day,
+    );
+
+    // Usage that has refreshed since is neither inherited nor kept.
+    usage.leave("eve", 300000, start);
+    usage.leave("frank", 50000, start + day);
+    assert.equal(usage.inherit("dave"), 50000);
+    assert.equal(usage.debt(), 0);
+    assert.equal(command("HEXISTS", usage.keys[1], "eve"), 0);
   });
   console.log(`${cases} real Redis ledger scenarios passed`);
 } finally {

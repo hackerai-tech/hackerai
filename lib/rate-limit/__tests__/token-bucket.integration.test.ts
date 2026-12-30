@@ -2807,7 +2807,12 @@ describe("token-bucket async functions", () => {
           "team:debt_applied:org-123:user-123",
           "team:removed_seats:org-123",
         ],
-        [400_000, expect.any(Number), 30 * 24 * 60 * 60],
+        [
+          400_000,
+          expect.any(Number),
+          30 * 24 * 60 * 60,
+          30 * 24 * 60 * 60 * 1000,
+        ],
       );
     });
 
@@ -3008,7 +3013,7 @@ describe("token-bucket async functions", () => {
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining("usedUntilMs"),
         ["team:removed_usage:org_1", "team:removed_seats:org_1"],
-        ["user_1", 400_000, 0, ended, 30 * 24 * 60 * 60],
+        ["user_1", 400_000, 0, ended, 30 * 24 * 60 * 60, "user_1"],
       );
     });
   });

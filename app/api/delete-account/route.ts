@@ -556,8 +556,9 @@ export const POST = async (req: NextRequest) => {
             // The seat outlives the account, so do not keep the user's ID.
             await addOrgRemovedUsage(
               orgId,
-              `deleted:${crypto.randomUUID()}`,
+              userId,
               usage,
+              `deleted:${crypto.randomUUID()}`,
             );
             return;
           }
