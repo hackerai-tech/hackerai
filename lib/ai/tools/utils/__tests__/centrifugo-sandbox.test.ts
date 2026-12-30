@@ -9796,7 +9796,7 @@ describe("CentrifugoSandbox", () => {
       expect(mockSubscriptions).toHaveLength(2);
     });
 
-    it("batches isolated-channel Desktop writes up to 1 MiB as single UTF-8 file_write without inner base64", async () => {
+    it("batches isolated-channel Desktop writes up to 256 KiB as single UTF-8 file_write without inner base64 and keeps frames <= 15", async () => {
       const sandbox = new CentrifugoSandbox(
         "user-1",
         {
@@ -9817,11 +9817,10 @@ describe("CentrifugoSandbox", () => {
         },
         defaultConfig,
       );
-      const content = "checkpoint-line\n".repeat(16 * 1024); // 256 KiB UTF-8
+      const content = "checkpoint-line\n".repeat(15 * 1024); // 240 KiB UTF-8
       const promise = sandbox.files.write("C:\\repo\\checkpoint.json", content);
 
       await jest.advanceTimersByTimeAsync(0);
-      // Isolated operationChannels creates 1 control sub + 1 operation sub.
       const opSub =
         mockSubscriptions.find(
           (s) => (s.publish as jest.Mock).mock.calls.length > 0,
@@ -9831,12 +9830,12 @@ describe("CentrifugoSandbox", () => {
       }
       await jest.advanceTimersByTimeAsync(0);
 
-      // Find the subscription where transport_fragment / file_write frames were published.
       const publishingSub = mockSubscriptions.find(
         (s) => (s.publish as jest.Mock).mock.calls.length > 0,
       );
       expect(publishingSub).toBeDefined();
       const publishCalls = (publishingSub!.publish as jest.Mock).mock.calls;
+      expect(publishCalls.length).toBeLessThanOrEqual(15);
       const {
         CentrifugoMessageReassembler,
       } = require("@/packages/local/src/centrifugo-transport");
@@ -9858,11 +9857,13 @@ describe("CentrifugoSandbox", () => {
         });
       }
       await expect(promise).resolves.toBeUndefined();
-      // Only 1 file_write operation (no 7x per-48KiB chunk round-trips).
       expect(opSub).toBeDefined();
     });
 
-    it("splits isolated-channel Desktop writes above 1 MiB across file_write + file_append on surrogate-safe boundaries and fails cleanly if a later chunk rejects", async () => {
+    it("splits isolated-channel Desktop writes above 256 KiB on surrogate-safe boundaries, normalizes lone surrogates, and keeps every chunk <= 15 fragments", async () => {
+      const {
+        fragmentCentrifugoMessage,
+      } = require("@/packages/local/src/centrifugo-transport");
       const sandbox = new CentrifugoSandbox(
         "user-1",
         {
@@ -9883,8 +9884,10 @@ describe("CentrifugoSandbox", () => {
         },
         defaultConfig,
       );
-      // Place a surrogate pair ("😀", 4 UTF-8 bytes) right across the 1 MiB JSON budget.
-      const bigText = `${"a".repeat(1024 * 1024 - 3)}😀tail-after-boundary`;
+      // Place a surrogate pair ("😀", 4 UTF-8 bytes) right across the 256 KiB
+      // JSON budget plus a lone leading surrogate (\ud83d) that must normalize
+      // to U+FFFD for Rust serde_json.
+      const bigText = `${"a".repeat(256 * 1024 - 6)}\ud83d😀tail-after-boundary`;
       const requests: Array<{
         type: string;
         path: string;
@@ -9913,11 +9916,29 @@ describe("CentrifugoSandbox", () => {
       for (const req of requests) {
         expect(
           Buffer.byteLength(JSON.stringify(req.content), "utf8"),
-        ).toBeLessThanOrEqual(1024 * 1024);
-        // No split UTF-16 surrogate halves at chunk edges.
+        ).toBeLessThanOrEqual(256 * 1024);
         expect(req.content!.isWellFormed()).toBe(true);
+        expect(
+          fragmentCentrifugoMessage({ ...req, requestId: "req-1" }).length,
+        ).toBeLessThanOrEqual(15);
       }
-      expect(`${requests[0].content}${requests[1].content}`).toBe(bigText);
+      expect(`${requests[0].content}${requests[1].content}`).toBe(
+        bigText.toWellFormed(),
+      );
+
+      // Verify largest isolated base64 chunk (256 KiB base64) also stays <= 15 fragments.
+      requests.length = 0;
+      await sandbox.files.write(
+        "C:\\repo\\big.bin",
+        Buffer.alloc(300 * 1024, 0xcd),
+      );
+      expect(requests).toHaveLength(2);
+      for (const req of requests) {
+        expect(req.isBase64).toBe(true);
+        expect(
+          fragmentCentrifugoMessage({ ...req, requestId: "req-bin" }).length,
+        ).toBeLessThanOrEqual(15);
+      }
 
       // Verify rejection when a later chunk fails.
       let call = 0;
@@ -9938,7 +9959,10 @@ describe("CentrifugoSandbox", () => {
       runFileRequestSpy.mockRestore();
     });
 
-    it("streams POSIX files.write via combined mkdir + cat stdin in 1 command when commandStdin is supported", async () => {
+    it("streams POSIX files.write via combined mkdir + cat stdin in <=15-fragment chunks (256 KiB text / 192 KiB binary)", async () => {
+      const {
+        fragmentCentrifugoMessage,
+      } = require("@/packages/local/src/centrifugo-transport");
       const sandbox = new CentrifugoSandbox(
         "user-1",
         {
@@ -9971,7 +9995,7 @@ describe("CentrifugoSandbox", () => {
       );
       expect(recorded[0].stdin).toBe(textPayload);
 
-      // Binary buffers also pipe via stdin (512 KiB chunks) in 1 command.
+      // Binary buffers <= 192 KiB pipe via stdin in 1 command.
       recorded.length = 0;
       const binPayload = Buffer.alloc(128 * 1024, 0xab);
       await sandbox.files.write("/tmp/out/blob.bin", binPayload);
@@ -9982,9 +10006,9 @@ describe("CentrifugoSandbox", () => {
       expect(Buffer.isBuffer(recorded[0].stdin)).toBe(true);
       expect((recorded[0].stdin as Buffer).equals(binPayload)).toBe(true);
 
-      // Multi-chunk text > 512 KiB writes first chunk with `cat >` and appends subsequent chunks with `cat >>`, preserving surrogate pairs.
+      // Multi-chunk text > 256 KiB writes first chunk with `cat >` and appends subsequent chunks with `cat >>`, keeping <= 15 fragments.
       recorded.length = 0;
-      const bigText = `${"x".repeat(512 * 1024 - 3)}😀tail-posix`;
+      const bigText = `${"x".repeat(256 * 1024 - 3)}😀tail-posix`;
       await sandbox.files.write("/tmp/out/big.txt", bigText);
       expect(recorded).toHaveLength(2);
       expect(recorded[0].cmd).toBe(
@@ -9994,12 +10018,20 @@ describe("CentrifugoSandbox", () => {
       for (const entry of recorded) {
         expect(typeof entry.stdin).toBe("string");
         expect((entry.stdin as string).isWellFormed()).toBe(true);
+        expect(
+          fragmentCentrifugoMessage({
+            type: "command",
+            commandId: "cmd-text",
+            command: entry.cmd,
+            stdin: entry.stdin,
+          }).length,
+        ).toBeLessThanOrEqual(15);
       }
       expect(`${recorded[0].stdin}${recorded[1].stdin}`).toBe(bigText);
 
-      // Multi-chunk binary > 512 KiB reconstructs identical bytes across write + append.
+      // Multi-chunk binary > 192 KiB reconstructs identical bytes and stays <= 15 fragments after base64 encoding.
       recorded.length = 0;
-      const bigBin = Buffer.alloc(600 * 1024);
+      const bigBin = Buffer.alloc(250 * 1024);
       for (let i = 0; i < bigBin.length; i++) bigBin[i] = i % 251;
       await sandbox.files.write("/tmp/out/big.bin", bigBin);
       expect(recorded).toHaveLength(2);
@@ -10007,6 +10039,16 @@ describe("CentrifugoSandbox", () => {
         "mkdir -p '/tmp/out' && cat > '/tmp/out/big.bin'",
       );
       expect(recorded[1].cmd).toBe("cat >> '/tmp/out/big.bin'");
+      for (const entry of recorded) {
+        expect(
+          fragmentCentrifugoMessage({
+            type: "command",
+            commandId: "cmd-bin",
+            command: entry.cmd,
+            stdinBase64: (entry.stdin as Buffer).toString("base64"),
+          }).length,
+        ).toBeLessThanOrEqual(15);
+      }
       expect(
         Buffer.concat(recorded.map((r) => r.stdin as Buffer)).equals(bigBin),
       ).toBe(true);

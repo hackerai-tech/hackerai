@@ -154,6 +154,9 @@ export async function runAttachmentCommand(
           ? sandbox.commands.run(command, options)
           : sandbox.commands.run(command));
       }
+      if (options?.stdin !== undefined) {
+        throw new Error("E2B sandbox commands do not support stdin");
+      }
       const e2bOptions = options
         ? (({ stdin: _stdin, ...rest }) => rest)(options)
         : undefined;
@@ -197,6 +200,9 @@ export async function runAttachmentCommand(
     }
   }
 
+  if (options?.stdin !== undefined) {
+    throw new Error("E2B sandbox commands do not support stdin");
+  }
   // Keep the start request alive until it yields a PID, even if Stop arrives
   // meanwhile. Aborting that request would lose the handle needed for cleanup.
   const e2bOptions = options

@@ -2976,18 +2976,23 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
   // Bound the complete shell argument, including quoting and path, below
   // Linux per-argument and Windows Git Bash process command-line limits.
   private static readonly MAX_POSIX_FILE_COMMAND_BYTES = 16 * 1024;
-  // Cap each POSIX stdin write chunk well below fragmentCentrifugoMessage's
-  // ~2.25 MiB transport ceiling (matching owner-only-posix-file.ts).
-  private static readonly MAX_POSIX_STDIN_CHUNK_BYTES = 512 * 1024;
+  // Cap each POSIX stdin write chunk so fragmented Centrifugo messages stay at
+  // <=15 frames (~360 KiB wire), avoiding Centrifugo's 1 MiB client queue / 1s
+  // write timeout disconnects on slow 1-3 Mbps links. Binary chunks are capped
+  // at 192 KiB raw because stdin buffers are base64-encoded (~256 KiB) first.
+  private static readonly MAX_POSIX_STDIN_TEXT_JSON_BYTES = 256 * 1024;
+  private static readonly MAX_POSIX_STDIN_BINARY_BYTES = 192 * 1024;
 
   // Keep legacy shared-channel native file relay messages comfortably below
   // Centrifugo's 64 KiB frame limit. Base64 chunks must stay divisible by 4.
   private static readonly MAX_NATIVE_FILE_MESSAGE_CHARS = 48 * 1024;
-  // Isolated operation channels support transparent fragment reassembly up to
-  // ~2.25 MiB JSON and Desktop Rust accepts multi-MiB file_write requests.
-  // Capping JSON-serialized chunk payloads at 1 MiB avoids double-base64 bloat
-  // and per-48-KiB WS/JWT/presence/auth round-trips while keeping <=1 MiB atomic.
-  private static readonly MAX_ISOLATED_NATIVE_FILE_JSON_BYTES = 1024 * 1024;
+  // Isolated operation channels support transparent fragment reassembly, and
+  // capping each JSON-serialized chunk at 256 KiB (divisible by 4 for base64)
+  // keeps every in-flight operation at <=15 fragments so slow 1-3 Mbps links do
+  // not hit Centrifugo's 1 MiB client queue / 1s write timeout while still
+  // eliminating ~6x per-48-KiB WS/JWT/presence/auth round-trips and keeping
+  // <=256 KiB writes atomic.
+  private static readonly MAX_ISOLATED_NATIVE_FILE_JSON_BYTES = 256 * 1024;
 
   // cmd.exe has an ~8191 character command line limit. Reserve room for
   // `echo `, redirect operator, and file path — keep data under 7000 chars.
@@ -4024,8 +4029,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         return;
       }
       if (this.supportsOperationChannels()) {
+        // Normalize lone UTF-16 surrogates to U+FFFD (matching Buffer.from UTF-8
+        // on the base64 path) so Rust serde_json does not reject the payload.
         const chunks = CentrifugoSandbox.splitStringByJsonByteBudget(
-          content,
+          content.toWellFormed(),
           CentrifugoSandbox.MAX_ISOLATED_NATIVE_FILE_JSON_BYTES,
         );
         await this.sendNativeTextChunks(rawPath, chunks, "file_write", signal);
@@ -4161,7 +4168,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
     if (this.supportsOperationChannels()) {
       const chunks = CentrifugoSandbox.splitStringByJsonByteBudget(
-        content,
+        content.toWellFormed(),
         CentrifugoSandbox.MAX_ISOLATED_NATIVE_FILE_JSON_BYTES,
       );
       await this.sendNativeTextChunks(rawPath, chunks, "file_append");
@@ -4279,7 +4286,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         if (typeof content === "string") {
           const chunks = CentrifugoSandbox.splitStringByJsonByteBudget(
             content,
-            CentrifugoSandbox.MAX_POSIX_STDIN_CHUNK_BYTES,
+            CentrifugoSandbox.MAX_POSIX_STDIN_TEXT_JSON_BYTES,
           );
           for (let index = 0; index < chunks.length; index++) {
             const command =
@@ -4303,7 +4310,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
         const bytes =
           content instanceof ArrayBuffer ? Buffer.from(content) : content;
-        const step = CentrifugoSandbox.MAX_POSIX_STDIN_CHUNK_BYTES;
+        const step = CentrifugoSandbox.MAX_POSIX_STDIN_BINARY_BYTES;
         for (
           let offset = 0;
           offset < bytes.length || offset === 0;
