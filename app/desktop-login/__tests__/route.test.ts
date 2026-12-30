@@ -96,5 +96,6 @@ describe("Desktop sign-in destination", () => {
     expect(destination.origin).toBe("http://localhost:45123");
     expect(destination.pathname).toBe("/auth-callback");
     expect(destination.searchParams.get("desktop_state")).toBe(desktopState);
+    expect(destination.searchParams.get("token")).toMatch(/^[a-f0-9]{64}$/);
   });
 });
