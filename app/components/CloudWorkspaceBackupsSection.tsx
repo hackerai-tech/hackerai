@@ -27,6 +27,7 @@ import { CloudWorkspaceRegionChoice } from "./CloudWorkspaceRegionChoice";
 import {
   CLOUD_BACKUP_EVENT_VERSION,
   CLOUD_WORKSPACE_BACKUPS_FLAG,
+  RESTORE_CLAIM_STALE_MS,
   toBackupAgeBucket,
   type CloudBackupViewResponse,
   type PublicWorkspaceBackup,
@@ -364,6 +365,10 @@ export function CloudWorkspaceBackupsSection({
   if (!view) return null;
 
   const isRecoverySurface = surface === "recovery_panel";
+  const isFreshRestoreInProgress =
+    view.restore?.status === "restoring" &&
+    Date.now() - Math.max(view.restore.updatedAtMs, view.restore.startedAtMs) <
+      RESTORE_CLAIM_STALE_MS;
 
   return (
     <div
@@ -543,8 +548,9 @@ export function CloudWorkspaceBackupsSection({
             </div>
           ) : view.restore.status === "restoring" ? (
             <p role="status" className="text-foreground">
-              Creating and verifying a separate restored copy… Your original
-              workspace stays untouched.
+              {isFreshRestoreInProgress
+                ? "Creating and verifying a separate restored copy… Your original workspace stays untouched."
+                : "The previous restore did not finish. Your original workspace is untouched, and you can start a new restore below."}
             </p>
           ) : (
             <div className="flex items-start gap-2">
@@ -598,7 +604,7 @@ export function CloudWorkspaceBackupsSection({
                   disabled={
                     Boolean(backup.expired) ||
                     restoring ||
-                    view.restore?.status === "restoring"
+                    isFreshRestoreInProgress
                   }
                   onClick={() => setRestoreTarget(backup)}
                 >

@@ -325,12 +325,63 @@ describe("CloudWorkspaceBackupsSection", () => {
     const confirmBtn = await screen.findByRole("button", { name: "Delete" });
     fireEvent.click(confirmBtn);
 
+    await waitFor(() =>
+      expect(mockFetch).toHaveBeenCalledWith(
+        `/api/sandbox/backups?backupId=${encodeURIComponent(backup.backupId)}`,
+        { method: "DELETE" },
+      ),
+    );
     expect(await screen.findByTestId("cloud-backups-notice")).toHaveTextContent(
       /restored workspace copy xyz987 \(Europe\)/i,
     );
     expect(await screen.findByTestId("cloud-backups-list")).toBeInTheDocument();
     expect(
       screen.getByText(/used by restored copy xyz987/i),
+    ).toBeInTheDocument();
+  });
+
+  test("allows retrying restore when a persisted restoring state is older than the stale threshold", async () => {
+    const now = Date.now();
+    const backup = {
+      backupId: "wsb_22222222222222222222222222222222",
+      region: "us-east-1",
+      utcDay: "2026-12-30",
+      createdAtMs: now - 3_600_000,
+      verifiedAtMs: now - 3_600_000,
+      expiresAtMs: now + 30 * 86_400_000,
+      sourceWorkspaceShortId: "a1b2c3",
+      matchesCurrentWorkspace: true,
+    };
+
+    mockFetch.mockResolvedValueOnce(
+      jsonResponse({
+        enabled: true,
+        writesPaused: false,
+        config: { enabled: true, disclosureVersion: 1, updatedAtMs: now },
+        currentWorkspaceRegion: "us-east-1",
+        currentWorkspaceUnavailable: false,
+        lastSuccessfulBackupAtMs: backup.verifiedAtMs,
+        backups: [backup],
+        restore: {
+          token: "99999999-9999-4999-8999-999999999999",
+          backupId: backup.backupId,
+          region: "us-east-1",
+          status: "restoring",
+          startedAtMs: now - 10 * 60_000,
+          updatedAtMs: now - 10 * 60_000,
+        },
+        limits: { maxPerWorkspace: 3, retentionDays: 30 },
+      }),
+    );
+
+    render(<CloudWorkspaceBackupsSection />);
+
+    const restoreBtn = await screen.findByRole("button", {
+      name: /Restore as a new workspace/i,
+    });
+    expect(restoreBtn).toBeEnabled();
+    expect(
+      screen.getByText(/The previous restore did not finish/i),
     ).toBeInTheDocument();
   });
 });

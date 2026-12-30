@@ -22,6 +22,9 @@ export const CLOUD_BACKUP_RETENTION_MS =
 /** Primary experiment evaluation window after first qualifying resume failure. */
 export const CLOUD_BACKUP_FAILURE_RECOVERY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** Stale threshold after which an interrupted restore claim can be retried. */
+export const RESTORE_CLAIM_STALE_MS = 5 * 60 * 1000;
+
 /** Deterministic prefix isolating automatic user backups from HAC-204 incident snapshots. */
 export const AUTOMATIC_BACKUP_SNAPSHOT_PREFIX = "hac-wsb-";
 
