@@ -12,6 +12,10 @@ import { ConvexError } from "convex/values";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
 import {
+  type AttachmentCommandReceiver,
+  recordAttachmentCommandReceiver,
+} from "../attachment-download-diagnostics";
+import {
   LocalFileRequestError,
   markDesktopStopUnconfirmed,
 } from "../local-sandbox-errors";
@@ -1155,6 +1159,172 @@ describe("uploadSandboxFileToConvex", () => {
       expect(mockConvexAction).not.toHaveBeenCalled();
     },
   );
+
+  describe("Desktop native attempt publication at the receiver deadline", () => {
+    const field = "desktop_native_attempt_publication_started_v1";
+
+    function receiverFailure(
+      receiver: Partial<AttachmentCommandReceiver> = {},
+      message = "private-receiver-failure",
+    ) {
+      const error = Object.freeze(new Error(message));
+      recordAttachmentCommandReceiver(error, {
+        reason: "deadline",
+        connectedObserved: true,
+        subscribedObserved: true,
+        publicationStarted: true,
+        publishCompleted: false,
+        firstMessageObserved: false,
+        ...receiver,
+      });
+      return error;
+    }
+
+    function startUpload(
+      error: Error,
+      {
+        desktop = true,
+        windows = true,
+        fallbackError,
+      }: { desktop?: boolean; windows?: boolean; fallbackError?: Error } = {},
+    ) {
+      const sandbox = {
+        ...makeSandbox(1234, false, windows),
+        supportsNativeFileRelay: () => desktop,
+      };
+      Object.assign(sandbox.files, {
+        stat: jest.fn(async () => ({ kind: "file", sizeBytes: 1234 })),
+      });
+      sandbox.files.uploadToUrl.mockRejectedValueOnce(error);
+      const run = sandbox.commands.run.getMockImplementation()!;
+      sandbox.commands.run.mockImplementation(async (command) => {
+        if (!command.includes("curl -fsSL -X PUT")) return run(command);
+        if (fallbackError) throw fallbackError;
+        return { stdout: "", stderr: "", exitCode: 0 };
+      });
+      const onTransferAttemptFailure = jest.fn();
+      const result = uploadSandboxFileToConvex({
+        sandbox: sandbox as any,
+        userId: "u1",
+        fullPath: "/private/report.txt",
+        onTransferAttemptFailure,
+      });
+      return { sandbox, onTransferAttemptFailure, result };
+    }
+
+    test.each([true, false])(
+      "reports only whether publication had begun: %s",
+      async (publicationStarted) => {
+        const error = receiverFailure({ publicationStarted });
+        const { sandbox, onTransferAttemptFailure, result } =
+          startUpload(error);
+        await expect(result).rejects.toBe(error);
+
+        // Exact, so no other receiver evidence or error text can leak in.
+        expect(onTransferAttemptFailure.mock.calls).toEqual([
+          [
+            {
+              transfer_attempt_kind: "native",
+              sandbox_type: "desktop",
+              transfer_exit_code: null,
+              upload_reported_http_status: null,
+              upload_reported_storage_code: null,
+              upload_storage_diagnostic_present: false,
+              upload_signature_age_ms: null,
+              upload_signature_ttl_ms: null,
+              upload_signature_remaining_ms: null,
+              [field]: publicationStarted,
+            },
+          ],
+        ]);
+        expect(
+          JSON.stringify([
+            consoleWarnSpy.mock.calls,
+            consoleErrorSpy.mock.calls,
+          ]),
+        ).not.toContain(field);
+        expect(sandbox.files.uploadToUrl).toHaveBeenCalledTimes(1);
+        expect(sandbox.commands.run).not.toHaveBeenCalled();
+        expect(mockConvexAction).not.toHaveBeenCalled();
+      },
+    );
+
+    test.each<[string, () => Error]>([
+      [
+        "an unrecorded error with deadline wording",
+        () => Object.freeze(new Error("Command timeout: deadline")),
+      ],
+      [
+        "a wrapper around the recorded rejection",
+        () => Object.freeze(new Error("wrapped", { cause: receiverFailure() })),
+      ],
+      [
+        "another receiver reason",
+        () => receiverFailure({ reason: "disconnected" }),
+      ],
+      [
+        "a non-boolean observation",
+        () => receiverFailure({ publicationStarted: "true" as any }),
+      ],
+    ])("adds nothing for %s", async (_, makeError) => {
+      const error = makeError();
+      const { onTransferAttemptFailure, result } = startUpload(error);
+      await expect(result).rejects.toBe(error);
+      expect(onTransferAttemptFailure).toHaveBeenCalledTimes(1);
+      const [failure] = onTransferAttemptFailure.mock.lastCall!;
+      expect(failure).toMatchObject({
+        transfer_attempt_kind: "native",
+        sandbox_type: "desktop",
+      });
+      expect(failure).not.toHaveProperty(field);
+    });
+
+    test.each<[string, boolean]>([
+      ["desktop", true],
+      ["remote-connection", false],
+    ])(
+      "keeps the successful command fallback on %s",
+      async (sandboxType, desktop) => {
+        const { sandbox, onTransferAttemptFailure, result } = startUpload(
+          receiverFailure({ publicationStarted: false }),
+          { desktop, windows: false },
+        );
+        await expect(result).resolves.toMatchObject({
+          fileId: "file_123",
+          sizeBytes: 1234,
+        });
+        expect(sandbox.commands.run).toHaveBeenLastCalledWith(
+          expect.stringContaining("curl -fsSL -X PUT"),
+          expect.anything(),
+        );
+        expect(onTransferAttemptFailure).toHaveBeenCalledTimes(1);
+        const [failure] = onTransferAttemptFailure.mock.lastCall!;
+        expect(failure).toMatchObject({
+          transfer_attempt_kind: "native",
+          sandbox_type: sandboxType,
+        });
+        if (desktop) expect(failure).toHaveProperty(field, false);
+        else expect(failure).not.toHaveProperty(field);
+      },
+    );
+
+    test("does not attribute a failed fallback command to the native attempt", async () => {
+      const fallbackError = receiverFailure({}, "private-fallback-failure");
+      const { onTransferAttemptFailure, result } = startUpload(
+        receiverFailure({ publicationStarted: false }),
+        { windows: false, fallbackError },
+      );
+      await expect(result).rejects.toBe(fallbackError);
+      const failures = onTransferAttemptFailure.mock.calls.map(
+        ([failure]) => failure,
+      );
+      expect(failures).toMatchObject([
+        { transfer_attempt_kind: "native", [field]: false },
+        { transfer_attempt_kind: "command", sandbox_type: "desktop" },
+      ]);
+      expect(failures[1]).not.toHaveProperty(field);
+    });
+  });
 
   test("retains diagnostic status from a command error message when stderr is empty", async () => {
     const sandbox = makeSandbox(1234, true);
