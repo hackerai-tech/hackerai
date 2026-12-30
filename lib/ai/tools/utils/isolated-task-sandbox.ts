@@ -1667,9 +1667,14 @@ export async function cleanupIsolatedTaskStateForDeletedChat(args: {
     userId: args.userId,
   }).catch(() => undefined);
 
-  const state = await readChatTaskNetworkStateStrict(args.chatId).catch(
-    () => null,
-  );
+  let state: Awaited<ReturnType<typeof readChatTaskNetworkStateStrict>>;
+  try {
+    state = await readChatTaskNetworkStateStrict(args.chatId);
+  } catch {
+    // Preserve the Redis cleanup record on read failures so any persisted
+    // activeSandboxId is not orphaned before termination can be confirmed.
+    return;
+  }
   if (state && state.userId !== args.userId) {
     return;
   }

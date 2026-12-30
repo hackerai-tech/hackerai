@@ -36,10 +36,13 @@ function createFakeRedis() {
   return {
     kv,
     get: jest.fn(async (key: string) => kv.get(key) ?? null),
-    set: jest.fn(async (key: string, value: string) => {
-      kv.set(key, typeof value === "string" ? value : JSON.stringify(value));
-      return "OK";
-    }),
+    set: jest.fn(
+      async (key: string, value: string, opts?: { nx?: boolean }) => {
+        if (opts?.nx && kv.has(key)) return null;
+        kv.set(key, typeof value === "string" ? value : JSON.stringify(value));
+        return "OK";
+      },
+    ),
     del: jest.fn(async (...keys: string[]) => {
       let n = 0;
       for (const k of keys) if (kv.delete(k)) n += 1;
@@ -177,5 +180,81 @@ describe("Per-task network inheritance across branches and server runs (HAC-361)
         userId: "user-sched-1",
       }),
     ).rejects.toThrow(/disabled/i);
+  });
+
+  test("propagates ancestry lookup failures, fails closed on maxDepth, and never overwrites concurrent child writes", async () => {
+    const redis = createFakeRedis();
+    (createRedisClient as jest.Mock).mockReturnValue(redis);
+
+    // 1. Lookup failure propagates (fail closed).
+    (getChatById as jest.Mock).mockRejectedValueOnce(
+      new Error("convex unavailable"),
+    );
+    await expect(
+      resolveOrInheritChatTaskNetworkState({
+        chatId: "chat-lookup-err",
+        userId: "user-1",
+      }),
+    ).rejects.toThrow("convex unavailable");
+
+    // 2. Exceeding maxDepth fails closed instead of returning null.
+    (getChatById as jest.Mock).mockImplementation(
+      async ({ id }: { id: string }) => ({
+        user_id: "user-1",
+        branched_from_chat_id: `${id}-parent`,
+      }),
+    );
+    await expect(
+      resolveOrInheritChatTaskNetworkState({
+        chatId: "chat-deep",
+        userId: "user-1",
+        maxDepth: 2,
+      }),
+    ).rejects.toThrow(/depth limit exceeded/i);
+
+    // 3. Concurrent write wins via NX so inheritance never erases a live activeSandboxId.
+    await saveChatTaskNetworkState({
+      userId: "user-1",
+      chatId: "chat-parent-race",
+      taskKey: "tn_parentraceparentrace1111",
+      policy: { mode: "offline", allow: [] },
+      workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+      approvedDestinations: [],
+      deniedDestinations: [],
+      explicitSelection: true,
+      locked: true,
+      verified: true,
+      updatedAtMs: 1_000,
+    });
+    (getChatById as jest.Mock).mockImplementationOnce(async () => {
+      // Simulate another turn persisting a live sandbox binding before inheritance writes.
+      await saveChatTaskNetworkState({
+        userId: "user-1",
+        chatId: "chat-child-race",
+        taskKey: "tn_childracechildrace22222",
+        policy: { mode: "offline", allow: [] },
+        workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+        approvedDestinations: ["api.allowed.test"],
+        deniedDestinations: [],
+        explicitSelection: true,
+        locked: true,
+        verified: true,
+        activeSandboxId: "sbx-live-race-1",
+        activeSandboxCluster: "eu",
+        activeSandboxRegion: "eu-central-1",
+        updatedAtMs: 2_000,
+      });
+      return {
+        user_id: "user-1",
+        branched_from_chat_id: "chat-parent-race",
+      };
+    });
+
+    const raced = await resolveOrInheritChatTaskNetworkState({
+      chatId: "chat-child-race",
+      userId: "user-1",
+    });
+    expect(raced?.activeSandboxId).toBe("sbx-live-race-1");
+    expect(raced?.approvedDestinations).toEqual(["api.allowed.test"]);
   });
 });

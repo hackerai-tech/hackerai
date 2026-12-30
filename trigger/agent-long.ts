@@ -2178,6 +2178,7 @@ export const agentLongTask = task({
     let taskNetworkArm: CloudTaskNetworkExperimentArm = "unknown";
     let taskNetworkEligible = false;
     let taskNetworkOutcomeRecorded = false;
+    let resolvedTaskNetworkExplicitSelection: boolean | undefined;
     let goalFailed = false;
     let isolatedTaskNetworkCleanupPromise: Promise<void> | undefined;
     const approvalSessionWaits = createAgentApprovalSessionWaits();
@@ -2231,7 +2232,9 @@ export const agentLongTask = task({
               policyVerified:
                 isolatedTaskNetworkController?.isPolicyVerified() ?? true,
               explicitSelection:
-                payload.taskNetwork?.explicitSelection ?? false,
+                resolvedTaskNetworkExplicitSelection ??
+                payload.taskNetwork?.explicitSelection ??
+                false,
               outcome,
               deniedAccessCount: counters.deniedAccessCount,
               infraErrorCount: counters.infraErrorCount,
@@ -3845,6 +3848,8 @@ export const agentLongTask = task({
                     },
                   }
                 : null;
+            resolvedTaskNetworkExplicitSelection =
+              effectivePayloadTaskNetwork?.explicitSelection;
             if (acceptedIsolatedTaskNetwork) {
               if (
                 process.env.CLOUD_TASK_NETWORK_DISABLED === "true" ||

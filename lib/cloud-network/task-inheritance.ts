@@ -20,6 +20,7 @@ import {
   isTaskNetworkStoreConfigured,
   readChatTaskNetworkStateStrict,
   saveChatTaskNetworkState,
+  saveChatTaskNetworkStateIfAbsent,
   type StoredChatTaskNetworkState,
 } from "./task-store";
 
@@ -67,7 +68,7 @@ export async function resolveOrInheritChatTaskNetworkState(args: {
     args.loadChat ??
     ((id: string) =>
       typeof getChatById === "function"
-        ? getChatById({ id }).catch(() => null)
+        ? getChatById({ id })
         : Promise.resolve(null));
 
   const visited = new Set<string>([args.chatId]);
@@ -111,14 +112,25 @@ export async function resolveOrInheritChatTaskNetworkState(args: {
         // runs in its own separate isolated sandbox with the same network mode.
         updatedAtMs: Date.now(),
       };
-      await saveChatTaskNetworkState(inherited);
+      const created = await saveChatTaskNetworkStateIfAbsent(inherited);
+      if (!created) {
+        const raced = await readChatTaskNetworkStateStrict(args.chatId);
+        if (raced && raced.userId === args.userId) {
+          return raced;
+        }
+        return null;
+      }
       return inherited;
     }
 
     currentId = parentId;
   }
 
-  return null;
+  // Reached maxDepth while an ancestor still remained unresolved; fail closed
+  // rather than assuming default workspace policy.
+  throw new Error(
+    "Task network ancestry depth limit exceeded before resolving root chat",
+  );
 }
 
 /**

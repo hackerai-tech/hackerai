@@ -197,6 +197,25 @@ export async function saveChatTaskNetworkState(
 }
 
 /**
+ * Persist initial chat task-network state only if no record exists yet, so
+ * concurrent inheritance reads cannot overwrite live sandbox bindings or
+ * approval decisions.
+ */
+export async function saveChatTaskNetworkStateIfAbsent(
+  state: StoredChatTaskNetworkState,
+): Promise<boolean> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Task network store unavailable");
+  const validated = storedChatStateSchema.parse(state);
+  const res = await redis.set(
+    cloudTaskNetworkChatKey(validated.chatId),
+    JSON.stringify(validated),
+    { nx: true },
+  );
+  return res === "OK";
+}
+
+/**
  * Atomically add an approved or denied destination to this chat's isolated
  * task state (never leaks to other tasks or workspace settings).
  * Ensures every empty list encodes as a JSON array (`[]`) under Redis Lua cjson.
