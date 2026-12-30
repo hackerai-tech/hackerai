@@ -13,6 +13,14 @@ type PollOptions = {
   pollIntervalMs?: number;
 };
 
+type SubscriberOptions = PollOptions & {
+  /**
+   * When the request began. A stop saved since then ends it too, even when it
+   * was pressed before this subscriber was listening.
+   */
+  requestStartedAt?: number;
+};
+
 type ApiEndpoint = "/api/chat" | "/api/chat/[id]/stream";
 
 type PreemptiveTimeoutOptions = {
@@ -107,7 +115,8 @@ export const createCancellationSubscriber = async ({
   abortController,
   onStop,
   pollIntervalMs = 1000,
-}: PollOptions): Promise<CancellationSubscriberResult> => {
+  requestStartedAt,
+}: SubscriberOptions): Promise<CancellationSubscriberResult> => {
   let subscriber: Awaited<ReturnType<typeof createRedisSubscriber>> = null;
   let fallbackPoller: CancellationSubscriberResult | null = null;
   let stopped = false;
@@ -199,6 +208,17 @@ export const createCancellationSubscriber = async ({
       abortController.signal.addEventListener("abort", handleAbort, {
         once: true,
       });
+
+      // Redis does not replay a stop published before this subscription. Read
+      // the saved one without making the reply wait for it.
+      if (requestStartedAt !== undefined) {
+        void getCancellationStatus({ chatId }).then((status) => {
+          const canceledAt = status?.canceled_at;
+          // An older stop belongs to an earlier reply in this chat.
+          if (stopped || !canceledAt || canceledAt < requestStartedAt) return;
+          abortController.abort();
+        });
+      }
 
       return {
         stop: async () => {

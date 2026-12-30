@@ -403,6 +403,29 @@ describe("client continuation flags on the Ask route", () => {
   });
 });
 
+describe("a stop pressed while an Ask reply is prepared", () => {
+  beforeEach(arrangeAdmittedFreeAsk);
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("counts from when the request arrived, before its message was saved", async () => {
+    const times: number[] = [];
+    mockHandleInitialChat.mockImplementationOnce(async () => {
+      times.push(Date.now());
+    });
+    const sentAt = Date.now();
+
+    await send("ask");
+
+    const [{ requestStartedAt }] = mockCreateCancellationSubscriber.mock
+      .calls[0] as [{ requestStartedAt: number }];
+    expect(requestStartedAt).toBeGreaterThanOrEqual(sentAt);
+    expect(requestStartedAt).toBeLessThanOrEqual(times[0]);
+  });
+});
+
 describe("deferred free Ask regeneration", () => {
   const todos = [{ id: "t1", content: "Retest", status: "pending" }];
   const regenerateBody = {

@@ -104,6 +104,35 @@ describe("createCancellationSubscriber", () => {
 
     await subscriber.stop();
   });
+
+  it.each([
+    ["ends a reply stopped before Redis was listening", 1_500, true],
+    ["ignores a stop saved before this request", 500, false],
+  ])("%s", async (_case, canceledAt, ends) => {
+    const { createCancellationSubscriber } =
+      await import("../stream-cancellation");
+    mockCreateRedisSubscriber.mockResolvedValue({
+      subscribe: jest.fn(async () => {}),
+      unsubscribe: jest.fn(async () => {}),
+      quit: jest.fn(async () => {}),
+    });
+    mockGetCancellationStatus.mockResolvedValue({ canceled_at: canceledAt });
+    const abortController = new AbortController();
+    const onStop = jest.fn();
+
+    const subscriber = await createCancellationSubscriber({
+      chatId: "chat-123",
+      abortController,
+      onStop,
+      requestStartedAt: 1_000,
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(abortController.signal.aborted).toBe(ends);
+    expect(onStop).toHaveBeenCalledTimes(ends ? 1 : 0);
+    await subscriber.stop();
+  });
 });
 
 describe("createPreemptiveTimeout", () => {

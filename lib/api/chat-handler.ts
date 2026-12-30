@@ -329,6 +329,7 @@ export const createChatHandler = () => {
     };
 
     try {
+      const requestStartedAt = Date.now();
       const rawRequestBody: unknown = await req.json();
       requireRetiredTemporaryFieldAbsent(rawRequestBody);
 
@@ -938,6 +939,7 @@ export const createChatHandler = () => {
       const cancellationSubscriber = await createCancellationSubscriber({
         chatId,
         abortController: userStopSignal,
+        requestStartedAt,
         onStop: () => {
           subscriberStopped = true;
         },
