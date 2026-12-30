@@ -2942,6 +2942,15 @@ describe("token-bucket async functions", () => {
           refilledAt + THIRTY_DAYS_MS + 5_000,
         ),
       ).resolves.toBe(300_000);
+
+      mockHgetallFn.mockResolvedValueOnce({
+        tokens: 50_000,
+        cycleAllocation: 100_000,
+        refilledAt,
+      });
+      await expect(
+        getTeamMemberConsumed("user-reduced-allocation", refilledAt + 1_000),
+      ).resolves.toBe(50_000);
     });
 
     it("returns 0 across an expired annual refill boundary without transferring prior-cycle usage", async () => {
