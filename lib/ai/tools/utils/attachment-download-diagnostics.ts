@@ -135,6 +135,9 @@ type DownloadInput = {
    * own await. Read only for a POSIX Bash curl exit 124, or as the remote
    * opt-in for exit 23. */
   remoteCommandWait?: AttachmentCommandWait;
+  /** Whether the destination itself was a directory at diagnostic time, from
+   * the existing failure diagnostic. Read only in the remote curl exit 23 scope. */
+  destinationIsDirectory?: boolean;
   /** This result's native timeout terminal had its Desktop ACK published. */
   desktopNativeCommandTimedOut?: true;
 };
@@ -604,7 +607,8 @@ const CURL23_GENERIC_WRITE_FAILURE =
  * print its open warning before a write failure, so the warning wins. The
  * download's `-s` can suppress that warning, so neither write hint proves the
  * file opened. Observed wording only, not the OS cause; paths, byte counts and
- * reasons are never kept. */
+ * reasons are never kept. The directory flag is a later `test -d`: false also
+ * covers a missing or unreadable destination, and absent means unmeasured. */
 function remoteCurl23Context(
   input: DownloadInput,
   stderr: string,
@@ -630,7 +634,11 @@ function remoteCurl23Context(
     complete.some((line) => pattern.test(line));
   const client = observed(CURL23_CLIENT_WRITE_ERROR);
   const generic = observed(CURL23_GENERIC_WRITE_FAILURE);
+  const isDirectory = ownDataValue(input, "destinationIsDirectory");
   return {
+    ...(typeof isDirectory === "boolean" && {
+      attachment_download_curl23_destination_is_directory: isDirectory,
+    }),
     attachment_download_curl23_hint: unwrapped.some((line) =>
       CURL23_OPEN_WARNING.test(line),
     )

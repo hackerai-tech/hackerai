@@ -4652,8 +4652,27 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             // is a drive root and `dir` is empty. Avoid listing directory contents:
             // this can be a user's local machine in desktop dangerous mode.
             const diagDir = escapedDir || (useBash ? "/" : '"."');
+            const platform = this.isWindows()
+              ? "windows"
+              : ["linux", "darwin", "freebsd", "openbsd"].includes(
+                    this.connectionInfo.osInfo?.platform ?? "",
+                  )
+                ? "posix"
+                : "unknown";
+            // curl can report a directory destination as a generic write failure,
+            // and the parent checks below cannot tell them apart.
+            const probeDestination =
+              this.connectionInfo.isDesktop === false &&
+              platform === "posix" &&
+              useBash &&
+              httpClient === "curl" &&
+              result.exitCode === 23;
+            const destinationProbe = probeDestination
+              ? `test -d ${escapedPath} && echo destination_is_directory=true || echo destination_is_directory=false; `
+              : "";
+            let destinationIsDirectory: boolean | undefined;
             const diagCmd = useBash
-              ? `test -d ${diagDir} && echo target_dir_exists=true || echo target_dir_exists=false; test -w ${diagDir} && echo target_dir_writable=true || echo target_dir_writable=false; df -h /tmp 2>&1 | sed -n '1,2p'`
+              ? `${destinationProbe}test -d ${diagDir} && echo target_dir_exists=true || echo target_dir_exists=false; test -w ${diagDir} && echo target_dir_writable=true || echo target_dir_writable=false; df -h /tmp 2>&1 | sed -n '1,2p'`
               : `if exist ${diagDir} (echo target_dir_exists=true) else (echo target_dir_exists=false) & (pushd ${diagDir} >nul 2>nul && (copy /Y NUL .hackerai_write_probe.tmp >nul 2>nul && del /q .hackerai_write_probe.tmp >nul 2>nul && echo target_dir_writable=true || echo target_dir_writable=false) & popd >nul 2>nul) || echo target_dir_writable=false`;
             let diagnosticOutput = "unavailable";
             let directoryProbe: Parameters<
@@ -4665,11 +4684,20 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 timeoutMs: 5_000,
                 signal,
               });
-              diagnosticOutput = diag.stdout.slice(0, 1024);
+              // Only the exact complete first line counts. It is removed so the
+              // existing output, its cap and the thrown error stay unchanged.
+              const marker = probeDestination
+                ? /^destination_is_directory=(true|false)\r?\n/.exec(
+                    diag.stdout,
+                  )
+                : null;
+              if (marker) destinationIsDirectory = marker[1] === "true";
+              const offset = marker?.[0].length ?? 0;
+              diagnosticOutput = diag.stdout.slice(offset, offset + 1024);
               directoryProbe = {
                 state: "returned",
                 output: diagnosticOutput,
-                truncated: diag.stdout.length > 1024,
+                truncated: diag.stdout.length - offset > 1024,
               };
             } catch (error) {
               throwIfAttachmentAborted(signal, error);
@@ -4741,18 +4769,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             if (this.isDesktopStopUnconfirmedResult(result))
               markDesktopStopUnconfirmed(downloadError);
             throw recordAttachmentDownloadFailure(downloadError, {
-              platform: this.isWindows()
-                ? "windows"
-                : ["linux", "darwin", "freebsd", "openbsd"].includes(
-                      this.connectionInfo.osInfo?.platform ?? "",
-                    )
-                  ? "posix"
-                  : "unknown",
+              platform,
               shell: useBash ? "bash" : "cmd",
               httpClient,
               exitCode: result.exitCode,
               stderr: result.stderr,
               directoryProbe,
+              destinationIsDirectory,
               clientSelection,
               ...(curlProgress && { curlProgressStdout: result.stdout }),
               terminal: commandReceipt?.terminal,
