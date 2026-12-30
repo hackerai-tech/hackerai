@@ -716,7 +716,11 @@ describe("useServerMessageQueue", () => {
       mockRows = [...mockRows];
       rerender();
       act(() => {
-        jest.advanceTimersByTime(110_000 + 100);
+        jest.advanceTimersByTime(110_000 - 100);
+      });
+      expect(result.current.messageQueue[0].dispatching).toBe(true);
+      act(() => {
+        jest.advanceTimersByTime(200);
       });
       expect(result.current.messageQueue[0].dispatching).toBeUndefined();
       expect(jest.getTimerCount()).toBe(0);
