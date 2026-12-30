@@ -19,8 +19,12 @@ export async function GET(request: Request) {
       );
     }
 
-    // Pass dev callback port through OAuth state for dev mode auth
-    const devCallbackPort = url.searchParams.get("dev_callback_port");
+    // Development Desktop builds load the site from localhost and receive the
+    // sign-in on a local port. Every other host returns through the app link.
+    const devCallbackPort =
+      url.hostname === "localhost"
+        ? url.searchParams.get("dev_callback_port")
+        : null;
     const desktopAuthState = url.searchParams.get("desktop_state");
     const screenHint =
       url.searchParams.get("screen_hint") === "sign-up" ? "sign-up" : "sign-in";
