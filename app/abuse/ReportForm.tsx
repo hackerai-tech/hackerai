@@ -323,7 +323,7 @@ export default function ReportForm({
                   setKind(option.value);
                   setErrors({});
                 }}
-                className="mt-1 size-4 accent-foreground [color-scheme:light] dark:[color-scheme:dark]"
+                className="mt-0.5 size-4 accent-foreground [color-scheme:light] dark:[color-scheme:dark]"
               />
               <span>
                 <span className="block text-sm font-medium">
