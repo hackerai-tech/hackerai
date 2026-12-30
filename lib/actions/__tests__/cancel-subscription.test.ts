@@ -615,6 +615,8 @@ describe("cancelSubscriptionAction", () => {
         reasonDetails: "Done for now",
       },
     });
+    // The email is optional work, so it must not delay the cancellation.
+    expect(mockConvexMutation).toHaveBeenCalledTimes(2);
     await Promise.all(mockAfterResponse.map((run) => run()));
 
     expect(mockConvexMutation).toHaveBeenCalledTimes(3);
