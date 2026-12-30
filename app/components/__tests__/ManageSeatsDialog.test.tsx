@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { ManageSeatsDialog } from "../TeamDialogs";
 
 const originalFetch = global.fetch;
@@ -88,3 +89,83 @@ it.each([
     }
   },
 );
+
+it("keeps the seat count the admin types", async () => {
+  const user = userEvent.setup();
+  render(
+    <ManageSeatsDialog
+      open
+      onOpenChange={jest.fn()}
+      currentSeats={5}
+      totalUsedSeats={5}
+      onSuccess={jest.fn()}
+    />,
+  );
+  const seats = screen.getByLabelText("Number of seats");
+
+  await user.tripleClick(seats);
+  await user.keyboard("12");
+  expect(seats).toHaveValue(12);
+  expect(screen.getByText("(+7 new)")).toBeVisible();
+
+  // Seats in use cannot be removed, so an entry below them settles on them.
+  await user.tripleClick(seats);
+  await user.keyboard("3");
+  await user.tab();
+  expect(seats).toHaveValue(5);
+  expect(screen.getByText("5 seats (no change)")).toBeVisible();
+});
+
+it("never offers the price of an earlier seat count", async () => {
+  jest.useFakeTimers();
+  try {
+    const answers = new Map<number, () => void>();
+    global.fetch = jest.fn((_url: string, init: RequestInit) => {
+      const { quantity } = JSON.parse(String(init.body));
+      return new Promise((resolve) =>
+        answers.set(quantity, () =>
+          resolve({
+            ok: true,
+            json: async () => preview({ totalDue: (quantity - 3) * 4 }),
+          }),
+        ),
+      );
+    }) as unknown as typeof fetch;
+    const answer = (quantity: number) =>
+      act(async () => answers.get(quantity)!());
+    const addSeat = () =>
+      fireEvent.click(screen.getByRole("button", { name: "Increase seats" }));
+    const settle = () => act(async () => jest.advanceTimersByTime(300));
+    render(
+      <ManageSeatsDialog
+        open
+        onOpenChange={jest.fn()}
+        currentSeats={3}
+        totalUsedSeats={2}
+        onSuccess={jest.fn()}
+      />,
+    );
+
+    addSeat();
+    await settle();
+    await answer(4);
+    expect(
+      screen.getByRole("button", { name: "Add 1 seat for $4.00" }),
+    ).toBeEnabled();
+
+    addSeat();
+    expect(
+      screen.getByRole("button", { name: "Select seat count" }),
+    ).toBeDisabled();
+    await settle();
+    addSeat();
+    await settle();
+    await answer(6);
+    await answer(5);
+    expect(
+      screen.getByRole("button", { name: "Add 3 seats for $12.00" }),
+    ).toBeEnabled();
+  } finally {
+    jest.useRealTimers();
+  }
+});

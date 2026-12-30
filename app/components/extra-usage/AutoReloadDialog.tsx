@@ -12,6 +12,7 @@ import {
   DialogDescription,
   DialogFooter,
 } from "@/components/ui/dialog";
+import { savedDollarsText } from "./saved-dollars";
 
 type AutoReloadDialogProps = {
   open: boolean;
@@ -38,7 +39,7 @@ const AutoReloadDialogContent = ({
 }: ContentProps) => {
   // Initialize state directly from props - component remounts when dialog opens
   const [threshold, setThreshold] = useState(
-    currentThresholdDollars ? String(Math.floor(currentThresholdDollars)) : "5",
+    currentThresholdDollars ? savedDollarsText(currentThresholdDollars) : "5",
   );
   const [amount, setAmount] = useState(
     currentAmountDollars ? String(Math.floor(currentAmountDollars)) : "15",

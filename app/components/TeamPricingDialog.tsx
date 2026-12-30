@@ -7,7 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { X, Minus, Plus, Loader2 } from "lucide-react";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
-import { Input } from "@/components/ui/input";
+import { SeatCountInput } from "./SeatCountInput";
 import { Label } from "@/components/ui/label";
 import { useUpgrade } from "../hooks/useUpgrade";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
@@ -73,11 +73,6 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
   const pricePerSeat = billingPeriod === "yearly" ? 33 : 40;
   const minSeats = 2;
   const maxSeats = 999;
-
-  const handleSeatsChange = (value: string) => {
-    const num = parseInt(value) || minSeats;
-    setSeats(Math.min(Math.max(num, minSeats), maxSeats));
-  };
 
   const handleDecrementSeats = () => {
     setSeats((prev) => Math.max(prev - 1, minSeats));
@@ -273,13 +268,12 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                         Seats
                       </Label>
                       <div className="relative flex items-center">
-                        <Input
+                        <SeatCountInput
                           id="seats"
-                          type="number"
                           min={minSeats}
                           max={maxSeats}
                           value={seats}
-                          onChange={(e) => handleSeatsChange(e.target.value)}
+                          onValueChange={setSeats}
                           className="h-12 w-full rounded-full border border-border ps-5 pe-20 text-sm focus:border-foreground focus:ring-foreground"
                         />
                         <div className="absolute end-2 flex gap-0">
@@ -561,13 +555,12 @@ const TeamPricingDialog: React.FC<TeamPricingDialogProps> = ({
                       Users
                     </Label>
                     <div className="relative flex items-center gap-3">
-                      <Input
+                      <SeatCountInput
                         id="seats-desktop"
-                        type="number"
                         min={minSeats}
                         max={maxSeats}
                         value={seats}
-                        onChange={(e) => handleSeatsChange(e.target.value)}
+                        onValueChange={setSeats}
                         className="h-12 w-full rounded-lg border border-border px-5 text-sm focus:border-foreground focus:ring-foreground"
                       />
                       <div className="flex gap-1.5">
