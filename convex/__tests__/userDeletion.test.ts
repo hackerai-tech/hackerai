@@ -260,6 +260,100 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         summary_up_to_message_id: "msg-other",
       },
     ],
+    model_history: [
+      {
+        _id: "model-history-user",
+        chat_id: "chat-1",
+        revision: 1,
+        started_at: 1,
+        payload: "[]",
+      },
+      {
+        _id: "model-history-other",
+        chat_id: "chat-other-id",
+        revision: 1,
+        started_at: 1,
+        payload: "[]",
+      },
+    ],
+    agent_goals: [
+      {
+        _id: "goal-user-chat",
+        chatId: "chat-1",
+        userId,
+        state: "running",
+      },
+      {
+        _id: "goal-user-orphan",
+        chatId: "deleted-chat-1",
+        userId,
+        state: "paused",
+      },
+      {
+        _id: "goal-other",
+        chatId: "chat-other-id",
+        userId: otherUserId,
+        state: "running",
+      },
+    ],
+    agent_steers: [
+      {
+        _id: "steer-user",
+        id: "steer-1",
+        chat_id: "chat-1",
+        user_id: userId,
+        run_id: "run-1",
+        text: "private steer",
+        created_at: 1,
+      },
+      {
+        _id: "steer-other",
+        id: "steer-2",
+        chat_id: "chat-other-id",
+        user_id: otherUserId,
+        run_id: "run-other",
+        text: "other steer",
+        created_at: 1,
+      },
+    ],
+    queued_messages: [
+      {
+        _id: "queued-user",
+        id: "queued-1",
+        chat_id: "chat-1",
+        user_id: userId,
+        text: "private queued prompt",
+        sent_at: 1,
+        created_at: 1,
+      },
+      {
+        _id: "queued-other",
+        id: "queued-2",
+        chat_id: "chat-other-id",
+        user_id: otherUserId,
+        text: "other queued prompt",
+        sent_at: 1,
+        created_at: 1,
+      },
+    ],
+    agent_queue_settings: [
+      {
+        _id: "queue-settings-user",
+        user_id: userId,
+        settings: {},
+        updated_at: 1,
+      },
+      {
+        _id: "queue-settings-other",
+        user_id: otherUserId,
+        settings: {},
+        updated_at: 1,
+      },
+    ],
+    file_upload_reservations: [
+      { _id: "upload-res-user", user_id: userId },
+      { _id: "upload-res-other", user_id: otherUserId },
+    ],
     messages: [
       {
         _id: "message-user",
@@ -2358,5 +2452,73 @@ describe("userDeletion", () => {
     await expect(deleteAllUserData.handler(ctx as any, {})).rejects.toThrow(
       "Unauthorized: User not authenticated",
     );
+  });
+
+  it("dry-runs chat-scoped and user-scoped agent tables without double-counting goals and preserves chats until drained", async () => {
+    const { cleanupDeletedUserResidue, deleteAllUserDataByService } =
+      await import("../userDeletion");
+    const tables = seedTables();
+
+    const dryRunCtx = createMockCtx(tables);
+    const dryRunStats = await cleanupDeletedUserResidue.handler(
+      dryRunCtx.ctx as any,
+      {
+        serviceKey: "service_key",
+        userIds: ["user_123"],
+        dryRun: true,
+      },
+    );
+    expect(dryRunStats.deleted.model_history).toBe(1);
+    expect(dryRunStats.deleted.agent_steers).toBe(1);
+    expect(dryRunStats.deleted.queued_messages).toBe(1);
+    // Exactly 2 goals: 1 chat-scoped + 1 user-scoped orphan (no double-count).
+    expect(dryRunStats.deleted.agent_goals).toBe(2);
+    expect(dryRunStats.deleted.agent_queue_settings).toBe(1);
+    expect(dryRunStats.deleted.file_upload_reservations).toBe(1);
+
+    // Seed many queued messages on the chat so the read budget runs out before
+    // the chat's child rows are fully drained, proving the parent chat row stays
+    // intact until a subsequent pass finishes draining them.
+    tables.queued_messages = Array.from({ length: 120 }, (_, i) => ({
+      _id: `queued-${i}`,
+      chat_id: "chat-1",
+      user_id: "user_123",
+    }));
+    const execCtx = createMockCtx(tables);
+    const firstPass = await deleteAllUserDataByService.handler(
+      execCtx.ctx as any,
+      {
+        serviceKey: "service_key",
+        userId: "user_123",
+      },
+    );
+    expect(firstPass.hasMore).toBe(true);
+    expect(row(tables, "chats", "chat-doc")).toBeTruthy();
+
+    let passes = 1;
+    let stats = firstPass;
+    while (stats.hasMore && passes < 10) {
+      stats = await deleteAllUserDataByService.handler(execCtx.ctx as any, {
+        serviceKey: "service_key",
+        userId: "user_123",
+      });
+      passes++;
+    }
+    expect(stats.hasMore).toBe(false);
+    expect(tables.queued_messages).toEqual([]);
+    expect(tables.agent_steers.every((r) => r.user_id !== "user_123")).toBe(
+      true,
+    );
+    expect(tables.model_history.every((r) => r.chat_id !== "chat-1")).toBe(
+      true,
+    );
+    expect(tables.agent_goals.every((r) => r.userId !== "user_123")).toBe(true);
+    expect(
+      tables.agent_queue_settings.every((r) => r.user_id !== "user_123"),
+    ).toBe(true);
+    expect(
+      tables.file_upload_reservations.every((r) => r.user_id !== "user_123"),
+    ).toBe(true);
+    expect(row(tables, "chats", "chat-doc")).toBeUndefined();
   });
 });

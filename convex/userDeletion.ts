@@ -21,10 +21,16 @@ export const USER_DELETION_TABLE_POLICY = {
     "chats",
     "chat_history_access",
     "chat_summaries",
+    "model_history",
+    "agent_goals",
+    "agent_steers",
+    "queued_messages",
+    "agent_queue_settings",
     "engagement_scope_events",
     "engagement_scopes",
     "messages",
     "files",
+    "file_upload_reservations",
     "feedback",
     "findings",
     "finding_report_schedules",
@@ -489,17 +495,28 @@ async function cleanupUserDataForUser(
   const { summaries: chatSummaries, incompleteChatIds } =
     await collectChatSummariesForChats(ctx, budget, chats, stats);
 
-  // Legacy events have no user ID. Keep the owning chat as the lookup key
-  // until both indexes are drained within this mutation's shared read budget.
+  // Keep the owning chat as the lookup key until every chat-scoped table
+  // without a user index (and chat-bound state tables) is drained within this
+  // mutation's shared read budget.
+  const chatScopedGoalIds = new Set<string>();
   for (const chat of chats) {
     if (incompleteChatIds.has(chat.id)) continue;
-    for (const [table, index] of [
-      ["engagement_scope_events", "by_chat_source"],
-      ["engagement_scopes", "by_chat_id"],
+    for (const [table, index, field] of [
+      ["engagement_scope_events", "by_chat_source", "chat_id"],
+      ["engagement_scopes", "by_chat_id", "chat_id"],
+      ["model_history", "by_chat_id", "chat_id"],
+      ["agent_steers", "by_chat_id", "chat_id"],
+      ["queued_messages", "by_chat_and_sent", "chat_id"],
+      ["agent_goals", "by_chatId", "chatId"],
     ] as const) {
       const batch = await collectByIndexBatch(ctx, budget, table, index, (q) =>
-        q.eq("chat_id", chat.id),
+        q.eq(field, chat.id),
       );
+      if (table === "agent_goals") {
+        for (const doc of batch.docs) {
+          chatScopedGoalIds.add(String(doc._id));
+        }
+      }
       await deleteDocs(ctx, stats, table, batch.docs, mode);
       if (batch.hasMore) {
         incompleteChatIds.add(chat.id);
@@ -507,6 +524,24 @@ async function cleanupUserDataForUser(
       }
     }
   }
+
+  const agentGoalsBatch = await collectByIndexBatch<Doc<"agent_goals">>(
+    ctx,
+    budget,
+    "agent_goals",
+    "by_userId_and_state",
+    (q) => q.eq("userId", userId),
+  );
+  const agentQueueSettingsBatch = await collectByIndexBatch<
+    Doc<"agent_queue_settings">
+  >(ctx, budget, "agent_queue_settings", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
+  const fileUploadReservationsBatch = await collectByIndexBatch<
+    Doc<"file_upload_reservations">
+  >(ctx, budget, "file_upload_reservations", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
 
   const projectsBatch = await collectByIndexBatch<Doc<"projects">>(
     ctx,
@@ -776,6 +811,9 @@ async function cleanupUserDataForUser(
   const deletionBatches = [
     projectsBatch,
     chatsBatch,
+    agentGoalsBatch,
+    agentQueueSettingsBatch,
+    fileUploadReservationsBatch,
     filesBatch,
     findingsBatch,
     findingReportSchedulesBatch,
@@ -904,6 +942,29 @@ async function cleanupUserDataForUser(
   await deleteDocs(ctx, stats, "feedback", feedback, mode);
   await deleteDocs(ctx, stats, "messages", messages, mode);
   await deleteDocs(ctx, stats, "chat_summaries", chatSummaries, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "agent_goals",
+    agentGoalsBatch.docs.filter(
+      (doc) => !chatScopedGoalIds.has(String(doc._id)),
+    ),
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "agent_queue_settings",
+    agentQueueSettingsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "file_upload_reservations",
+    fileUploadReservationsBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "subagent_messages", subagentMessages, mode);
   await deleteDocs(ctx, stats, "subagent_events", subagentEvents, mode);
   await deleteDocs(ctx, stats, "subagent_work_items", subagentWorkItems, mode);
