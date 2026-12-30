@@ -656,6 +656,53 @@ describe("projectAgentWorkTimelineItems", () => {
     ).toBe("mixed");
   });
 
+  it("says an edit was only attempted when it failed", () => {
+    const edit = (id: string, output: unknown) => ({
+      id,
+      part: part("tool-file", {
+        state: "output-available",
+        input: { action: "edit" },
+        output,
+      }),
+      partIndex: 0,
+    });
+    const failed = edit("failed", { error: "No edits were applied." });
+
+    expect(summarizeCompletedToolActivities([failed])).toBe(
+      "Attempted to edit a file",
+    );
+    expect(
+      summarizeCompletedToolActivities([failed, { ...failed, id: "again" }]),
+    ).toBe("Attempted to edit files");
+    expect(
+      summarizeCompletedToolActivities([
+        failed,
+        edit("saved", { content: "File edited: notes.md" }),
+      ]),
+    ).toBe("Edited a file, attempted to edit a file");
+  });
+
+  it.each([
+    ["was refused", { approvalDenied: true, error: "Declined" }, false],
+    ["ran and exited with an error", { exitCode: 1, error: "failed" }, true],
+  ])("describes a command that %s", (_case, result, ran) => {
+    const command = {
+      id: "command",
+      part: part("tool-run_terminal_cmd", {
+        state: "output-available",
+        output: { result },
+      }),
+      partIndex: 0,
+    };
+
+    expect(summarizeCompletedToolActivities([command])).toBe(
+      ran ? "Ran a command" : "Attempted to run a command",
+    );
+    expect(
+      summarizeCompletedToolActivities([command, { ...command, id: "again" }]),
+    ).toBe(ran ? "Ran commands" : "Attempted to run commands");
+  });
+
   it("does not merge reasoning across explicit step boundaries", () => {
     const parts = [
       part("step-start"),
