@@ -224,14 +224,16 @@ const MessageErrorContent = ({
     typeof paidDailyFreeAllowance?.costRemainingDollars === "number"
       ? paidDailyFreeAllowance.costRemainingDollars
       : undefined;
+  const isAddCredits = extraUsageCta?.analyticsText === "Add Credits";
   const shouldFocusPaidAllowanceActions =
-    (canUsePaidDailyFreeAllowance || allowanceNeedsAutoModel) &&
-    extraUsageCta?.analyticsText === "Add Credits";
+    (canUsePaidDailyFreeAllowance || allowanceNeedsAutoModel) && isAddCredits;
   const showRateLimitRetry = !shouldFocusPaidAllowanceActions;
   const showRateLimitUsage =
     !shouldFocusPaidAllowanceActions && !isConcurrencyLimit;
   const showUpgrade = canUpgrade && !shouldFocusPaidAllowanceActions;
-  const isDirectAddCredits = extraUsageCta?.analyticsText === "Add Credits";
+  // The purchase below funds a personal balance, which Team chats never spend.
+  // Team credits are bought from the team's own Extra Usage settings.
+  const isDirectAddCredits = isAddCredits && subscription !== "team";
   const isPaymentRecovery = capReason === "auto_reload_failed";
   const extraUsageCtaText = isDirectAddCredits
     ? "Add $15 and continue"
@@ -529,7 +531,7 @@ const MessageErrorContent = ({
             {extraUsageCta && (
               <Button
                 variant={
-                  isDirectAddCredits && !checkoutOpenedInBrowser
+                  isAddCredits && !checkoutOpenedInBrowser
                     ? "default"
                     : "outline"
                 }
@@ -605,11 +607,7 @@ const MessageErrorContent = ({
             )}
             {showUpgrade && (
               <Button
-                variant={
-                  extraUsageCta?.analyticsText === "Add Credits"
-                    ? "outline"
-                    : "default"
-                }
+                variant={isAddCredits ? "outline" : "default"}
                 size="sm"
                 onClick={() =>
                   redirectToPricing({
