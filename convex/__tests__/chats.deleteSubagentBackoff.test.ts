@@ -328,4 +328,62 @@ describe("chat deletion subagent backoff and deleteAllChats isolation", () => {
       },
     ]);
   });
+
+  it("keeps a terminal subagent run until all transcript messages (>10) are deleted across batches", async () => {
+    const { deleteChatForBackendBatch } = (await import("../chats")) as any;
+    const tables: Tables = {
+      chats: [
+        {
+          _id: "chat-doc-big",
+          id: "chat-big",
+          user_id: "user-1",
+          canceled_at: 1,
+          deletion_started_at: 1,
+        },
+      ],
+      subagent_runs: [
+        {
+          _id: "sa-big",
+          subagent_id: "sa-big",
+          chat_id: "chat-big",
+          status: "completed",
+        },
+      ],
+      subagent_messages: Array.from({ length: 12 }, (_, i) => ({
+        _id: `sa-msg-${i}`,
+        subagent_id: "sa-big",
+        sequence: i,
+      })),
+    };
+
+    // Pass 1 deletes only the first batch of 10 transcript messages, keeps the
+    // subagent_runs row so remaining messages stay reachable, and schedules at 0ms.
+    const pass1 = createMockCtx(tables);
+    await deleteChatForBackendBatch.handler(pass1.ctx, {
+      chatId: "chat-big",
+      userId: "user-1",
+    });
+    expect(tables.subagent_messages).toHaveLength(2);
+    expect(tables.subagent_runs).toHaveLength(1);
+    const pass1Batches = pass1.scheduled.filter(
+      (s) => s.fn !== "internal.redisPubsub.publishCancellation",
+    );
+    expect(pass1Batches).toEqual([
+      {
+        delayMs: 0,
+        fn: "internal.chats.deleteChatForBackendBatch",
+        args: { chatId: "chat-big", userId: "user-1" },
+      },
+    ]);
+
+    // Pass 2 deletes the remaining 2 messages, the subagent run, and the chat.
+    const pass2 = createMockCtx(tables);
+    await deleteChatForBackendBatch.handler(pass2.ctx, {
+      chatId: "chat-big",
+      userId: "user-1",
+    });
+    expect(tables.subagent_messages).toHaveLength(0);
+    expect(tables.subagent_runs).toHaveLength(0);
+    expect(tables.chats).toHaveLength(0);
+  });
 });
