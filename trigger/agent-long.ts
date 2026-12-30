@@ -283,6 +283,7 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   phLogger,
+  getPostHogBooleanFlagDecisionForUser,
   getPostHogBooleanFlagDecisionsForUser,
 } from "@/lib/posthog/server";
 import {
@@ -2558,9 +2559,6 @@ export const agentLongTask = task({
       const uploadBasePath = getUploadBasePath(sandboxPreference);
 
       const notesEnabled = userCustomization?.include_notes ?? true;
-      const cloudHealthEligible =
-        (sandboxPreference === "e2b" || sandboxPreference === "cloud") &&
-        subscription !== "free";
       // Evaluated once per task run, in two requests: these flags overlap
       // message preparation, and the rest wait for a run that gets past it.
       const earlyRunFlags = resolveAgentRunFlag({
@@ -2570,7 +2568,6 @@ export const agentLongTask = task({
             [
               ...(notesEnabled ? [NOTES_RELEVANT_RECALL_FLAG] : []),
               ...(activeGoal ? [] : [AGENT_RUNTIME_CHECKPOINT_FLAG]),
-              ...(cloudHealthEligible ? [CLOUD_SANDBOX_HEALTH_FLAG] : []),
             ],
             userId,
           ),
@@ -3762,17 +3759,26 @@ export const agentLongTask = task({
                 cloudSandboxSelectionReason: cloudSandboxSelection.reason,
                 triggerRegion,
                 environment: ctx.environment.type,
-                ...(cloudHealthEligible && {
-                  cloudHealthExperiment: (cloudHealthExperiment =
-                    createCloudHealthExperimentTracker({
-                      userId,
-                      taskId: ctx.run.id,
-                      flagDecision:
-                        (await earlyRunFlags)?.[CLOUD_SANDBOX_HEALTH_FLAG] ??
-                        null,
-                      subscription,
-                    })),
-                }),
+                ...((sandboxPreference === "e2b" ||
+                  sandboxPreference === "cloud") &&
+                  subscription !== "free" && {
+                    cloudHealthExperiment: (cloudHealthExperiment =
+                      createCloudHealthExperimentTracker({
+                        userId,
+                        taskId: ctx.run.id,
+                        flagDecision: await resolveAgentRunFlag({
+                          signal: userStopSignal.signal,
+                          loadDecision: () =>
+                            getPostHogBooleanFlagDecisionForUser(
+                              CLOUD_SANDBOX_HEALTH_FLAG,
+                              userId,
+                              undefined,
+                              { sendFeatureFlagEvents: false },
+                            ),
+                        }),
+                        subscription,
+                      })),
+                  }),
                 findingRetestToolsEnabled: await findingRetestAssignment,
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
