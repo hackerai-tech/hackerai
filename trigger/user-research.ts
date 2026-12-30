@@ -3,11 +3,7 @@ import { createServiceConvexClient } from "@/lib/db/service-client";
 import { generateText, Output } from "ai";
 import { z } from "zod";
 import { api } from "@/convex/_generated/api";
-import { GROK_4_6_SLUG, myProvider } from "@/lib/ai/providers";
-import {
-  AMAZON_BEDROCK_ONLY_ROUTING,
-  GROK_4_6_BEDROCK_MODEL_KEY,
-} from "@/lib/ai/grok-bedrock";
+import { myProvider } from "@/lib/ai/providers";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import {
   assertResearchPromptIsSafe,
@@ -24,6 +20,7 @@ import {
   formatResearchRunFailure,
   withContentFilterLimitation,
   USER_RESEARCH_MODEL_KEY,
+  USER_RESEARCH_MODEL_SLUG,
   USER_RESEARCH_MIN_COHORT_SIZE,
   USER_RESEARCH_MIN_USERS_PER_COMPARISON_GROUP,
   USER_RESEARCH_PROMPT_VERSION,
@@ -38,52 +35,34 @@ import {
 import {
   isResearchContentFilterRefusal,
   readResearchStructuredOutput,
-  type ResearchModelKey,
+  type ResearchTaskContext,
   type ResearchStructuredOutputOperation,
 } from "@/lib/research/structured-output-diagnostics";
 
 const MAX_MESSAGES_PER_CHAT = 80;
 
-type ResearchModelRoute = {
-  modelKey: ResearchModelKey;
-  providerOptions: Parameters<typeof generateText>[0]["providerOptions"];
-};
-
-const XAI_RESEARCH_ROUTE: ResearchModelRoute = {
-  modelKey: USER_RESEARCH_MODEL_KEY,
-  providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
-};
-
-// Same Grok 4.6 model on Amazon Bedrock, which can answer requests xAI's
-// content filter withholds. Zero data retention stays required.
-const BEDROCK_RESEARCH_ROUTE: ResearchModelRoute = {
-  modelKey: GROK_4_6_BEDROCK_MODEL_KEY,
-  providerOptions: {
-    openrouter: {
-      ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter,
-      provider: {
-        ...USER_RESEARCH_PROVIDER_OPTIONS.openrouter.provider,
-        ...AMAZON_BEDROCK_ONLY_ROUTING,
-      },
-    },
-  },
-};
-
-/** Try xAI first; any refusal or failure gets one attempt on Bedrock. */
-const generateWithBedrockFallback = async <T>(
+async function generateResearchOutput<T>(
   operation: ResearchStructuredOutputOperation,
-  generate: (route: ResearchModelRoute) => Promise<T>,
-): Promise<T> => {
-  try {
-    return await generate(XAI_RESEARCH_ROUTE);
-  } catch (error) {
-    triggerLogger.warn("User research retrying on Amazon Bedrock", {
-      operation,
-      contentFilter: isResearchContentFilterRefusal(error),
-    });
-    return generate(BEDROCK_RESEARCH_ROUTE);
-  }
-};
+  schema: z.ZodType<T>,
+  prompt: string,
+  ctx: ResearchTaskContext,
+) {
+  assertResearchPromptIsSafe(prompt, warnUnsafeResearchPrompt(operation));
+  const result = await generateText({
+    model: myProvider.languageModel(USER_RESEARCH_MODEL_KEY),
+    output: Output.object({ schema }),
+    providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
+    temperature: 0,
+    maxOutputTokens: operation === "profile" ? 6_000 : 8_000,
+    maxRetries: 1,
+    prompt,
+  });
+  return {
+    output: await readResearchStructuredOutput(result, { operation, ctx }),
+    usage: result.usage,
+  };
+}
+
 const PROFILE_MAX_ATTEMPTS = 2;
 const GENERIC_RUN_FAILURE =
   "Analysis failed before a privacy-safe cohort report was produced";
@@ -257,29 +236,14 @@ export const analyzeUserResearchProfile = schemaTask({
       },
       chats: evidence,
     });
-    assertResearchPromptIsSafe(prompt, warnUnsafeResearchPrompt("profile"));
-    const generateProfile = async (route: ResearchModelRoute) => {
-      const result = await generateText({
-        model: myProvider.languageModel(route.modelKey),
-        output: Output.object({ schema: researchUserProfileSchema }),
-        providerOptions: route.providerOptions,
-        temperature: 0,
-        maxOutputTokens: 6_000,
-        maxRetries: 1,
-        prompt,
-      });
-      return {
-        output: await readResearchStructuredOutput(result, {
-          operation: "profile",
-          ctx,
-          modelKey: route.modelKey,
-        }),
-        usage: result.usage,
-      };
-    };
-    let generated: Awaited<ReturnType<typeof generateProfile>>;
+    let generated;
     try {
-      generated = await generateWithBedrockFallback("profile", generateProfile);
+      generated = await generateResearchOutput(
+        "profile",
+        researchUserProfileSchema,
+        prompt,
+        ctx,
+      );
     } catch (error) {
       // A refusal can clear on a fresh attempt, so let Trigger retry it. On
       // the final attempt, report an explicit exclusion so the cohort keeps
@@ -311,7 +275,7 @@ export const analyzeUserResearchProfile = schemaTask({
       pseudonym: payload.pseudonym,
       profile,
       coverage,
-      model: GROK_4_6_SLUG,
+      model: USER_RESEARCH_MODEL_SLUG,
       promptVersion: USER_RESEARCH_PROMPT_VERSION,
       ...usage,
     });
@@ -384,7 +348,7 @@ export const pmUserResearch = schemaTask({
         : {}),
       members,
       maxChatsPerUser: payload.maxChatsPerUser,
-      model: GROK_4_6_SLUG,
+      model: USER_RESEARCH_MODEL_SLUG,
       reasoningEnabled:
         USER_RESEARCH_PROVIDER_OPTIONS.openrouter.reasoning.enabled,
       reasoningEffort:
@@ -518,31 +482,13 @@ export const pmUserResearch = schemaTask({
           : {}),
         profiles: profilesWithBasis,
       });
-      assertResearchPromptIsSafe(prompt, warnUnsafeResearchPrompt("synthesis"));
-      const generateSynthesis = async (route: ResearchModelRoute) => {
-        const result = await generateText({
-          model: myProvider.languageModel(route.modelKey),
-          output: Output.object({ schema: cohortSynthesisSchema }),
-          providerOptions: route.providerOptions,
-          temperature: 0,
-          maxOutputTokens: 8_000,
-          maxRetries: 1,
-          prompt,
-        });
-        return {
-          output: await readResearchStructuredOutput(result, {
-            operation: "synthesis",
-            ctx,
-            modelKey: route.modelKey,
-          }),
-          usage: result.usage,
-        };
-      };
-      let generated: Awaited<ReturnType<typeof generateSynthesis>>;
+      let generated;
       try {
-        generated = await generateWithBedrockFallback(
+        generated = await generateResearchOutput(
           "synthesis",
-          generateSynthesis,
+          cohortSynthesisSchema,
+          prompt,
+          ctx,
         );
       } catch (error) {
         if (isResearchContentFilterRefusal(error)) {
@@ -581,7 +527,7 @@ export const pmUserResearch = schemaTask({
         serviceKey,
         analysisId,
         report,
-        model: GROK_4_6_SLUG,
+        model: USER_RESEARCH_MODEL_SLUG,
         promptVersion: USER_RESEARCH_PROMPT_VERSION,
         ...usageForStorage(generated.usage),
       });

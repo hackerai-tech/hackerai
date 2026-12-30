@@ -589,7 +589,7 @@ describe("userResearch.createRun", () => {
           pseudonym: `U${String(i + 1).padStart(2, "0")}`,
         })),
         maxChatsPerUser: 12,
-        model: "x-ai/grok-4.6",
+        model: "deepseek/deepseek-v4.1-flash-1214",
         reasoningEnabled: true,
         reasoningEffort: "low",
       });
@@ -598,6 +598,7 @@ describe("userResearch.createRun", () => {
         "research_runs",
         expect.objectContaining({
           cohort_size: userCount,
+          model: "deepseek/deepseek-v4.1-flash-1214",
           cohort_source: "posthog",
           posthog_project_id: 144137,
           reasoning_enabled: true,
@@ -637,7 +638,7 @@ describe("userResearch.createRun", () => {
           { userId: "user-3", pseudonym: "U03" },
         ],
         maxChatsPerUser: 12,
-        model: "x-ai/grok-4.6",
+        model: "deepseek/deepseek-v4.1-flash-1214",
         reasoningEnabled: true,
         reasoningEffort: "low",
       }),
@@ -671,7 +672,7 @@ describe("userResearch.createRun", () => {
       selectionLimitations: [],
       samplingMode: "representative" as const,
       maxChatsPerUser: 12,
-      model: "x-ai/grok-4.6",
+      model: "deepseek/deepseek-v4.1-flash-1214",
       reasoningEnabled: true,
       reasoningEffort: "low" as const,
     };
@@ -791,7 +792,7 @@ describe("userResearch.completeRun", () => {
         report: {
           coverage: { usersAnalyzed: profileCount, profilesFailed: 0 },
         } as never,
-        model: "x-ai/grok-4.6",
+        model: "deepseek/deepseek-v4.1-flash-1214",
         promptVersion: "user-research-v4",
       });
       if (profileCount === 0) {
@@ -802,7 +803,10 @@ describe("userResearch.completeRun", () => {
         await expect(result).resolves.toBeNull();
         expect(insert).toHaveBeenCalledWith(
           "research_reports",
-          expect.objectContaining({ analysis_id: "analysis-1" }),
+          expect.objectContaining({
+            analysis_id: "analysis-1",
+            model: "deepseek/deepseek-v4.1-flash-1214",
+          }),
         );
         expect(patch).toHaveBeenCalledWith(
           "run-1",
@@ -845,7 +849,7 @@ describe("userResearch.completeRun", () => {
         report: {
           coverage: { usersAnalyzed: 2, profilesFailed: 0 },
         } as never,
-        model: "x-ai/grok-4.6",
+        model: "deepseek/deepseek-v4.1-flash-1214",
         promptVersion: "user-research-v4",
       }),
     ).rejects.toThrow("Research profiles changed");
