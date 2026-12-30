@@ -10,6 +10,7 @@ import {
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import { assertFreeAgentGates } from "@/lib/api/chat-stream-helpers";
 import { finalizeStartedAgentRun } from "@/lib/api/agent-run-start";
+import { resolveServerRunTaskNetworkPayload } from "@/lib/cloud-network/task-inheritance";
 import type { AgentLongPayload } from "./agent-long";
 import { triggerServerAgentRun, withRetries } from "./server-agent-run";
 import type { QueuedMessageSettings } from "@/lib/chat/queued-message";
@@ -196,9 +197,31 @@ export const agentQueueDispatch = task({
         sandboxType: run.sandboxPreference ?? "e2b",
       });
 
+      let resolvedTaskNetwork: AgentLongPayload["taskNetwork"] | undefined =
+        run.taskNetwork;
+      if (
+        run.subscription !== "free" &&
+        ((run.sandboxPreference ?? "e2b") === "e2b" ||
+          run.sandboxPreference === "cloud")
+      ) {
+        try {
+          const freshTaskNetwork = await resolveServerRunTaskNetworkPayload({
+            chatId,
+            userId,
+          });
+          if (freshTaskNetwork) {
+            resolvedTaskNetwork = freshTaskNetwork;
+          }
+        } catch {
+          await release();
+          return await skip("chat_unavailable");
+        }
+      }
+
       const now = Date.now();
       const nextPayload: AgentLongPayload = {
         ...run,
+        ...(resolvedTaskNetwork ? { taskNetwork: resolvedTaskNetwork } : {}),
         // The worker rehydrates history, including this message, from Convex.
         messages: [],
         localDesktopAttachmentsPrepared: false,

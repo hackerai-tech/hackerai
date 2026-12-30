@@ -1197,10 +1197,12 @@ const redactSignedDownloadUrl = (url: string): string => {
   }
 };
 
-const fetchAttachmentBytesForWorkerRelay = async (
+const relayAttachmentFromWorkerToSandbox = async (
+  sandbox: any,
   url: string,
+  localPath: string,
   signal?: AbortSignal,
-): Promise<ArrayBuffer> => {
+): Promise<void> => {
   let lastError: unknown;
   for (
     let attempt = 1;
@@ -1215,6 +1217,7 @@ const fetchAttachmentBytesForWorkerRelay = async (
     );
     const onCallerAbort = () => attemptController.abort(signal?.reason);
     signal?.addEventListener("abort", onCallerAbort, { once: true });
+    let activeBody: ReadableStream<Uint8Array> | null = null;
     try {
       let currentUrl = url;
       let response: Response | null = null;
@@ -1261,9 +1264,30 @@ const fetchAttachmentBytesForWorkerRelay = async (
         await delay(500 * attempt, signal);
         continue;
       }
-      return await response.arrayBuffer();
+      // Stream response.body directly into E2B's filesystem API so concurrent
+      // attachments do not buffer full payloads in worker RAM, and propagate
+      // the abort signal into files.write so Stop cancels immediately.
+      const payload = response.body ?? (await response.arrayBuffer());
+      activeBody = response.body ?? null;
+      await sandbox.files.write(localPath, payload, {
+        requestTimeoutMs: WORKER_ATTACHMENT_RELAY_TIMEOUT_MS,
+        signal: attemptController.signal,
+      });
+      activeBody = null;
+      signal?.throwIfAborted();
+      return;
     } catch (error) {
+      await activeBody?.cancel().catch(() => undefined);
       throwIfAttachmentAborted(signal, error);
+      // Policy rejections (blocked/invalid URLs or redirect caps) are never retryable.
+      if (
+        error instanceof Error &&
+        (error.message.startsWith("Download URL") ||
+          error.message.startsWith("Invalid download URL") ||
+          error.message.startsWith("Too many redirects"))
+      ) {
+        throw error;
+      }
       lastError = error;
       if (attempt === WORKER_ATTACHMENT_RELAY_MAX_ATTEMPTS) {
         throw error;
@@ -1307,20 +1331,15 @@ const downloadFileToSandbox = async (
     }
 
     // Restricted/offline isolated Cloud sandboxes block direct outbound S3
-    // downloads inside the VM, so fetch on the worker and push bytes via E2B's
-    // filesystem API (which also creates parent directories automatically).
+    // downloads inside the VM, so stream from the worker via E2B's filesystem
+    // API (which also creates parent directories automatically).
     if (
       isE2BSandbox(sandbox) &&
       shouldUseWorkerFileRelayForSandbox(sandbox) &&
       typeof sandbox.files?.write === "function"
     ) {
       route = "native_method";
-      const content = await fetchAttachmentBytesForWorkerRelay(url, signal);
-      signal?.throwIfAborted();
-      await sandbox.files.write(localPath, content, {
-        requestTimeoutMs: WORKER_ATTACHMENT_RELAY_TIMEOUT_MS,
-      });
-      signal?.throwIfAborted();
+      await relayAttachmentFromWorkerToSandbox(sandbox, url, localPath, signal);
       return;
     }
 

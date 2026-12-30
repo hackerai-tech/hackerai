@@ -54,6 +54,8 @@ jest.mock("@/lib/rate-limit/redis", () => ({
   ...jest.requireActual<object>("@/lib/rate-limit/redis"),
   createRedisClient: () => ({
     exists: async () => 1,
+    get: async () => null,
+    set: async () => "OK",
     // No stored price-specific allocation.
     eval: async () => [],
   }),

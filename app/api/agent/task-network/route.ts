@@ -29,10 +29,10 @@ import {
 } from "@/lib/cloud-network/task-flag";
 import {
   claimTaskNetworkAssignmentOnce,
-  readChatTaskNetworkStateStrict,
   readPendingTaskNetworkApproval,
   saveChatTaskNetworkState,
 } from "@/lib/cloud-network/task-store";
+import { resolveOrInheritChatTaskNetworkState } from "@/lib/cloud-network/task-inheritance";
 import {
   trackTaskNetworkAssigned,
   trackTaskNetworkSelected,
@@ -130,7 +130,10 @@ export async function GET(request: NextRequest) {
       if (chat && chat.user_id !== userId) {
         return json({ error: "forbidden" }, 403);
       }
-      const stored = await readChatTaskNetworkStateStrict(chatId);
+      const stored = await resolveOrInheritChatTaskNetworkState({
+        chatId,
+        userId,
+      });
       if (stored && stored.userId === userId) {
         chatState = stored;
       }
@@ -276,7 +279,7 @@ export async function POST(request: NextRequest) {
 
   let existing = null;
   try {
-    existing = await readChatTaskNetworkStateStrict(chatId);
+    existing = await resolveOrInheritChatTaskNetworkState({ chatId, userId });
   } catch {
     return json({ error: "Task network state store is unavailable." }, 503);
   }

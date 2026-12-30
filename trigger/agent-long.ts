@@ -31,7 +31,9 @@ import {
 import {
   claimTaskNetworkAnalyticsDedupe,
   claimTaskNetworkAssignmentOnce,
+  isTaskNetworkStoreConfigured,
 } from "@/lib/cloud-network/task-store";
+import { resolveServerRunTaskNetworkPayload } from "@/lib/cloud-network/task-inheritance";
 import {
   trackTaskNetworkAssigned,
   trackTaskNetworkTaskCompleted,
@@ -3810,14 +3812,36 @@ export const agentLongTask = task({
               subscription !== "free" &&
               ((sandboxPreference ?? "e2b") === "e2b" ||
                 sandboxPreference === "cloud");
+            let effectivePayloadTaskNetwork = payload.taskNetwork;
+            if (
+              !effectivePayloadTaskNetwork &&
+              isPaidCloudTaskNetworkEligible &&
+              isTaskNetworkStoreConfigured()
+            ) {
+              try {
+                const resolvedFromStore =
+                  await resolveServerRunTaskNetworkPayload({
+                    chatId,
+                    userId,
+                  });
+                if (resolvedFromStore) {
+                  effectivePayloadTaskNetwork = resolvedFromStore;
+                }
+              } catch {
+                throw new ChatSDKError(
+                  "offline:chat",
+                  "Per-task network settings are temporarily unavailable; refusing to run in the shared workspace.",
+                );
+              }
+            }
             const acceptedIsolatedTaskNetwork =
-              payload.taskNetwork &&
-              isIsolatedTaskNetworkMode(payload.taskNetwork.policy.mode)
+              effectivePayloadTaskNetwork &&
+              isIsolatedTaskNetworkMode(effectivePayloadTaskNetwork.policy.mode)
                 ? {
-                    ...payload.taskNetwork,
+                    ...effectivePayloadTaskNetwork,
                     policy: {
-                      mode: payload.taskNetwork.policy.mode,
-                      allow: payload.taskNetwork.policy.allow,
+                      mode: effectivePayloadTaskNetwork.policy.mode,
+                      allow: effectivePayloadTaskNetwork.policy.allow,
                     },
                   }
                 : null;
@@ -4005,22 +4029,23 @@ export const agentLongTask = task({
                     new BrowserHandoffAbandonedError(),
                   ),
                 additionalTools: (toolContext) => ({
-                  ...(isolatedTaskNetworkController?.policy.mode ===
-                    "ask_before_connecting" && {
-                    request_network_access: createRequestNetworkAccessTool(
-                      toolContext,
-                      isolatedTaskNetworkController,
-                      {
-                        signal: userStopSignal.signal,
-                        onWaitSuspend: prepareForSuspension,
-                        onWaitResume: () => {
-                          resumeE2BLeaseAfterWait?.();
+                  ...(!payload.scheduledRun &&
+                    isolatedTaskNetworkController?.policy.mode ===
+                      "ask_before_connecting" && {
+                      request_network_access: createRequestNetworkAccessTool(
+                        toolContext,
+                        isolatedTaskNetworkController,
+                        {
+                          signal: userStopSignal.signal,
+                          onWaitSuspend: prepareForSuspension,
+                          onWaitResume: () => {
+                            resumeE2BLeaseAfterWait?.();
+                          },
+                          pauseActiveTime: runtimeBudget.pause,
+                          resumeActiveTime: runtimeBudget.resume,
                         },
-                        pauseActiveTime: runtimeBudget.pause,
-                        resumeActiveTime: runtimeBudget.resume,
-                      },
-                    ),
-                  }),
+                      ),
+                    }),
                   wait_for_user: createWaitForUserTool(toolContext, {
                     signal: userStopSignal.signal,
                     beforeSuspend:

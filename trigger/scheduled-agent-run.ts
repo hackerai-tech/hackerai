@@ -44,6 +44,7 @@ import {
   coerceSelectedModel,
   normalizeSelectedModelOverrideForSubscription,
 } from "@/types/chat";
+import { resolveServerRunTaskNetworkPayload } from "@/lib/cloud-network/task-inheritance";
 import type { AgentLongPayload } from "./agent-long";
 import { triggerServerAgentRun } from "./server-agent-run";
 
@@ -201,6 +202,16 @@ export const scheduledAgentRun = task({
       )
         return await skip("chat_unavailable");
 
+      let resolvedTaskNetwork: AgentLongPayload["taskNetwork"] | null = null;
+      try {
+        resolvedTaskNetwork = await resolveServerRunTaskNetworkPayload({
+          chatId,
+          userId,
+        });
+      } catch {
+        return await skip("workspace_unavailable");
+      }
+
       await handleInitialChatAndUserMessage({
         chatId,
         userId,
@@ -234,6 +245,7 @@ export const scheduledAgentRun = task({
         genericDelegationEnabled: true,
         requestTiming: { routeStartedAt: now, triggerRequestedAt: now },
         scheduledRun: { capDollars: SCHEDULED_RUN_CAP_DOLLARS },
+        ...(resolvedTaskNetwork ? { taskNetwork: resolvedTaskNetwork } : {}),
         ...(convexUrl && { convexUrl }),
       };
       const handle = await triggerServerAgentRun({

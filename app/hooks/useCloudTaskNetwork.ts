@@ -221,9 +221,9 @@ export function useCloudTaskNetwork(args: {
       }
       transientErrorCountRef.current = 0;
       setTransientLoadError(false);
-      setChatLoaded(true);
       const data = (await res.json()) as Partial<TaskNetworkApiResponse> | null;
       if (isStale()) return;
+      setChatLoaded(true);
       if (
         !data ||
         data.enabled !== true ||

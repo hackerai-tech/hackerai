@@ -1391,21 +1391,25 @@ export const createAgentTriggerPost = ({
         const {
           claimTaskNetworkAssignmentOnce,
           isTaskNetworkStoreConfigured,
-          readChatTaskNetworkStateStrict,
           saveChatTaskNetworkState,
         } = await import("@/lib/cloud-network/task-store");
+        const { resolveOrInheritChatTaskNetworkState } =
+          await import("@/lib/cloud-network/task-inheritance");
         const { trackTaskNetworkAssigned } =
           await import("@/lib/cloud-network/task-analytics");
 
-        // 1. Read any existing saved per-task policy FIRST and independently
-        // of rollout flag evaluation so a flag timeout or pause can NEVER
-        // silently downgrade an isolated chat to the shared workspace.
+        // 1. Read any existing saved per-task policy (or inherited branch policy)
+        // FIRST and independently of rollout flag evaluation so a flag timeout or
+        // pause can NEVER silently downgrade an isolated chat to the shared workspace.
         let storedChatNetwork:
           | import("@/lib/cloud-network/task-store").StoredChatTaskNetworkState
           | null = null;
         if (isTaskNetworkStoreConfigured()) {
           try {
-            storedChatNetwork = await readChatTaskNetworkStateStrict(chatId);
+            storedChatNetwork = await resolveOrInheritChatTaskNetworkState({
+              chatId,
+              userId,
+            });
           } catch {
             throw new ChatSDKError(
               "offline:chat",

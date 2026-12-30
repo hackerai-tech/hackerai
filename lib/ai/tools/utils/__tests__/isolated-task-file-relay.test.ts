@@ -165,7 +165,9 @@ describe("Worker-side file relay for Offline and Restricted isolated Cloud sandb
   test("rejects redirects to internal addresses during worker attachment relay", async () => {
     const sandbox = {
       sandboxId: "sbx-offline-ssrf",
-      commands: { run: jest.fn() },
+      commands: {
+        run: jest.fn(async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 })),
+      },
       files: { read: jest.fn(), write: jest.fn() },
     } as any;
     markE2BSandboxRequiresWorkerFileRelay(sandbox, true);
@@ -191,6 +193,72 @@ describe("Worker-side file relay for Offline and Restricted isolated Cloud sandb
     );
 
     expect(result.failedCount).toBe(1);
+    expect(global.fetch).toHaveBeenCalledTimes(1);
     expect(sandbox.files.write).not.toHaveBeenCalled();
+  });
+
+  test("streams response.body directly to sandbox.files.write and forwards abort signal", async () => {
+    const chunks = [new TextEncoder().encode("streamed-offline-body")];
+    const bodyStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(chunk);
+        controller.close();
+      },
+    });
+    let receivedPayload: unknown;
+    let receivedOpts: Record<string, unknown> | undefined;
+    const sandbox = {
+      sandboxId: "sbx-offline-stream",
+      commands: {
+        run: jest.fn(async (_cmd: string, opts?: { background?: boolean }) =>
+          opts?.background
+            ? {
+                wait: async () => ({ stdout: "ok\n", stderr: "", exitCode: 0 }),
+                kill: async () => {},
+                disconnect: async () => {},
+              }
+            : { stdout: "ok\n", stderr: "", exitCode: 0 },
+        ),
+      },
+      files: {
+        read: jest.fn(),
+        write: jest.fn(
+          async (
+            _path: string,
+            data: unknown,
+            opts?: Record<string, unknown>,
+          ) => {
+            receivedPayload = data;
+            receivedOpts = opts;
+            return { path: _path };
+          },
+        ),
+      },
+    } as any;
+    markE2BSandboxRequiresWorkerFileRelay(sandbox, true);
+
+    global.fetch = jest.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: new Headers(),
+      body: bodyStream,
+    })) as unknown as typeof fetch;
+
+    const controller = new AbortController();
+    const result = await uploadSandboxFiles(
+      [
+        {
+          kind: "url",
+          url: "https://s3.example.test/uploads/large.bin?X-Amz-Signature=sig",
+          localPath: "/home/user/uploads/large.bin",
+        },
+      ],
+      async () => sandbox,
+      { signal: controller.signal },
+    );
+
+    expect(result.failedCount).toBe(0);
+    expect(receivedPayload).toBe(bodyStream);
+    expect(receivedOpts?.signal).toBeInstanceOf(AbortSignal);
   });
 });

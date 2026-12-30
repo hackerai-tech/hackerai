@@ -268,6 +268,7 @@ export class IsolatedTaskSandboxManager
   private persistedSandboxId: string | null;
   private persistedSandboxCluster: E2BCluster | null;
   private persistedSandboxRegion: TriggerRunRegion | undefined;
+  private sandboxPersistedToChatState = false;
   private readonly quarantinedSandboxes: Array<{
     sandbox: Sandbox;
     cluster: E2BClusterConfig;
@@ -303,6 +304,7 @@ export class IsolatedTaskSandboxManager
     this.persistedSandboxId = options.initialSandboxId ?? null;
     this.persistedSandboxCluster = options.initialSandboxCluster ?? null;
     this.persistedSandboxRegion = options.initialSandboxRegion;
+    this.sandboxPersistedToChatState = Boolean(options.initialSandboxId);
     for (const d of options.policy.allow) this.approved.add(d);
     for (const d of options.initialApprovedDestinations ?? []) {
       this.approved.add(d);
@@ -772,7 +774,11 @@ export class IsolatedTaskSandboxManager
     rememberE2BSandboxBilledResources(connected, this.resources);
     const killConnected = async () => {
       const killer = this.options.killSandbox ?? defaultKillSandbox;
-      await killer(connected, cluster).catch(() => undefined);
+      try {
+        await killer(connected, cluster);
+      } catch {
+        this.quarantinedSandboxes.push({ sandbox: connected, cluster });
+      }
     };
 
     if (this.closed || this.options.signal?.aborted) {
@@ -786,6 +792,7 @@ export class IsolatedTaskSandboxManager
 
     let effectiveEgress = regionEgress;
     let expectedNetwork: TaskE2BNetworkConfig;
+    let attemptedNetworkWrite = false;
     try {
       const liveInfo = await connected.getInfo({
         signal: this.options.signal,
@@ -825,6 +832,7 @@ export class IsolatedTaskSandboxManager
           cluster.cluster,
         )
       ) {
+        attemptedNetworkWrite = true;
         await connected.updateNetwork(expectedNetwork, {
           signal: this.options.signal,
           requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
@@ -848,8 +856,19 @@ export class IsolatedTaskSandboxManager
         }
       }
     } catch (error) {
-      await killConnected();
-      await clearPersistedRef();
+      // Only destroy the persisted sandbox on an actual ownership/policy
+      // mismatch or an uncertain post-write failure; a transient read-only
+      // timeout before any network change should preserve the user's files.
+      const mustDestroySandbox =
+        error instanceof TaskNetworkVerificationError || attemptedNetworkWrite;
+      if (mustDestroySandbox) {
+        await killConnected();
+        await clearPersistedRef();
+      } else {
+        await releaseE2BSandboxIdleLeaseBestEffort(connected).catch(
+          () => undefined,
+        );
+      }
       this.recordInfraError();
       const failureReason: TaskNetworkApplyFailureReason =
         error instanceof TaskNetworkVerificationError
@@ -884,14 +903,17 @@ export class IsolatedTaskSandboxManager
     this.idlePauseRequestedAtPerf = null;
     this.startHeartbeat(connected);
 
-    await updateChatTaskNetworkActiveSandbox({
+    const savedReconnect = await updateChatTaskNetworkActiveSandbox({
       chatId: this.chatId,
       userId: this.userId,
       sandboxId: connected.sandboxId,
       cluster: cluster.cluster,
       region: this.persistedSandboxRegion ?? this.options.triggerRegion,
       verified: true,
-    }).catch(() => undefined);
+    }).catch(() => null);
+    if (savedReconnect?.activeSandboxId === connected.sandboxId) {
+      this.sandboxPersistedToChatState = true;
+    }
 
     if (this.runId) {
       await saveIsolatedTaskRunSandbox({
@@ -1143,14 +1165,16 @@ export class IsolatedTaskSandboxManager
     this.idlePauseRequestedAtPerf = null;
     this.startHeartbeat(created);
 
-    await updateChatTaskNetworkActiveSandbox({
+    const savedCreated = await updateChatTaskNetworkActiveSandbox({
       chatId: this.chatId,
       userId: this.userId,
       sandboxId: created.sandboxId,
       cluster: cluster.cluster,
       region: this.options.triggerRegion,
       verified: true,
-    }).catch(() => undefined);
+    }).catch(() => null);
+    this.sandboxPersistedToChatState =
+      savedCreated?.activeSandboxId === created.sandboxId;
 
     if (this.runId) {
       await saveIsolatedTaskRunSandbox({
@@ -1536,7 +1560,7 @@ export class IsolatedTaskSandboxManager
     }
     const killer = this.options.killSandbox ?? defaultKillSandbox;
     if (active && activeCluster) {
-      if (wasVerified) {
+      if (wasVerified && this.sandboxPersistedToChatState) {
         await releaseE2BSandboxIdleLeaseBestEffort(active).catch(
           () => undefined,
         );
@@ -1546,6 +1570,7 @@ export class IsolatedTaskSandboxManager
           this.persistedSandboxCluster = null;
           this.persistedSandboxRegion = undefined;
         }
+        this.sandboxPersistedToChatState = false;
         await updateChatTaskNetworkActiveSandbox({
           chatId: this.chatId,
           userId: this.userId,
@@ -1649,7 +1674,9 @@ export async function cleanupIsolatedTaskStateForDeletedChat(args: {
     return;
   }
 
+  let sandboxTerminationConfirmed = true;
   if (state?.activeSandboxId) {
+    sandboxTerminationConfirmed = false;
     const configured = getConfiguredE2BClustersForCleanup();
     const preferred = state.activeSandboxCluster
       ? configured.filter((c) => c.cluster === state.activeSandboxCluster)
@@ -1662,16 +1689,20 @@ export async function cleanupIsolatedTaskStateForDeletedChat(args: {
         } else {
           await Sandbox.kill(state.activeSandboxId);
         }
+        sandboxTerminationConfirmed = true;
         break;
       } catch (error) {
         if (isExpectedMissingResourceCleanupError(error)) {
+          sandboxTerminationConfirmed = true;
           break;
         }
       }
     }
   }
 
-  await deleteChatTaskNetworkState(args.chatId);
+  if (sandboxTerminationConfirmed) {
+    await deleteChatTaskNetworkState(args.chatId);
+  }
 }
 
 /**
