@@ -12879,6 +12879,48 @@ describe("CentrifugoSandbox", () => {
         },
       );
 
+      const OPEN_WARNING =
+        "Warning: Failed to open the file /PRIVATE/report.pdf: Is a directory\n";
+      const WRITE_FAILURE =
+        "curl: (23) Failure writing output to destination\n";
+      it.each([
+        [false, WRITE_FAILURE, OPEN_WARNING, 23, "open_failure_warning"],
+        [false, OPEN_WARNING, "", 23, "generic_write_failure"],
+        // Another final exit keeps nothing from earlier exit 23 attempts.
+        [false, OPEN_WARNING, OPEN_WARNING, 28, undefined],
+        [true, OPEN_WARNING, OPEN_WARNING, 23, undefined],
+        [undefined, OPEN_WARNING, OPEN_WARNING, 23, undefined],
+      ] as const)(
+        "keeps curl exit 23 wording only from a remote runner's final attempt (isDesktop=%s, case %#)",
+        async (isDesktop, earlier, final, finalExit, hint) => {
+          const { sandbox, commands } = sandboxFor(isDesktop, "linux", isCurl);
+          const pending = sandbox.files
+            .downloadFromUrl(URL, DEST)
+            .catch((error: unknown) => error);
+          for (let index = 0; index < 3; index++) {
+            const command = await openCommand(index);
+            command.emit({
+              type: "stderr",
+              data: `${index < 2 ? earlier : final}${WRITE_FAILURE}`,
+            });
+            command.emit({
+              type: "exit",
+              exitCode: index < 2 ? 23 : finalExit,
+            });
+            await jest.advanceTimersByTimeAsync(500 * (index + 1));
+          }
+          const context = getAttachmentDownloadFailureContext(await pending);
+          expect(context).toMatchObject({
+            attachment_download_exit_code: finalExit,
+            attachment_download_attempt: 3,
+          });
+          expect(context?.attachment_download_curl23_hint).toBe(hint);
+          expect(JSON.stringify(context)).not.toMatch(/PRIVATE|report\.pdf/);
+          // Three transfers and the one existing directory probe.
+          expect(commands).toHaveLength(4);
+        },
+      );
+
       it("marks a result without a relay receipt as unavailable", async () => {
         const { sandbox } = sandboxFor(false, "darwin", () => false);
         const run = jest.mocked(sandbox.commands.run);

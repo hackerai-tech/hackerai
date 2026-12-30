@@ -132,7 +132,8 @@ type DownloadInput = {
    * exit 124 beside `remoteCommandWait`. */
   terminal?: AttachmentCommandTerminal;
   /** Set only by a remote (non-Desktop) connection, for the selected result's
-   * own await. Read only for a POSIX Bash curl exit 124. */
+   * own await. Read only for a POSIX Bash curl exit 124, or as the remote
+   * opt-in for exit 23. */
   remoteCommandWait?: AttachmentCommandWait;
   /** This result's native timeout terminal had its Desktop ACK published. */
   desktopNativeCommandTimedOut?: true;
@@ -593,6 +594,55 @@ function remoteExit124Context(input: DownloadInput) {
   };
 }
 
+const CURL23_OPEN_WARNING = /^Warning: Failed to open the file \S.*: \S/;
+const CURL23_CLIENT_WRITE_ERROR =
+  /^curl: \(23\) client returned ERROR on write of \d{1,20} bytes$/;
+const CURL23_GENERIC_WRITE_FAILURE =
+  /^curl: \(23\) (?:Failure writing output to destination(?:, passed \d{1,20} returned -?\d{1,20})?|Failed writing body(?: \(\d{1,20} != \d{1,20}\))?|Failed writing received data to disk\/application)$/;
+
+/** Only for a remote connection's selected POSIX Bash curl exit 23. curl can
+ * print its open warning before a write failure, so the warning wins. The
+ * download's `-s` can suppress that warning, so neither write hint proves the
+ * file opened. Observed wording only, not the OS cause; paths, byte counts and
+ * reasons are never kept. */
+function remoteCurl23Context(
+  input: DownloadInput,
+  stderr: string,
+  truncated: boolean,
+) {
+  if (
+    input.platform !== "posix" ||
+    input.shell !== "bash" ||
+    input.httpClient !== "curl" ||
+    input.exitCode !== 23 ||
+    !COMMAND_WAITS.has(ownDataValue(input, "remoteCommandWait"))
+  )
+    return {};
+  const lines = stderr.split(/\r?\n/);
+  // A truncated final segment may continue past the scan budget.
+  const complete = truncated ? lines.slice(0, -1) : lines;
+  // curl wraps a long warning and repeats its prefix on each continuation.
+  const unwrapped = complete
+    .join("\n")
+    .replace(/\nWarning: (?!Failed to open the file )/g, "")
+    .split("\n");
+  const observed = (pattern: RegExp) =>
+    complete.some((line) => pattern.test(line));
+  const client = observed(CURL23_CLIENT_WRITE_ERROR);
+  const generic = observed(CURL23_GENERIC_WRITE_FAILURE);
+  return {
+    attachment_download_curl23_hint: unwrapped.some((line) =>
+      CURL23_OPEN_WARNING.test(line),
+    )
+      ? ("open_failure_warning" as const)
+      : client === generic // Neither, or conflicting wordings.
+        ? ("unclassified" as const)
+        : client
+          ? ("client_write_error" as const)
+          : ("generic_write_failure" as const),
+  };
+}
+
 /** Selected client/shell and reported OS are not executable identity. The shell
  * command can fail in mkdir before its client runs; stderr hints are not cause proof. */
 function summarize(input: DownloadInput) {
@@ -630,6 +680,7 @@ function summarize(input: DownloadInput) {
                   )
                 ? "command_syntax"
                 : "other";
+  const stderrTruncated = input.stderr.length > 8192;
   return {
     attachment_download_diagnostic_version: 1 as const,
     attachment_download_platform: input.platform,
@@ -643,7 +694,7 @@ function summarize(input: DownloadInput) {
         : null,
     attachment_download_stderr_signal: signal,
     attachment_download_reported_http_status: status ? Number(status[1]) : null,
-    attachment_download_stderr_truncated: input.stderr.length > 8192,
+    attachment_download_stderr_truncated: stderrTruncated,
     ...(input.httpClient === "curl" && input.exitCode === 28
       ? {
           attachment_download_timeout_version: 1 as const,
@@ -696,6 +747,7 @@ function summarize(input: DownloadInput) {
       : {}),
     ...downloadTerminalContext(input),
     ...remoteExit124Context(input),
+    ...remoteCurl23Context(input, stderr, stderrTruncated),
     // The wording gates only whether to keep the caller's closed value.
     ...(input.httpClient === "curl" &&
     input.exitCode === 127 &&
