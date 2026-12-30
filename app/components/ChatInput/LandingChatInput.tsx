@@ -1,18 +1,27 @@
 "use client";
 
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useRef } from "react";
 import TextareaAutosize from "react-textarea-autosize";
+import { toast } from "sonner";
 import { AttachmentButton } from "@/app/components/AttachmentButton";
 import { SubmitStopButton } from "./SubmitStopButton";
+import { useComposerDraft } from "./useComposerDraft";
 import {
   useComposerActions,
   useComposerInput,
 } from "@/app/contexts/ComposerState";
-import { getDraftContentById, upsertDraft } from "@/lib/utils/client-storage";
+import { getDraftContentById } from "@/lib/utils/client-storage";
+import { PASTED_TEXT_ATTACHMENT_MIN_CHARS } from "@/lib/utils/pasted-text-attachments";
+import {
+  getInputTokenLimitStatus,
+  inputTokenCountCouldExceedLimit,
+} from "@/lib/utils/client-token-validation";
+import { MAX_TOKENS_FREE } from "@/lib/token-limits";
 import type { UploadedFileState } from "@/types/file";
 
 const EMPTY_UPLOADED_FILES: UploadedFileState[] = [];
 const NOOP = () => {};
+const RETURN_FALSE = () => false;
 
 interface LandingChatInputProps {
   onSubmit: (e: React.FormEvent) => void | Promise<void>;
@@ -29,13 +38,88 @@ export function LandingChatInput({
   placeholder,
 }: LandingChatInputProps) {
   const input = useComposerInput();
-  const { setInput } = useComposerActions();
+  const { setInput, getInput } = useComposerActions();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useLayoutEffect(() => {
     const content = getDraftContentById("new");
     setInput(content || "");
   }, [setInput]);
+
+  useComposerDraft({
+    draftId: "new",
+    enabled: true,
+    input,
+    uploadedFiles: EMPTY_UPLOADED_FILES,
+    goalMode: false,
+    getInput,
+    getGoalMode: RETURN_FALSE,
+  });
+
+  const handlePaste = useCallback(
+    async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+      const clipboardData = e.clipboardData;
+      if (!clipboardData) return;
+
+      const pastedText =
+        clipboardData.getData("text/plain") || clipboardData.getData("text");
+      if (
+        pastedText.length >= PASTED_TEXT_ATTACHMENT_MIN_CHARS &&
+        !pastedText.trim()
+      ) {
+        e.preventDefault();
+        toast.info("No readable text was added from the paste.");
+        return;
+      }
+
+      const hasFile = Array.from(clipboardData.items ?? []).some(
+        (item) => item.kind === "file",
+      );
+      if (hasFile) {
+        e.preventDefault();
+        toast.error("Upgrade plan to upload files.");
+        return;
+      }
+
+      if (
+        !pastedText ||
+        !inputTokenCountCouldExceedLimit(pastedText, [], MAX_TOKENS_FREE)
+      ) {
+        return;
+      }
+
+      e.preventDefault();
+      const tokenLimitStatus = await getInputTokenLimitStatus(
+        pastedText,
+        [],
+        MAX_TOKENS_FREE,
+      );
+      if (tokenLimitStatus.exceedsLimit) {
+        toast.error("Content is too long to paste", {
+          description: `The content you're trying to paste is too large (${tokenLimitStatus.tokenCount.toLocaleString()} tokens). Please copy a smaller amount (Free plan limit).`,
+        });
+        return;
+      }
+
+      const textarea = textareaRef.current;
+      if (!textarea?.isConnected) return;
+      const currentInput = getInput();
+      const selectionStart = textarea.selectionStart ?? currentInput.length;
+      const selectionEnd = textarea.selectionEnd ?? selectionStart;
+      const nextInput =
+        currentInput.slice(0, selectionStart) +
+        pastedText +
+        currentInput.slice(selectionEnd);
+      const nextCursorPosition = selectionStart + pastedText.length;
+
+      setInput(nextInput);
+      requestAnimationFrame(() => {
+        textarea.focus();
+        textarea.setSelectionRange(nextCursorPosition, nextCursorPosition);
+      });
+    },
+    [getInput, setInput],
+  );
 
   return (
     <div className="relative flex max-h-[calc(100dvh-4rem)] min-h-0 min-w-0 flex-col px-4">
@@ -68,11 +152,8 @@ export function LandingChatInput({
               <TextareaAutosize
                 ref={textareaRef}
                 value={input}
-                onChange={(e) => {
-                  const value = e.target.value;
-                  setInput(value);
-                  upsertDraft("new", value);
-                }}
+                onChange={(e) => setInput(e.target.value)}
+                onPaste={handlePaste}
                 aria-label={placeholder}
                 placeholder={placeholder}
                 className="col-start-1 row-start-1 flex rounded-md border-input focus-visible:outline-none focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50 overflow-hidden flex-1 bg-transparent p-0 pt-[1px] border-0 focus-visible:ring-0 focus-visible:ring-offset-0 w-full placeholder:text-muted-foreground text-base shadow-none resize-none min-h-[28px] placeholder:opacity-100 placeholder:transition-opacity placeholder:duration-200 placeholder:ease-out motion-reduce:placeholder:transition-none"

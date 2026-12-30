@@ -88,7 +88,14 @@ import {
 
 const FindingDetail = dynamic(
   () => import("./findings/FindingDetail").then((m) => m.FindingDetail),
-  { ssr: false },
+  {
+    ssr: false,
+    loading: () => (
+      <div className="flex h-full items-center justify-center p-8 text-sm text-muted-foreground outline-none">
+        Loading finding…
+      </div>
+    ),
+  },
 );
 
 const AgentBrowserPreview = dynamic(
