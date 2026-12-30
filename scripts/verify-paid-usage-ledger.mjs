@@ -994,24 +994,37 @@ try {
     team.release(claim);
     assert.equal(command("EXISTS", ...team.keys), 0);
   });
-  await check("a new member is never priced on usage they inherited", () => {
+  await check("inherited usage is never priced again", () => {
     const team = seatUsage("inherit");
-    team.use("light", 50000);
-    team.leave("light");
-    team.use("heavy", 300000);
-    team.leave("heavy");
+    for (const [user, points] of [
+      ["light", 50000],
+      ["heavy", 300000],
+      ["mid", 200000],
+    ]) {
+      team.use(user, points);
+      team.leave(user);
+    }
 
-    // Carol fills the most used seat, so pricing it no longer applies.
-    assert.equal(team.join("carol"), 350000);
+    // Carol fills the most used seat and inherits part of the next one.
+    assert.equal(team.join("carol"), 400000);
     assert.equal(team.open("heavy"), 0);
+    assert.equal(team.open("mid"), 100000);
     assert.equal(team.open("light"), 50000);
-    assert.equal(team.claim(["heavy", 300000, 300000]), 0);
-
-    team.use("carol", 20000);
+    // A price based on the old usage no longer applies.
+    assert.equal(team.claim(["mid", 200000, 200000]), 0);
     team.leave("carol");
-    assert.equal(team.open("carol"), 20000);
+    assert.equal(team.open("carol"), 0);
+
+    // A member who also used some of their own allowance is priced on that.
+    const other = seatUsage("inherit-own");
+    other.use("bob", 100000);
+    other.leave("bob");
+    assert.equal(other.join("dave"), 100000);
+    other.use("dave", 20000);
+    other.leave("dave");
+    assert.equal(other.open("dave"), 20000);
     // The next new member still inherits everything used on that seat.
-    assert.equal(team.debt(), 370000);
+    assert.equal(other.debt(), 120000);
   });
   console.log(`${cases} real Redis ledger scenarios passed`);
 } finally {

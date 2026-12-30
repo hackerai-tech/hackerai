@@ -3298,19 +3298,25 @@ if debit > 0 then
   redis.call("DECRBY", debtKey, debit)
 end
 
--- The new member fills one vacant seat: take it to be the most used one.
-local taken, takenUserId
+-- The new member fills one vacant seat: take it to be the most used one. What
+-- they inherit beyond that came from the next ones, so it is not priced again.
+local open = {}
 local entries = redis.call("HGETALL", seatsKey)
 for i = 1, #entries, 2 do
   local seat = cjson.decode(entries[i + 1])
   local used = seat.points - seat.cleared
-  if used > (taken and taken.points - taken.cleared or 0) then
-    taken, takenUserId = seat, entries[i]
+  if used > 0 then
+    open[#open + 1] = { userId = entries[i], seat = seat, used = used }
   end
 end
-if taken then
-  taken.cleared = taken.points
-  redis.call("HSET", seatsKey, takenUserId, cjson.encode(taken))
+table.sort(open, function(a, b) return a.used > b.used end)
+local inherited = debit
+for i, entry in ipairs(open) do
+  if i > 1 and inherited <= 0 then break end
+  local taken = i == 1 and entry.used or math.min(inherited, entry.used)
+  entry.seat.cleared = entry.seat.cleared + taken
+  inherited = inherited - taken
+  redis.call("HSET", seatsKey, entry.userId, cjson.encode(entry.seat))
 end
 -- If they leave, their seat is priced without what they inherited here.
 if debit > 0 then
