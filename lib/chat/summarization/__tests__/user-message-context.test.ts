@@ -468,3 +468,127 @@ it("preserves first-round rolling-checkpoint omissions across repeated compactio
   expect(round2).not.toContain("Old middle turn");
   expect(round2).not.toContain("Newer middle turn");
 });
+
+it("keeps the newest user message when summarizing a restored model-history checkpoint", () => {
+  const run1UiMessages: UIMessage[] = [
+    initial,
+    user("evicted-repeat", "Continue with /api/v2 only."),
+    user(
+      "evicted-other",
+      "Old middle turn that must stay evicted once dropped.",
+    ),
+  ];
+  const longWaitReply = `START ${"constraint detail ".repeat(800)} END`;
+  const run1Round1 = buildUserMessageContext(run1UiMessages, [
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "wait-long-1",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: longWaitReply,
+            },
+          },
+        },
+      ],
+    },
+  ]);
+  expect(run1Round1).not.toContain("Continue with /api/v2 only.");
+  expect(run1Round1).not.toContain("Old middle turn");
+
+  // Run 2 restores Run 1's rolling checkpoint via saved model history and
+  // appends a new user message (plus synthetic date/notes user messages).
+  const newestUser = user("newest-turn", "Continue with /api/v2 only.");
+  const run2UiMessages: UIMessage[] = [
+    ...run1UiMessages,
+    {
+      id: "assistant-run1",
+      role: "assistant",
+      parts: [
+        {
+          type: "tool-wait_for_user",
+          toolCallId: "wait-after-cp",
+          state: "output-available",
+          input: {},
+          output: {
+            success: true,
+            wait_outcome: "message_arrived",
+            reply: "Post-checkpoint wait answer.",
+          },
+        } as any,
+        {
+          type: "data-agent-steer",
+          id: "steer-after-cp",
+          data: {
+            id: "steer-after-cp",
+            text: "Post-checkpoint steer note.",
+          },
+        } as any,
+      ],
+    },
+    newestUser,
+  ];
+  const restoredModelMessages: ModelMessage[] = [
+    {
+      role: "user",
+      content: `<context_summary>\n${appendUserMessageContext("Restored checkpoint", run1Round1)}\n</context_summary>`,
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "wait-after-cp",
+          toolName: "wait_for_user",
+          output: {
+            type: "json",
+            value: {
+              success: true,
+              wait_outcome: "message_arrived",
+              reply: "Post-checkpoint wait answer.",
+            },
+          },
+        },
+      ],
+    },
+    {
+      role: "user",
+      content: "Post-checkpoint steer note.",
+    },
+    {
+      role: "user",
+      content: "Continue with /api/v2 only.",
+    },
+    {
+      role: "user",
+      content: "The current date is 2026-12-30.",
+    },
+  ];
+
+  const run2Context = buildUserMessageContext(
+    run2UiMessages,
+    restoredModelMessages,
+  );
+  const parsed = read(run2Context);
+  expect(parsed.messageId).toBe("newest-turn");
+  expect(parsed.text).toBe("Continue with /api/v2 only.");
+  const ids = [
+    ...(parsed.earlierMessages ?? []).map(
+      (q: { messageId: string }) => q.messageId,
+    ),
+    parsed.messageId,
+  ];
+  expect(ids).toContain("scope");
+  expect(ids).toContain("wait:wait-after-cp");
+  expect(ids).toContain("steer:steer-after-cp");
+  expect(ids).toContain("newest-turn");
+  expect(ids).not.toContain("evicted-repeat");
+  expect(ids).not.toContain("evicted-other");
+  expect(run2Context).not.toContain("The current date is 2026-12-30.");
+});

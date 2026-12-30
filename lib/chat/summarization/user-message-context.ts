@@ -311,6 +311,66 @@ export const buildUserMessageContext = (
       if (index >= 0) quotes[index] = quote;
       else pushBounded(quote);
     }
+  } else if (modelMessages.length > 1) {
+    // When modelMessages[0] is a rolling checkpoint (including one restored
+    // from saved model history), keep earlier checkpoint omissions intact while
+    // still capturing newer UI turns, steers, and wait_for_user replies that
+    // appear after the checkpoint in modelMessages.
+    const baselineIds = new Set(quotes.map((quote) => quote.messageId));
+    let lastBaselineEntryIndex = -1;
+    for (let i = 0; i < entries.length; i++) {
+      if (baselineIds.has(entries[i].id)) lastBaselineEntryIndex = i;
+    }
+
+    const postCheckpointWaitIds = new Set<string>();
+    const postCheckpointUserTexts: string[] = [];
+    for (const message of modelMessages.slice(1)) {
+      if (message.role === "user") {
+        const text = modelMessageText(message).trim();
+        if (text) postCheckpointUserTexts.push(text);
+      } else if (message.role === "tool" && Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (
+            part.type === "tool-result" &&
+            part.toolName === "wait_for_user" &&
+            typeof part.toolCallId === "string" &&
+            part.toolCallId.length > 0 &&
+            extractWaitForUserReply(part.output)
+          ) {
+            postCheckpointWaitIds.add(`wait:${part.toolCallId}`);
+          }
+        }
+      }
+    }
+
+    // Match post-checkpoint user messages right-to-left against UI entries
+    // strictly after the checkpoint baseline so repeated short text binds to
+    // the newest turn rather than an earlier evicted message.
+    const matchedPostCheckpointIndexes = new Set<number>();
+    let searchEnd = entries.length - 1;
+    for (let i = postCheckpointUserTexts.length - 1; i >= 0; i--) {
+      const modelText = postCheckpointUserTexts[i];
+      for (let j = searchEnd; j > lastBaselineEntryIndex; j--) {
+        const entry = entries[j];
+        if (entry.id.startsWith("wait:") || baselineIds.has(entry.id)) continue;
+        if (entry.text.trim() === modelText) {
+          matchedPostCheckpointIndexes.add(j);
+          searchEnd = j - 1;
+          break;
+        }
+      }
+    }
+
+    for (let j = lastBaselineEntryIndex + 1; j < entries.length; j++) {
+      const entry = entries[j];
+      const isMatched = entry.id.startsWith("wait:")
+        ? postCheckpointWaitIds.has(entry.id)
+        : matchedPostCheckpointIndexes.has(j);
+      if (!isMatched) continue;
+      if (quotes.some((quote) => quote.messageId === entry.id)) continue;
+      if (!entry.text.trim()) continue;
+      pushBounded({ messageId: entry.id, text: entry.text, truncated: false });
+    }
   }
   if (modelMessages.length > 0) {
     const modelWaitEntries: Array<{ id: string; text: string }> = [];
