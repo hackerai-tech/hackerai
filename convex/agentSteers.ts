@@ -341,6 +341,67 @@ export const changePending = mutation({
   },
 });
 
+const runSteerItemValidator = v.object({
+  id: v.string(),
+  text: v.string(),
+  createdAt: v.optional(v.number()),
+});
+
+async function readPendingRunSteers(
+  ctx: QueryCtx | MutationCtx,
+  args: { userId: string; chatId: string; runId: string },
+) {
+  // Check the sparse per-run steer index before reading the much larger chats
+  // document so the common 0-steer step incurs 0 chats reads and no chats OCC dep.
+  const rows = (
+    await ctx.db
+      .query("agent_steers")
+      .withIndex("by_run_and_settled", (q) =>
+        q.eq("run_id", args.runId).eq("settled_at", undefined),
+      )
+      .take(AGENT_STEER_MAX_PENDING)
+  ).filter(
+    (row) =>
+      row.chat_id === args.chatId &&
+      row.user_id === args.userId &&
+      row.edit_id === undefined,
+  );
+  if (rows.length === 0) return [];
+  const chat = await getOwnedChat(ctx, args.chatId, args.userId);
+  if (!chat || chat.active_trigger_run_id !== args.runId) return [];
+  return rows.sort((a, b) => a.created_at - b.created_at);
+}
+
+/**
+ * Read-only pre-step check for pending steers. Keeps the common 0-steer (and
+ * already-claimed replay) steps off the Convex mutation queue and avoids
+ * reading the chats document when no pending steers exist.
+ */
+export const peekPendingForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    runId: v.string(),
+  },
+  returns: v.object({
+    steers: v.array(runSteerItemValidator),
+    needsClaim: v.boolean(),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const rows = await readPendingRunSteers(ctx, args);
+    return {
+      steers: rows.map((row) => ({
+        id: row.id,
+        text: row.text,
+        createdAt: row.created_at,
+      })),
+      needsClaim: rows.some((row) => row.claimed_at === undefined),
+    };
+  },
+});
+
 /**
  * The owning run reads steers before a model step. The run never deletes a
  * row: a claim whose response was lost returns the same steer on the next
@@ -356,40 +417,19 @@ export const claimForBackend = mutation({
     chatId: v.string(),
     runId: v.string(),
   },
-  returns: v.array(
-    v.object({
-      id: v.string(),
-      text: v.string(),
-      createdAt: v.optional(v.number()),
-    }),
-  ),
+  returns: v.array(runSteerItemValidator),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    const chat = await getOwnedChat(ctx, args.chatId, args.userId);
-    if (!chat || chat.active_trigger_run_id !== args.runId) return [];
-    const rows = (
-      await ctx.db
-        .query("agent_steers")
-        .withIndex("by_run_and_settled", (q) =>
-          q.eq("run_id", args.runId).eq("settled_at", undefined),
-        )
-        .take(AGENT_STEER_MAX_PENDING)
-    ).filter(
-      (row) =>
-        row.chat_id === args.chatId &&
-        row.user_id === args.userId &&
-        row.edit_id === undefined,
-    );
+    const rows = await readPendingRunSteers(ctx, args);
+    if (rows.length === 0) return [];
     const now = Date.now();
     for (const row of rows)
       if (row.claimed_at === undefined)
         await ctx.db.patch(row._id, { claimed_at: now });
-    return rows
-      .sort((a, b) => a.created_at - b.created_at)
-      .map((row) => ({
-        id: row.id,
-        text: row.text,
-        createdAt: row.created_at,
-      }));
+    return rows.map((row) => ({
+      id: row.id,
+      text: row.text,
+      createdAt: row.created_at,
+    }));
   },
 });

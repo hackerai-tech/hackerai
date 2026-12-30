@@ -17,7 +17,8 @@ export type BountyReportView = {
   /** Kept versions, newest first. */
   versions: number[];
   createdAt: number;
-  markdown: string;
+  /** Included only when structured `sections` could not be rendered. */
+  markdown?: string;
   /** The report's parts for the structured view; absent if it no longer renders. */
   sections?: BountyReportSections;
   checks: BountyCheck[];

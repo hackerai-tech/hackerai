@@ -1331,3 +1331,63 @@ test("clearing a restored draft can start the first prediction without disturbin
   expect(result.current.batch).toEqual(batch);
   expect(setInput).not.toHaveBeenCalled();
 });
+
+test("skips redundant DELETE after definitive empty POST, before unsent debounce, and on restore_miss submit", async () => {
+  // 1. Definitive empty POST (`prediction_empty`) marks turn consumed -> no DELETE on submit/block
+  jest.mocked(fetch).mockResolvedValueOnce({
+    ok: true,
+    status: 200,
+    headers: { get: () => "prediction_empty" },
+    json: async () => ({ suggestions: [] }),
+  } as unknown as Response);
+  const first = renderHook((props) => useNextActions(props), {
+    initialProps: base(),
+  });
+  await settle();
+  act(() => {
+    first.result.current.prepareSubmission()(true);
+  });
+  expect(deletions()).toHaveLength(0);
+  first.unmount();
+
+  // 2. Submitting during the 500ms debounce of a fresh turn skips DELETE (POST never sent)
+  jest.clearAllMocks();
+  sessionStorage.clear();
+  const second = renderHook((props) => useNextActions(props), {
+    initialProps: {
+      ...base(),
+      latestMessageId: "answer-2",
+      completedTurn: { chatId: "chat", messageId: "answer-2" },
+    },
+  });
+  act(() => {
+    second.result.current.prepareSubmission()(true);
+  });
+  expect(generationCalls()).toHaveLength(0);
+  expect(deletions()).toHaveLength(0);
+  second.unmount();
+
+  // 3. `restore_miss` followed by `prepareSubmission` skips DELETE
+  jest.clearAllMocks();
+  sessionStorage.clear();
+  jest.mocked(fetch).mockResolvedValueOnce({
+    ok: true,
+    status: 200,
+    headers: { get: () => "restore_miss" },
+    json: async () => ({ suggestions: [] }),
+  } as unknown as Response);
+  const third = renderHook((props) => useNextActions(props), {
+    initialProps: {
+      ...base(),
+      completedTurn: null,
+      latestMessageId: "answer-3",
+      latestMessageIsAssistant: true,
+    },
+  });
+  await settle();
+  act(() => {
+    third.result.current.prepareSubmission()(true);
+  });
+  expect(deletions()).toHaveLength(0);
+  third.unmount();
+});

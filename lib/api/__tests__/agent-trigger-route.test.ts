@@ -184,8 +184,11 @@ jest.mock("@trigger.dev/sdk", () => ({
   tasks: { trigger: mockTriggerTask },
 }));
 
+const mockGetChatById = jest.fn<any>();
+
 jest.mock("@/lib/db/actions", () => ({
-  getChatById: jest.fn(),
+  getChatById: mockGetChatById,
+  getChatStatusForBackend: mockGetChatById,
   getUserCustomization: jest.fn(),
   readUserCustomization: jest.fn(),
   handleInitialChatAndUserMessage: mockHandleInitialChatAndUserMessage,

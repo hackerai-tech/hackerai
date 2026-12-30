@@ -1,6 +1,7 @@
 import { api } from "@/convex/_generated/api";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
+import { isMissingConvexFunctionError } from "@/lib/utils/convex-errors";
 
 // A slow read delays the next model step; an unread steer is queued later.
 const CLAIM_TIMEOUT_MS = 2_000;
@@ -21,17 +22,39 @@ export function createRunSteerInbox({
   onClaimed?: (steers: AgentSteer[]) => void;
   onClaimSuccess?: () => void;
 }) {
+  let useClaimFallback = false;
+
   return createAgentSteerInbox({
-    claim: () =>
-      getConvexClient(AbortSignal.timeout(CLAIM_TIMEOUT_MS)).mutation(
-        api.agentSteers.claimForBackend,
-        {
-          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-          userId,
-          chatId,
-          runId,
-        },
-      ),
+    claim: async () => {
+      const payload = {
+        serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
+        userId,
+        chatId,
+        runId,
+      };
+      const client = getConvexClient(AbortSignal.timeout(CLAIM_TIMEOUT_MS));
+
+      if (!useClaimFallback) {
+        try {
+          const peek = await client.query(
+            api.agentSteers.peekPendingForBackend,
+            payload,
+          );
+          if (!peek.needsClaim) {
+            return peek.steers;
+          }
+        } catch (error) {
+          if (!isMissingConvexFunctionError(error)) {
+            throw error;
+          }
+          // Deploy-skew guard: fall back to the mutation when Trigger deploys
+          // ahead of Convex.
+          useClaimFallback = true;
+        }
+      }
+
+      return client.mutation(api.agentSteers.claimForBackend, payload);
+    },
     onError,
     onClaimed,
     onClaimSuccess,

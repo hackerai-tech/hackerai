@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom";
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { getFunctionName } from "convex/server";
 import {
   resetMockConvexQueries,
+  setMockQueriesResolver,
   setMockQueryResult,
   useConvex as useConvexMock,
 } from "convex/react";
@@ -427,4 +429,44 @@ it("shows a rescan occurrence note when occurrence_recorded is true", () => {
     /Seen again in this scan \(3 occurrences in project\)/,
   );
   resetMockConvexQueries();
+});
+
+it("falls back cleanly from getFindingCardSummary to getFinding on Convex deploy skew", async () => {
+  const seenQueries: string[] = [];
+  setMockQueriesResolver((queries: Record<string, any>) => {
+    const fnName = getFunctionName(queries.finding.query);
+    seenQueries.push(fnName);
+    if (fnName === "findings:getFindingCardSummary") {
+      return {
+        finding: new Error(
+          "Could not find public function for 'findings:getFindingCardSummary'.",
+        ),
+      };
+    }
+    return {
+      finding: {
+        finding_id: "finding-1",
+        title: "Recovered via full query",
+        target: "app.example.test",
+        endpoint: "/api/invoices/other",
+        severity: "high",
+        cvss_score: 7.1,
+        status: "active",
+        evidence_verification: { warning: "unverified" },
+      },
+    };
+  });
+
+  render(<FindingToolHandler status="ready" part={successPart} />);
+  await waitFor(() =>
+    expect(screen.getByText("Recovered via full query")).toBeVisible(),
+  );
+  expect(seenQueries).toEqual([
+    "findings:getFindingCardSummary",
+    "findings:getFinding",
+  ]);
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(screen.getByRole("note")).toHaveTextContent(
+    /Evidence verification incomplete/,
+  );
 });

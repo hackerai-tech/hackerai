@@ -87,6 +87,20 @@ function consume(key: string) {
 function consumed(key: string) {
   return consumedKeys().includes(key);
 }
+// Empty POST outcomes where no pending or saved batch exists on the server,
+// so subsequent invalidations do not need to send a redundant DELETE.
+const DEFINITIVE_NO_BATCH_REASONS = new Set<NextActionsDeliveryReason>([
+  "saved_consumed",
+  "source_expired",
+  "preference_disabled",
+  "not_offered",
+  "goal_complete",
+  "context_empty",
+  "prediction_empty",
+  "chat_unavailable",
+  "saved_incompatible",
+]);
+
 function remember(set: Set<string>, key: string) {
   set.add(key);
   if (set.size > 100) set.delete(set.values().next().value!);
@@ -100,6 +114,11 @@ export function useNextActions(options: Options): NextActionsController {
   const [batch, setBatch] = useState<NextActionsBatch | null>(null);
   const batchRef = useRef<NextActionsBatch | null>(null);
   const request = useRef<AbortController | null>(null);
+  const unsentFreshRequest = useRef<{
+    key: string;
+    controller: AbortController;
+  } | null>(null);
+  const restoreMissKey = useRef<string | null>(null);
   const readiness = useRef<{ key: string; markTyped: () => void } | null>(null);
   const attempted = useRef(new Set<string>());
   const exposedIds = useRef(new Set<string>());
@@ -164,33 +183,50 @@ export function useNextActions(options: Options): NextActionsController {
     [current],
   );
 
-  const invalidate = useCallback(() => {
-    const alreadyConsumed = keyRef.current ? consumed(keyRef.current) : true;
-    if (keyRef.current) {
-      remember(attempted.current, keyRef.current);
-      consume(keyRef.current);
-    }
-    const now = current.current;
-    if (
-      !alreadyConsumed &&
-      keyRef.current &&
-      now.chatId &&
-      now.latestMessageId
-    ) {
-      void fetch("/api/chat/next-actions", {
-        method: "DELETE",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chatId: now.chatId,
-          messageId: now.latestMessageId,
-        }),
-        keepalive: true,
-      }).catch(() => {});
-    }
-    request.current?.abort();
-    batchRef.current = null;
-    setBatch(null);
-  }, [keyRef]);
+  const invalidate = useCallback(
+    (invalidateOptions?: { fromSubmission?: boolean }) => {
+      const activeKey = keyRef.current;
+      const alreadyConsumed = activeKey ? consumed(activeKey) : true;
+      const isUnsentFresh =
+        Boolean(activeKey) &&
+        unsentFreshRequest.current?.key === activeKey &&
+        unsentFreshRequest.current?.controller === request.current;
+      const isRestoreMissOnSubmit =
+        Boolean(invalidateOptions?.fromSubmission) &&
+        Boolean(activeKey) &&
+        restoreMissKey.current === activeKey;
+      if (activeKey) {
+        remember(attempted.current, activeKey);
+        consume(activeKey);
+      }
+      const now = current.current;
+      if (
+        !alreadyConsumed &&
+        !isUnsentFresh &&
+        !isRestoreMissOnSubmit &&
+        activeKey &&
+        now.chatId &&
+        now.latestMessageId
+      ) {
+        void fetch("/api/chat/next-actions", {
+          method: "DELETE",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chatId: now.chatId,
+            messageId: now.latestMessageId,
+          }),
+          keepalive: true,
+        }).catch(() => {});
+      }
+      request.current?.abort();
+      if (unsentFreshRequest.current?.controller === request.current) {
+        unsentFreshRequest.current = null;
+      }
+      batchRef.current = null;
+      setBatch(null);
+    },
+    [keyRef],
+  );
 
   useLayoutEffect(() => {
     const owner = `${options.userId}:${options.chatId}`;
@@ -279,6 +315,11 @@ export function useNextActions(options: Options): NextActionsController {
     request.current = controller;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const eligibleKey = key;
+    if (completedHere) {
+      unsentFreshRequest.current = { key: eligibleKey, controller };
+    } else if (unsentFreshRequest.current?.controller === controller) {
+      unsentFreshRequest.current = null;
+    }
     const owner = {
       userId: options.userId,
       chatId: options.chatId,
@@ -364,6 +405,8 @@ export function useNextActions(options: Options): NextActionsController {
       }
     };
     const run = async (attempt = 0) => {
+      let retryingConflict = false;
+      let readyBatchSet = false;
       try {
         if (
           controller.signal.aborted ||
@@ -385,6 +428,9 @@ export function useNextActions(options: Options): NextActionsController {
         serverReason = undefined;
         failurePhase = "network";
         sent = true;
+        if (unsentFreshRequest.current?.controller === controller) {
+          unsentFreshRequest.current = null;
+        }
         const response = await fetch("/api/chat/next-actions", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -416,6 +462,7 @@ export function useNextActions(options: Options): NextActionsController {
           attempt < 3 &&
           !controller.signal.aborted
         ) {
+          retryingConflict = true;
           timer = setTimeout(() => void run(attempt + 1), 1_000);
           return;
         }
@@ -426,7 +473,18 @@ export function useNextActions(options: Options): NextActionsController {
         failurePhase = "decode";
         const data: unknown = await response.json();
         failurePhase = "schema";
+        const markEmptySettled = () => {
+          if (serverReason === "restore_miss") {
+            restoreMissKey.current = eligibleKey;
+          } else if (
+            serverReason &&
+            DEFINITIVE_NO_BATCH_REASONS.has(serverReason)
+          ) {
+            consume(eligibleKey);
+          }
+        };
         if (emptyNextActionsResponseSchema.safeParse(data).success) {
+          markEmptySettled();
           report("empty");
           return;
         }
@@ -436,6 +494,7 @@ export function useNextActions(options: Options): NextActionsController {
           return;
         }
         if (!parsed.data.suggestions.length) {
+          markEmptySettled();
           report("empty");
           return;
         }
@@ -450,12 +509,26 @@ export function useNextActions(options: Options): NextActionsController {
           report("aborted");
           return;
         }
+        if (restoreMissKey.current === eligibleKey) {
+          restoreMissKey.current = null;
+        }
         report("ready", parsed.data);
+        readyBatchSet = true;
         batchRef.current = parsed.data;
         setBatch(parsed.data);
       } catch {
         report("failed");
         /* Optional predictions are silent on timeout/network/abort. */
+      } finally {
+        if (!retryingConflict) {
+          clearTimeout(deadline);
+          if (!readyBatchSet && request.current === controller) {
+            request.current = null;
+          }
+          if (unsentFreshRequest.current?.controller === controller) {
+            unsentFreshRequest.current = null;
+          }
+        }
       }
     };
     timer = setTimeout(() => void run(), 500);
@@ -470,6 +543,9 @@ export function useNextActions(options: Options): NextActionsController {
         clearTimeout(timer);
         clearTimeout(deadline);
         if (request.current === controller) request.current = null;
+        if (unsentFreshRequest.current?.controller === controller) {
+          unsentFreshRequest.current = null;
+        }
       },
       { once: true },
     );
@@ -527,7 +603,7 @@ export function useNextActions(options: Options): NextActionsController {
       if (readiness.current?.key === keyRef.current)
         readiness.current.markTyped();
     },
-    invalidate,
+    invalidate: () => invalidate(),
     dismiss: () => {
       if (batchRef.current) capture("dismissed", batchRef.current);
       invalidate();
@@ -565,7 +641,7 @@ export function useNextActions(options: Options): NextActionsController {
       const selection = accepted.current;
       const text = current.current.getInput();
       submissionInProgress.current = true;
-      invalidate();
+      invalidate({ fromSubmission: true });
       return (submitted) => {
         submissionInProgress.current = false;
         if (!submitted) return;

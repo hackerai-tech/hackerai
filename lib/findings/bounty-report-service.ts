@@ -526,10 +526,11 @@ const loadCheckedReport = async (
   if (!row) return null;
   const finding = needsFinding(row.secrets)
     ? await readFinding(userId, row.chat_id, findingId)
-    : null;
-  const keptValues = readKeptValues(finding, row.secrets);
+    : undefined;
+  const keptValues = readKeptValues(finding ?? null, row.secrets);
   return {
     row,
+    finding,
     keptValues,
     ...deriveBountyChecks(row.parsed, row.secrets, keptValues),
   };
@@ -1056,6 +1057,37 @@ const redactCheckForBounty = (
   }
 };
 
+type LatestCheckQueryResult = Awaited<
+  ReturnType<typeof fetchLatestIndependentCheck>
+>;
+
+const fetchLatestIndependentCheck = (userId: string, findingId: string) =>
+  getConvexClient().query(
+    api.findingIndependentChecks.getLatestCheckForBackend,
+    {
+      serviceKey: serviceKey(),
+      userId,
+      findingId,
+    },
+  );
+
+const startParallelIndependentCheck = (
+  enabled: boolean,
+  userId: string,
+  findingId: string,
+):
+  | Promise<
+      | { ok: true; value: LatestCheckQueryResult }
+      | { ok: false; error: unknown }
+    >
+  | undefined => {
+  if (!enabled) return undefined;
+  return fetchLatestIndependentCheck(userId, findingId).then(
+    (value) => ({ ok: true as const, value }),
+    (error: unknown) => ({ ok: false as const, error }),
+  );
+};
+
 /**
  * The finding's latest check result, or undefined without one. It is not part
  * of the stored report, so it is redacted here: secrets of its own, and any
@@ -1066,11 +1098,19 @@ const loadIndependentCheck = async (
   chatId: string,
   findingId: string,
   reportFindingUpdatedAt: number,
+  preloadedCheck?: Promise<
+    { ok: true; value: LatestCheckQueryResult } | { ok: false; error: unknown }
+  >,
+  preloadedFinding?: Awaited<ReturnType<typeof readFinding>> | undefined,
 ): Promise<BountyReportCheck | undefined> => {
-  const check = await getConvexClient().query(
-    api.findingIndependentChecks.getLatestCheckForBackend,
-    { serviceKey: serviceKey(), userId, findingId },
-  );
+  let check: LatestCheckQueryResult;
+  if (preloadedCheck) {
+    const settled = await preloadedCheck;
+    if (!settled.ok) throw settled.error;
+    check = settled.value;
+  } else {
+    check = await fetchLatestIndependentCheck(userId, findingId);
+  }
   // An owned finding without a check returns status: "not_checked". Null means
   // the finding is missing or inaccessible, so fail closed instead of silently
   // omitting the check and refutation gate.
@@ -1078,7 +1118,10 @@ const loadIndependentCheck = async (
     throw new Error("Independent check is unavailable.");
   }
   if (!hasFindingCheckResult(check)) return undefined;
-  const finding = await readFinding(userId, chatId, findingId);
+  const finding =
+    preloadedFinding !== undefined
+      ? preloadedFinding
+      : await readFinding(userId, chatId, findingId);
   if (!finding) {
     throw new Error("Independent check is unavailable.");
   }
@@ -1147,24 +1190,34 @@ export async function getBountyReportView({
   /** Include the finding's independent check, when this user may see it. */
   independentCheck?: boolean;
 }) {
+  const checkPromise = startParallelIndependentCheck(
+    independentCheck,
+    userId,
+    findingId,
+  );
   const loaded = await loadCheckedReport(userId, findingId, version);
   if (!loaded) return failure("not_found", "The report is not available.");
-  const { row, keptValues, checks, canExport } = loaded;
+  const { row, finding, keptValues, checks, canExport } = loaded;
   const check = independentCheck
     ? await loadIndependentCheck(
         userId,
         row.chat_id,
         findingId,
         row.finding_updated_at,
+        checkPromise,
+        finding,
       )
     : undefined;
+  const sections = sectionsOf(row);
   return {
     success: true as const,
     version: row.version,
     versions: row.versions,
     createdAt: row.created_at,
-    markdown: row.markdown,
-    sections: sectionsOf(row),
+    // Omit the duplicate rendered Markdown (~45-50% of payload) when structured
+    // sections are available; Copy/Download fetch `?format=markdown` on demand.
+    ...(sections === undefined ? { markdown: row.markdown } : {}),
+    sections,
     checks,
     canExport,
     secrets: toSecretViews(row.secrets, keptValues),
@@ -1223,9 +1276,14 @@ export async function renderBountyReportDownload({
   independentCheck?: boolean;
   confirmRefuted?: boolean;
 }) {
+  const checkPromise = startParallelIndependentCheck(
+    independentCheck,
+    userId,
+    findingId,
+  );
   const loaded = await loadCheckedReport(userId, findingId, version, false);
   if (!loaded) return failure("not_found", "The report is not available.");
-  const { row, checks, canExport, restored } = loaded;
+  const { row, finding, checks, canExport, restored } = loaded;
   if (!canExport)
     return failure(
       "blocked",
@@ -1238,6 +1296,8 @@ export async function renderBountyReportDownload({
         row.chat_id,
         findingId,
         row.finding_updated_at,
+        checkPromise,
+        finding,
       )
     : undefined;
   if (check?.refuted && !confirmRefuted)

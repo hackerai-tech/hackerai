@@ -593,10 +593,8 @@ describe("the checks lifecycle", () => {
     expect(download.success && download.markdown).toContain(BUILD_VALUE);
     expect(download.success && download.markdown).not.toContain(LEAKED_SESSION);
     const view = await getBountyReportView(read);
-    expect(view.success && view.markdown).toContain(
-      "<REDACTED_HIGH_ENTROPY_1>",
-    );
-    expect(view.success && view.markdown).not.toContain(BUILD_VALUE);
+    // Structured sections replace duplicate markdown in normal views.
+    expect(view.success && view.markdown).toBeUndefined();
     // The structured view shows the same placeholders, never the kept value.
     const sections = JSON.stringify(view.success && view.sections);
     expect(sections).toContain("<REDACTED_HIGH_ENTROPY_1>");
@@ -1310,8 +1308,14 @@ describe("the independent check in a bug bounty report", () => {
     const view: any = await getBountyReportView(on);
     const download: any = await renderBountyReportDownload(on);
     expect(view.independentCheck.refuted).toBe(false);
+    expect(view.markdown).toBeUndefined();
+    expect(view.sections).toBeDefined();
     expect(download.markdown).toContain(view.independentCheck.markdown);
-    expect(download.markdown.startsWith(view.markdown.trimEnd())).toBe(true);
+    expect(
+      download.markdown.startsWith(
+        freshRender({ "high_entropy-1": "redact" }).trimEnd(),
+      ),
+    ).toBe(true);
     for (const text of [
       "Confirmed by independent check",
       "Read the other draft",

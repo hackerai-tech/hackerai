@@ -9,7 +9,7 @@ import { isConvexOutcomeUnknownError } from "@/lib/db/convex-client";
 import { withAgentConvexScope } from "@/lib/api/agent-convex";
 import { getGoal, goalServiceKey } from "@/lib/goals/server";
 import {
-  getChatById,
+  getChatStatusForBackend,
   replaceActiveTriggerRun,
   setActiveTriggerRun,
 } from "@/lib/db/actions";
@@ -192,9 +192,9 @@ const confirmStartedRunAssociation = async ({
   withAgentConvexScope(
     "startAssociationReadBack",
     async (convex): Promise<AgentRunAssociationReadBack> => {
-      let chat: Awaited<ReturnType<typeof getChatById>>;
+      let chat: Awaited<ReturnType<typeof getChatStatusForBackend>>;
       try {
-        chat = await getChatById({ id: chatId }, convex);
+        chat = await getChatStatusForBackend({ id: chatId }, convex);
       } catch {
         return { result: "chat_read_failed" };
       }
@@ -242,7 +242,7 @@ const readFailedStartRunHolder = (
   runId: string,
 ): Promise<"attached" | "unattached" | "unknown"> =>
   withAgentConvexScope("startCleanupOwnerRead", async (convex) => {
-    const chat = await getChatById({ id: chatId }, convex);
+    const chat = await getChatStatusForBackend({ id: chatId }, convex);
     return chat?.active_trigger_run_id === runId ? "attached" : "unattached";
   }).catch(() => "unknown" as const);
 

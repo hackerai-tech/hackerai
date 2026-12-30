@@ -719,4 +719,67 @@ describe("reading and deleting checks", () => {
       reason: "already_checked_in_run",
     });
   });
+
+  it("getCheckStates skips reading full findings documents for unchecked findings", async () => {
+    const tables: Tables = {
+      findings: [
+        {
+          _id: "findings:1",
+          finding_id: "checked-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          title: "SQLi",
+          severity: "high",
+          description: "x".repeat(20_000),
+          updated_at: 100,
+        },
+        ...Array.from({ length: 10 }, (_, idx) => ({
+          _id: `findings:${idx + 2}`,
+          finding_id: `unchecked-${idx + 1}`,
+          user_id: "user-1",
+          chat_id: "chat-1",
+          title: `Unchecked ${idx + 1}`,
+          severity: "medium",
+          description: "y".repeat(20_000),
+          updated_at: 100,
+        })),
+      ],
+      finding_independent_checks: [
+        {
+          _id: "check:1",
+          finding_id: "checked-1",
+          user_id: "user-1",
+          chat_id: "chat-1",
+          subagent_id: "sa-1",
+          origin: "automatic",
+          status: "confirmed",
+          claim_revision: "rev-old",
+          started_at: 200,
+        },
+      ],
+    };
+    const ctx = createCtx(tables, "user-1");
+    const queriedTables: string[] = [];
+    const origQuery = ctx.db.query;
+    ctx.db.query = (table: string) => {
+      queriedTables.push(table);
+      return origQuery(table);
+    };
+    mockBlocked.mockResolvedValue(false);
+
+    const states = await (getCheckStates as any).handler(ctx, {
+      findingIds: [
+        "checked-1",
+        ...Array.from({ length: 10 }, (_, idx) => `unchecked-${idx + 1}`),
+      ],
+    });
+    expect(states).toEqual([
+      { finding_id: "checked-1", status: "confirmed", outdated: true },
+    ]);
+    // Only the 1 checked finding should have been read from the findings table.
+    expect(queriedTables.filter((t) => t === "findings")).toHaveLength(1);
+    expect(
+      queriedTables.filter((t) => t === "finding_independent_checks"),
+    ).toHaveLength(11);
+  });
 });

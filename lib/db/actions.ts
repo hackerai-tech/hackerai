@@ -12,6 +12,7 @@ import {
 
 import { api } from "@/convex/_generated/api";
 import type { FunctionReturnType } from "convex/server";
+import { isMissingConvexFunctionError } from "@/lib/utils/convex-errors";
 import { ChatSDKError } from "../errors";
 import { abortableDelay } from "@/lib/utils/abortable-delay";
 import { isConvexWriteRateRejection } from "./convex-write-rate";
@@ -809,16 +810,6 @@ const isExtraStopAtMessageIdValidationError = (error: unknown): boolean => {
     message.includes("stopAtMessageId") &&
     /ArgumentValidationError|extra field/i.test(message)
   );
-};
-
-const isMissingConvexFunctionError = (error: unknown): boolean => {
-  const message =
-    error instanceof Error
-      ? error.message
-      : typeof error === "string"
-        ? error
-        : "";
-  return /Could not find public function/i.test(message);
 };
 
 const getMessagesPageForBackendWithRetry = async ({
