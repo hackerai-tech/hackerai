@@ -2138,6 +2138,7 @@ export const agentLongTask = task({
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
     let cloudBackupRunErrored = false;
+    let cloudBackupRunComplete = false;
     let cloudSandboxLifecyclePromise: Promise<void> | undefined;
     let finishE2BIdleLeaseRelease: (() => Promise<void>) | undefined;
     const finishCloudSandboxLifecycle = () => {
@@ -2150,6 +2151,16 @@ export const agentLongTask = task({
         triggerRunId: ctx.run.id,
         approvalSessionId,
         approvalSessionClosed,
+      }).then(async () => {
+        if (!cloudBackupRunComplete) return;
+        await Promise.all([
+          observeCloudTaskCompletedForBackupExperiment({ userId }),
+          scheduleAutomaticCloudWorkspaceBackupIfEligible({
+            userId,
+            region: triggerRegion,
+          }),
+        ]).catch(() => undefined);
+        await phLogger.flush().catch(() => undefined);
       });
       return cloudSandboxLifecyclePromise;
     };
@@ -7710,6 +7721,14 @@ export const agentLongTask = task({
         // A product stop can also leave a canceled call to look up.
         cancellationUsage.drainRecoveryRequests(),
       ]);
+      cloudBackupRunComplete =
+        (sandboxPreference === "e2b" || sandboxPreference === "cloud") &&
+        subscription !== "free" &&
+        !triggerSignal.aborted &&
+        !cancellationReporting.canceling &&
+        !cloudBackupRunErrored &&
+        !goalFailed &&
+        !getTerminalProviderStreamError(terminalAgentState);
       endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();
@@ -7745,24 +7764,6 @@ export const agentLongTask = task({
         await compactionReporter.flush().catch(() => undefined);
       }
       await finishCloudSandboxLifecycle();
-      if (
-        (sandboxPreference === "e2b" || sandboxPreference === "cloud") &&
-        subscription !== "free" &&
-        !triggerSignal.aborted &&
-        !cancellationReporting.canceling &&
-        !cloudBackupRunErrored &&
-        !goalFailed &&
-        !getTerminalProviderStreamError(terminalAgentState)
-      ) {
-        await Promise.all([
-          observeCloudTaskCompletedForBackupExperiment({ userId }),
-          scheduleAutomaticCloudWorkspaceBackupIfEligible({
-            userId,
-            region: triggerRegion,
-          }),
-        ]).catch(() => undefined);
-        await phLogger.flush().catch(() => undefined);
-      }
       if (localConnectionLost() && !goalClaimed)
         await recordLocalAutoContinueStop({
           payload,
