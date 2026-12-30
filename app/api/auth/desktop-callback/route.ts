@@ -18,6 +18,27 @@ type DesktopAuthSession = {
   sealedSession?: string;
 };
 
+// WorkOS descriptions can quote the authorization code. Only emit fixed labels.
+function callbackFailureReason(error: unknown) {
+  try {
+    if (
+      error &&
+      typeof error === "object" &&
+      "error" in error &&
+      error.error === "invalid_grant"
+    ) {
+      const description = "errorDescription" in error && error.errorDescription;
+      return typeof description === "string" &&
+        description.includes("has expired")
+        ? "expired_grant"
+        : "invalid_grant";
+    }
+  } catch {
+    // Unreadable provider details must not interrupt the error response.
+  }
+  return "other";
+}
+
 function escapeHtml(str: string): string {
   return str
     .replace(/&/g, "&amp;")
@@ -123,11 +144,8 @@ export async function GET(request: NextRequest) {
           statuses: ["active"],
         });
       organizationId = memberships.data?.[0]?.organizationId;
-    } catch (err) {
-      console.error(
-        "[Desktop Auth] Failed to fetch organization memberships:",
-        err,
-      );
+    } catch {
+      console.error("[Desktop Auth] Failed to fetch organization memberships");
     }
 
     if (organizationId) {
@@ -190,7 +208,10 @@ export async function GET(request: NextRequest) {
       headers: noStoreHeaders,
     });
   } catch (err) {
-    console.error("[Desktop Auth] Failed to authenticate:", err);
+    console.error(
+      "[Desktop Auth] Failed to authenticate:",
+      callbackFailureReason(err),
+    );
     return new Response(
       renderErrorPage("Authentication failed. Please try again."),
       {
