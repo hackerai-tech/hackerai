@@ -59,6 +59,7 @@ describe("GET /api/team/extra-usage/status", () => {
       monthlySpentDollars: 65,
       memberMonthlyLimitDollars: 50,
       memberMonthlySpentDollars: 12.25,
+      monthlyRemainingDollars: 37.75,
     });
 
     const response = await GET(
@@ -77,6 +78,7 @@ describe("GET /api/team/extra-usage/status", () => {
       memberDisabled: false,
       memberMonthlyLimitDollars: 50,
       memberMonthlySpentDollars: 12.25,
+      monthlyRemainingDollars: 37.75,
       isAdmin: false,
     });
     expect(body).not.toHaveProperty("members");
@@ -100,6 +102,7 @@ describe("GET /api/team/extra-usage/status", () => {
       monthlySpentDollars: 0,
       memberMonthlyLimitDollars: undefined,
       memberMonthlySpentDollars: 0,
+      monthlyRemainingDollars: undefined,
     });
 
     const response = await GET(
@@ -112,6 +115,7 @@ describe("GET /api/team/extra-usage/status", () => {
       enabled: false,
       monthlyCapDollars: null,
       memberMonthlyLimitDollars: null,
+      monthlyRemainingDollars: null,
       isAdmin: true,
     });
   });

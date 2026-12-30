@@ -21,6 +21,7 @@ import { phLogger } from "@/lib/posthog/server";
 
 const FOLLOW_UP_EVENT = "terminal_record_after_desktop_stop";
 const PATH_FAILURE_EVENT = "terminal_retention_path_failures";
+const REMOVE_STOP_EVENT = "terminal_retention_remove_stop";
 const VALID_UUID = "3f2b8c1d-9a4e-4f6b-8c2d-1e5a7b9c0d4f";
 const LATER_UUID = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d";
 
@@ -1564,6 +1565,108 @@ describe("terminal execution records", () => {
         "path-failure-logger",
       ).prune();
       expect(sandbox.files.list).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("retention removals after a Desktop stop refusal", () => {
+    afterEach(() => jest.restoreAllMocks());
+
+    const refused = (commandId?: string) =>
+      markDesktopStopUnconfirmed(pathFailure(commandId));
+
+    it("counts later starts and resolutions without counting in-flight siblings", async () => {
+      const { sandbox, store, info, save } =
+        retentionFixture("remove-stop-later");
+      for (let i = 0; i < 7; i++) await save(i, { updatedAt: 0 });
+      // Four removals start together. Only the last three start after the refusal.
+      sandbox.files.remove
+        .mockRejectedValueOnce(new Error("offline"))
+        .mockRejectedValueOnce(refused())
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(refused(LATER_UUID))
+        .mockRejectedValueOnce(refused(LATER_UUID))
+        .mockRejectedValueOnce(new Error("offline"));
+
+      await store.prune();
+
+      expect(sandbox.files.remove.mock.calls).toEqual(
+        Array.from({ length: 7 }, (_, i) => [store.pathFor(sessionId(i))]),
+      );
+      expect(info.mock.calls).toEqual([
+        [
+          REMOVE_STOP_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            later_removals: 3,
+            later_resolved: 1,
+          },
+        ],
+      ]);
+    });
+
+    it("reports zero later starts on cancellation even when logging fails", async () => {
+      const { sandbox, store, info, save } =
+        retentionFixture("remove-stop-abort");
+      for (let i = 0; i < 6; i++) await save(i, { updatedAt: 0 });
+      const controller = new AbortController();
+      info.mockImplementation(() => {
+        throw new Error("logger offline");
+      });
+      sandbox.files.remove
+        .mockRejectedValueOnce(refused())
+        .mockResolvedValueOnce(undefined)
+        .mockResolvedValueOnce(undefined)
+        .mockImplementationOnce(async () => {
+          controller.abort();
+        });
+
+      await expect(store.prune(controller.signal)).resolves.toBeUndefined();
+
+      expect(sandbox.files.remove).toHaveBeenCalledTimes(4);
+      expect(info.mock.calls).toEqual([
+        [
+          REMOVE_STOP_EVENT,
+          {
+            diagnostic_version: 1,
+            first_command_id: VALID_UUID,
+            later_removals: 0,
+            later_resolved: 0,
+          },
+        ],
+      ]);
+    });
+
+    it.each<[string, () => Error, boolean]>([
+      ["an ordinary removal error", () => new Error("offline"), true],
+      ["an unmarked path failure", () => pathFailure(), true],
+      [
+        "a marked error that is not a path failure",
+        () => markDesktopStopUnconfirmed(new Error("offline")),
+        true,
+      ],
+      ["a marked invalid command ID", () => refused("not-a-command-id"), true],
+      [
+        "a marked local receiver",
+        () =>
+          markDesktopStopUnconfirmed(pathFailure(VALID_UUID, "local_shared")),
+        true,
+      ],
+      ["a connection that is not Desktop", () => refused(), false],
+    ])("does not report %s", async (label, failure, isDesktop) => {
+      const { sandbox, data, store, info, save } = retentionFixture(
+        `remove-stop-ignored-${label}`,
+      );
+      sandbox.getConnectionInfo = () => ({
+        connectionId: "windows-path-retention",
+        isDesktop,
+      });
+      for (let i = 0; i < 6; i++) await save(i, { updatedAt: 0 });
+      sandbox.files.remove.mockRejectedValueOnce(failure());
+      await store.prune();
+      expect(sandbox.files.remove).toHaveBeenCalledTimes(6);
+      expect(data.size).toBe(1); // Only the failed removal remains.
+      expect(info).not.toHaveBeenCalled();
     });
   });
 

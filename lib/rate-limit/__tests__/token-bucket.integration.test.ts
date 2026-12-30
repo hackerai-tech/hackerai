@@ -20,6 +20,7 @@ describe("token-bucket async functions", () => {
   const mockCreateRedisClient = jest.fn();
   const mockLimitFn = jest.fn();
   const mockHgetFn = jest.fn();
+  const mockHgetallFn = jest.fn();
   const mockHsetFn = jest.fn();
   const mockExistsFn = jest.fn();
   const mockEvalFn = jest.fn();
@@ -49,6 +50,7 @@ describe("token-bucket async functions", () => {
       limit: 10000,
     });
     mockHgetFn.mockResolvedValue(null);
+    mockHgetallFn.mockResolvedValue(null);
     mockHsetFn.mockResolvedValue(1);
     mockExistsFn.mockResolvedValue(1);
     mockEvalFn.mockResolvedValue([-1, -1, 0]);
@@ -78,6 +80,7 @@ describe("token-bucket async functions", () => {
     });
     mockCreateRedisClient.mockReturnValue({
       hget: mockHgetFn,
+      hgetall: mockHgetallFn,
       hset: mockHsetFn,
       exists: mockExistsFn,
       eval: mockEvalFn,
@@ -129,6 +132,7 @@ describe("token-bucket async functions", () => {
       jest.doMock("@upstash/redis", () => ({
         Redis: jest.fn().mockImplementation(() => ({
           hget: mockHgetFn,
+          hgetall: mockHgetallFn,
           hset: mockHsetFn,
           exists: mockExistsFn,
           eval: mockEvalFn,
@@ -2894,6 +2898,95 @@ describe("token-bucket async functions", () => {
         undefined,
         providerCost,
       );
+    });
+  });
+
+  describe("getTeamMemberConsumed", () => {
+    const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+
+    it("returns 0 when no bucket exists or tokens are unset", async () => {
+      const { getTeamMemberConsumed } = getIsolatedModule();
+
+      mockHgetallFn.mockResolvedValueOnce(null);
+      await expect(getTeamMemberConsumed("user-missing")).resolves.toBe(0);
+
+      mockHgetallFn.mockResolvedValueOnce({
+        billingTransitionType: "paid",
+        billingTransitionAtMs: 1_000,
+      });
+      await expect(getTeamMemberConsumed("user-marker")).resolves.toBe(0);
+    });
+
+    it("returns consumed points within an active annual or monthly cycle", async () => {
+      const { getTeamMemberConsumed } = getIsolatedModule();
+      const refilledAt = 1_700_000_000_000;
+
+      mockHgetallFn.mockResolvedValueOnce({
+        tokens: 250_000,
+        cycleAllocation: 400_000,
+        refilledAt,
+      });
+      await expect(
+        getTeamMemberConsumed("user-annual-active", refilledAt + 1_000),
+      ).resolves.toBe(150_000);
+
+      mockHgetallFn.mockResolvedValueOnce({
+        tokens: 100_000,
+        cycleAllocation: 400_000,
+        refilledAt,
+        billingPeriodEndMs: refilledAt + THIRTY_DAYS_MS + 10_000,
+      });
+      await expect(
+        getTeamMemberConsumed(
+          "user-monthly-active",
+          refilledAt + THIRTY_DAYS_MS + 5_000,
+        ),
+      ).resolves.toBe(300_000);
+
+      mockHgetallFn.mockResolvedValueOnce({
+        tokens: 50_000,
+        cycleAllocation: 100_000,
+        refilledAt,
+      });
+      await expect(
+        getTeamMemberConsumed("user-reduced-allocation", refilledAt + 1_000),
+      ).resolves.toBe(50_000);
+    });
+
+    it("returns 0 across an expired annual refill boundary without transferring prior-cycle usage", async () => {
+      const { getTeamMemberConsumed } = getIsolatedModule();
+      const refilledAt = 1_700_000_000_000;
+
+      mockHgetallFn.mockResolvedValueOnce({
+        tokens: 0,
+        cycleAllocation: 400_000,
+        refilledAt,
+      });
+      await expect(
+        getTeamMemberConsumed(
+          "user-annual-expired",
+          refilledAt + THIRTY_DAYS_MS,
+        ),
+      ).resolves.toBe(0);
+    });
+
+    it("preserves consumed points during a payment_failed hold using preHoldAllocation", async () => {
+      const { getTeamMemberConsumed } = getIsolatedModule();
+      const refilledAt = 1_700_000_000_000;
+
+      mockHgetallFn.mockResolvedValueOnce({
+        tokens: 250_000,
+        cycleAllocation: 250_000,
+        preHoldAllocation: 400_000,
+        refilledAt,
+        billingTransitionType: "payment_failed",
+      });
+      await expect(
+        getTeamMemberConsumed(
+          "user-held",
+          refilledAt + THIRTY_DAYS_MS + 60_000,
+        ),
+      ).resolves.toBe(150_000);
     });
   });
 

@@ -386,6 +386,40 @@ try {
       assert.equal(command("HGET", "seat:bucket", "tokens"), "0");
     },
   );
+  await check(
+    "zero-debit read does not materialize a missing bucket before seat accounting",
+    () => {
+      const bucket = "unopened-seat:bucket";
+      const debt = "unopened-seat:debt";
+      const flag = "unopened-seat:flag";
+      command("SET", debt, 400000);
+      assert.deepEqual(
+        evalLua(limitLua, bucket, [400000, 30 * day, start, 0]),
+        [1, 400000, start + 30 * day, 400000],
+      );
+      assert.equal(command("EXISTS", bucket), 0);
+      assert.equal(
+        command(
+          "EVAL",
+          seatDebtLua,
+          3,
+          bucket,
+          debt,
+          flag,
+          400000,
+          start,
+          30 * 86400,
+        ),
+        400000,
+      );
+      assert.equal(command("GET", debt), "0");
+      assert.equal(command("HGET", bucket, "tokens"), "0");
+      assert.deepEqual(
+        evalLua(limitLua, bucket, [400000, 30 * day, start, 100]),
+        [0, 0, start + 30 * day, 400000],
+      );
+    },
+  );
   await check("seat debt only claims credits actually consumed", () => {
     command("SET", "partial-seat:debt", 400000);
     command(
