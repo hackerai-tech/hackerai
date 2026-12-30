@@ -226,8 +226,9 @@ export function CloudTaskNetworkSelector({
       <PopoverContent
         align="start"
         sideOffset={8}
+        collisionPadding={12}
         data-testid="cloud-task-network-popover"
-        className="w-[340px] max-w-[calc(100vw-1.5rem)] p-3 text-xs"
+        className="max-h-[calc(100vh-2rem)] w-[340px] max-w-[calc(100vw-1.5rem)] overflow-y-auto p-3 text-xs"
       >
         <div className="flex items-start justify-between gap-2">
           <div>
