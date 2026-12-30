@@ -299,12 +299,20 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
   // up owned, token-matching abandoned copies in either running or paused state.
   if (claim.replacedStale?.restoredSandboxId) {
     const staleCopyId = claim.replacedStale.restoredSandboxId;
-    const currentBinding = await readCloudWorkspaceState(args.userId).catch(
-      () => null,
-    );
+    // Fail closed: if the active workspace binding cannot be read, treat it as
+    // unknown rather than unselected and skip destructive cleanup.
+    let currentBinding: Awaited<ReturnType<typeof readCloudWorkspaceState>>;
+    let bindingReadable = false;
+    try {
+      currentBinding = await readCloudWorkspaceState(args.userId);
+      bindingReadable = true;
+    } catch {
+      currentBinding = null;
+    }
     const isSelectedWorkspace =
-      currentBinding?.phase === "e2b" &&
-      currentBinding.destinationId === staleCopyId;
+      !bindingReadable ||
+      (currentBinding?.phase === "e2b" &&
+        currentBinding.destinationId === staleCopyId);
     if (!isSelectedWorkspace) {
       const staleCluster = (() => {
         try {
@@ -569,12 +577,9 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     }
   }
   if (!verifiedSaved) {
-    // A newer restore claim superseded this token; discard the superseded
-    // unswitched copy best-effort and never overwrite the newer claim.
-    await Sandbox.kill(restoredSandbox!.sandboxId, {
-      ...cluster.connectionOptions,
-      requestTimeoutMs: VERIFY_TIMEOUT_MS,
-    }).catch(() => {});
+    // A newer restore claim (or a same-token retry + switch) superseded this
+    // token. Never kill the paused copy here because the user may already have
+    // switched to it; return 409 without overwriting the newer claim.
     throw new BackupRestoreError(
       "restore_in_progress",
       409,

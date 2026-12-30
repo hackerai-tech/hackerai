@@ -251,6 +251,7 @@ export async function DELETE(request: NextRequest) {
         const result = await deleteAllCloudWorkspaceBackupsForUser(userId, {
           permanent: false,
           clearKeys: false,
+          reason: "user_requested",
         });
         flushPostHogBestEffort();
         if (result.failed > 0) {

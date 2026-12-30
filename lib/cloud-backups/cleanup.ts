@@ -244,8 +244,13 @@ export async function deleteSingleUserBackup(args: {
  */
 export async function deleteAllCloudWorkspaceBackupsForUser(
   userId: string,
-  options: { permanent?: boolean; clearKeys?: boolean } = {},
+  options: {
+    permanent?: boolean;
+    clearKeys?: boolean;
+    reason?: "user_requested" | "workspace_deleted" | "account_deleted";
+  } = {},
 ): Promise<{ deleted: number; failed: number }> {
+  const redis = createRedisClient();
   const [records, pendingAttempts] = await Promise.all([
     listUserBackupRecordsStrict(userId),
     listPendingBackupAttemptsStrict(userId),
@@ -276,6 +281,24 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
         await removePendingBackupAttempt(userId, attempt.snapshotName);
         continue;
       }
+      // If a backup runner still holds this workspace's lock and the snapshot
+      // ID is not yet known, preserve the pending attempt for the sweep so an
+      // empty pre-creation lookup cannot drop the only durable cleanup record.
+      if (!attempt.snapshotId && redis) {
+        const lockActive = await redis
+          .get<unknown>(
+            cloudWorkspaceBackupLockKey(userId, attempt.sourceSandboxId),
+          )
+          .catch(() => "active");
+        if (lockActive !== null) {
+          await deferPendingAttemptZsetMember(
+            userId,
+            attempt.snapshotName,
+            Date.now() + FAILURE_RETRY_DEFER_MS,
+          );
+          continue;
+        }
+      }
       const res = await cleanupPendingBackupAttempt(userId, attempt);
       deleted += res.deletedProviderSnapshots;
     } catch {
@@ -297,7 +320,9 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
   if (deleted > 0) {
     trackBackupDeleted({
       userId,
-      reason: options.permanent ? "account_deleted" : "workspace_deleted",
+      reason:
+        options.reason ??
+        (options.permanent ? "account_deleted" : "workspace_deleted"),
       count: deleted,
     });
   }
