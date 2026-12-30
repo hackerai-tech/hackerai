@@ -22,7 +22,10 @@ import {
   type S3StorageRegion,
 } from "@/lib/constants/s3";
 import { logger } from "@/lib/logger";
-import { cloudUploadCurl35Hint } from "./attachment-download-diagnostics";
+import {
+  cloudUploadCurl35Hint,
+  getAttachmentDownloadFailureContext,
+} from "./attachment-download-diagnostics";
 import {
   getLocalFileRequestFailure,
   isDesktopCurlLoaderFailure,
@@ -105,7 +108,27 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
   /** Only for a Cloud command that exited 35: curl's own TLS wording as a
    * closed reason, not the proven cause. */
   cloud_upload_curl35_hint_v1?: ReturnType<typeof cloudUploadCurl35Hint>;
+  /** Only for a native Desktop attempt rejected by a command receiver's
+   * deadline: whether that command's publication had begun. The command may be
+   * a setup probe. Delivery, execution and PUT outcomes remain unknown. */
+  desktop_native_attempt_publication_started_v1?: boolean;
 };
+
+/** Only the exact rejection's own receiver record; anything else is absent. */
+function deadlinePublicationStarted(
+  error: unknown,
+): Pick<
+  GeneratedFileTransferAttemptFailure,
+  "desktop_native_attempt_publication_started_v1"
+> {
+  const context = getAttachmentDownloadFailureContext(error);
+  const started = context?.attachment_command_receiver_publication_started;
+  return context?.attachment_command_receiver_version === 1 &&
+    context.attachment_command_receiver_reason === "deadline" &&
+    typeof started === "boolean"
+    ? { desktop_native_attempt_publication_started_v1: started }
+    : {};
+}
 
 /** The fresh stat taken after every transfer attempt reported a signature
  * rejection (HAC-147). Separates a file still changing from one whose stat and
@@ -597,6 +620,9 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
               : null,
           ...getUploadFailureDiagnostics(uploadUrl, error),
           ...curl35,
+          ...(kind === "native" &&
+            sandboxType === "desktop" &&
+            deadlinePublicationStarted(error)),
         }),
       ).catch(() => {
         // Optional analytics must not replace the upload's result or error.
