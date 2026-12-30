@@ -1,3 +1,4 @@
+import { deserialize, serialize } from "node:v8";
 import { getIdentifiedAnalyticsUserId } from "@/lib/analytics/client";
 import { buildErrorPropertiesBuilder } from "posthog-js/lib/src/posthog-exceptions";
 import {
@@ -1119,6 +1120,7 @@ it("labels the SDK's message-only stack overflow with private-safe nearby contex
     { mechanism: { handled: false, type: "generic" } },
   );
   const list = properties.$exception_list;
+  const originalList = deserialize(serialize(list));
   // Guard the fixture: the installed SDK itself must produce the observed shape.
   expect(list).toEqual([
     expect.objectContaining({
@@ -1158,6 +1160,7 @@ it("labels the SDK's message-only stack overflow with private-safe nearby contex
     /PRIVATE|canary|qa\.invalid|localhost|\/c\/|Maximum|token=/,
   );
   expect(enriched.properties.$exception_list).toBe(list);
+  expect(enriched.properties.$exception_list).toStrictEqual(originalList);
   expect(shouldDropExpectedFrontendException(enriched)).toBe(false);
   expect(dispatched.defaultPrevented).toBe(false);
   identity.mockReturnValue("another-owner");
@@ -1223,9 +1226,11 @@ it("keeps synthetic chat overflow context within the retained singleton shape", 
   ]) {
     const event = syntheticOverflowEvent(candidate);
     const list = event.properties.$exception_list;
+    const originalList = deserialize(serialize(list));
     const enriched = enrichFrontendExceptionEvent(event);
     expect(nearbyProperties(enriched)).toEqual({});
     expect(enriched.properties.$exception_list).toBe(list);
+    expect(enriched.properties.$exception_list).toStrictEqual(originalList);
     expect(shouldDropExpectedFrontendException(enriched)).toBe(false);
   }
   const event = syntheticOverflowEvent(entry);
