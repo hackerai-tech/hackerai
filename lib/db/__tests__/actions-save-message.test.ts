@@ -2935,7 +2935,7 @@ describe("getMessagesByChatId", () => {
     expect(result.truncatedMessages).toEqual([user]);
     expect(mockQuery).toHaveBeenCalledTimes(3);
     expect(mockQuery.mock.calls[2]?.[1]).toMatchObject({
-      paginationOpts: { numItems: 24, cursor: "next-page" },
+      paginationOpts: { numItems: 64, cursor: "next-page" },
     });
   });
 
@@ -2972,10 +2972,10 @@ describe("getMessagesByChatId", () => {
     expect(result.truncatedMessages).toEqual([]);
   });
 
-  it("keeps the four-page cap when regeneration backfills through discarded answers", async () => {
+  it("keeps the bounded page cap when regeneration backfills through discarded answers", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     mockQuery.mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" });
-    for (let page = 0; page < 4; page++) {
+    for (let page = 0; page < 8; page++) {
       mockQuery.mockResolvedValueOnce({
         page: [
           {
@@ -2997,7 +2997,8 @@ describe("getMessagesByChatId", () => {
       newMessages: [],
     });
     expect(result.truncatedMessages).toEqual([]);
-    expect(mockQuery).toHaveBeenCalledTimes(5);
+    expect(result.historyTruncated).toBe(true);
+    expect(mockQuery).toHaveBeenCalledTimes(9);
   });
 
   const oversizedHistory = (): UIMessage[] => {
@@ -3280,16 +3281,16 @@ describe("getMessagesByChatId", () => {
       "Report findings; keep the earlier restrictions.",
     );
     expect(mockQuery.mock.calls[2]?.[1]).toMatchObject({
-      paginationOpts: { numItems: 24, cursor: "source-page" },
+      paginationOpts: { numItems: 64, cursor: "source-page" },
     });
     expect(mockQuery).toHaveBeenCalledTimes(3);
   });
 
-  it("keeps the four-page cap when oversized history has no source user instructions", async () => {
+  it("keeps the bounded page cap when oversized history has no source user instructions", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     const assistant = oversizedHistory().at(-1)!;
     mockQuery.mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" });
-    for (let page = 0; page < 4; page++) {
+    for (let page = 0; page < 8; page++) {
       mockQuery.mockResolvedValueOnce({
         page: [{ ...assistant, id: `assistant-page-${page}` }],
         isDone: false,
@@ -3304,7 +3305,406 @@ describe("getMessagesByChatId", () => {
       mode: "agent",
     });
     expect(result.truncatedMessages).toEqual([]);
-    expect(mockQuery).toHaveBeenCalledTimes(5);
+    expect(result.historyTruncated).toBe(true);
+    expect(mockQuery).toHaveBeenCalledTimes(9);
+  });
+
+  it("backfills 110 short messages in 3 adaptive pages without losing message #1", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const allDesc = Array.from({ length: 110 }, (_, idx) => {
+      const msgNumber = 110 - idx;
+      return {
+        id: `msg-${msgNumber}`,
+        role: msgNumber % 2 === 1 ? ("user" as const) : ("assistant" as const),
+        parts: [
+          {
+            type: "text" as const,
+            text:
+              msgNumber === 1
+                ? "Initial constraint: only test staging.example.test."
+                : `Short turn ${msgNumber}`,
+          },
+        ],
+      };
+    });
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: allDesc.slice(0, 24),
+        isDone: false,
+        continueCursor: "p2",
+      })
+      .mockResolvedValueOnce({
+        page: allDesc.slice(24, 88),
+        isDone: false,
+        continueCursor: "p3",
+      })
+      .mockResolvedValueOnce({
+        page: allDesc.slice(88),
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      mode: "agent",
+    });
+
+    expect(result.historyTruncated).toBe(false);
+    expect(result.truncatedMessages).toHaveLength(110);
+    expect(result.truncatedMessages[0].id).toBe("msg-1");
+    expect(result.truncatedMessages.at(-1)?.id).toBe("msg-110");
+    expect(
+      mockQuery.mock.calls
+        .slice(1)
+        .map((call) => call[1].paginationOpts.numItems),
+    ).toEqual([24, 64, 96]);
+  });
+
+  it("backfills 140 messages back to a saved summary cutoff without dropping intermediate turns", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    // Messages #30..#140 in descending order (111 messages)
+    const afterSummaryDesc = Array.from({ length: 111 }, (_, idx) => {
+      const msgNumber = 140 - idx;
+      return {
+        id: `msg-${msgNumber}`,
+        role: msgNumber % 2 === 1 ? ("user" as const) : ("assistant" as const),
+        parts: [{ type: "text" as const, text: `Turn ${msgNumber}` }],
+      };
+    });
+
+    mockQuery
+      .mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        latest_summary_id: "summary-30",
+      })
+      .mockResolvedValueOnce({
+        summary_text: "Summary through msg 30.",
+        summary_up_to_message_id: "msg-30",
+      })
+      .mockResolvedValueOnce({
+        page: afterSummaryDesc.slice(0, 24),
+        isDone: false,
+        continueCursor: "p2",
+      })
+      .mockResolvedValueOnce({
+        page: afterSummaryDesc.slice(24, 88),
+        isDone: false,
+        continueCursor: "p3",
+      })
+      .mockResolvedValueOnce({
+        page: afterSummaryDesc.slice(88),
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      mode: "agent",
+    });
+
+    expect(result.historyTruncated).toBe(true);
+    // [summaryMessage, msg-31..msg-140] -> 1 + 110 = 111 messages
+    expect(result.truncatedMessages).toHaveLength(111);
+    expect(result.truncatedMessages[1].id).toBe("msg-31");
+    expect(result.truncatedMessages.at(-1)?.id).toBe("msg-140");
+  });
+
+  it("loads an exact 400-message chat without marking historyTruncated and caps 401+ messages at 400", async () => {
+    const makeDesc = (total: number) =>
+      Array.from({ length: total }, (_, idx) => {
+        const msgNumber = total - idx;
+        return {
+          id: `msg-${msgNumber}`,
+          role:
+            msgNumber % 2 === 1 ? ("user" as const) : ("assistant" as const),
+          parts: [{ type: "text" as const, text: `m${msgNumber}` }],
+        };
+      });
+
+    const runWithTotal = async (total: number) => {
+      const { getMessagesByChatId, mockQuery } =
+        await loadSaveMessageWithMocks();
+      const desc = makeDesc(total);
+      let offset = 0;
+      mockQuery.mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" });
+      mockQuery.mockImplementation(async (_queryRef, args: any) => {
+        const take = args.paginationOpts.numItems as number;
+        const slice = desc.slice(offset, offset + take);
+        offset += slice.length;
+        const isDone = offset >= desc.length;
+        return {
+          page: slice,
+          isDone,
+          continueCursor: isDone ? null : `cursor-${offset}`,
+        };
+      });
+      const result = await getMessagesByChatId({
+        chatId: "chat-1",
+        userId: "user-1",
+        subscription: "pro",
+        newMessages: [],
+        mode: "agent",
+      });
+      const requestedSizes = mockQuery.mock.calls
+        .slice(1)
+        .map((call) => call[1].paginationOpts.numItems);
+      return { result, requestedSizes };
+    };
+
+    const exact = await runWithTotal(400);
+    expect(exact.result.historyTruncated).toBe(false);
+    expect(exact.result.truncatedMessages).toHaveLength(400);
+    expect(exact.result.truncatedMessages[0].id).toBe("msg-1");
+    expect(exact.requestedSizes).toEqual([24, 64, 96, 96, 96, 25]);
+
+    const overCap = await runWithTotal(420);
+    expect(overCap.result.historyTruncated).toBe(true);
+    expect(overCap.result.truncatedMessages).toHaveLength(400);
+    expect(overCap.result.truncatedMessages[0].id).toBe("msg-21");
+    expect(overCap.result.truncatedMessages.at(-1)?.id).toBe("msg-420");
+    expect(overCap.requestedSizes).toEqual([24, 64, 96, 96, 96, 25]);
+  });
+
+  it("stops backfill at the 16 MiB byte cap and marks historyTruncated", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    // Large reasoning part contributes to serialized payload bytes while
+    // getMessageTokenCountWithFiles excludes reasoning parts from token count.
+    const heavyReasoningMessage = (id: string) => ({
+      id,
+      role: "assistant" as const,
+      parts: [
+        { type: "reasoning", text: "r".repeat(9 * 1024 * 1024) },
+        { type: "text", text: "short" },
+      ],
+    });
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [heavyReasoningMessage("m-2")],
+        isDone: false,
+        continueCursor: "p2",
+      })
+      .mockResolvedValueOnce({
+        page: [heavyReasoningMessage("m-1")],
+        isDone: false,
+        continueCursor: "p3",
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      mode: "agent",
+    });
+
+    expect(result.historyTruncated).toBe(true);
+    expect(result.truncatedMessages.map((m) => m.id)).toEqual(["m-1", "m-2"]);
+    // Stopped right after page 2 crossed 16 MiB instead of fetching page 3.
+    expect(mockQuery).toHaveBeenCalledTimes(3);
+  });
+
+  it("deduplicates overlapping client messages on the saved-summary path", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const preCutoff: UIMessage = {
+      id: "msg-1",
+      role: "user",
+      parts: [{ type: "text", text: "Pre-summary message" }],
+    };
+    const storedAfterCutoff: UIMessage = {
+      id: "msg-31",
+      role: "user",
+      parts: [{ type: "text", text: "Already persisted turn" }],
+    };
+    const unseenClientTurn: UIMessage = {
+      id: "msg-32",
+      role: "user",
+      parts: [{ type: "text", text: "Fresh client turn" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        latest_summary_id: "summary-30",
+      })
+      .mockResolvedValueOnce({
+        summary_text: "Summary through msg 30.",
+        summary_up_to_message_id: "msg-30",
+        retained_tail: {
+          start_message_id: "msg-31",
+          start_part_index: 0,
+          budget_tokens: 4_000,
+          retained_tokens: 20,
+          retained_message_count: 1,
+          retained_part_count: 1,
+          projected_part_count: 0,
+          strategy: "token_budgeted_tail_v1",
+        },
+      })
+      .mockResolvedValueOnce({
+        page: [
+          storedAfterCutoff,
+          {
+            id: "msg-30",
+            role: "assistant",
+            parts: [{ type: "text", text: "Cutoff reply" }],
+          },
+        ],
+        isDone: true,
+        continueCursor: null,
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [preCutoff, storedAfterCutoff, unseenClientTurn],
+      mode: "agent",
+    });
+
+    expect(result.truncatedMessages.slice(1).map((m) => m.id)).toEqual([
+      "msg-31",
+      "msg-32",
+    ]);
+  });
+
+  it("reuses per-message token counts across backfill pages instead of retokenizing earlier pages", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    let pageOneTextReads = 0;
+    const pageOnePart: Record<string, unknown> = { type: "text" };
+    Object.defineProperty(pageOnePart, "text", {
+      enumerable: true,
+      get() {
+        pageOneTextReads++;
+        return "page-one-unique-marker";
+      },
+    });
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [{ id: "msg-3", role: "user", parts: [pageOnePart] }],
+        isDone: false,
+        continueCursor: "p2",
+      })
+      .mockResolvedValueOnce({
+        page: [
+          {
+            id: "msg-2",
+            role: "assistant",
+            parts: [{ type: "text", text: "page-two" }],
+          },
+        ],
+        isDone: false,
+        continueCursor: "p3",
+      })
+      .mockResolvedValueOnce({
+        page: [
+          {
+            id: "msg-1",
+            role: "user",
+            parts: [{ type: "text", text: "page-three" }],
+          },
+        ],
+        isDone: true,
+        continueCursor: null,
+      });
+
+    await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      mode: "agent",
+    });
+
+    // 1 read for page-1 byte accounting + 1 read for initial tokenization;
+    // pages 2 and 3 must reuse the cached token count instead of retokenizing.
+    expect(pageOneTextReads).toBe(2);
+  });
+
+  it("recalculates Ask-mode attachment tokens after an initial file-token lookup failure recovers on a later page", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const { countMessagesTokens } = await import("@/lib/token-utils");
+    const newAttachmentMessage: UIMessage = {
+      id: "client-attach",
+      role: "user",
+      parts: [
+        { type: "text", text: "Analyze attached file" },
+        {
+          type: "file",
+          fileId: "file-large" as any,
+          mediaType: "text/plain",
+          url: "https://example.invalid/large.txt",
+        } as any,
+      ],
+    };
+    const page1Desc = Array.from({ length: 24 }, (_, idx) => ({
+      id: `recent-${24 - idx}`,
+      role: idx % 2 === 0 ? ("assistant" as const) : ("user" as const),
+      parts: [{ type: "text" as const, text: `Short ${24 - idx}` }],
+    }));
+    const olderHugeTurn = {
+      id: "older-huge",
+      role: "assistant" as const,
+      parts: [
+        {
+          type: "file" as const,
+          fileId: "file-older" as any,
+          mediaType: "text/plain",
+          url: "https://example.invalid/older.txt",
+        },
+      ],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      // Page 1 history
+      .mockResolvedValueOnce({
+        page: page1Desc,
+        fileTokens: [],
+        isDone: false,
+        continueCursor: "p2",
+      })
+      // Page 1 getFileTokensByIds for client attachment fails transiently
+      .mockRejectedValueOnce(new Error("transient lookup failure"))
+      // Page 2 history brings in an older 180k-token file turn
+      .mockResolvedValueOnce({
+        page: [olderHugeTurn],
+        fileTokens: [{ fileId: "file-older", tokenSize: 180_000 }],
+        isDone: true,
+        continueCursor: null,
+      })
+      // Page 2 retries getFileTokensByIds for client attachment and succeeds (100k tokens)
+      .mockResolvedValueOnce([100_000]);
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [newAttachmentMessage],
+      mode: "ask",
+    });
+
+    // Total budget in Ask mode for Pro is 276,000 tokens; 180k + 100k exceeds it,
+    // so older-huge must be truncated once file-large resolves to 100k tokens.
+    expect(result.historyTruncated).toBe(true);
+    expect(result.truncatedMessages.some((m) => m.id === "older-huge")).toBe(
+      false,
+    );
+    expect(result.truncatedMessages.at(-1)?.id).toBe("client-attach");
+    expect(
+      countMessagesTokens(result.truncatedMessages, result.fileTokens),
+    ).toBeLessThanOrEqual(MAX_TOKENS_PAID);
   });
 
   it("does not resume an oversized assistant without source user instructions", async () => {
@@ -4419,8 +4819,8 @@ describe("getMessagesByChatId", () => {
       .mockRejectedValueOnce(new Error("fetch failed"))
       .mockResolvedValueOnce({
         page: [messages[0]],
-        isDone: false,
-        continueCursor: "page-5",
+        isDone: true,
+        continueCursor: null,
       });
     const result = await getMessagesByChatId({
       chatId: "chat-1",

@@ -34,6 +34,7 @@ import {
 import {
   countMessagesTokens,
   truncateMessagesToTokenLimit,
+  utf8ByteLength,
 } from "@/lib/token-utils";
 import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 import { compactMessageForStorage } from "@/lib/chat/compaction/prune-tool-outputs";
@@ -2036,6 +2037,62 @@ export async function updateChatTitle({
   }
 }
 
+const truncateMessagesToTokenLimitCached = (
+  messages: UIMessage[],
+  fileTokens: Record<Id<"files">, number>,
+  maxTokens: number,
+  messagePartsTokenCache: WeakMap<UIMessage["parts"], number>,
+  skipFileTokens: boolean,
+  onEmptyProjection?: (diagnostics: {
+    budgetTokens: number;
+    newestMessageTokens: number;
+  }) => void,
+): UIMessage[] => {
+  if (messages.length === 0) return messages;
+
+  const result: UIMessage[] = [];
+  let totalTokens = 0;
+
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const message = messages[i];
+    // In Ask mode, a transient file-token lookup failure leaves fileId absent
+    // from fileTokens until a later page retries it; only cache once every
+    // referenced file token is resolved (or when file tokens are skipped).
+    const canCache =
+      skipFileTokens ||
+      extractFileIdsFromParts(message.parts).every((id) => id in fileTokens);
+    let messageTokens = canCache
+      ? messagePartsTokenCache.get(message.parts)
+      : undefined;
+    if (messageTokens === undefined) {
+      messageTokens = countMessagesTokens([message], fileTokens);
+      if (canCache) {
+        messagePartsTokenCache.set(message.parts, messageTokens);
+      }
+    }
+
+    if (totalTokens + messageTokens > maxTokens) {
+      if (result.length === 0 && onEmptyProjection) {
+        try {
+          // Reuse this traversal's cost; diagnostics must not tokenize again.
+          onEmptyProjection({
+            budgetTokens: maxTokens,
+            newestMessageTokens: messageTokens,
+          });
+        } catch {
+          // Optional diagnostics cannot change which messages fit the budget.
+        }
+      }
+      break;
+    }
+
+    totalTokens += messageTokens;
+    result.unshift(message);
+  }
+
+  return result;
+};
+
 /**
  * Rehydrate persisted history within the request's context budget. Paginated
  * regeneration excludes new client messages. Empty paginated
@@ -2137,14 +2194,23 @@ export async function getMessagesByChatId({
             ? await getLatestSummary({ chatId })
             : null;
 
-        // Adaptive paginated backfill: fetch pages until token budget is hit or cap reached
-        const PAGE_SIZE = 24;
-        const MAX_PAGES = 4;
+        // Adaptive paginated backfill: keep page 1 at 24 messages for typical
+        // chats, then ramp subsequent pages (64, 96) within bounded message,
+        // page, byte, and token caps so long short-message histories load intact.
+        const HISTORY_BACKFILL_PAGE_SIZES = [24, 64, 96] as const;
+        const MAX_PAGES = 8;
+        const MAX_HISTORY_MESSAGES = 400;
+        const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 
         // One budget for the complete history read, not a fresh budget per page.
         const retryBudget = { used: 0 };
+        const messagePartsTokenCache = new WeakMap<
+          UIMessage["parts"],
+          number
+        >();
         let cursor: string | null = null;
         let pagesFetched = 0;
+        let totalFetchedBytes = 0;
         let savedDesc: SavedHistoryMessage[] = [];
         let fetchedDesc: UIMessage[] = [];
         let truncatedFromLoop: UIMessage[] | null = null;
@@ -2154,6 +2220,15 @@ export async function getMessagesByChatId({
         const skipFileTokens = mode === "agent";
 
         while (pagesFetched < MAX_PAGES) {
+          const remainingMessages = MAX_HISTORY_MESSAGES - savedDesc.length;
+          if (remainingMessages <= 0) break;
+          const desiredPageSize =
+            HISTORY_BACKFILL_PAGE_SIZES[
+              Math.min(pagesFetched, HISTORY_BACKFILL_PAGE_SIZES.length - 1)
+            ];
+          // Request up to remainingMessages + 1 so an exact cap-length chat
+          // observes EOF (isDone=true) while any older row proves truncation.
+          const numItems = Math.min(desiredPageSize, remainingMessages + 1);
           const pageResult: {
             page: SavedHistoryMessage[];
             abliterationHistory?: AbliterationHistoryEntry[];
@@ -2166,7 +2241,7 @@ export async function getMessagesByChatId({
           } = await getMessagesPageForBackendWithRetry({
             chatId,
             userId,
-            paginationOpts: { numItems: PAGE_SIZE, cursor },
+            paginationOpts: { numItems, cursor },
             stopAtMessageId: latestSummary?.summary_up_to_message_id,
             mode,
             regenerate: !!regenerate,
@@ -2180,11 +2255,17 @@ export async function getMessagesByChatId({
             continueCursor: nextCursor,
           } = pageResult;
 
+          const hitMessageCap = page.length > remainingMessages;
+          const pageForSaved = hitMessageCap
+            ? page.slice(0, remainingMessages)
+            : page;
+          totalFetchedBytes += utf8ByteLength(JSON.stringify(pageForSaved));
+
           // Keep provenance outside model messages and token/summary projection.
           // Regeneration may replace an answer, so it never inherits history.
           if (!regenerate)
             abliterationHistory.push(...(pageResult.abliterationHistory ?? []));
-          savedDesc = savedDesc.concat(page);
+          savedDesc = savedDesc.concat(pageForSaved);
           const savedChrono = [...savedDesc].reverse();
           fetchedDesc = noteStoppedRequests(
             savedChrono,
@@ -2227,10 +2308,12 @@ export async function getMessagesByChatId({
             mode,
             agentContextPolicy,
           );
-          let truncatedMessages = truncateMessagesToTokenLimit(
+          let truncatedMessages = truncateMessagesToTokenLimitCached(
             candidate,
             fileTokensFromLoop,
             maxTokens,
+            messagePartsTokenCache,
+            skipFileTokens,
             ({ budgetTokens, newestMessageTokens }) => {
               const newest = candidate[candidate.length - 1];
               const counts = { text: 0, tool: 0, file: 0, other: 0 };
@@ -2331,10 +2414,17 @@ export async function getMessagesByChatId({
               hitBudget = false;
             }
           }
-          const reachedLimit = isDone || pagesFetched >= MAX_PAGES;
+          const reachedMessageCap =
+            hitMessageCap || savedDesc.length >= MAX_HISTORY_MESSAGES;
+          const hitByteCap = totalFetchedBytes >= MAX_HISTORY_BYTES;
+          const reachedLimit =
+            isDone ||
+            reachedMessageCap ||
+            hitByteCap ||
+            pagesFetched >= MAX_PAGES;
 
           if (hitBudget || reachedLimit) {
-            if (hitBudget || !isDone) historyTruncated = true;
+            if (hitBudget || hitMessageCap || !isDone) historyTruncated = true;
             truncatedFromLoop = truncatedMessages;
             break;
           }
@@ -2380,9 +2470,9 @@ export async function getMessagesByChatId({
           // deleted assistant response must not leak back into the new run.
           if (latestSummary && !regenerate) {
             const summaryUpToId = latestSummary.summary_up_to_message_id;
-            const availableChrono = [...fetchedDesc]
-              .reverse()
-              .concat(newMessages);
+            const availableChrono = appendNewClientMessages(
+              [...fetchedDesc].reverse(),
+            );
 
             // Create summary message, prepending resume preamble for agent modes
             const summaryPrefix =

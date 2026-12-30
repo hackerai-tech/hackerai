@@ -224,7 +224,9 @@ const textFromUserMessage = (message: UIMessage): string =>
 
 export const extractAgentAutoReviewAuthorizationContext = (
   messages: UIMessage[],
+  options?: { historyTruncated?: boolean },
 ): Required<AgentAutoReviewAuthorizationContext> => {
+  const historyTruncated = options?.historyTruncated === true;
   const userMessages = messages
     .filter((message) => message.role === "user")
     .map(textFromUserMessage)
@@ -233,7 +235,7 @@ export const extractAgentAutoReviewAuthorizationContext = (
   if (joined.length <= MAX_TRUSTED_CONTEXT_CHARS) {
     return {
       text: joined,
-      complete: true,
+      complete: !historyTruncated,
       omittedUserMessageCount: 0,
       truncatedUserMessageCount: 0,
     };
@@ -294,6 +296,7 @@ export const extractAgentAutoReviewAuthorizationContext = (
       .map(({ text }) => text)
       .join(USER_INSTRUCTION_SEPARATOR),
     complete:
+      !historyTruncated &&
       retainedMessages.length === userMessages.length &&
       retainedMessages.every(({ truncated }) => !truncated),
     omittedUserMessageCount: userMessages.length - retainedMessages.length,

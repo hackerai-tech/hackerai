@@ -3524,6 +3524,7 @@ export const agentLongTask = task({
               autoReviewAuthorizationContext:
                 extractAgentAutoReviewAuthorizationContext(
                   messagesForProcessing,
+                  { historyTruncated: fetched.historyTruncated },
                 ),
               autoReviewConversationContext:
                 extractAgentAutoReviewConversationContext(
@@ -3645,6 +3646,7 @@ export const agentLongTask = task({
                 autoReviewAuthorizationContext:
                   extractAgentAutoReviewAuthorizationContext(
                     messagesForProcessing,
+                    { historyTruncated: fetched.historyTruncated },
                   ),
                 autoReviewConversationContext:
                   extractAgentAutoReviewConversationContext(
