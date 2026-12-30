@@ -536,7 +536,7 @@ describe("proxy", () => {
 
       expect(response).toMatchObject({ kind: "next" });
       expect(mockAuthkit).not.toHaveBeenCalled();
-      expect(mockNextResponseNext).toHaveBeenCalledWith();
+      expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
       expect(mockNextResponseJson).not.toHaveBeenCalled();
       expect(mockNextResponseRedirect).not.toHaveBeenCalled();
     },
@@ -553,7 +553,7 @@ describe("proxy", () => {
     );
     expect(response).toMatchObject({ kind: "next" });
     expect(mockAuthkit).not.toHaveBeenCalled();
-    expect(mockNextResponseNext).toHaveBeenCalledWith();
+    expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
   });
 
   it.each([
@@ -574,7 +574,7 @@ describe("proxy", () => {
 
       expect(response).toMatchObject({ kind: "next" });
       expect(mockAuthkit).not.toHaveBeenCalled();
-      expect(mockNextResponseNext).toHaveBeenCalledWith();
+      expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
       expect(mockNextResponseJson).not.toHaveBeenCalled();
       expect(mockNextResponseRedirect).not.toHaveBeenCalled();
     },
@@ -617,7 +617,7 @@ describe("proxy", () => {
 
       expect(response).toMatchObject({ kind: "next" });
       expect(mockAuthkit).not.toHaveBeenCalled();
-      expect(mockNextResponseNext).toHaveBeenCalledWith();
+      expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
       expect(mockNextResponseJson).not.toHaveBeenCalled();
       expect(mockNextResponseRedirect).not.toHaveBeenCalled();
     },
@@ -2043,118 +2043,87 @@ describe("proxy", () => {
     });
   });
 
-  describe("public page auth context provenance", () => {
-    const requestId = "iad1::fra1::abc12-1794282623256-a92d4497977c";
-    const canary = "private-canary-marker";
+  describe("incoming sign-in headers", () => {
+    const incoming = {
+      "x-workos-middleware": "incoming",
+      "x-workos-session": "incoming",
+      "x-url": "https://incoming.example",
+      "x-unrelated": "keep",
+    };
 
-    async function runPublicPage({
-      pathname = "/",
-      method = "GET",
-      hasSession = false,
-      incomingContext = true,
-      sdkContext = false,
-      vercelId = requestId,
-    }: {
-      pathname?: string;
-      method?: string;
-      hasSession?: boolean;
-      incomingContext?: boolean;
-      sdkContext?: boolean;
-      vercelId?: string;
-    } = {}) {
-      mockAuthkit.mockResolvedValue({
-        session: { user: hasSession ? { id: "user" } : null },
-        headers: new Headers({
-          "x-workos-middleware": "true",
-          ...(sdkContext ? { "x-workos-session": "sdk-present" } : {}),
-        }),
-      });
+    async function forwardedHeaders(pathname: string, hasSession = false) {
       const { default: proxy } = await import("../proxy");
-      const response = await proxy(
+      await proxy(
         createRequest({
-          pathname: `${pathname}?utm=${canary}`,
-          method,
+          pathname,
+          accept: "text/html",
+          userAgent: "Mozilla/5.0",
           hasSession,
-          userAgent: `Mozilla/5.0 ${canary}`,
-          headers: {
-            "x-vercel-id": vercelId,
-            "x-unrelated-metadata": canary,
-            ...(incomingContext ? { "x-workos-session": "present" } : {}),
-          },
-          cookieValues: { unrelated: canary },
+          headers: incoming,
         }),
       );
-      expect(response).toBe(mockNextResponseNext.mock.results[0]?.value);
-      return mockNextResponseNext.mock.calls[0]?.[0] as {
+      expect(mockNextResponseNext).toHaveBeenCalledTimes(1);
+      const init = mockNextResponseNext.mock.calls[0]?.[0] as {
         request: { headers: Headers };
       };
+      const { headers } = init.request;
+      expect(headers.get("x-unrelated")).toBe("keep");
+      return headers;
     }
 
-    it.each([
-      ["/", false],
-      ["/download", true],
-      ["/signup", false],
-    ])(
-      "records only bounded join fields for %s (session cookie=%s)",
-      async (pathname, hasSession) => {
-        const warning = jest
-          .spyOn(console, "warn")
-          .mockImplementation(() => {});
-        const oldBuild = process.env.VERCEL_GIT_COMMIT_SHA;
-        process.env.VERCEL_GIT_COMMIT_SHA = "B".repeat(40);
-        try {
-          const init = await runPublicPage({ pathname, hasSession });
-          // Pass-through request headers are unchanged by the receipt.
-          expect(init.request.headers.get("x-workos-session")).toBe("present");
-          expect(warning).toHaveBeenCalledTimes(1);
-          const encoded = warning.mock.calls[0][0] as string;
-          expect(encoded).not.toContain(canary);
-          expect(JSON.parse(encoded)).toEqual({
-            event: "public_page_auth_context_provenance",
-            diagnostic_version: 1,
-            boundary: "proxy",
-            reason: "context_without_sdk_projection",
-            pathname,
-            request_method: "GET",
-            had_session_cookie: hasSession,
-            vercel_request_id: requestId,
-            web_build_commit: "b".repeat(40),
-          });
-        } finally {
-          warning.mockRestore();
-          if (oldBuild === undefined) delete process.env.VERCEL_GIT_COMMIT_SHA;
-          else process.env.VERCEL_GIT_COMMIT_SHA = oldBuild;
-        }
+    it.each(["/", "/download", "/signup"])(
+      "keeps only AuthKit's signed-out result on %s",
+      async (pathname) => {
+        mockAuthkit.mockResolvedValue({
+          session: { user: null },
+          headers: new Headers({ "x-workos-middleware": "true" }),
+        });
+
+        const headers = await forwardedHeaders(pathname);
+
+        expect(headers.get("x-workos-middleware")).toBe("true");
+        expect(headers.has("x-workos-session")).toBe(false);
+        expect(headers.has("x-url")).toBe(false);
       },
     );
 
-    it.each<[string, Parameters<typeof runPublicPage>[0]]>([
-      ["SDK projected the context", { sdkContext: true }],
-      ["no incoming context header", { incomingContext: false }],
-      ["unjoinable request ID", { vercelId: `bad-${canary}` }],
-      ["HEAD request", { method: "HEAD" }],
-      ["other public path", { pathname: "/pricing" }],
-    ])("does not record when %s", async (_label, options) => {
-      const warning = jest.spyOn(console, "warn").mockImplementation(() => {});
-      try {
-        await runPublicPage(options);
-        expect(warning).not.toHaveBeenCalled();
-      } finally {
-        warning.mockRestore();
-      }
+    it("keeps AuthKit's own session for a signed-in request", async () => {
+      mockAuthkit.mockResolvedValue({
+        session: { user: { id: "user" } },
+        headers: new Headers({
+          "x-workos-middleware": "true",
+          "x-workos-session": "from-authkit",
+        }),
+      });
+
+      const headers = await forwardedHeaders("/c/chat-1", true);
+
+      expect(headers.get("x-workos-session")).toBe("from-authkit");
     });
 
-    it("preserves the pass-through response when logging throws", async () => {
-      const warning = jest.spyOn(console, "warn").mockImplementation(() => {
-        throw new Error("logger unavailable");
-      });
-      try {
-        const init = await runPublicPage({ pathname: "/signup" });
-        expect(warning).toHaveBeenCalledTimes(1);
-        expect(init.request.headers.get("x-workos-middleware")).toBe("true");
-      } finally {
-        warning.mockRestore();
-      }
+    it("forwards no sign-in state on a page that skips AuthKit", async () => {
+      const headers = await forwardedHeaders("/abuse");
+
+      expect(mockAuthkit).not.toHaveBeenCalled();
+      expect(headers.has("x-workos-middleware")).toBe(false);
+      expect(headers.has("x-workos-session")).toBe(false);
+    });
+
+    it("forwards no sign-in state after the session has ended", async () => {
+      mockAuthkit.mockRejectedValue(
+        Object.assign(new Error("invalid_grant"), {
+          name: "TokenRefreshError",
+          cause: {
+            error: "invalid_grant",
+            errorDescription: "Session has already ended.",
+          },
+        }),
+      );
+
+      const headers = await forwardedHeaders("/", true);
+
+      expect(headers.has("x-workos-middleware")).toBe(false);
+      expect(headers.has("x-workos-session")).toBe(false);
     });
   });
 

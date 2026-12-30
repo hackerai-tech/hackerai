@@ -61,11 +61,6 @@ const AUTHKIT_BYPASS_PATHS = new Set([
   "/sitemap.xml",
 ]);
 const ROOT_PAGE_PATHS = new Set(["/", "/index"]);
-const PUBLIC_AUTH_CONTEXT_PROVENANCE_PATHS = new Set([
-  "/",
-  "/download",
-  "/signup",
-]);
 const NEXT_ACTION_HEADER = "next-action";
 // Closed labels from the patched AuthKit refresh; anything else is "unavailable".
 const AUTH_REFRESH_STAGES = new Set<unknown>([
@@ -495,49 +490,6 @@ function startProxyAuthkitPendingWarning(
   return () => clearTimeout(timer);
 }
 
-/**
- * Join a public render to its platform request when an incoming session-context
- * header passes through without an AuthKit projection. Reads header presence only.
- */
-function recordPublicPageAuthContextProvenance(
-  request: NextRequest,
-  pathname: string,
-  authkitHeaders: Headers,
-  hadSessionCookie: boolean,
-): void {
-  try {
-    if (
-      request.method !== "GET" ||
-      !PUBLIC_AUTH_CONTEXT_PROVENANCE_PATHS.has(pathname) ||
-      !request.headers.has(SESSION_HEADER) ||
-      authkitHeaders.has(SESSION_HEADER)
-    ) {
-      return;
-    }
-    const requestId = request.headers.get("x-vercel-id");
-    if (!requestId || !VERCEL_REQUEST_ID_PATTERN.test(requestId)) return;
-
-    const build = process.env.VERCEL_GIT_COMMIT_SHA;
-    console.warn(
-      JSON.stringify({
-        event: "public_page_auth_context_provenance",
-        diagnostic_version: 1,
-        boundary: "proxy",
-        reason: "context_without_sdk_projection",
-        pathname,
-        request_method: "GET",
-        had_session_cookie: hadSessionCookie,
-        vercel_request_id: requestId,
-        ...(build && WEB_BUILD_COMMIT_PATTERN.test(build)
-          ? { web_build_commit: build.toLowerCase() }
-          : {}),
-      }),
-    );
-  } catch {
-    // Diagnostics must never change the pass-through response.
-  }
-}
-
 /** Retain the logged-out response contract and clear only the ended session cookie. */
 function buildEndedSessionResponse(
   request: NextRequest,
@@ -562,7 +514,12 @@ function buildEndedSessionResponse(
 
   if (isUnauthenticatedPath(pathname)) {
     const response = withSessionCookieCleared(
-      withAttributionCookies(request, NextResponse.next()),
+      withAttributionCookies(
+        request,
+        NextResponse.next({
+          request: { headers: withoutAuthkitHeaders(request.headers) },
+        }),
+      ),
     );
     recordDesktopSignInProxyHandoff(request, "ended_session");
     return response;
@@ -643,7 +600,9 @@ export default async function proxy(request: NextRequest) {
   }
 
   if (shouldBypassAuthkit(pathname)) {
-    return NextResponse.next();
+    return NextResponse.next({
+      request: { headers: withoutAuthkitHeaders(request.headers) },
+    });
   }
 
   // Desktop app: redirect unauthenticated users to desktop-specific error page
@@ -837,12 +796,6 @@ export default async function proxy(request: NextRequest) {
         headers: responseHeaders,
       }),
     );
-    recordPublicPageAuthContextProvenance(
-      request,
-      pathname,
-      headers,
-      hadSessionCookie,
-    );
     recordDesktopSignInProxyHandoff(request, "authkit_pass_through");
     return response;
   }
@@ -863,9 +816,7 @@ export default async function proxy(request: NextRequest) {
       );
     }
     // For browser requests, let through rather than forcing a confusing login
-    // redirect. AuthKit projected no session here, so any session header is the
-    // caller's own and must not reach withAuth(), which skips expiry checks.
-    requestHeaders.delete(SESSION_HEADER);
+    // redirect.
     return withAttributionCookies(
       request,
       NextResponse.next({
@@ -918,7 +869,7 @@ const AUTHKIT_INTERNAL_REQUEST_ONLY_HEADERS = new Set([
   "x-workos-pkce-state",
 ]);
 
-const AUTHKIT_INTERNAL_RESPONSE_HEADERS = new Set([
+const AUTHKIT_INTERNAL_HEADERS = new Set([
   SESSION_HEADER,
   "x-workos-middleware",
   "x-url",
@@ -949,11 +900,23 @@ function getSetCookieHeaders(headers: Headers): string[] {
   return value ? [value] : [];
 }
 
+function isAuthkitInternalHeader(name: string): boolean {
+  const lower = name.toLowerCase();
+  return AUTHKIT_INTERNAL_HEADERS.has(lower) || lower.startsWith("x-workos-");
+}
+
+/** Request headers without sign-in state. Only AuthKit's own result may add it. */
+function withoutAuthkitHeaders(headers: Headers): Headers {
+  return new Headers(
+    [...headers].filter(([name]) => !isAuthkitInternalHeader(name)),
+  );
+}
+
 function buildRequestHeaders(
   request: NextRequest,
   authkitHeaders: Headers,
 ): Headers {
-  const merged = new Headers(request.headers);
+  const merged = withoutAuthkitHeaders(request.headers);
   authkitHeaders.forEach((value, key) => {
     const lower = key.toLowerCase();
     if (
@@ -981,12 +944,7 @@ function buildResponseHeaders(
   authkitHeaders.forEach((value, key) => {
     const lower = key.toLowerCase();
     if (lower === "set-cookie") return;
-    if (
-      AUTHKIT_INTERNAL_RESPONSE_HEADERS.has(lower) ||
-      lower.startsWith("x-workos-")
-    ) {
-      return;
-    }
+    if (isAuthkitInternalHeader(lower)) return;
     responseHeaders.set(key, value);
   });
 

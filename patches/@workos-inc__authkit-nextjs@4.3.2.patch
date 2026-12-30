@@ -325,7 +325,7 @@ index 800f01238b46c4c6c461873a13b56269924cfbfc..9abef17a154990c5c9ef09d596450d19
          const idealDelay = (timeUntilExpiry - TOKEN_EXPIRY_BUFFER_SECONDS) * 1000;
          return Math.min(Math.max(idealDelay, MIN_REFRESH_DELAY_SECONDS * 1000), MAX_REFRESH_DELAY_SECONDS * 1000);
 diff --git a/dist/esm/session.js b/dist/esm/session.js
-index 33445c94c1cb3f8d1f510b0a6914b628e29fac40..fafd2826a1aa492ce4534426bf11acb9438397db 100644
+index 33445c94c1cb3f8d1f510b0a6914b628e29fac40..7d0b8d99dafe27e954530b17dc144bed2ad8bd35 100644
 --- a/dist/esm/session.js
 +++ b/dist/esm/session.js
 @@ -106,6 +106,15 @@ async function updateSessionMiddleware(request, debug, middlewareAuth, redirectU
@@ -395,6 +395,29 @@ index 33445c94c1cb3f8d1f510b0a6914b628e29fac40..fafd2826a1aa492ce4534426bf11acb9
          const { url: authorizationUrl, sealedState } = await getAuthorizationUrl({
              returnPathname: getReturnPathname(request.url),
              redirectUri: options.redirectUri || WORKOS_REDIRECT_URI,
+@@ -516,7 +534,21 @@ async function getSessionFromHeader() {
+     const authHeader = headersList.get(sessionHeaderName);
+     if (!authHeader)
+         return;
+-    return unsealData(authHeader, { password: WORKOS_COOKIE_PASSWORD });
++    const session = await unsealData(authHeader, { password: WORKOS_COOKIE_PASSWORD });
++    return isCurrentAccessToken(session.accessToken) ? session : undefined;
++}
++// HackerAI: the seal has no expiry, so the access token inside it decides whether
++// the session is current. Middleware forwards only valid tokens; the allowance
++// covers slow renders and clock differences between servers.
++const ACCESS_TOKEN_ALLOWANCE_SECONDS = 60;
++function isCurrentAccessToken(accessToken) {
++    try {
++        const { exp } = decodeJwt(accessToken);
++        return typeof exp === 'number' && Date.now() / 1000 < exp + ACCESS_TOKEN_ALLOWANCE_SECONDS;
++    }
++    catch {
++        return false;
++    }
+ }
+ function getReturnPathname(url) {
+     const newUrl = new URL(url);
 diff --git a/dist/esm/types/actions.d.ts b/dist/esm/types/actions.d.ts
 index 2ad3f32e5f275becdf7b076f0de253cdd52aab58..f81a1be45a32b1181d42059514d9c759e861d431 100644
 --- a/dist/esm/types/actions.d.ts
@@ -441,7 +464,7 @@ index d82fd847dc74bac022339c79d3c876ec58719864..f0465d6580fcb84cd5b9ab3f33311f5f
  }
  export interface AuthkitResponse {
 diff --git a/dist/esm/workos.js b/dist/esm/workos.js
-index 26264bcb36c25f8ba434446ea39c86677a540b11..abddff78f370bb8bf9122760a913b02d0607ec09 100644
+index 26264bcb36c25f8ba434446ea39c86677a540b11..a9a673f9c3f45124af1a94e4f046d741545130db 100644
 --- a/dist/esm/workos.js
 +++ b/dist/esm/workos.js
 @@ -6,15 +6,57 @@ const options = {
@@ -503,6 +526,7 @@ index 26264bcb36c25f8ba434446ea39c86677a540b11..abddff78f370bb8bf9122760a913b02d
 -export const getWorkOS = lazy(() => new WorkOS(WORKOS_API_KEY, options));
 +export const getWorkOS = lazy(() => backOffImmediateRefreshRetry(new WorkOS(WORKOS_API_KEY, options)));
  //# sourceMappingURL=workos.js.map
+\ No newline at end of file
 diff --git a/src/actions.spec.ts b/src/actions.spec.ts
 index ff854d7d749c51a2c07f2b3ee3ef6f88f5aa8a99..619eacf8391e0048fbd5f0c3940d4b664cc97b71 100644
 --- a/src/actions.spec.ts
@@ -917,7 +941,7 @@ index c0d05b2de0f6227ad77849fbb45af6a266bf2c37..a5c1d424dfff590d3fe487c3f334ac49
  }
  
 diff --git a/src/session.ts b/src/session.ts
-index 9cd410fc84198b027c3c9f112529a9d579c898dd..3eef8507a98ba196b3d001efd7451fcfc1475e00 100644
+index 9cd410fc84198b027c3c9f112529a9d579c898dd..7625cd06fa2d02ba21f6f8c95cdf648dbbc3c3ca 100644
 --- a/src/session.ts
 +++ b/src/session.ts
 @@ -167,6 +167,15 @@ async function updateSession(
@@ -990,6 +1014,30 @@ index 9cd410fc84198b027c3c9f112529a9d579c898dd..3eef8507a98ba196b3d001efd7451fcf
  
      const { url: authorizationUrl, sealedState } = await getAuthorizationUrl({
        returnPathname: getReturnPathname(request.url),
+@@ -712,7 +731,22 @@ async function getSessionFromHeader(): Promise<Session | undefined> {
+   const authHeader = headersList.get(sessionHeaderName);
+   if (!authHeader) return;
+ 
+-  return unsealData<Session>(authHeader, { password: WORKOS_COOKIE_PASSWORD });
++  const session = await unsealData<Session>(authHeader, { password: WORKOS_COOKIE_PASSWORD });
++  return isCurrentAccessToken(session.accessToken) ? session : undefined;
++}
++
++// HackerAI: the seal has no expiry, so the access token inside it decides whether
++// the session is current. Middleware forwards only valid tokens; the allowance
++// covers slow renders and clock differences between servers.
++const ACCESS_TOKEN_ALLOWANCE_SECONDS = 60;
++
++function isCurrentAccessToken(accessToken: string): boolean {
++  try {
++    const { exp } = decodeJwt(accessToken);
++    return typeof exp === 'number' && Date.now() / 1000 < exp + ACCESS_TOKEN_ALLOWANCE_SECONDS;
++  } catch {
++    return false;
++  }
+ }
+ 
+ function getReturnPathname(url: string): string {
 diff --git a/src/workos.ts b/src/workos.ts
 index 104269afe921264f74e2e78ee5b8c9b38c95cd83..f767b15e8088e3892cc9f3888867914d152e3f1b 100644
 --- a/src/workos.ts
