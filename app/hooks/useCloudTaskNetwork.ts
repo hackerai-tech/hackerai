@@ -119,6 +119,7 @@ export function useCloudTaskNetwork(args: {
       sandboxPreference === "cloud");
 
   const [enabled, setEnabled] = useState(false);
+  const [transientLoadError, setTransientLoadError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -179,6 +180,7 @@ export function useCloudTaskNetwork(args: {
     setHelpfulnessSampled(false);
     setHelpfulnessSubmitted(false);
     setHelpfulnessDismissed(false);
+    setTransientLoadError(false);
     transientErrorCountRef.current = 0;
   }, []);
 
@@ -205,15 +207,18 @@ export function useCloudTaskNetwork(args: {
       if (!res.ok) {
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           transientErrorCountRef.current = 0;
+          setTransientLoadError(false);
           setEnabled(false);
         } else {
           // Transient availability failure (5xx / 429): keep current `enabled`
-          // state so active Ask-mode polling can recover with bounded backoff.
+          // state and retry with bounded backoff (including initial load).
           transientErrorCountRef.current += 1;
+          setTransientLoadError(true);
         }
         return;
       }
       transientErrorCountRef.current = 0;
+      setTransientLoadError(false);
       const data = (await res.json()) as Partial<TaskNetworkApiResponse> | null;
       if (isStale()) return;
       if (
@@ -259,8 +264,9 @@ export function useCloudTaskNetwork(args: {
       );
     } catch {
       if (!isStale()) {
-        // Transient network error: preserve `enabled` for bounded backoff retries.
+        // Transient network error: preserve `enabled` and retry with backoff.
         transientErrorCountRef.current += 1;
+        setTransientLoadError(true);
       }
     } finally {
       if (!isStale()) {
@@ -285,20 +291,26 @@ export function useCloudTaskNetwork(args: {
   }, [isPaidCloudAgent, chatId, refresh, resetChatOwnedState]);
 
   // Poll for pending `Ask before connecting` approvals while an isolated
-  // Ask-mode run is actively executing. Uses bounded exponential backoff on
-  // transient 5xx/network outages so polling always recovers automatically.
+  // Ask-mode run is actively executing, and also retry transient initial-load
+  // failures with bounded exponential backoff so reload outages recover cleanly.
+  const shouldPollApprovals = Boolean(
+    isPaidCloudAgent &&
+    enabled &&
+    chatId &&
+    isGenerating &&
+    policy.mode === "ask_before_connecting",
+  );
+  const shouldRetryInitialLoad = Boolean(
+    isPaidCloudAgent && !enabled && transientLoadError,
+  );
   useEffect(() => {
-    if (
-      !isPaidCloudAgent ||
-      !enabled ||
-      !chatId ||
-      !isGenerating ||
-      policy.mode !== "ask_before_connecting"
-    ) {
+    if (!shouldPollApprovals && !shouldRetryInitialLoad) {
       return;
     }
-    // Reset any prior backoff when a new generation starts in this chat.
-    transientErrorCountRef.current = 0;
+    // Reset backoff when entering active Ask-mode polling for a new run.
+    if (shouldPollApprovals && !transientLoadError) {
+      transientErrorCountRef.current = 0;
+    }
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
@@ -324,7 +336,12 @@ export function useCloudTaskNetwork(args: {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [isPaidCloudAgent, enabled, chatId, isGenerating, policy.mode, refresh]);
+  }, [
+    shouldPollApprovals,
+    shouldRetryInitialLoad,
+    transientLoadError,
+    refresh,
+  ]);
 
   // Log visible exposure ONCE per user per UTC day ONLY when actually shown.
   useEffect(() => {

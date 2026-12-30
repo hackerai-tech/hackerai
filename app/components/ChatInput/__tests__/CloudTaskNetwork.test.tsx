@@ -392,6 +392,87 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
     });
   });
 
+  test("retries transient HTTP 503 on initial load and surfaces pending approval once recovered", async () => {
+    jest.useFakeTimers();
+    try {
+      let calls = 0;
+      fetchMock.mockImplementation(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return {
+            ok: false,
+            status: 503,
+            json: async () => ({ error: "unavailable" }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            enabled: true,
+            workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+            allowedModes: [
+              "workspace_default",
+              "internet",
+              "restricted",
+              "offline",
+              "ask_before_connecting",
+            ],
+            cappedByWorkspace: false,
+            cappedByManagedEgress: false,
+            limitationsCopy:
+              "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+            taskPolicy: {
+              policy: { mode: "ask_before_connecting", allow: [] },
+              locked: true,
+              verified: true,
+              explicitSelection: true,
+              approvedDestinations: [],
+              deniedDestinations: [],
+              taskKey: "tn_503init503init503init50",
+              helpfulnessSampled: false,
+            },
+            pendingApproval: {
+              requestId: "req-init-recovered",
+              chatId: "chat-init-503",
+              destination: "init-recovered.example.com",
+              destinationKind: "hostname",
+              reason: "Recover initial load after 503",
+              status: "pending",
+              createdAtMs: Date.now(),
+              expiresAtMs: Date.now() + 300_000,
+            },
+          }),
+        };
+      });
+
+      render(<Harness chatId="chat-init-503" isGenerating hasMessages />);
+
+      // Let the initial 503 fetch settle and commit transientLoadError state.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(calls).toBe(1);
+      expect(
+        screen.queryByTestId("cloud-task-network-trigger"),
+      ).not.toBeInTheDocument();
+
+      // Advance past initial 8s backoff retry -> recovers selector + pending prompt.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(8_000);
+      });
+      expect(calls).toBeGreaterThanOrEqual(2);
+      expect(
+        screen.getByTestId("cloud-task-network-approval-prompt"),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByTestId("cloud-task-network-approval-destination"),
+      ).toHaveTextContent("init-recovered.example.com");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("ignores stale chat A responses after switching to chat B", async () => {
     let resolveChatA: ((value: unknown) => void) | undefined;
     fetchMock.mockImplementation((url: string) => {

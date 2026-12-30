@@ -468,6 +468,12 @@ export class IsolatedTaskSandboxManager
     if (this.closed) {
       throw new Error("Isolated Cloud task sandbox has ended.");
     }
+    // Wait for any in-flight network update/rollback so concurrent acquisition
+    // reuses a successfully rolled-back VM instead of creating and orphaning one.
+    await this.updateQueue;
+    if (this.closed) {
+      throw new Error("Isolated Cloud task sandbox has ended.");
+    }
     if (this.sandbox && this.verified) {
       return { sandbox: this.sandbox };
     }
@@ -755,6 +761,11 @@ export class IsolatedTaskSandboxManager
     rawDestination: string,
   ): Promise<{ verified: boolean; error?: string }> {
     const op = this.updateQueue.then(async () => {
+      // Wait for any in-flight sandbox creation to settle so approvals granted
+      // during startup are applied live to the newly created VM rather than dropped.
+      if (this.pending) {
+        await this.pending.catch(() => undefined);
+      }
       const startPerf = performance.now();
       const cluster =
         this.cluster ??

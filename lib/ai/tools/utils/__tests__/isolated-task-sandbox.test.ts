@@ -664,4 +664,91 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
 
     await mgr.cleanup();
   });
+
+  test("serializes concurrent getSandbox with rollback and applies approvals granted during sandbox creation", async () => {
+    let releaseCreate!: () => void;
+    const createGate = new Promise<void>((r) => {
+      releaseCreate = r;
+    });
+    let vmNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+    };
+    const updateCalls: Array<Record<string, unknown>> = [];
+    const createSandbox = jest.fn(async (_t: string, opts: any) => {
+      await createGate;
+      vmNetwork = { ...opts.network };
+      return {
+        sandboxId: `sbx-concurrent-${createSandbox.mock.calls.length}`,
+        getInfo: jest.fn(async () => ({
+          metadata: opts.metadata,
+          network: vmNetwork,
+        })),
+        updateNetwork: jest.fn(async (next: any) => {
+          updateCalls.push(next);
+          vmNetwork = { ...next };
+        }),
+        kill: jest.fn(async () => {}),
+      } as any;
+    });
+
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-conc",
+      chatId: "chat-conc",
+      runId: "run-conc",
+      taskKey: "tn_cccccccccccccccccccccccc",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      workspacePolicy: { mode: "unrestricted", allow: [] },
+      createSandbox,
+    });
+
+    // 1. Start creation, then grant an approval while creation is still pending.
+    const creationPromise = mgr.getSandbox();
+    const approvalPromise = mgr.expandApprovedDestination(
+      "during-boot.example.com",
+    );
+    releaseCreate();
+
+    const [created, expanded] = await Promise.all([
+      creationPromise,
+      approvalPromise,
+    ]);
+    expect(created.sandbox.sandboxId).toBe("sbx-concurrent-1");
+    expect(expanded.verified).toBe(true);
+    expect(vmNetwork.allowOut).toEqual(["during-boot.example.com"]);
+    expect(createSandbox).toHaveBeenCalledTimes(1);
+
+    // 2. Concurrent getSandbox during a rollback waits and reuses VM 1 without creating VM 2.
+    let releaseRollback!: () => void;
+    const rollbackGate = new Promise<void>((r) => {
+      releaseRollback = r;
+    });
+    let failNextUpdate = true;
+    const sb = created.sandbox as any;
+    sb.updateNetwork = jest.fn(async (next: any) => {
+      if (failNextUpdate) {
+        failNextUpdate = false;
+        throw new Error("transient write failure");
+      }
+      await rollbackGate;
+      vmNetwork = { ...next };
+    });
+
+    const failedExpand = mgr.expandApprovedDestination(
+      "rolled-back.example.com",
+    );
+    const concurrentGet = mgr.getSandbox();
+    releaseRollback();
+
+    const [expandRes, reused] = await Promise.all([
+      failedExpand,
+      concurrentGet,
+    ]);
+    expect(expandRes.verified).toBe(false);
+    expect(reused.sandbox.sandboxId).toBe("sbx-concurrent-1");
+    expect(createSandbox).toHaveBeenCalledTimes(1);
+    expect(vmNetwork.allowOut).toEqual(["during-boot.example.com"]);
+
+    await mgr.cleanup();
+  });
 });
