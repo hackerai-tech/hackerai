@@ -19,7 +19,7 @@ export interface EditableFile {
 interface MessageEditorProps {
   initialContent: string;
   initialFiles?: EditableFile[];
-  onSave: (content: string, remainingFileIds: string[]) => void;
+  onSave: (content: string, remainingFileIds: string[]) => void | Promise<void>;
   onCancel: () => void;
 }
 
@@ -34,14 +34,21 @@ export const MessageEditor = ({
   // This prevents state from being reset when parent re-renders
   const [content, setContent] = useState(initialContent);
   const [files, setFiles] = useState<EditableFile[]>(initialFiles);
+  const [isSaving, setIsSaving] = useState(false);
+  const savingRef = useRef(false);
+  const mountedRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
+    mountedRef.current = true;
     // Auto-focus and select all text when component mounts
     if (textareaRef.current) {
       textareaRef.current.focus();
       textareaRef.current.select();
     }
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
   const handleRemoveFile = useCallback((fileId: string) => {
@@ -49,32 +56,43 @@ export const MessageEditor = ({
   }, []);
 
   const saveMessage = async () => {
+    if (savingRef.current) return;
     const trimmedContent = content.trim();
 
     // Must have either content or files
     if (!trimmedContent && files.length === 0) return;
 
-    // Check token limit for edited content based on user plan
-    const maxTokens = getMaxTokensForSubscription(subscription);
-    const tokenLimitStatus = await getInputTokenLimitStatus(
-      trimmedContent,
-      [],
-      maxTokens,
-    );
+    savingRef.current = true;
+    setIsSaving(true);
+    try {
+      // Check token limit for edited content based on user plan
+      const maxTokens = getMaxTokensForSubscription(subscription);
+      const tokenLimitStatus = await getInputTokenLimitStatus(
+        trimmedContent,
+        [],
+        maxTokens,
+      );
 
-    if (tokenLimitStatus.exceedsLimit) {
-      const planText = subscription !== "free" ? "" : " (Free plan limit)";
-      toast.error("Message is too long", {
-        description: `Your edited message is too large (${tokenLimitStatus.tokenCount.toLocaleString()} tokens). Maximum is ${maxTokens.toLocaleString()} tokens${planText}.`,
-      });
-      return;
+      if (tokenLimitStatus.exceedsLimit) {
+        const planText = subscription !== "free" ? "" : " (Free plan limit)";
+        toast.error("Message is too long", {
+          description: `Your edited message is too large (${tokenLimitStatus.tokenCount.toLocaleString()} tokens). Maximum is ${maxTokens.toLocaleString()} tokens${planText}.`,
+        });
+        return;
+      }
+
+      const remainingFileIds = files.map((f) => f.fileId);
+      await onSave(trimmedContent, remainingFileIds);
+    } finally {
+      savingRef.current = false;
+      if (mountedRef.current) {
+        setIsSaving(false);
+      }
     }
-
-    const remainingFileIds = files.map((f) => f.fileId);
-    onSave(trimmedContent, remainingFileIds);
   };
 
   const handleSave = () => {
+    if (savingRef.current) return;
     void saveMessage().catch((error) => {
       console.error("Failed to validate edited message:", error);
       toast.error("Could not validate message", {
@@ -87,6 +105,7 @@ export const MessageEditor = ({
     // Keys that confirm or dismiss an IME candidate must not cancel the edit.
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Escape") {
+      if (savingRef.current) return;
       e.preventDefault();
       onCancel();
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
@@ -168,7 +187,8 @@ export const MessageEditor = ({
         value={content}
         onChange={(e) => setContent(e.target.value)}
         onKeyDown={handleKeyDown}
-        className="w-full p-3 text-foreground rounded-md resize-none focus:outline-none"
+        disabled={isSaving}
+        className="w-full p-3 text-foreground rounded-md resize-none focus:outline-none disabled:opacity-60"
         minRows={2}
         maxRows={10}
         placeholder={
@@ -176,11 +196,20 @@ export const MessageEditor = ({
         }
       />
       <div className="flex justify-end space-x-2">
-        <Button variant="outline" size="sm" onClick={onCancel}>
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={onCancel}
+          disabled={isSaving}
+        >
           Cancel
         </Button>
-        <Button size="sm" onClick={handleSave} disabled={!hasContent}>
-          Save
+        <Button
+          size="sm"
+          onClick={handleSave}
+          disabled={!hasContent || isSaving}
+        >
+          {isSaving ? "Saving..." : "Save"}
         </Button>
       </div>
     </div>

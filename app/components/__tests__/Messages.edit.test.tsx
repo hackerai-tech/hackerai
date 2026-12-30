@@ -491,6 +491,7 @@ describe("Messages virtualized row invalidation", () => {
       "EditSessionLoadingError",
       "Your session is still loading. Please try again in a moment.",
     ],
+    ["SendDisabledEditError", "Wait for the attachment to finish removing."],
   ])(
     "keeps the editor open with the specific instruction for %s",
     async (name, message) => {

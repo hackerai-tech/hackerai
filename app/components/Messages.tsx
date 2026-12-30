@@ -545,7 +545,8 @@ export const Messages = memo(function Messages({
           if (
             error instanceof Error &&
             (error.name === "FreeAskEditBlockedError" ||
-              error.name === "EditSessionLoadingError")
+              error.name === "EditSessionLoadingError" ||
+              error.name === "SendDisabledEditError")
           ) {
             toast.info(error.message);
             return;
