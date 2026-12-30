@@ -252,6 +252,19 @@ function curlTimeoutHint(stderr: string) {
     : (hints.values().next().value ?? "unclassified");
 }
 
+/** curlTimeoutHint for a failed upload, from complete lines within the scan
+ * budget. Only the closed hint belongs on the upload event. */
+export function uploadCurl28Hint(stderr: unknown) {
+  if (typeof stderr !== "string") return "unclassified";
+  const scanned = stderr.slice(0, 8192);
+  // A truncated final segment may continue past the scan budget.
+  return curlTimeoutHint(
+    stderr.length > 8192
+      ? scanned.slice(0, scanned.lastIndexOf("\n") + 1)
+      : scanned,
+  );
+}
+
 /** Complete public curl exit1 wording only; the quoted protocol is never kept.
  * Unsupported and disabled protocols print the same text, so stay merged. */
 function curl1Context(stderr: string, truncated: boolean) {
