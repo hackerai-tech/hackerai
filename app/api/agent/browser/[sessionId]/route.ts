@@ -518,6 +518,7 @@ const unavailableGet = (
       capture_live_other_preconnect_held_v1: liveOtherPreconnectHeld,
       // Appended after that, in a slot still left.
       capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
+      capture_multiheld_preconnect_kept_v1: multiHeldKept,
       // The final slot can hold either the wait script or the start origin.
       capture_status_script_v1: statusScript,
       capture_sdk_wait_stdout_v1: waitStdout,
@@ -730,7 +731,7 @@ const unavailableGet = (
           capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
         }),
     };
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const diagnosticFields = {
       ...overlapFields,
       // Keep the existing write progress and overlap evidence ahead of stdin eval.
       // This status exit and the SDK timeout below are mutually exclusive.
@@ -770,6 +771,21 @@ const unavailableGet = (
         overlapFields.capture_sdk_command_phase === "start" &&
         Object.keys(overlapFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_sdk_start_timeout_origin_v1: startTimeoutOrigin,
+        }),
+    };
+    const held = captureContext?.capture_daemon_socket_held_count;
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...diagnosticFields,
+      // Only mixed sets of three or four leave the overlap count ambiguous.
+      ...(diagnosticFields.capture_multiheld_preconnect_overlap_v1 === "some" &&
+        (held === 3 || held === 4) &&
+        multiHeldKept !== undefined &&
+        Number.isInteger(multiHeldKept) &&
+        multiHeldKept > 0 &&
+        multiHeldKept < held &&
+        Object.keys(diagnosticFields).length <
+          MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_multiheld_preconnect_kept_v1: multiHeldKept,
         }),
     });
     after(async () => {
