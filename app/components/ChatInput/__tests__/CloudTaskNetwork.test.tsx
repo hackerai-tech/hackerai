@@ -118,6 +118,14 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
     });
 
     await user.click(trigger);
+    const popover = screen.getByTestId("cloud-task-network-popover");
+    expect(popover.className).toContain(
+      "max-h-(--radix-popover-content-available-height)",
+    );
+    expect(popover.className).toContain(
+      "max-w-(--radix-popover-content-available-width)",
+    );
+    expect(popover.className).toContain("overflow-y-auto");
     expect(
       screen.getByTestId("cloud-task-network-scope-summary"),
     ).toHaveTextContent(/Shared workspace default/i);

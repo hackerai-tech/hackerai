@@ -62,6 +62,7 @@ export function trackTaskNetworkSelected(args: {
 
 export type TaskNetworkApplyStage =
   | "create"
+  | "reconnect"
   | "update"
   | "readback"
   | "policy_rejected"

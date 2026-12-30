@@ -89,6 +89,9 @@ describe("createTools isolated task sandbox publication and billing", () => {
       expandApprovedDestination: jest.fn(),
       recordDeniedDestination: jest.fn(),
       attachBrowserSync: jest.fn(),
+      suspendForWait: jest.fn(async () => {}),
+      resumeAfterWait: jest.fn(),
+      releaseIdle: jest.fn(async () => {}),
       cleanup: jest.fn(async () => {}),
       getUsage: jest.fn(() => ({ runtimeMs: 1_000, costDollars: 0.05 })),
     } as unknown as IsolatedTaskNetworkController;
@@ -145,5 +148,11 @@ describe("createTools isolated task sandbox publication and billing", () => {
     expect(usage.e2bRuntimeMs).toBeCloseTo(1_100, 5);
     expect(usage.e2bCostDollars).toBeCloseTo(0.055, 6);
     expect(usage.totalCostDollars).toBeCloseTo(0.055, 6);
+
+    // 3. Wait suspension/resumption delegates cleanly to the isolated task VM.
+    await created.suspendE2BSandboxLeaseForWait();
+    expect(fakeController.suspendForWait).toHaveBeenCalledTimes(1);
+    created.resumeE2BSandboxLeaseAfterWait();
+    expect(fakeController.resumeAfterWait).toHaveBeenCalledTimes(1);
   });
 });

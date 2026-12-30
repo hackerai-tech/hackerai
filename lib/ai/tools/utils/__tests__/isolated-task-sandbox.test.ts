@@ -38,10 +38,14 @@ import { phLogger } from "@/lib/posthog/server";
 import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
 import {
   AttachedIsolatedTaskSandboxManager,
+  cancelPendingTaskNetworkApprovalAndToken,
+  cleanupIsolatedTaskStateForDeletedChat,
   ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
   IsolatedTaskSandboxManager,
   TaskNetworkVerificationError,
 } from "../isolated-task-sandbox";
+import { shouldUseWorkerFileRelayForSandbox } from "../sandbox-types";
+import { E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS } from "../e2b-lease";
 import { IsolatedBrowserSandboxManager } from "../isolated-browser-sandbox";
 import { createRequestNetworkAccessTool } from "../../request-network-access";
 import type { ToolContext } from "@/types";
@@ -804,5 +808,227 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     // Run-end cleanup retries termination of the quarantined VM handle.
     await mgr.cleanup();
     expect(killAttempts).toBe(2);
+  });
+
+  test("persists isolated sandbox across turns with pause lifecycle, reconnects on turn 2, and survives long wait pauses", async () => {
+    const createCalls: Array<Record<string, unknown>> = [];
+    const setTimeoutCalls: number[] = [];
+    const killSpy = jest.fn(async () => {});
+    const liveMetadata = {
+      purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+      taskUserID: "user-persist",
+      taskId: "tn_pppppppppppppppppppppppp",
+      chatId: "chat-persist",
+    };
+    let liveNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+      rules: {},
+    };
+    const makeSandboxHandle = (id: string) =>
+      ({
+        sandboxId: id,
+        getInfo: jest.fn(async () => ({
+          sandboxId: id,
+          state: "running",
+          metadata: liveMetadata,
+          network: liveNetwork,
+        })),
+        updateNetwork: jest.fn(async (next: Record<string, unknown>) => {
+          liveNetwork = { ...next, rules: {} };
+        }),
+        setTimeout: jest.fn(async (ms: number) => {
+          setTimeoutCalls.push(ms);
+        }),
+        kill: killSpy,
+      }) as unknown as Sandbox;
+
+    const turn1 = new IsolatedTaskSandboxManager({
+      userId: "user-persist",
+      chatId: "chat-persist",
+      runId: "run-turn-1",
+      taskKey: "tn_pppppppppppppppppppppppp",
+      policy: { mode: "offline", allow: [] },
+      createSandbox: async (_tpl, opts) => {
+        createCalls.push(opts);
+        liveNetwork = {
+          ...(opts.network as Record<string, unknown>),
+          rules: {},
+        };
+        return makeSandboxHandle("sbx-persist-1");
+      },
+    });
+
+    const first = await turn1.getSandbox();
+    expect(first.sandbox.sandboxId).toBe("sbx-persist-1");
+    expect(createCalls[0].lifecycle).toEqual({
+      onTimeout: "pause",
+      autoResume: true,
+    });
+    // Offline isolated sandbox uses worker file relay instead of blocked in-VM curl.
+    expect(shouldUseWorkerFileRelayForSandbox(first.sandbox)).toBe(true);
+
+    // Simulate a long wait_for_user pause and resume inside turn 1.
+    await turn1.suspendForWait();
+    expect(setTimeoutCalls).toContain(E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS);
+    turn1.resumeAfterWait();
+
+    const getInfoHook = jest.fn(async () => ({
+      sandboxId: "sbx-persist-1",
+      state: "paused" as const,
+      metadata: liveMetadata,
+      network: liveNetwork,
+    }));
+    const connectHook = jest.fn(async (id: string) => makeSandboxHandle(id));
+    // Re-attach hooks on turn 1 via resetSandbox / getSandbox path using turn 2 manager.
+    // First confirm normal run end calls releaseIdle (pauses instead of killing).
+    await turn1.releaseIdle();
+    expect(killSpy).not.toHaveBeenCalled();
+
+    // Turn 2 starts with persisted activeSandboxId and reconnects to the paused VM.
+    const turn2 = new IsolatedTaskSandboxManager({
+      userId: "user-persist",
+      chatId: "chat-persist",
+      runId: "run-turn-2",
+      taskKey: "tn_pppppppppppppppppppppppp",
+      policy: { mode: "offline", allow: [] },
+      initialSandboxId: "sbx-persist-1",
+      initialSandboxCluster: "us",
+      getSandboxInfo: getInfoHook as any,
+      connectSandbox: connectHook,
+      createSandbox: async () => {
+        throw new Error(
+          "should not create a fresh sandbox when persisted exists",
+        );
+      },
+    });
+
+    const resumed = await turn2.getSandbox();
+    expect(resumed.sandbox.sandboxId).toBe("sbx-persist-1");
+    expect(getInfoHook).toHaveBeenCalledTimes(1);
+    expect(connectHook).toHaveBeenCalledTimes(1);
+    expect(shouldUseWorkerFileRelayForSandbox(resumed.sandbox)).toBe(true);
+
+    // Long pause mid-turn 2 reconnects cleanly on next getSandbox().
+    await turn2.suspendForWait();
+    turn2.resumeAfterWait();
+    const afterWait = await turn2.getSandbox();
+    expect(afterWait.sandbox.sandboxId).toBe("sbx-persist-1");
+    expect(connectHook).toHaveBeenCalledTimes(2);
+
+    // resetSandbox drops stale SDK handle and reconnects cleanly without creating new VM.
+    await turn2.resetSandbox("terminal_health_check_failed");
+    const afterReset = await turn2.getSandbox();
+    expect(afterReset.sandbox.sandboxId).toBe("sbx-persist-1");
+    expect(connectHook).toHaveBeenCalledTimes(3);
+
+    await turn2.releaseIdle();
+    expect(killSpy).not.toHaveBeenCalled();
+  });
+
+  test("falls back to fresh sandbox when persisted isolated sandbox is 404, and cleans up on chat deletion", async () => {
+    const fakeRedis = createFakeRedis();
+    (createRedisClient as jest.Mock).mockReturnValue(fakeRedis);
+
+    const freshCreated = jest.fn(async (_tpl: string, opts: any) => ({
+      sandboxId: "sbx-fresh-after-404",
+      getInfo: jest.fn(async () => ({
+        sandboxId: "sbx-fresh-after-404",
+        state: "running",
+        metadata: opts.metadata,
+        network: { ...opts.network, rules: {} },
+      })),
+      setTimeout: jest.fn(async () => {}),
+      kill: jest.fn(async () => {}),
+    })) as unknown as jest.Mock;
+
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-404",
+      chatId: "chat-404",
+      runId: "run-404",
+      taskKey: "tn_404404404404404404404404",
+      policy: { mode: "internet", allow: [] },
+      initialSandboxId: "sbx-expired-gone",
+      initialSandboxCluster: "us",
+      getSandboxInfo: async () => {
+        throw Object.assign(new Error("Sandbox not found"), { status: 404 });
+      },
+      createSandbox: freshCreated,
+    });
+
+    const acquired = await mgr.getSandbox();
+    expect(acquired.sandbox.sandboxId).toBe("sbx-fresh-after-404");
+    expect(freshCreated).toHaveBeenCalledTimes(1);
+    // Internet mode does not force worker file relay.
+    expect(shouldUseWorkerFileRelayForSandbox(acquired.sandbox)).toBe(false);
+    await mgr.releaseIdle();
+
+    // Seed stored chat state and verify chat deletion terminates sandbox + clears Redis.
+    fakeRedis.kv.set(
+      "cloud_task_network:v1:chat:chat-del-1",
+      JSON.stringify({
+        userId: "user-del-1",
+        chatId: "chat-del-1",
+        taskKey: "tn_dddddddddddddddddddddddd",
+        policy: { mode: "offline", allow: [] },
+        workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+        approvedDestinations: [],
+        deniedDestinations: [],
+        explicitSelection: true,
+        locked: true,
+        verified: true,
+        activeSandboxId: "sbx-del-1",
+        activeSandboxCluster: "us",
+        updatedAtMs: Date.now(),
+      }),
+    );
+    (Sandbox.kill as jest.Mock).mockResolvedValueOnce(undefined);
+    await cleanupIsolatedTaskStateForDeletedChat({
+      chatId: "chat-del-1",
+      userId: "user-del-1",
+    });
+    expect(Sandbox.kill).toHaveBeenCalledWith("sbx-del-1");
+    expect(fakeRedis.kv.has("cloud_task_network:v1:chat:chat-del-1")).toBe(
+      false,
+    );
+
+    // Canceling a pending Ask approval completes its wait token.
+    fakeRedis.kv.set(
+      "cloud_task_network:v1:pending:chat-stop-1",
+      JSON.stringify({
+        requestId: "req-stop-1",
+        tokenId: "tok-stop-1",
+        chatId: "chat-stop-1",
+        userId: "user-stop-1",
+        runId: "run-stop-1",
+        taskKey: "tn_ssssssssssssssssssssssss",
+        destination: "example.com",
+        destinationKind: "hostname",
+        reason: "Check docs",
+        status: "pending",
+        createdAtMs: Date.now(),
+        expiresAtMs: Date.now() + 60_000,
+      }),
+    );
+    fakeRedis.eval.mockImplementationOnce(async (_s, keys, args) => {
+      const cur = JSON.parse(fakeRedis.kv.get(keys[0])!);
+      cur.status = "canceled";
+      cur.decidedAtMs = Number(args[2]);
+      const enc = JSON.stringify(cur);
+      fakeRedis.kv.set(keys[0], enc);
+      return enc;
+    });
+    (wait.completeToken as jest.Mock).mockResolvedValueOnce(undefined);
+    expect(
+      await cancelPendingTaskNetworkApprovalAndToken({
+        chatId: "chat-stop-1",
+        userId: "user-stop-1",
+        runId: "run-stop-1",
+      }),
+    ).toBe(true);
+    expect(wait.completeToken).toHaveBeenCalledWith(
+      "tok-stop-1",
+      expect.objectContaining({ decision: "canceled" }),
+    );
   });
 });

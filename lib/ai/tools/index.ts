@@ -800,8 +800,9 @@ export const createTools = (
   };
 
   const releaseE2BSandboxIdleLease = async (): Promise<boolean> => {
-    // Dedicated per-task sandboxes auto-kill at run end and never share the
-    // persistent user workspace idle lease or memory sizing observations.
+    // Dedicated per-task sandboxes manage their own idle pause lifecycle in
+    // `finishIsolatedTaskNetwork` and never share persistent workspace memory
+    // sizing observations or shared workspace idle leases.
     if (isolatedTaskNetwork) return false;
     if (!lastE2BSandbox) return false;
     // Before the workspace pauses, so its next resume can grow its memory.
@@ -847,6 +848,10 @@ export const createTools = (
   const suspendE2BSandboxLeaseForWait = async (): Promise<void> => {
     if (runLeaseClosed) return;
     suspendedE2BLeaseWaitCount += 1;
+    if (isolatedTaskNetwork) {
+      await isolatedTaskNetwork.suspendForWait();
+      return;
+    }
     await stopHeartbeat();
     if (lastE2BSandbox && !runLeaseClosed) {
       await releaseE2BSandboxIdleLeaseBestEffort(lastE2BSandbox);
@@ -858,6 +863,10 @@ export const createTools = (
       suspendedE2BLeaseWaitCount -= 1;
     }
     if (suspendedE2BLeaseWaitCount === 0) settleHumanWaits();
+    if (isolatedTaskNetwork) {
+      isolatedTaskNetwork.resumeAfterWait();
+      return;
+    }
     if (
       suspendedE2BLeaseWaitCount === 0 &&
       !runLeaseClosed &&

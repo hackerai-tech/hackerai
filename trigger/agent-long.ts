@@ -11,9 +11,11 @@ import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
+  cancelPendingTaskNetworkApprovalAndToken,
   IsolatedTaskSandboxManager,
   type IsolatedTaskNetworkController,
 } from "@/lib/ai/tools/utils/isolated-task-sandbox";
+import type { E2BCluster } from "@/lib/ai/tools/utils/e2b-cluster";
 import { createRequestNetworkAccessTool } from "@/lib/ai/tools/request-network-access";
 import {
   computeOpaqueTaskKey,
@@ -1719,6 +1721,9 @@ export type AgentLongPayload = {
     approvedDestinations: string[];
     deniedDestinations: string[];
     explicitSelection: boolean;
+    activeSandboxId?: string;
+    activeSandboxCluster?: E2BCluster;
+    activeSandboxRegion?: TriggerRunRegion;
   };
 };
 
@@ -2180,7 +2185,14 @@ export const agentLongTask = task({
     const finishIsolatedTaskNetwork = () => {
       isolatedTaskNetworkCleanupPromise ??= (async () => {
         if (isolatedTaskNetworkController) {
-          await isolatedTaskNetworkController.cleanup().catch(() => undefined);
+          await cancelPendingTaskNetworkApprovalAndToken({
+            chatId,
+            userId,
+            runId: ctx.run.id,
+          }).catch(() => undefined);
+          await isolatedTaskNetworkController
+            .releaseIdle()
+            .catch(() => undefined);
         }
         if (taskNetworkEligible && !taskNetworkOutcomeRecorded) {
           taskNetworkOutcomeRecorded = true;
@@ -3836,6 +3848,11 @@ export const agentLongTask = task({
                   acceptedIsolatedTaskNetwork.approvedDestinations,
                 initialDeniedDestinations:
                   acceptedIsolatedTaskNetwork.deniedDestinations,
+                initialSandboxId: acceptedIsolatedTaskNetwork.activeSandboxId,
+                initialSandboxCluster:
+                  acceptedIsolatedTaskNetwork.activeSandboxCluster,
+                initialSandboxRegion:
+                  acceptedIsolatedTaskNetwork.activeSandboxRegion,
                 triggerRegion,
                 subscription,
                 signal: userStopSignal.signal,

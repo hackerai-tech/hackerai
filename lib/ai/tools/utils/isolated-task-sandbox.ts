@@ -34,12 +34,25 @@ import {
   type TaskNetworkApplyFailureReason,
 } from "@/lib/cloud-network/task-analytics";
 import {
+  cancelPendingTaskNetworkApprovalForRun,
   clearIsolatedTaskRunSandbox,
+  deleteChatTaskNetworkState,
+  readChatTaskNetworkStateStrict,
   recordTaskNetworkDecisionInChatState,
   saveIsolatedTaskRunSandbox,
+  updateChatTaskNetworkActiveSandbox,
 } from "@/lib/cloud-network/task-store";
-import { getE2BClusterRouting, type E2BClusterConfig } from "./e2b-cluster";
+import {
+  getConfiguredE2BClustersForCleanup,
+  getE2BClusterRouting,
+  type E2BCluster,
+  type E2BClusterConfig,
+} from "./e2b-cluster";
 import { e2bCostPerMs } from "./e2b-cost";
+import {
+  E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+  releaseE2BSandboxIdleLeaseBestEffort,
+} from "./e2b-lease";
 import {
   CLOUD_WORKSPACE_SIZES,
   rememberE2BSandboxBilledResources,
@@ -49,6 +62,7 @@ import {
   CURRENT_E2B_SANDBOX_VERSION,
   getE2BSandboxVersion,
 } from "./e2b-sandbox-version";
+import { markE2BSandboxRequiresWorkerFileRelay } from "./sandbox-types";
 import { SANDBOX_ENVIRONMENT_TOOLS } from "./sandbox-tools";
 import { isExpectedMissingResourceCleanupError } from "@/lib/utils/cleanup-errors";
 
@@ -142,7 +156,17 @@ export type IsolatedTaskNetworkController = {
   recordDeniedDestination: (destination: string) => Promise<void>;
   /** Register an active protected browser manager so live approvals update both VMs. */
   attachBrowserSync: (sync: IsolatedTaskNetworkBrowserSync | null) => void;
-  /** Hard-kill the isolated task sandbox and clear its run-sandbox mapping. */
+  /** Pause heartbeat and shorten idle timeout before Trigger suspends for user input/approval. */
+  suspendForWait: () => Promise<void>;
+  /** Resume lease handling after Trigger wakes from a wait so the next tool reconnects cleanly. */
+  resumeAfterWait: () => void;
+  /**
+   * Release the verified isolated sandbox to auto-pause at normal run end so
+   * files persist across messages in the same chat. Unverified or quarantined
+   * sandboxes are still hard-killed.
+   */
+  releaseIdle: () => Promise<void>;
+  /** Hard-kill the isolated task sandbox and clear its persisted/run mappings. */
   cleanup: () => Promise<void>;
   /** Compute billable runtime/cost of this isolated task VM. */
   getUsage: () => { runtimeMs: number; costDollars: number };
@@ -157,6 +181,10 @@ export type IsolatedTaskSandboxManagerOptions = {
   workspacePolicy?: NetworkPolicy;
   initialApprovedDestinations?: readonly string[];
   initialDeniedDestinations?: readonly string[];
+  /** Previously persisted isolated sandbox for this chat, if any. */
+  initialSandboxId?: string;
+  initialSandboxCluster?: E2BCluster;
+  initialSandboxRegion?: TriggerRunRegion;
   triggerRegion?: TriggerRunRegion;
   subscription?: string;
   resources?: WorkspaceResources;
@@ -166,6 +194,16 @@ export type IsolatedTaskSandboxManagerOptions = {
   /** Test hook: override E2B Sandbox.create. */
   createSandbox?: (
     template: string,
+    opts: Record<string, unknown>,
+  ) => Promise<Sandbox>;
+  /** Test hook: override E2B Sandbox.getInfo. */
+  getSandboxInfo?: (
+    sandboxId: string,
+    cluster: E2BClusterConfig,
+  ) => Promise<Awaited<ReturnType<typeof Sandbox.getInfo>>>;
+  /** Test hook: override E2B Sandbox.connect. */
+  connectSandbox?: (
+    sandboxId: string,
     opts: Record<string, unknown>,
   ) => Promise<Sandbox>;
   /** Test hook: override E2B Sandbox.kill. */
@@ -197,16 +235,19 @@ async function defaultKillSandbox(
 }
 
 /**
- * Dedicated ephemeral E2B sandbox manager for one isolated Cloud task (HAC-361).
+ * Dedicated isolated E2B sandbox manager for one Cloud chat/task (HAC-361).
  *
  * Hard isolation invariants:
  * - NEVER touches the user's shared Cloud workspace sandbox or its network rules.
  * - OMITS `metadata.userID` so persistent workspace recovery never adopts this VM.
  * - Applies complete atomic E2B network config + `MANDATORY_DENY_OUT` +
- *   `egressProxy` + `exposeLocalhostPorts: false` on creation and every live update.
+ *   `egressProxy` + `exposeLocalhostPorts: false` on creation, reconnect, and
+ *   every live update.
  * - Verifies `sandbox.getInfo()` readback + ownership BEFORE allowing work.
  * - Fails closed and kills the sandbox immediately if verification fails.
- * - Hard-kills the sandbox on task completion, cancel, or timeout.
+ * - Auto-pauses on idle / long waits (`onTimeout: "pause", autoResume: true`) so
+ *   files persist across messages and long pauses within the same chat, and
+ *   terminates cleanly on chat deletion, workspace deletion, or verification failure.
  */
 export class IsolatedTaskSandboxManager
   implements SandboxManager, IsolatedTaskNetworkController
@@ -224,6 +265,9 @@ export class IsolatedTaskSandboxManager
   private readonly denied = new Set<string>();
   private sandbox: Sandbox | null = null;
   private cluster: E2BClusterConfig | null = null;
+  private persistedSandboxId: string | null;
+  private persistedSandboxCluster: E2BCluster | null;
+  private persistedSandboxRegion: TriggerRunRegion | undefined;
   private readonly quarantinedSandboxes: Array<{
     sandbox: Sandbox;
     cluster: E2BClusterConfig;
@@ -234,8 +278,10 @@ export class IsolatedTaskSandboxManager
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private closed = false;
   private verified = false;
+  private waitSuspendCount = 0;
   private startupDurationMs: number | undefined;
   private startedAtPerf: number | null = null;
+  private idlePauseRequestedAtPerf: number | null = null;
   private settledRuntimeMs = 0;
   private healthEpoch = 0;
   private updateQueue: Promise<void> = Promise.resolve();
@@ -254,12 +300,49 @@ export class IsolatedTaskSandboxManager
     this.policy = options.policy;
     this.workspacePolicy = options.workspacePolicy ?? DEFAULT_NETWORK_POLICY;
     this.resources = options.resources ?? CLOUD_WORKSPACE_SIZES.standard;
+    this.persistedSandboxId = options.initialSandboxId ?? null;
+    this.persistedSandboxCluster = options.initialSandboxCluster ?? null;
+    this.persistedSandboxRegion = options.initialSandboxRegion;
     for (const d of options.policy.allow) this.approved.add(d);
     for (const d of options.initialApprovedDestinations ?? []) {
       this.approved.add(d);
     }
     for (const d of options.initialDeniedDestinations ?? []) {
       this.denied.add(d);
+    }
+  }
+
+  private requiresWorkerFileRelay(): boolean {
+    return this.policy.mode !== "internet";
+  }
+
+  private resolvePersistedCluster(): E2BClusterConfig {
+    if (this.persistedSandboxCluster === "eu") {
+      return getE2BClusterRouting("eu-central-1").createCluster;
+    }
+    if (this.persistedSandboxCluster === "us") {
+      return getE2BClusterRouting("us-east-1").createCluster;
+    }
+    return getE2BClusterRouting(
+      this.persistedSandboxRegion ?? this.options.triggerRegion,
+    ).createCluster;
+  }
+
+  private settleRunningSegment(nowPerf = performance.now()): void {
+    if (this.startedAtPerf !== null) {
+      this.settledRuntimeMs += Math.max(0, nowPerf - this.startedAtPerf);
+      this.startedAtPerf = null;
+    }
+  }
+
+  private settleIdlePauseTail(nowPerf = performance.now()): void {
+    if (this.idlePauseRequestedAtPerf !== null) {
+      const boundedIdleMs = Math.min(
+        Math.max(0, nowPerf - this.idlePauseRequestedAtPerf),
+        E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+      );
+      this.settledRuntimeMs += boundedIdleMs;
+      this.idlePauseRequestedAtPerf = null;
     }
   }
 
@@ -468,6 +551,42 @@ export class IsolatedTaskSandboxManager
     return { kind: "needs_approval", destination: normalized };
   }
 
+  async resetSandbox(_reason?: string): Promise<void> {
+    this.stopHeartbeat();
+    this.settleRunningSegment();
+    this.sandbox = null;
+    this.verified = false;
+  }
+
+  async suspendForWait(): Promise<void> {
+    if (this.closed) return;
+    this.waitSuspendCount += 1;
+    this.stopHeartbeat();
+    if (this.pending) {
+      await this.pending.catch(() => undefined);
+    }
+    const active = this.sandbox;
+    if (active && !this.closed) {
+      const nowPerf = performance.now();
+      this.settleRunningSegment(nowPerf);
+      this.idlePauseRequestedAtPerf ??= nowPerf;
+      await releaseE2BSandboxIdleLeaseBestEffort(active);
+    }
+  }
+
+  resumeAfterWait(): void {
+    if (this.waitSuspendCount > 0) {
+      this.waitSuspendCount -= 1;
+    }
+    if (this.waitSuspendCount > 0 || this.closed) return;
+    this.settleIdlePauseTail();
+    // Drop the pre-wait SDK handle while keeping persistedSandboxId so the
+    // very next tool call reconnects/resumes the paused sandbox and refreshes
+    // its lease cleanly instead of failing on a stale connection.
+    this.sandbox = null;
+    this.verified = false;
+  }
+
   async getSandbox(): Promise<{ sandbox: AnySandbox }> {
     if (this.closed) {
       throw new Error("Isolated Cloud task sandbox has ended.");
@@ -485,14 +604,333 @@ export class IsolatedTaskSandboxManager
       return this.pending;
     }
 
-    const creation = this.createAndVerifyIsolatedSandbox().finally(() => {
-      if (this.pending === creation) this.pending = null;
+    const acquisition = this.acquireAndVerifyIsolatedSandbox().finally(() => {
+      if (this.pending === acquisition) this.pending = null;
     });
-    this.pending = creation;
-    return creation;
+    this.pending = acquisition;
+    return acquisition;
   }
 
-  private async createAndVerifyIsolatedSandbox(): Promise<{
+  private async acquireAndVerifyIsolatedSandbox(): Promise<{
+    sandbox: AnySandbox;
+  }> {
+    let expiredPriorSandbox = false;
+    if (this.persistedSandboxId) {
+      const reconnected = await this.reconnectAndVerifyIsolatedSandbox(
+        this.persistedSandboxId,
+      );
+      if (reconnected) {
+        return reconnected;
+      }
+      expiredPriorSandbox = true;
+    }
+    return this.createAndVerifyIsolatedSandbox(expiredPriorSandbox);
+  }
+
+  private async reconnectAndVerifyIsolatedSandbox(
+    sandboxId: string,
+  ): Promise<{ sandbox: AnySandbox } | null> {
+    this.options.signal?.throwIfAborted();
+    const startPerf = performance.now();
+    const cluster = this.resolvePersistedCluster();
+
+    const clearPersistedRef = async () => {
+      if (this.persistedSandboxId === sandboxId) {
+        this.persistedSandboxId = null;
+        this.persistedSandboxCluster = null;
+        this.persistedSandboxRegion = undefined;
+      }
+      await updateChatTaskNetworkActiveSandbox({
+        chatId: this.chatId,
+        userId: this.userId,
+        sandboxId: null,
+      }).catch(() => undefined);
+    };
+
+    let info: Awaited<ReturnType<typeof Sandbox.getInfo>>;
+    try {
+      info = this.options.getSandboxInfo
+        ? await this.options.getSandboxInfo(sandboxId, cluster)
+        : await Sandbox.getInfo(sandboxId, {
+            ...cluster.connectionOptions,
+            signal: this.options.signal,
+            requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
+          });
+    } catch (error) {
+      if (isExpectedMissingResourceCleanupError(error)) {
+        await clearPersistedRef();
+        return null;
+      }
+      this.recordInfraError();
+      trackTaskNetworkApplied({
+        userId: this.userId,
+        taskKey: this.taskKey,
+        mode: this.policy.mode,
+        status: "failed",
+        stage: "reconnect",
+        failureReason:
+          error instanceof Error && /timeout/i.test(error.message)
+            ? "provider_timeout"
+            : "provider_error",
+        destinationCount: this.getApprovedDestinations().length,
+        latencyMs: performance.now() - startPerf,
+        utcDay: utcDayString(),
+        subscription: this.options.subscription,
+      });
+      throw error;
+    }
+
+    if (
+      info.metadata?.purpose !== ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE ||
+      info.metadata?.taskUserID !== this.userId ||
+      info.metadata?.taskId !== this.taskKey ||
+      (info.metadata?.chatId && info.metadata.chatId !== this.chatId)
+    ) {
+      await clearPersistedRef();
+      this.recordInfraError();
+      trackTaskNetworkApplied({
+        userId: this.userId,
+        taskKey: this.taskKey,
+        mode: this.policy.mode,
+        status: "failed",
+        stage: "readback",
+        failureReason: "readback_mismatch",
+        destinationCount: this.getApprovedDestinations().length,
+        latencyMs: performance.now() - startPerf,
+        utcDay: utcDayString(),
+        subscription: this.options.subscription,
+      });
+      throw new TaskNetworkVerificationError(
+        "Isolated task sandbox ownership verification failed.",
+        "readback_mismatch",
+      );
+    }
+
+    let regionEgress: ManagedEgress | null;
+    try {
+      regionEgress = this.resolveRegionEgress(cluster);
+    } catch (error) {
+      this.recordInfraError();
+      trackTaskNetworkApplied({
+        userId: this.userId,
+        taskKey: this.taskKey,
+        mode: this.policy.mode,
+        status: "failed",
+        stage: "policy_rejected",
+        failureReason:
+          error instanceof TaskNetworkVerificationError
+            ? error.failureReason
+            : "policy_invalid",
+        destinationCount: this.getApprovedDestinations().length,
+        latencyMs: performance.now() - startPerf,
+        utcDay: utcDayString(),
+        subscription: this.options.subscription,
+      });
+      throw error;
+    }
+
+    const connectOpts = {
+      ...cluster.connectionOptions,
+      timeoutMs: ISOLATED_TASK_SANDBOX_TTL_MS,
+      signal: this.options.signal,
+      requestTimeoutMs: CREATE_REQUEST_TIMEOUT_MS,
+    };
+
+    let connected: Sandbox;
+    try {
+      connected = this.options.connectSandbox
+        ? await this.options.connectSandbox(sandboxId, connectOpts)
+        : await Sandbox.connect(sandboxId, connectOpts);
+    } catch (error) {
+      if (isExpectedMissingResourceCleanupError(error)) {
+        await clearPersistedRef();
+        return null;
+      }
+      this.recordInfraError();
+      trackTaskNetworkApplied({
+        userId: this.userId,
+        taskKey: this.taskKey,
+        mode: this.policy.mode,
+        status: "failed",
+        stage: "reconnect",
+        failureReason:
+          error instanceof Error && /timeout/i.test(error.message)
+            ? "provider_timeout"
+            : "provider_error",
+        destinationCount: this.getApprovedDestinations().length,
+        latencyMs: performance.now() - startPerf,
+        utcDay: utcDayString(),
+        subscription: this.options.subscription,
+      });
+      throw error;
+    }
+
+    markE2BSandboxRequiresWorkerFileRelay(
+      connected,
+      this.requiresWorkerFileRelay(),
+    );
+    rememberE2BSandboxBilledResources(connected, this.resources);
+    const killConnected = async () => {
+      const killer = this.options.killSandbox ?? defaultKillSandbox;
+      await killer(connected, cluster).catch(() => undefined);
+    };
+
+    if (this.closed || this.options.signal?.aborted) {
+      await releaseE2BSandboxIdleLeaseBestEffort(connected).catch(
+        () => undefined,
+      );
+      throw new Error(
+        "Isolated Cloud task was canceled before reconnect completed.",
+      );
+    }
+
+    let effectiveEgress = regionEgress;
+    let expectedNetwork: TaskE2BNetworkConfig;
+    try {
+      const liveInfo = await connected.getInfo({
+        signal: this.options.signal,
+        requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
+      });
+      if (
+        liveInfo.metadata?.purpose !== ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE ||
+        liveInfo.metadata?.taskUserID !== this.userId ||
+        liveInfo.metadata?.taskId !== this.taskKey ||
+        (liveInfo.metadata?.chatId && liveInfo.metadata.chatId !== this.chatId)
+      ) {
+        throw new TaskNetworkVerificationError(
+          "Isolated task sandbox ownership verification failed.",
+          "readback_mismatch",
+        );
+      }
+
+      if (regionEgress?.attribution) {
+        const selected = await selectWorkspaceEgress(
+          regionEgress,
+          liveInfo.network?.egressProxy,
+          this.userId,
+          connected.sandboxId,
+        );
+        effectiveEgress = selected.egress;
+      }
+      expectedNetwork = desiredTaskE2BNetwork(
+        this.policy,
+        effectiveEgress,
+        this.getApprovedDestinations(),
+      );
+      if (
+        !verifyTaskNetworkReadback(
+          liveInfo.network,
+          expectedNetwork,
+          effectiveEgress,
+          cluster.cluster,
+        )
+      ) {
+        await connected.updateNetwork(expectedNetwork, {
+          signal: this.options.signal,
+          requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
+        });
+        const postUpdateInfo = await connected.getInfo({
+          signal: this.options.signal,
+          requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
+        });
+        if (
+          !verifyTaskNetworkReadback(
+            postUpdateInfo.network,
+            expectedNetwork,
+            effectiveEgress,
+            cluster.cluster,
+          )
+        ) {
+          throw new TaskNetworkVerificationError(
+            "Isolated task network rules could not be verified after resuming the sandbox.",
+            "readback_mismatch",
+          );
+        }
+      }
+    } catch (error) {
+      await killConnected();
+      await clearPersistedRef();
+      this.recordInfraError();
+      const failureReason: TaskNetworkApplyFailureReason =
+        error instanceof TaskNetworkVerificationError
+          ? error.failureReason
+          : error instanceof Error && /timeout/i.test(error.message)
+            ? "provider_timeout"
+            : "provider_error";
+      trackTaskNetworkApplied({
+        userId: this.userId,
+        taskKey: this.taskKey,
+        mode: this.policy.mode,
+        status: "failed",
+        stage: "readback",
+        failureReason,
+        destinationCount: this.getApprovedDestinations().length,
+        latencyMs: performance.now() - startPerf,
+        utcDay: utcDayString(),
+        subscription: this.options.subscription,
+      });
+      throw error;
+    }
+
+    const durationMs = Math.max(0, performance.now() - startPerf);
+    this.sandbox = connected;
+    this.cluster = cluster;
+    this.activeEgress = effectiveEgress;
+    this.verified = true;
+    this.persistedSandboxId = connected.sandboxId;
+    this.persistedSandboxCluster = cluster.cluster;
+    this.startupDurationMs ??= durationMs;
+    this.startedAtPerf = performance.now();
+    this.idlePauseRequestedAtPerf = null;
+    this.startHeartbeat(connected);
+
+    await updateChatTaskNetworkActiveSandbox({
+      chatId: this.chatId,
+      userId: this.userId,
+      sandboxId: connected.sandboxId,
+      cluster: cluster.cluster,
+      region: this.persistedSandboxRegion ?? this.options.triggerRegion,
+      verified: true,
+    }).catch(() => undefined);
+
+    if (this.runId) {
+      await saveIsolatedTaskRunSandbox({
+        sandboxId: connected.sandboxId,
+        userId: this.userId,
+        chatId: this.chatId,
+        runId: this.runId,
+        taskKey: this.taskKey,
+        cluster: cluster.cluster,
+        region: this.persistedSandboxRegion ?? this.options.triggerRegion,
+        mode: this.policy.mode,
+        createdAtMs: Date.now(),
+      }).catch(() => undefined);
+    }
+
+    this.options.setSandboxCallback?.(connected);
+    this.options.onBoot?.({
+      path: "reuse_existing",
+      duration_ms: Math.round(durationMs),
+      create_attempts: 0,
+    });
+
+    trackTaskNetworkApplied({
+      userId: this.userId,
+      taskKey: this.taskKey,
+      mode: this.policy.mode,
+      status: "verified",
+      stage: "reconnect",
+      failureReason: "none",
+      destinationCount: this.getApprovedDestinations().length,
+      latencyMs: durationMs,
+      utcDay: utcDayString(),
+      subscription: this.options.subscription,
+    });
+
+    return { sandbox: connected };
+  }
+
+  private async createAndVerifyIsolatedSandbox(afterExpired = false): Promise<{
     sandbox: AnySandbox;
   }> {
     this.options.signal?.throwIfAborted();
@@ -544,7 +982,7 @@ export class IsolatedTaskSandboxManager
       retries: 0,
       requestTimeoutMs: CREATE_REQUEST_TIMEOUT_MS,
       timeoutMs: ISOLATED_TASK_SANDBOX_TTL_MS,
-      lifecycle: { onTimeout: "kill" as const, autoResume: false },
+      lifecycle: { onTimeout: "pause" as const, autoResume: true },
       secure: true,
       metadata,
     };
@@ -574,6 +1012,10 @@ export class IsolatedTaskSandboxManager
       throw error;
     }
 
+    markE2BSandboxRequiresWorkerFileRelay(
+      created,
+      this.requiresWorkerFileRelay(),
+    );
     rememberE2BSandboxBilledResources(created, this.resources);
     const killCreated = async () => {
       const killer = this.options.killSandbox ?? defaultKillSandbox;
@@ -693,9 +1135,22 @@ export class IsolatedTaskSandboxManager
     this.cluster = cluster;
     this.activeEgress = effectiveEgress;
     this.verified = true;
+    this.persistedSandboxId = created.sandboxId;
+    this.persistedSandboxCluster = cluster.cluster;
+    this.persistedSandboxRegion = this.options.triggerRegion;
     this.startupDurationMs = durationMs;
     this.startedAtPerf = performance.now();
+    this.idlePauseRequestedAtPerf = null;
     this.startHeartbeat(created);
+
+    await updateChatTaskNetworkActiveSandbox({
+      chatId: this.chatId,
+      userId: this.userId,
+      sandboxId: created.sandboxId,
+      cluster: cluster.cluster,
+      region: this.options.triggerRegion,
+      verified: true,
+    }).catch(() => undefined);
 
     if (this.runId) {
       await saveIsolatedTaskRunSandbox({
@@ -713,7 +1168,7 @@ export class IsolatedTaskSandboxManager
 
     this.options.setSandboxCallback?.(created);
     this.options.onBoot?.({
-      path: "create_fresh",
+      path: afterExpired ? "create_after_expired" : "create_fresh",
       duration_ms: Math.round(durationMs),
       create_attempts: 1,
     });
@@ -765,10 +1220,24 @@ export class IsolatedTaskSandboxManager
     rawDestination: string,
   ): Promise<{ verified: boolean; error?: string }> {
     const op = this.updateQueue.then(async () => {
-      // Wait for any in-flight sandbox creation to settle so approvals granted
-      // during startup are applied live to the newly created VM rather than dropped.
+      // Wait for any in-flight sandbox creation/reconnect to settle so approvals
+      // granted during startup are applied live to the VM rather than dropped.
       if (this.pending) {
         await this.pending.catch(() => undefined);
+      }
+      // If the sandbox paused while waiting for the user's approval decision,
+      // reconnect it first so the live atomic network update and readback run
+      // against the resumed VM.
+      if (!this.sandbox && this.persistedSandboxId && !this.closed) {
+        try {
+          await this.reconnectAndVerifyIsolatedSandbox(this.persistedSandboxId);
+        } catch {
+          return {
+            verified: false,
+            error:
+              "Could not reconnect the isolated task sandbox to apply the network update; destination remains blocked.",
+          };
+        }
       }
       const startPerf = performance.now();
       const cluster =
@@ -849,16 +1318,21 @@ export class IsolatedTaskSandboxManager
           // Fall through and hard-kill the unverified VM.
         }
         this.stopHeartbeat();
-        if (this.startedAtPerf !== null) {
-          this.settledRuntimeMs += Math.max(
-            0,
-            performance.now() - this.startedAtPerf,
-          );
-          this.startedAtPerf = null;
-        }
+        this.settleRunningSegment();
         this.sandbox = null;
         this.cluster = null;
         this.verified = false;
+        if (this.persistedSandboxId === active.sandboxId) {
+          this.persistedSandboxId = null;
+          this.persistedSandboxCluster = null;
+          this.persistedSandboxRegion = undefined;
+        }
+        await updateChatTaskNetworkActiveSandbox({
+          chatId: this.chatId,
+          userId: this.userId,
+          sandboxId: null,
+          verified: false,
+        }).catch(() => undefined);
         if (this.runId) {
           await clearIsolatedTaskRunSandbox(this.runId).catch(() => undefined);
         }
@@ -1024,15 +1498,71 @@ export class IsolatedTaskSandboxManager
   }
 
   getUsage(): { runtimeMs: number; costDollars: number } {
+    const nowPerf = performance.now();
     const runningMs =
       this.startedAtPerf !== null
-        ? Math.max(0, performance.now() - this.startedAtPerf)
+        ? Math.max(0, nowPerf - this.startedAtPerf)
         : 0;
-    const runtimeMs = this.settledRuntimeMs + runningMs;
+    const pendingIdleTailMs =
+      this.idlePauseRequestedAtPerf !== null
+        ? Math.min(
+            Math.max(0, nowPerf - this.idlePauseRequestedAtPerf),
+            E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+          )
+        : 0;
+    const runtimeMs = this.settledRuntimeMs + runningMs + pendingIdleTailMs;
     return {
       runtimeMs,
       costDollars: runtimeMs * e2bCostPerMs(this.resources),
     };
+  }
+
+  async releaseIdle(): Promise<void> {
+    this.closed = true;
+    this.stopHeartbeat();
+    if (this.pending) {
+      await this.pending.catch(() => undefined);
+    }
+    const active = this.sandbox;
+    const activeCluster = this.cluster;
+    const wasVerified = this.verified;
+    const nowPerf = performance.now();
+    this.settleRunningSegment(nowPerf);
+    this.settleIdlePauseTail(nowPerf);
+    this.sandbox = null;
+    this.cluster = null;
+    if (this.runId) {
+      await clearIsolatedTaskRunSandbox(this.runId).catch(() => undefined);
+    }
+    const killer = this.options.killSandbox ?? defaultKillSandbox;
+    if (active && activeCluster) {
+      if (wasVerified) {
+        await releaseE2BSandboxIdleLeaseBestEffort(active).catch(
+          () => undefined,
+        );
+      } else {
+        if (this.persistedSandboxId === active.sandboxId) {
+          this.persistedSandboxId = null;
+          this.persistedSandboxCluster = null;
+          this.persistedSandboxRegion = undefined;
+        }
+        await updateChatTaskNetworkActiveSandbox({
+          chatId: this.chatId,
+          userId: this.userId,
+          sandboxId: null,
+          verified: false,
+        }).catch(() => undefined);
+        await killer(active, activeCluster).catch(() => undefined);
+      }
+    }
+    if (this.quarantinedSandboxes.length > 0) {
+      const quarantined = this.quarantinedSandboxes.splice(0);
+      await Promise.all(
+        quarantined.map((entry) =>
+          killer(entry.sandbox, entry.cluster).catch(() => undefined),
+        ),
+      );
+    }
   }
 
   async cleanup(): Promise<void> {
@@ -1043,15 +1573,20 @@ export class IsolatedTaskSandboxManager
     }
     const active = this.sandbox;
     const activeCluster = this.cluster;
-    if (this.startedAtPerf !== null) {
-      this.settledRuntimeMs += Math.max(
-        0,
-        performance.now() - this.startedAtPerf,
-      );
-      this.startedAtPerf = null;
-    }
+    const nowPerf = performance.now();
+    this.settleRunningSegment(nowPerf);
+    this.settleIdlePauseTail(nowPerf);
     this.sandbox = null;
     this.cluster = null;
+    this.persistedSandboxId = null;
+    this.persistedSandboxCluster = null;
+    this.persistedSandboxRegion = undefined;
+    await updateChatTaskNetworkActiveSandbox({
+      chatId: this.chatId,
+      userId: this.userId,
+      sandboxId: null,
+      verified: false,
+    }).catch(() => undefined);
     if (this.runId) {
       await clearIsolatedTaskRunSandbox(this.runId).catch(() => undefined);
     }
@@ -1071,6 +1606,75 @@ export class IsolatedTaskSandboxManager
 }
 
 /**
+ * Cancel any still-pending Ask approval for this chat/run and complete its
+ * Trigger wait token so a late Allow click cannot succeed after stop/delete.
+ */
+export async function cancelPendingTaskNetworkApprovalAndToken(args: {
+  chatId: string;
+  userId: string;
+  runId?: string;
+}): Promise<boolean> {
+  const canceled = await cancelPendingTaskNetworkApprovalForRun(args).catch(
+    () => null,
+  );
+  if (!canceled) return false;
+  const { wait } = await import("@trigger.dev/sdk");
+  await wait
+    .completeToken(canceled.tokenId, {
+      decision: "canceled",
+      decidedAtMs: canceled.decidedAtMs ?? Date.now(),
+    })
+    .catch(() => undefined);
+  return true;
+}
+
+/**
+ * Best-effort server cleanup when a chat is deleted: terminates any persisted
+ * isolated task sandbox owned by that chat/user, cancels any pending approval,
+ * and deletes the chat's task-network Redis keys.
+ */
+export async function cleanupIsolatedTaskStateForDeletedChat(args: {
+  chatId: string;
+  userId: string;
+}): Promise<void> {
+  await cancelPendingTaskNetworkApprovalAndToken({
+    chatId: args.chatId,
+    userId: args.userId,
+  }).catch(() => undefined);
+
+  const state = await readChatTaskNetworkStateStrict(args.chatId).catch(
+    () => null,
+  );
+  if (state && state.userId !== args.userId) {
+    return;
+  }
+
+  if (state?.activeSandboxId) {
+    const configured = getConfiguredE2BClustersForCleanup();
+    const preferred = state.activeSandboxCluster
+      ? configured.filter((c) => c.cluster === state.activeSandboxCluster)
+      : configured;
+    const targets = preferred.length > 0 ? preferred : configured;
+    for (const cluster of targets) {
+      try {
+        if (cluster.connectionOptions) {
+          await Sandbox.kill(state.activeSandboxId, cluster.connectionOptions);
+        } else {
+          await Sandbox.kill(state.activeSandboxId);
+        }
+        break;
+      } catch (error) {
+        if (isExpectedMissingResourceCleanupError(error)) {
+          break;
+        }
+      }
+    }
+  }
+
+  await deleteChatTaskNetworkState(args.chatId);
+}
+
+/**
  * Read-only attachment manager for subagents spawned inside an isolated Cloud
  * task. Connects ONLY to the parent's verified isolated sandbox, never falls
  * back to the shared workspace, and never kills the parent's sandbox on exit.
@@ -1084,6 +1688,7 @@ export class AttachedIsolatedTaskSandboxManager implements SandboxManager {
       sandboxId: string;
       userId: string;
       taskKey: string;
+      mode?: IsolatedTaskNetworkMode;
       region?: TriggerRunRegion;
       signal?: AbortSignal;
     },
@@ -1099,6 +1704,9 @@ export class AttachedIsolatedTaskSandboxManager implements SandboxManager {
   }
 
   resetHealthFailures(): void {}
+  async resetSandbox(): Promise<void> {
+    this.sandbox = null;
+  }
   isSandboxUnavailable(): boolean {
     return false;
   }
@@ -1134,7 +1742,7 @@ export class AttachedIsolatedTaskSandboxManager implements SandboxManager {
       requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
     });
     if (
-      info.state !== "running" ||
+      (info.state !== "running" && info.state !== "paused") ||
       info.metadata?.purpose !== ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE ||
       info.metadata?.taskUserID !== this.args.userId ||
       info.metadata?.taskId !== this.args.taskKey
@@ -1145,9 +1753,13 @@ export class AttachedIsolatedTaskSandboxManager implements SandboxManager {
     }
     const connected = await Sandbox.connect(this.args.sandboxId, {
       ...cluster.connectionOptions,
+      timeoutMs: ISOLATED_TASK_SANDBOX_TTL_MS,
       signal: this.args.signal,
       requestTimeoutMs: PROVIDER_REQUEST_TIMEOUT_MS,
     });
+    if (this.args.mode !== undefined && this.args.mode !== "internet") {
+      markE2BSandboxRequiresWorkerFileRelay(connected, true);
+    }
     this.sandbox = connected;
     return { sandbox: connected };
   }

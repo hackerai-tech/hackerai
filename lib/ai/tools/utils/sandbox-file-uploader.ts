@@ -11,6 +11,7 @@ import {
   getSandboxLogFields,
   isCentrifugoSandbox,
   isE2BSandbox,
+  shouldUseWorkerFileRelayForSandbox,
 } from "./sandbox-types";
 import { getSandboxFileName } from "./platform-utils";
 import { buildSandboxCommandOptions } from "./sandbox-command-options";
@@ -1028,6 +1029,37 @@ export async function uploadSandboxFileToConvex(args: {
     });
   }
   assertSandboxFileSizeAllowed(name, fileSize);
+  let effectiveContent: Uint8Array<ArrayBuffer> | undefined = content;
+  if (
+    !effectiveContent &&
+    isE2BSandbox(sandbox) &&
+    shouldUseWorkerFileRelayForSandbox(sandbox) &&
+    typeof sandbox.files?.read === "function"
+  ) {
+    // Restricted/offline isolated task sandboxes block direct outbound S3 curl,
+    // so read the validated file over E2B's control API and upload from the worker.
+    const rawBytes = await sandbox.files.read(fullPath, {
+      format: "bytes",
+      requestTimeoutMs: SANDBOX_UPLOAD_TIMEOUT_MS,
+    });
+    const copied = new Uint8Array(new ArrayBuffer(rawBytes.byteLength));
+    copied.set(rawBytes);
+    if (copied.byteLength > MAX_GENERATED_FILE_SIZE_BYTES) {
+      logger.warn("sandbox_generated_file_too_large", {
+        event: "sandbox_generated_file_too_large",
+        service: "chat-handler",
+        user_id: userId,
+        file_name: name,
+        media_type: mediaType,
+        size_bytes: copied.byteLength,
+        limit_bytes: MAX_GENERATED_FILE_SIZE_BYTES,
+        ...getSandboxLogFields(sandbox),
+      });
+    }
+    assertSandboxFileSizeAllowed(name, copied.byteLength);
+    fileSize = copied.byteLength;
+    effectiveContent = copied;
+  }
   const convex = getConvexClient();
 
   let uploadUrl: string;
@@ -1116,8 +1148,12 @@ export async function uploadSandboxFileToConvex(args: {
       const transferFailures: GeneratedFileTransferAttemptFailure[] = [];
       try {
         recordPhase("transfer");
-        if (content) {
-          await uploadContentToUrl({ content, uploadUrl, mediaType });
+        if (effectiveContent) {
+          await uploadContentToUrl({
+            content: effectiveContent,
+            uploadUrl,
+            mediaType,
+          });
         } else {
           desktopUploadExit = await uploadGeneratedFileFromSandboxToUrl({
             sandbox,

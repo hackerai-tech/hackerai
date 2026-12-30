@@ -1368,6 +1368,9 @@ export const createAgentTriggerPost = ({
             approvedDestinations: string[];
             deniedDestinations: string[];
             explicitSelection: boolean;
+            activeSandboxId?: string;
+            activeSandboxCluster?: import("@/lib/ai/tools/utils/e2b-cluster").E2BCluster;
+            activeSandboxRegion?: import("@/lib/api/trigger-region").TriggerRunRegion;
           }
         | undefined;
       const isPaidCloudRequest =
@@ -1577,7 +1580,21 @@ export const createAgentTriggerPost = ({
                 locked: true,
                 verified: ownedStoredNetwork?.verified ?? false,
                 ...(ownedStoredNetwork?.activeSandboxId
-                  ? { activeSandboxId: ownedStoredNetwork.activeSandboxId }
+                  ? {
+                      activeSandboxId: ownedStoredNetwork.activeSandboxId,
+                      ...(ownedStoredNetwork.activeSandboxCluster
+                        ? {
+                            activeSandboxCluster:
+                              ownedStoredNetwork.activeSandboxCluster,
+                          }
+                        : {}),
+                      ...(ownedStoredNetwork.activeSandboxRegion
+                        ? {
+                            activeSandboxRegion:
+                              ownedStoredNetwork.activeSandboxRegion,
+                          }
+                        : {}),
+                    }
                   : {}),
                 updatedAtMs: Date.now(),
               });
@@ -1594,6 +1611,23 @@ export const createAgentTriggerPost = ({
               approvedDestinations,
               deniedDestinations,
               explicitSelection,
+              ...(ownedStoredNetwork?.activeSandboxId
+                ? {
+                    activeSandboxId: ownedStoredNetwork.activeSandboxId,
+                    ...(ownedStoredNetwork.activeSandboxCluster
+                      ? {
+                          activeSandboxCluster:
+                            ownedStoredNetwork.activeSandboxCluster,
+                        }
+                      : {}),
+                    ...(ownedStoredNetwork.activeSandboxRegion
+                      ? {
+                          activeSandboxRegion:
+                            ownedStoredNetwork.activeSandboxRegion,
+                        }
+                      : {}),
+                  }
+                : {}),
             };
           }
         }

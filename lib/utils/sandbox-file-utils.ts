@@ -69,6 +69,7 @@ import { classifySandboxReadinessFailureSignal } from "@/lib/ai/tools/utils/sand
 import {
   getSandboxLogFields,
   isE2BSandbox,
+  shouldUseWorkerFileRelayForSandbox,
 } from "@/lib/ai/tools/utils/sandbox-types";
 import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert";
 import { phLogger } from "@/lib/posthog/server";
@@ -1183,6 +1184,101 @@ const isNameResolutionFailure = (failure: ObservedCurlFailure): boolean =>
       recordAttachmentDownloadFailure({}, failure),
     )?.attachment_download_timeout_hint === "resolving");
 
+const WORKER_ATTACHMENT_RELAY_TIMEOUT_MS = 120_000;
+const WORKER_ATTACHMENT_RELAY_MAX_ATTEMPTS = 3;
+const WORKER_ATTACHMENT_RELAY_MAX_REDIRECTS = 3;
+
+const redactSignedDownloadUrl = (url: string): string => {
+  try {
+    const parsed = new URL(url);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return url.split("?")[0];
+  }
+};
+
+const fetchAttachmentBytesForWorkerRelay = async (
+  url: string,
+  signal?: AbortSignal,
+): Promise<ArrayBuffer> => {
+  let lastError: unknown;
+  for (
+    let attempt = 1;
+    attempt <= WORKER_ATTACHMENT_RELAY_MAX_ATTEMPTS;
+    attempt++
+  ) {
+    signal?.throwIfAborted();
+    const attemptController = new AbortController();
+    const timeoutId = setTimeout(
+      () => attemptController.abort(new Error("Attachment download timed out")),
+      WORKER_ATTACHMENT_RELAY_TIMEOUT_MS,
+    );
+    const onCallerAbort = () => attemptController.abort(signal?.reason);
+    signal?.addEventListener("abort", onCallerAbort, { once: true });
+    try {
+      let currentUrl = url;
+      let response: Response | null = null;
+      for (let hop = 0; hop <= WORKER_ATTACHMENT_RELAY_MAX_REDIRECTS; hop++) {
+        validateDownloadUrl(currentUrl);
+        response = await fetch(currentUrl, {
+          method: "GET",
+          redirect: "manual",
+          signal: attemptController.signal,
+        });
+        if (
+          response.status >= 300 &&
+          response.status < 400 &&
+          response.headers.get("location")
+        ) {
+          const nextUrl = new URL(
+            response.headers.get("location")!,
+            currentUrl,
+          ).toString();
+          await response.body?.cancel().catch(() => undefined);
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
+      if (!response) {
+        throw new Error("Attachment relay did not receive a response");
+      }
+      if (response.status >= 300 && response.status < 400) {
+        await response.body?.cancel().catch(() => undefined);
+        throw new Error("Too many redirects while fetching attachment");
+      }
+      if (!response.ok) {
+        const status = response.status;
+        await response.body?.cancel().catch(() => undefined);
+        const retryable = status === 408 || status === 429 || status >= 500;
+        const err = new Error(
+          `Attachment relay HTTP ${status} for ${redactSignedDownloadUrl(currentUrl)}`,
+        );
+        if (!retryable || attempt === WORKER_ATTACHMENT_RELAY_MAX_ATTEMPTS) {
+          throw err;
+        }
+        lastError = err;
+        await delay(500 * attempt, signal);
+        continue;
+      }
+      return await response.arrayBuffer();
+    } catch (error) {
+      throwIfAttachmentAborted(signal, error);
+      lastError = error;
+      if (attempt === WORKER_ATTACHMENT_RELAY_MAX_ATTEMPTS) {
+        throw error;
+      }
+      await delay(500 * attempt, signal);
+    } finally {
+      clearTimeout(timeoutId);
+      signal?.removeEventListener("abort", onCallerAbort);
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Failed to relay attachment to Cloud sandbox");
+};
+
 /**
  * Downloads a file from URL to sandbox path
  * Works with both E2B and CentrifugoSandbox
@@ -1206,6 +1302,24 @@ const downloadFileToSandbox = async (
         localPath,
         ...(signal ? [{ signal }] : []),
       );
+      signal?.throwIfAborted();
+      return;
+    }
+
+    // Restricted/offline isolated Cloud sandboxes block direct outbound S3
+    // downloads inside the VM, so fetch on the worker and push bytes via E2B's
+    // filesystem API (which also creates parent directories automatically).
+    if (
+      isE2BSandbox(sandbox) &&
+      shouldUseWorkerFileRelayForSandbox(sandbox) &&
+      typeof sandbox.files?.write === "function"
+    ) {
+      route = "native_method";
+      const content = await fetchAttachmentBytesForWorkerRelay(url, signal);
+      signal?.throwIfAborted();
+      await sandbox.files.write(localPath, content, {
+        requestTimeoutMs: WORKER_ATTACHMENT_RELAY_TIMEOUT_MS,
+      });
       signal?.throwIfAborted();
       return;
     }

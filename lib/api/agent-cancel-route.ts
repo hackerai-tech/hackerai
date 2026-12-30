@@ -14,6 +14,7 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { goalServiceKey } from "@/lib/goals/server";
 import { cancelLocalAutoContinuesForChat } from "@/lib/api/local-auto-continue-route";
 import { LOCAL_CONNECTION_LOST_FINISH_REASON } from "@/lib/chat/local-connection-stop";
+import { isTaskNetworkStoreConfigured } from "@/lib/cloud-network/task-store";
 
 const GOAL_PAUSE_WAIT_MS = 5_000;
 
@@ -248,6 +249,7 @@ export const createAgentCancelPost =
       }
 
       stage = "cancel_trigger_run";
+      const cancelUserId = userId;
       // Approval cleanup must not prevent Stop from reaching the worker.
       // Await both outcomes before clearing ownership or acknowledging success.
       const [cancellation, approvalClose] = await Promise.allSettled([
@@ -255,6 +257,18 @@ export const createAgentCancelPost =
           stage = "close_approval_session";
         }),
         closeAgentApprovalSession(approvalSessionId, "agent-run-canceled"),
+        ...(cancelUserId && isTaskNetworkStoreConfigured()
+          ? [
+              import("@/lib/ai/tools/utils/isolated-task-sandbox").then(
+                ({ cancelPendingTaskNetworkApprovalAndToken }) =>
+                  cancelPendingTaskNetworkApprovalAndToken({
+                    chatId,
+                    userId: cancelUserId,
+                    runId,
+                  }),
+              ),
+            ]
+          : []),
       ]);
       if (cancellation.status === "rejected") {
         if (approvalClose.status === "rejected") {

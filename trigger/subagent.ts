@@ -1481,6 +1481,7 @@ export const subagentTask = task({
                     sandboxId: parentIsolatedTaskSandbox.sandboxId,
                     userId: row.user_id,
                     taskKey: parentIsolatedTaskSandbox.taskKey,
+                    mode: parentIsolatedTaskSandbox.mode,
                     region: parentIsolatedTaskSandbox.region ?? triggerRegion,
                     signal: activeAbort.signal,
                   })

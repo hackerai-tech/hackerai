@@ -36,17 +36,18 @@ export {
 };
 
 /**
- * Non-overridable IPv4 ranges that must NEVER be reachable from an isolated
- * Cloud task sandbox, even in `internet` mode or via explicit `allowOut`
- * (E2B gives `allowOut` precedence over `denyOut`, so overlapping destinations
- * are rejected during normalization as well as included in `denyOut`).
+ * Non-overridable IPv4 ranges enforced in E2B `network.denyOut` on isolated
+ * Cloud task sandboxes, even in `internet` mode.
+ *
+ * `0.0.0.0/8` is rejected by E2B's provider API (`invalid denied CIDR`), so
+ * it is enforced in user allowlist validation (`MANDATORY_DENY_VALIDATION_CIDRS`)
+ * while the remaining eight ranges are sent in `denyOut`.
  *
  * RFC 5737 documentation/test nets (`192.0.2.0/24`, `198.51.100.0/24`,
  * `203.0.113.0/24`) are intentionally NOT in this list so controlled harmless
  * test endpoints remain usable.
  */
 export const MANDATORY_DENY_OUT = [
-  "0.0.0.0/8",
   "10.0.0.0/8",
   "100.64.0.0/10",
   "127.0.0.0/8",
@@ -55,6 +56,11 @@ export const MANDATORY_DENY_OUT = [
   "192.168.0.0/16",
   "224.0.0.0/4",
   "240.0.0.0/4",
+] as const;
+
+const MANDATORY_DENY_VALIDATION_CIDRS = [
+  "0.0.0.0/8",
+  ...MANDATORY_DENY_OUT,
 ] as const;
 
 const BLOCKED_EXACT_HOSTNAMES = new Set([
@@ -123,7 +129,7 @@ function parseCidrRange(cidr: string): { start: number; end: number } | null {
   return { start, end };
 }
 
-const MANDATORY_DENY_RANGES = MANDATORY_DENY_OUT.map((cidr) => {
+const MANDATORY_DENY_RANGES = MANDATORY_DENY_VALIDATION_CIDRS.map((cidr) => {
   const parsed = parseCidrRange(cidr);
   if (!parsed) throw new Error(`Invalid mandatory deny CIDR: ${cidr}`);
   return parsed;

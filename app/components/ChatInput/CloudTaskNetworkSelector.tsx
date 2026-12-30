@@ -226,9 +226,9 @@ export function CloudTaskNetworkSelector({
       <PopoverContent
         align="start"
         sideOffset={8}
-        collisionPadding={12}
+        collisionPadding={8}
         data-testid="cloud-task-network-popover"
-        className="max-h-[calc(100vh-2rem)] w-[340px] max-w-[calc(100vw-1.5rem)] overflow-y-auto p-3 text-xs"
+        className="w-[340px] max-w-(--radix-popover-content-available-width) max-h-(--radix-popover-content-available-height) overflow-y-auto overscroll-contain p-3 text-xs"
       >
         <div className="flex items-start justify-between gap-2">
           <div>
@@ -256,7 +256,7 @@ export function CloudTaskNetworkSelector({
         >
           <span className="font-medium text-foreground">Effective scope: </span>
           {isNonDefault
-            ? "Dedicated isolated sandbox for this task only"
+            ? "Dedicated isolated sandbox for this chat only (files stay in this chat, separate from your shared workspace)"
             : `Shared workspace default (${workspaceDefaultSummary(controller.workspacePolicy)})`}
           {(controller.cappedByWorkspace ||
             controller.cappedByManagedEgress) && (

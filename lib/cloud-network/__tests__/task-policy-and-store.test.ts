@@ -21,10 +21,14 @@ import {
 } from "../task-policy";
 import {
   acquirePendingTaskNetworkApproval,
+  cancelPendingTaskNetworkApprovalForRun,
   decidePendingTaskNetworkApproval,
+  deleteChatTaskNetworkState,
   readChatTaskNetworkStateStrict,
+  readPendingTaskNetworkApproval,
   recordTaskNetworkDecisionInChatState,
   saveChatTaskNetworkState,
+  updateChatTaskNetworkActiveSandbox,
 } from "../task-store";
 
 function createFakeRedis() {
@@ -49,6 +53,43 @@ function createFakeRedis() {
       return n;
     }),
     eval: jest.fn(async (script: string, keys: string[], args: string[]) => {
+      // updateChatTaskNetworkActiveSandbox
+      if (script.includes("ARGV[5] == 'true'")) {
+        const raw = kv.get(keys[0]);
+        if (!raw) return null;
+        const state = JSON.parse(raw);
+        if (state.userId !== args[0]) return null;
+        if (args[1]) {
+          state.activeSandboxId = args[1];
+          if (args[2]) state.activeSandboxCluster = args[2];
+          else delete state.activeSandboxCluster;
+          if (args[3]) state.activeSandboxRegion = args[3];
+          else delete state.activeSandboxRegion;
+        } else {
+          delete state.activeSandboxId;
+          delete state.activeSandboxCluster;
+          delete state.activeSandboxRegion;
+        }
+        if (args[4] === "true") state.verified = true;
+        else if (args[4] === "false") state.verified = false;
+        state.updatedAtMs = Number(args[5]);
+        const encoded = JSON.stringify(state);
+        kv.set(keys[0], encoded);
+        return encoded;
+      }
+      // cancelPendingTaskNetworkApprovalForRun
+      if (script.includes("cur.status = 'canceled'")) {
+        const raw = kv.get(keys[0]);
+        if (!raw) return null;
+        const cur = JSON.parse(raw);
+        if (cur.userId !== args[0] || cur.status !== "pending") return null;
+        if (args[1] && cur.runId !== args[1]) return null;
+        cur.status = "canceled";
+        cur.decidedAtMs = Number(args[2]);
+        const encoded = JSON.stringify(cur);
+        kv.set(keys[0], encoded);
+        return encoded;
+      }
       // recordTaskNetworkDecisionInChatState
       if (script.includes("approvedDestinations")) {
         const raw = kv.get(keys[0]);
@@ -210,6 +251,12 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
     );
     expect(internetNet.allowOut).toEqual([]);
     expect(internetNet.denyOut).toEqual([...MANDATORY_DENY_OUT].sort());
+    // E2B rejects 0.0.0.0/8 in denyOut, so it is omitted from provider denyOut
+    // while still blocked during user allowlist validation.
+    expect(internetNet.denyOut).not.toContain("0.0.0.0/8");
+    expect(internetNet.denyOut).toHaveLength(8);
+    expect(cidrOverlapsMandatoryDeny("0.0.0.0/8")).toBe(true);
+    expect(() => normalizeTaskDestination("0.0.0.0/8")).toThrow();
     expect(internetNet.exposeLocalhostPorts).toBe(false);
 
     const askInitial = desiredTaskE2BNetwork(
@@ -360,5 +407,59 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
       nowMs: 26_000,
     });
     expect(dup.kind).toBe("already_decided");
+
+    // Persist and clear activeSandboxId atomically without losing approvals.
+    const bound = await updateChatTaskNetworkActiveSandbox({
+      chatId: "chat-1",
+      userId: "user-1",
+      sandboxId: "sbx-chat-1",
+      cluster: "eu",
+      region: "eu-central-1",
+      verified: true,
+      nowMs: 27_000,
+    });
+    expect(bound?.activeSandboxId).toBe("sbx-chat-1");
+    expect(bound?.activeSandboxCluster).toBe("eu");
+    expect(bound?.activeSandboxRegion).toBe("eu-central-1");
+    expect(bound?.approvedDestinations).toEqual(["api.example.com"]);
+
+    // Canceling a pending approval for a stopped run blocks late decisions.
+    expect(
+      await acquirePendingTaskNetworkApproval({
+        requestId: "req-cancel",
+        tokenId: "tok-cancel",
+        chatId: "chat-1",
+        userId: "user-1",
+        runId: "run-stop",
+        taskKey: taskKey1,
+        destination: "late.example.com",
+        destinationKind: "hostname",
+        reason: "Wait for user",
+        status: "pending",
+        createdAtMs: 30_000,
+        expiresAtMs: 40_000,
+      }),
+    ).toBe("acquired");
+    const canceled = await cancelPendingTaskNetworkApprovalForRun({
+      chatId: "chat-1",
+      userId: "user-1",
+      runId: "run-stop",
+      nowMs: 31_000,
+    });
+    expect(canceled?.status).toBe("canceled");
+    expect(canceled?.tokenId).toBe("tok-cancel");
+    const lateApprove = await decidePendingTaskNetworkApproval({
+      chatId: "chat-1",
+      userId: "user-1",
+      requestId: "req-cancel",
+      decision: "approved",
+      nowMs: 32_000,
+    });
+    expect(lateApprove.kind).toBe("already_decided");
+
+    // Deleting chat state removes both chat policy and pending keys.
+    await deleteChatTaskNetworkState("chat-1");
+    expect(await readChatTaskNetworkStateStrict("chat-1")).toBeNull();
+    expect(await readPendingTaskNetworkApproval("chat-1")).toBeNull();
   });
 });

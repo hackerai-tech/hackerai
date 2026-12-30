@@ -112,6 +112,33 @@ export function isCloudSandbox(sandbox: AnySandbox | null): sandbox is Sandbox {
   return isE2BSandbox(sandbox);
 }
 
+const workerFileRelaySandboxes = new WeakSet<object>();
+
+/**
+ * Mark an E2B sandbox whose outbound network policy blocks or restricts direct
+ * S3 transfers (for example Offline, Restricted, or Ask-before-connecting
+ * isolated tasks) so attachments and generated files relay through the worker
+ * over E2B's control/filesystem API instead of running curl inside the VM.
+ */
+export function markE2BSandboxRequiresWorkerFileRelay(
+  sandbox: AnySandbox | null | undefined,
+  required = true,
+): void {
+  if (!sandbox || typeof sandbox !== "object") return;
+  if (required) {
+    workerFileRelaySandboxes.add(sandbox);
+  } else {
+    workerFileRelaySandboxes.delete(sandbox);
+  }
+}
+
+export function shouldUseWorkerFileRelayForSandbox(
+  sandbox: AnySandbox | null | undefined,
+): boolean {
+  if (!sandbox || typeof sandbox !== "object") return false;
+  return workerFileRelaySandboxes.has(sandbox);
+}
+
 export function getCloudSandboxProviderForInstance(
   sandbox: AnySandbox | null,
 ): CloudSandboxProvider | null {

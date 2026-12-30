@@ -210,6 +210,10 @@ export const createRequestNetworkAccessTool = (
 
         const waitResult =
           await wait.forToken<NetworkApprovalWaitResult>(token);
+        if (leaseSuspended) {
+          leaseSuspended = false;
+          options.onWaitResume?.();
+        }
         if (options.signal?.aborted) {
           await decidePendingTaskNetworkApproval({
             chatId: context.chatId,

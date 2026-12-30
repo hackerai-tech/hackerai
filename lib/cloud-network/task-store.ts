@@ -55,6 +55,8 @@ export type StoredChatTaskNetworkState = {
   locked: boolean;
   verified: boolean;
   activeSandboxId?: string;
+  activeSandboxCluster?: E2BCluster;
+  activeSandboxRegion?: TriggerRunRegion;
   updatedAtMs: number;
 };
 
@@ -75,6 +77,10 @@ const storedChatStateSchema = z
     locked: z.boolean(),
     verified: z.boolean(),
     activeSandboxId: z.string().min(1).optional(),
+    activeSandboxCluster: z.enum(["us", "eu"]).optional(),
+    activeSandboxRegion: z
+      .enum(["us-east-1", "us-west-2", "eu-central-1"])
+      .optional(),
     updatedAtMs: z.number().int().nonnegative(),
   })
   .strict();
@@ -237,7 +243,13 @@ export async function recordTaskNetworkDecisionInChatState(args: {
      end
      local activeField = ''
      if type(state.activeSandboxId) == 'string' and #state.activeSandboxId > 0 then
-       activeField = ',"activeSandboxId":' .. cjson.encode(state.activeSandboxId)
+       activeField = activeField .. ',"activeSandboxId":' .. cjson.encode(state.activeSandboxId)
+     end
+     if type(state.activeSandboxCluster) == 'string' and #state.activeSandboxCluster > 0 then
+       activeField = activeField .. ',"activeSandboxCluster":' .. cjson.encode(state.activeSandboxCluster)
+     end
+     if type(state.activeSandboxRegion) == 'string' and #state.activeSandboxRegion > 0 then
+       activeField = activeField .. ',"activeSandboxRegion":' .. cjson.encode(state.activeSandboxRegion)
      end
      local encoded = '{'
        .. '"userId":' .. cjson.encode(state.userId)
@@ -261,6 +273,135 @@ export async function recordTaskNetworkDecisionInChatState(args: {
   if (!raw) return null;
   const parsed = storedChatStateSchema.safeParse(parseJson(raw));
   return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Atomically bind or clear the persisted isolated task sandbox ID (plus its
+ * cluster and region) on this chat's task-network record so subsequent turns
+ * and post-pause reconnects resume the same chat sandbox without overwriting
+ * concurrent approval decisions.
+ */
+export async function updateChatTaskNetworkActiveSandbox(args: {
+  chatId: string;
+  userId: string;
+  sandboxId: string | null;
+  cluster?: E2BCluster;
+  region?: TriggerRunRegion;
+  verified?: boolean;
+  nowMs?: number;
+}): Promise<StoredChatTaskNetworkState | null> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Task network store unavailable");
+  const nowMs = args.nowMs ?? Date.now();
+  const raw = await redis.eval(
+    `local raw = redis.call('GET', KEYS[1])
+     if not raw then return nil end
+     local ok, state = pcall(cjson.decode, raw)
+     if not ok or type(state) ~= 'table' or state.userId ~= ARGV[1] then
+       return nil
+     end
+     local function encode_array(v)
+       if type(v) ~= 'table' or #v == 0 then return '[]' end
+       return cjson.encode(v)
+     end
+     local updatedAtMs = tonumber(ARGV[6])
+     if not updatedAtMs or type(state.policy) ~= 'table' or type(state.workspacePolicySnapshot) ~= 'table' then
+       return nil
+     end
+     local verified = state.verified and true or false
+     if ARGV[5] == 'true' then verified = true
+     elseif ARGV[5] == 'false' then verified = false end
+     local activeField = ''
+     if ARGV[2] ~= '' then
+       activeField = activeField .. ',"activeSandboxId":' .. cjson.encode(ARGV[2])
+       if ARGV[3] ~= '' then
+         activeField = activeField .. ',"activeSandboxCluster":' .. cjson.encode(ARGV[3])
+       end
+       if ARGV[4] ~= '' then
+         activeField = activeField .. ',"activeSandboxRegion":' .. cjson.encode(ARGV[4])
+       end
+     end
+     local encoded = '{'
+       .. '"userId":' .. cjson.encode(state.userId)
+       .. ',"chatId":' .. cjson.encode(state.chatId)
+       .. ',"taskKey":' .. cjson.encode(state.taskKey)
+       .. ',"policy":{"mode":' .. cjson.encode(state.policy.mode) .. ',"allow":' .. encode_array(state.policy.allow) .. '}'
+       .. ',"workspacePolicySnapshot":{"mode":' .. cjson.encode(state.workspacePolicySnapshot.mode) .. ',"allow":' .. encode_array(state.workspacePolicySnapshot.allow) .. '}'
+       .. ',"approvedDestinations":' .. encode_array(state.approvedDestinations)
+       .. ',"deniedDestinations":' .. encode_array(state.deniedDestinations)
+       .. ',"explicitSelection":' .. (state.explicitSelection and 'true' or 'false')
+       .. ',"locked":' .. (state.locked and 'true' or 'false')
+       .. ',"verified":' .. (verified and 'true' or 'false')
+       .. activeField
+       .. ',"updatedAtMs":' .. string.format('%.0f', updatedAtMs)
+       .. '}'
+     redis.call('SET', KEYS[1], encoded)
+     return encoded`,
+    [cloudTaskNetworkChatKey(args.chatId)],
+    [
+      args.userId,
+      args.sandboxId ?? "",
+      args.sandboxId ? (args.cluster ?? "") : "",
+      args.sandboxId ? (args.region ?? "") : "",
+      args.verified === undefined ? "" : String(args.verified),
+      String(nowMs),
+    ],
+  );
+  if (!raw) return null;
+  const parsed = storedChatStateSchema.safeParse(parseJson(raw));
+  return parsed.success ? parsed.data : null;
+}
+
+/**
+ * Atomically cancel any still-pending Ask approval for this chat (optionally
+ * scoped to one runId) when a run stops or a chat is deleted so a late Allow
+ * click cannot succeed afterward.
+ */
+export async function cancelPendingTaskNetworkApprovalForRun(args: {
+  chatId: string;
+  userId: string;
+  runId?: string;
+  nowMs?: number;
+}): Promise<PendingTaskNetworkApproval | null> {
+  const redis = createRedisClient();
+  if (!redis) return null;
+  const nowMs = args.nowMs ?? Date.now();
+  const raw = await redis.eval(
+    `local raw = redis.call('GET', KEYS[1])
+     if not raw then return nil end
+     local ok, cur = pcall(cjson.decode, raw)
+     if not ok or type(cur) ~= 'table' or cur.userId ~= ARGV[1] or cur.status ~= 'pending' then
+       return nil
+     end
+     if ARGV[2] ~= '' and cur.runId ~= ARGV[2] then
+       return nil
+     end
+     cur.status = 'canceled'
+     cur.decidedAtMs = tonumber(ARGV[3])
+     local encoded = cjson.encode(cur)
+     redis.call('SET', KEYS[1], encoded, 'EX', tonumber(ARGV[4]))
+     return encoded`,
+    [cloudTaskNetworkPendingKey(args.chatId)],
+    [
+      args.userId,
+      args.runId ?? "",
+      String(nowMs),
+      String(PENDING_APPROVAL_TTL_SECONDS),
+    ],
+  );
+  if (!raw) return null;
+  const parsed = pendingApprovalSchema.safeParse(parseJson(raw));
+  return parsed.success ? parsed.data : null;
+}
+
+export async function deleteChatTaskNetworkState(
+  chatId: string,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) return;
+  await redis
+    .del(cloudTaskNetworkChatKey(chatId), cloudTaskNetworkPendingKey(chatId))
+    .catch(() => {});
 }
 
 export async function readPendingTaskNetworkApproval(

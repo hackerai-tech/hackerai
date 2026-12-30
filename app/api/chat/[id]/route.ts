@@ -9,6 +9,7 @@ import {
   closeAgentApprovalSession,
 } from "@/lib/api/agent-approval-session";
 import { cancelSubagentsForChatDeletion } from "@/lib/db/subagents";
+import { isTaskNetworkStoreConfigured } from "@/lib/cloud-network/task-store";
 
 export const maxDuration = 30;
 const MAX_DELETE_SNAPSHOT_ATTEMPTS = 3;
@@ -76,6 +77,13 @@ export async function DELETE(
         expectedApprovalSessionId: approvalSessionId ?? null,
       });
       if (deleteResult !== "stale") {
+        if (isTaskNetworkStoreConfigured()) {
+          await import("@/lib/ai/tools/utils/isolated-task-sandbox")
+            .then(({ cleanupIsolatedTaskStateForDeletedChat }) =>
+              cleanupIsolatedTaskStateForDeletedChat({ chatId, userId }),
+            )
+            .catch(() => undefined);
+        }
         return NextResponse.json(
           {
             accepted: true,
