@@ -122,6 +122,7 @@ describe.each(["src/session.ts", "dist/esm/session.js"])(
       sessions: Record<string, object>,
       sdk: jest.Mock,
       validTokens: string[] = [],
+      requestHeaders?: Record<string, string>,
     ) {
       const unexpected = (name: string) => () => {
         throw new Error(`Unexpected call to ${name}`);
@@ -143,7 +144,9 @@ describe.each(["src/session.ts", "dist/esm/session.js"])(
         },
         "next/headers": {
           cookies: unexpected("cookies"),
-          headers: unexpected("headers"),
+          headers: requestHeaders
+            ? async () => new Headers(requestHeaders)
+            : unexpected("headers"),
         },
         "next/navigation": { redirect: unexpected("redirect") },
         "next/server": {},
@@ -231,7 +234,11 @@ describe.each(["src/session.ts", "dist/esm/session.js"])(
         Headers,
         URL,
       });
-      return { updateSession: exports.updateSession, sealData };
+      return {
+        updateSession: exports.updateSession,
+        withAuth: exports.withAuth,
+        sealData,
+      };
     }
 
     const request = (cookie: string) => ({
@@ -444,6 +451,39 @@ describe.each(["src/session.ts", "dist/esm/session.js"])(
       expect(outcome.result.authorizationUrl).toBeUndefined();
       expect(outcome.result.headers.getSetCookie()).toEqual([]);
       expect(outcome.result.headers.get("x-workos-session")).toBe("cookie");
+    });
+
+    describe("reading the forwarded session", () => {
+      const endedSecondsAgo = (seconds: number) =>
+        jwt({ sid: "session_1", iat: now - 7200, exp: now - seconds });
+
+      const readSession = (session: object) =>
+        loadSession({ sealed: session }, jest.fn(), [], {
+          "x-workos-middleware": "true",
+          "x-workos-session": "sealed",
+        }).withAuth();
+
+      it.each([
+        ["current", freshToken],
+        ["that ended during a slow render", endedSecondsAgo(20)],
+      ])("returns the user for an access token %s", async (_case, token) => {
+        await expect(
+          readSession({ accessToken: token, user }),
+        ).resolves.toMatchObject({ user, accessToken: token });
+      });
+
+      it.each([
+        ["ended", { accessToken: staleToken, user }],
+        ["just past the allowance", { accessToken: endedSecondsAgo(90), user }],
+        ["without an expiry", { accessToken: jwt({ sid: "s" }), user }],
+        ["unreadable", { accessToken: "not-a-token", user }],
+        ["missing", {}],
+      ])(
+        "is signed out when the access token is %s",
+        async (_case, session) => {
+          await expect(readSession(session)).resolves.toEqual({ user: null });
+        },
+      );
     });
 
     describe("through AuthKit's bounded WorkOS client", () => {
