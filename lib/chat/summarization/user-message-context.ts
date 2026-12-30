@@ -1,14 +1,48 @@
-import type { UIMessage } from "ai";
+import type { ModelMessage, UIMessage } from "ai";
 import { safeCountTokens, truncateContent } from "@/lib/token-utils";
-import { AGENT_RESUME_PREAMBLE } from "./prompts";
+import { isAgentSteerPart } from "@/lib/chat/agent-steer";
+import { isCompactPlaceholderOutput } from "@/lib/chat/compaction/storage-compaction";
+import { isContextSummaryText } from "./prompts";
 import { isRetainedTailProjection } from "./retained-tail";
 
 const START = "<preserved_user_message>";
 const END = "</preserved_user_message>";
-const CONTEXT_PATTERN =
-  /<preserved_user_message>[\s\S]*?<\/preserved_user_message>/g;
 export const USER_MESSAGE_CONTEXT_MAX_TOKENS = 1_024;
 const MAX_USER_QUOTES = 8;
+
+const findLastContextBlock = (text: string): string | undefined => {
+  let lastBlock: string | undefined;
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(START, pos);
+    if (start < 0) break;
+    const end = text.indexOf(END, start + START.length);
+    if (end < 0) break;
+    lastBlock = text.slice(start, end + END.length);
+    pos = end + END.length;
+  }
+  return lastBlock;
+};
+
+const stripContextBlocks = (text: string): string => {
+  let result = "";
+  let pos = 0;
+  while (pos < text.length) {
+    const start = text.indexOf(START, pos);
+    if (start < 0) {
+      result += text.slice(pos);
+      break;
+    }
+    const end = text.indexOf(END, start + START.length);
+    if (end < 0) {
+      result += text.slice(pos);
+      break;
+    }
+    result += text.slice(pos, start);
+    pos = end + END.length;
+  }
+  return result;
+};
 
 type PreservedUserMessage = {
   messageId: string;
@@ -21,11 +55,71 @@ type UserContext = PreservedUserMessage & {
   omittedMessages?: true;
 };
 
+type AuthoredEntry = {
+  id: string;
+  text: string;
+  isProjectedTail: boolean;
+  fromUserMessage: boolean;
+};
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+
+const isServerGeneratedContinuation = (message: UIMessage): boolean =>
+  message.id.startsWith("goal-continue:") ||
+  (message.metadata as { isAutoContinue?: unknown } | undefined)
+    ?.isAutoContinue === true;
+
+const extractWaitForUserReply = (output: unknown): string | undefined => {
+  if (isCompactPlaceholderOutput(output)) return undefined;
+  let value = asRecord(output);
+  if (!value) return undefined;
+  if (value.type === "json") {
+    if (isCompactPlaceholderOutput(value.value)) return undefined;
+    value = asRecord(value.value);
+  } else if (value.type === "text" && typeof value.value === "string") {
+    if (isCompactPlaceholderOutput(value.value)) return undefined;
+    try {
+      value = asRecord(JSON.parse(value.value));
+    } catch {
+      return undefined;
+    }
+  }
+  if (!value || value.success === false) return undefined;
+  return typeof value.reply === "string" && value.reply.trim()
+    ? value.reply
+    : undefined;
+};
+
+const waitForUserQuoteId = (
+  messageId: string,
+  toolCallId: unknown,
+  partIndex: number,
+): string =>
+  typeof toolCallId === "string" && toolCallId.length > 0
+    ? `wait:${toolCallId}`
+    : `${messageId}:wait:${partIndex}`;
+
 const messageText = (message: UIMessage): string =>
   message.parts
     .filter((part) => part.type === "text")
     .map((part) => part.text)
     .join("\n");
+
+const modelMessageText = (message: ModelMessage): string =>
+  typeof message.content === "string"
+    ? message.content
+    : Array.isArray(message.content)
+      ? message.content
+          .filter(
+            (part): part is Extract<typeof part, { type: "text" }> =>
+              part.type === "text",
+          )
+          .map((part) => part.text)
+          .join("\n")
+      : "";
 
 const renderContext = (message: UserContext): string => {
   // Escape delimiters inside quoted user text so they cannot terminate the block.
@@ -46,21 +140,14 @@ const renderContext = (message: UserContext): string => {
 const getSummaryMessage = (messages: UIMessage[]): UIMessage | undefined => {
   const first = messages[0];
   if (!first) return undefined;
-  const text = messageText(first);
-  return (text.startsWith("<context_summary>\n") ||
-    text.startsWith(`${AGENT_RESUME_PREAMBLE}<context_summary>\n`)) &&
-    text.includes("</context_summary>")
-    ? first
-    : undefined;
+  return isContextSummaryText(messageText(first)) ? first : undefined;
 };
 
-const readPreservedMessage = (
-  messages: UIMessage[],
+const readPreservedMessageFromText = (
+  text: string,
 ): UserContext | undefined => {
-  const summary = getSummaryMessage(messages);
-  if (!summary) return undefined;
-  const blocks = messageText(summary).match(CONTEXT_PATTERN);
-  const block = blocks?.at(-1);
+  if (!isContextSummaryText(text)) return undefined;
+  const block = findLastContextBlock(text);
   if (!block) return undefined;
   const jsonLine = block.split("\n").at(-2);
   if (!jsonLine) return undefined;
@@ -105,50 +192,152 @@ const readPreservedMessage = (
   }
 };
 
-/** Keep source quotes within one shared budget, preserving the oldest anchor and recent corrections. */
-export const buildUserMessageContext = (messages: UIMessage[]): string => {
-  const previous = readPreservedMessage(messages);
+const readPreservedMessage = (
+  messages: UIMessage[],
+): UserContext | undefined => {
   const summary = getSummaryMessage(messages);
-  const quotes: PreservedUserMessage[] = previous
+  return summary
+    ? readPreservedMessageFromText(messageText(summary))
+    : undefined;
+};
+
+const collectUiAuthoredEntries = (
+  messages: UIMessage[],
+  summary: UIMessage | undefined,
+): AuthoredEntry[] => {
+  const entries: AuthoredEntry[] = [];
+  for (const message of messages) {
+    if (message === summary) continue;
+    if (message.role === "user") {
+      if (isServerGeneratedContinuation(message)) continue;
+      entries.push({
+        id: message.id,
+        text: messageText(message),
+        isProjectedTail: isRetainedTailProjection(message),
+        fromUserMessage: true,
+      });
+      continue;
+    }
+    if (message.role !== "assistant") continue;
+    for (const [partIndex, part] of (message.parts ?? []).entries()) {
+      if (isAgentSteerPart(part)) {
+        if (part.data.text.trim()) {
+          entries.push({
+            id: `steer:${part.data.id}`,
+            text: part.data.text,
+            isProjectedTail: false,
+            fromUserMessage: false,
+          });
+        }
+        continue;
+      }
+      const candidate = asRecord(part);
+      const isWaitTool =
+        candidate?.type === "tool-wait_for_user" ||
+        (candidate?.type === "dynamic-tool" &&
+          candidate.toolName === "wait_for_user");
+      if (isWaitTool && candidate.state === "output-available") {
+        const reply = extractWaitForUserReply(candidate.output);
+        if (reply) {
+          entries.push({
+            id: waitForUserQuoteId(message.id, candidate.toolCallId, partIndex),
+            text: reply,
+            isProjectedTail: false,
+            fromUserMessage: false,
+          });
+        }
+      }
+    }
+  }
+  return entries;
+};
+
+/** Keep source quotes within one shared budget, preserving the oldest anchor and recent corrections. */
+export const buildUserMessageContext = (
+  messages: UIMessage[],
+  modelMessages: ModelMessage[] = [],
+): string => {
+  const summary = getSummaryMessage(messages);
+  const modelFirstText =
+    modelMessages.length > 0 ? modelMessageText(modelMessages[0]) : "";
+  const modelPrevious = modelFirstText
+    ? readPreservedMessageFromText(modelFirstText)
+    : undefined;
+  // A rolling in-run checkpoint in modelMessages[0] is newer than the static
+  // start-of-run UI history and already incorporates its quotes and omissions.
+  const useModelCheckpointBaseline =
+    modelPrevious !== undefined &&
+    (!summary || modelFirstText !== messageText(summary));
+  const baseline = useModelCheckpointBaseline
+    ? modelPrevious
+    : readPreservedMessage(messages);
+  const quotes: PreservedUserMessage[] = baseline
     ? [
-        ...(previous.earlierMessages ?? []),
+        ...(baseline.earlierMessages ?? []),
         {
-          messageId: previous.messageId,
-          text: previous.text,
-          truncated: previous.truncated,
+          messageId: baseline.messageId,
+          text: baseline.text,
+          truncated: baseline.truncated,
         },
       ]
     : [];
-  let omittedMessages = previous?.omittedMessages === true;
-  const previousLatestIndex = previous
-    ? messages.findIndex((message) => message.id === previous.messageId)
-    : -1;
-  for (const [messageIndex, message] of messages.entries()) {
-    if (
-      message.role !== "user" ||
-      message === summary ||
-      (message.metadata as { isAutoContinue?: boolean } | undefined)
-        ?.isAutoContinue
-    )
-      continue;
-    const index = quotes.findIndex((quote) => quote.messageId === message.id);
-    // A projected tail cannot replace a fuller source quote, including an older one.
-    if (index >= 0 && isRetainedTailProjection(message)) continue;
-    // Older tail messages may have been deliberately omitted from the checkpoint.
-    if (index < 0 && messageIndex < previousLatestIndex) continue;
-    const text = messageText(message);
-    if (!text.trim()) {
-      // An edited file-only message removes its old text, but a new attachment
-      // must not erase the scope established by preceding user messages.
-      if (index >= 0) quotes.splice(index, 1);
-      continue;
-    }
-    const quote = { messageId: message.id, text, truncated: false };
-    if (index >= 0) quotes[index] = quote;
-    else quotes.push(quote);
+  let omittedMessages = baseline?.omittedMessages === true;
+  const pushBounded = (quote: PreservedUserMessage) => {
+    quotes.push(quote);
     if (quotes.length > MAX_USER_QUOTES) {
       quotes.splice(1, 1);
       omittedMessages = true;
+    }
+  };
+  const entries = collectUiAuthoredEntries(messages, summary);
+  const seenUiEntryIds = new Set(entries.map((entry) => entry.id));
+  if (!useModelCheckpointBaseline) {
+    const previousLatestIndex = baseline
+      ? entries.findIndex((entry) => entry.id === baseline.messageId)
+      : -1;
+    for (const [entryIndex, entry] of entries.entries()) {
+      const index = quotes.findIndex((quote) => quote.messageId === entry.id);
+      // A projected tail cannot replace a fuller source quote, including an older one.
+      if (index >= 0 && entry.isProjectedTail) continue;
+      // Older tail messages may have been deliberately omitted from the checkpoint.
+      if (index < 0 && entryIndex < previousLatestIndex) continue;
+      if (!entry.text.trim()) {
+        // An edited file-only message removes its old text, but a new attachment
+        // must not erase the scope established by preceding user messages.
+        if (entry.fromUserMessage && index >= 0) quotes.splice(index, 1);
+        continue;
+      }
+      const quote = { messageId: entry.id, text: entry.text, truncated: false };
+      if (index >= 0) quotes[index] = quote;
+      else pushBounded(quote);
+    }
+  }
+  if (modelMessages.length > 0) {
+    const modelWaitEntries: Array<{ id: string; text: string }> = [];
+    for (const message of modelMessages) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (part.type !== "tool-result" || part.toolName !== "wait_for_user")
+          continue;
+        if (typeof part.toolCallId !== "string" || !part.toolCallId.length)
+          continue;
+        const reply = extractWaitForUserReply(part.output);
+        if (!reply) continue;
+        modelWaitEntries.push({ id: `wait:${part.toolCallId}`, text: reply });
+      }
+    }
+    const modelPreviousLatestIndex = modelPrevious
+      ? modelWaitEntries.findIndex(
+          (entry) => entry.id === modelPrevious.messageId,
+        )
+      : -1;
+    for (const [entryIndex, entry] of modelWaitEntries.entries()) {
+      if (seenUiEntryIds.has(entry.id)) continue;
+      const index = quotes.findIndex((quote) => quote.messageId === entry.id);
+      if (index < 0 && entryIndex < modelPreviousLatestIndex) continue;
+      const quote = { messageId: entry.id, text: entry.text, truncated: false };
+      if (index >= 0) quotes[index] = quote;
+      else pushBounded(quote);
     }
   }
   if (!quotes.length) return "";
@@ -191,4 +380,4 @@ export const buildUserMessageContext = (messages: UIMessage[]): string => {
 export const appendUserMessageContext = (
   summary: string,
   context: string,
-): string => summary.replace(CONTEXT_PATTERN, "").trimEnd() + context;
+): string => stripContextBlocks(summary).trimEnd() + context;

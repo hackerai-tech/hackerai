@@ -2323,6 +2323,7 @@ export const agentLongTask = task({
         goalContinuationMessage = {
           id: `goal-continue:${ctx.run.id}`,
           role: "user",
+          metadata: { isAutoContinue: true },
           parts: [
             {
               type: "text",

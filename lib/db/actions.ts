@@ -2420,6 +2420,7 @@ export async function getMessagesByChatId({
                 {
                   budgetTokens: budgetForMessages,
                   fileTokens: fileTokensFromLoop,
+                  preserveStepStarts: true,
                 },
               );
 
@@ -2436,6 +2437,7 @@ export async function getMessagesByChatId({
                   {
                     budgetTokens: budgetForMessages,
                     fileTokens: fileTokensFromLoop,
+                    preserveStepStarts: true,
                   },
                 );
               }

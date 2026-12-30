@@ -44,6 +44,7 @@ import {
   AGENT_SUMMARIZATION_PROMPT,
   ASK_SUMMARIZATION_PROMPT,
   INCREMENTAL_SUMMARIZATION_INSTRUCTIONS,
+  isContextSummaryText,
 } from "./prompts";
 import { buildTodoContext } from "../todo-context";
 import type { RetainedTailMetadata } from "./retained-tail";
@@ -808,13 +809,11 @@ export const boundModelMessagesForSummarization = (
     SUMMARY_PRIOR_CHECKPOINT_MAX_TOKENS,
     Math.floor(maxInputTokens / 2),
   );
-  const priorCheckpoint =
-    firstText.startsWith("<context_summary>\n") &&
-    firstText.includes("</context_summary>")
-      ? estimateSummaryInputTokens([first]) <= checkpointBudget
-        ? [first]
-        : fallbackSummaryInputMessages([first], checkpointBudget)
-      : [];
+  const priorCheckpoint = isContextSummaryText(firstText)
+    ? estimateSummaryInputTokens([first]) <= checkpointBudget
+      ? [first]
+      : fallbackSummaryInputMessages([first], checkpointBudget)
+    : [];
   const source = priorCheckpoint.length > 0 ? messages.slice(1) : messages;
   const remainingBudget =
     maxInputTokens -
