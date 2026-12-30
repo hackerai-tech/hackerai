@@ -1,6 +1,8 @@
 import { Sandbox } from "@e2b/code-interpreter";
 import { api } from "@/convex/_generated/api";
+import { isEvidenceHoldError } from "@/convex/lib/evidenceHolds";
 import { getConvexClient } from "@/lib/db/convex-client";
+import { claimEvidenceDeletion } from "@/lib/evidence-holds";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import { isExpectedMissingResourceCleanupError } from "@/lib/utils/cleanup-errors";
@@ -16,9 +18,11 @@ import {
   CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET,
   claimBackupAssignmentOnce,
   clearAllUserBackupKeys,
+  deferExpiryZsetMember,
   evaluateCloudBackupsFlagDecision,
   getActiveVerifiedBackups,
   listUserBackupRecords,
+  listUserBackupRecordsStrict,
   markBackupRecordPendingDelete,
   markPostFailureTaskCompleted,
   markRestoredCopyTaskCompleted,
@@ -40,10 +44,14 @@ import {
 const DELETE_TIMEOUT_MS = 30_000;
 const DEFAULT_SWEEP_LIMIT = 100;
 const TIMEOUT_WINDOW_SECONDS = 2 * 60 * 60;
+const HOLD_RETRY_DEFER_MS = 60 * 60 * 1000;
+const FAILURE_RETRY_DEFER_MS = 15 * 60 * 1000;
 
 async function isHeldAccount(userId: string): Promise<boolean> {
   const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
-  if (!serviceKey) return false;
+  // Fail closed when backend hold verification cannot run: never delete
+  // irreversible snapshots without confirming no evidence hold is active.
+  if (!serviceKey) return true;
   try {
     return Boolean(
       await getConvexClient().query(api.evidenceHolds.isHeldForBackend, {
@@ -92,7 +100,7 @@ export async function deleteSingleUserBackup(args: {
   backupId: string;
   reason?: "user_requested" | "expired";
 }): Promise<{ deleted: boolean }> {
-  const records = await listUserBackupRecords(args.userId);
+  const records = await listUserBackupRecordsStrict(args.userId);
   const target = records.find(
     (item) =>
       item.backupId === args.backupId &&
@@ -126,13 +134,14 @@ export async function deleteSingleUserBackup(args: {
  *
  * Strictly isolated from HAC-204 incident snapshots and abuse containment
  * snapshots: only deletes snapshots recorded in `cloud_workspace_backups:v1`
- * whose name matches `hac-wsb-*`.
+ * whose name matches `hac-wsb-*`. Uses strict reading so transient Redis read
+ * failures never wipe backup references or report clean deletion.
  */
 export async function deleteAllCloudWorkspaceBackupsForUser(
   userId: string,
   options: { permanent?: boolean } = {},
 ): Promise<{ deleted: number; failed: number }> {
-  const records = await listUserBackupRecords(userId);
+  const records = await listUserBackupRecordsStrict(userId);
   let deleted = 0;
   let failed = 0;
 
@@ -169,7 +178,9 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
 /**
  * Scheduled hourly sweep that expires automatic backups past their 30-day
  * retention window and retries orphaned `pending_delete` snapshots.
- * Respects account evidence holds.
+ * Respects account evidence holds with an atomic deletion claim around each
+ * snapshot deletion, and defers held/failing entries in the ZSET so later
+ * unrelated expired backups always make progress.
  */
 export async function sweepExpiredAndOrphanBackups(
   options: { nowMs?: number; limit?: number } = {},
@@ -214,10 +225,27 @@ export async function sweepExpiredAndOrphanBackups(
     }
     if (held) {
       skippedHeld += 1;
+      await deferExpiryZsetMember(
+        userId,
+        backupId,
+        nowMs + HOLD_RETRY_DEFER_MS,
+      );
       continue;
     }
 
-    const records = await listUserBackupRecords(userId);
+    let records: WorkspaceBackupRecord[];
+    try {
+      records = await listUserBackupRecordsStrict(userId);
+    } catch {
+      failed += 1;
+      await deferExpiryZsetMember(
+        userId,
+        backupId,
+        nowMs + FAILURE_RETRY_DEFER_MS,
+      );
+      continue;
+    }
+
     const target = records.find((item) => item.backupId === backupId);
     if (!target) {
       await redis
@@ -227,6 +255,30 @@ export async function sweepExpiredAndOrphanBackups(
     }
 
     if (target.status !== "pending_delete" && target.expiresAtMs > nowMs) {
+      await deferExpiryZsetMember(userId, backupId, target.expiresAtMs);
+      continue;
+    }
+
+    let claim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null = null;
+    try {
+      claim = await claimEvidenceDeletion(userId);
+    } catch (error) {
+      if (isEvidenceHoldError(error)) {
+        holdCache.set(userId, true);
+        skippedHeld += 1;
+        await deferExpiryZsetMember(
+          userId,
+          backupId,
+          nowMs + HOLD_RETRY_DEFER_MS,
+        );
+      } else {
+        failed += 1;
+        await deferExpiryZsetMember(
+          userId,
+          backupId,
+          nowMs + FAILURE_RETRY_DEFER_MS,
+        );
+      }
       continue;
     }
 
@@ -241,6 +293,13 @@ export async function sweepExpiredAndOrphanBackups(
       deleted += 1;
     } catch {
       failed += 1;
+      await deferExpiryZsetMember(
+        userId,
+        backupId,
+        nowMs + FAILURE_RETRY_DEFER_MS,
+      );
+    } finally {
+      await claim.release().catch(() => {});
     }
   }
 

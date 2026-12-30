@@ -69,6 +69,7 @@ export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
       },
       {
         delay: "20s",
+        region: args.region,
         idempotencyKey: snapshotName,
         idempotencyKeyTTL: "24h",
       },

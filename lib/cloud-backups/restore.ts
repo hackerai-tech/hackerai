@@ -6,6 +6,7 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
 import { reconcileActiveAgentRuns } from "@/lib/api/agent-run-reconciliation";
 import {
+  activityKeyFor,
   cloudRecoveryConsentKey,
   cloudRecoveryHistoryKey,
   cloudResumeFailureKey,
@@ -22,7 +23,7 @@ import {
 } from "@/lib/ai/tools/utils/cloud-workspace-sizing";
 import { DEFAULT_NETWORK_POLICY } from "@/lib/cloud-network/policy";
 import {
-  ensureCloudNetwork,
+  ensureCloudNetworkForOwnedSandbox,
   readNetworkSettings,
 } from "@/lib/cloud-network/service";
 import {
@@ -224,9 +225,53 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     sourceUnavailableAtRequest,
   };
 
-  const claim = await claimBackupRestore(args.userId, initialState);
+  const claim = await claimBackupRestore(
+    args.userId,
+    initialState,
+    startedAtMs,
+  );
   if (!claim.claimed) {
     if (claim.existing?.token === restoreToken) {
+      // Reconcile an interrupted same-token restore whose restored copy was
+      // already created and verified/paused before the final state write failed.
+      if (
+        claim.existing.status === "restoring" &&
+        claim.existing.restoredSandboxId
+      ) {
+        const reconciledInfo = await Sandbox.getInfo(
+          claim.existing.restoredSandboxId,
+          {
+            ...cluster.connectionOptions,
+            retries: 1,
+            requestTimeoutMs: VERIFY_TIMEOUT_MS,
+          },
+        ).catch(() => null);
+        if (
+          reconciledInfo &&
+          reconciledInfo.state === "paused" &&
+          reconciledInfo.metadata?.userID === args.userId &&
+          reconciledInfo.metadata?.workspaceCreationToken === restoreToken
+        ) {
+          const reconciledAtMs = Date.now();
+          const reconciledState: WorkspaceBackupRestoreState = {
+            ...claim.existing,
+            status: "verified",
+            updatedAtMs: reconciledAtMs,
+            restoredAtMs: claim.existing.restoredAtMs ?? reconciledAtMs,
+          };
+          await saveBackupRestoreState(args.userId, reconciledState);
+          await recordRestoredCopyLineage(args.userId, {
+            restoredSandboxId: claim.existing.restoredSandboxId,
+            restoreToken,
+            backupId: claim.existing.backupId,
+            region: claim.existing.region,
+            cluster: claim.existing.cluster,
+            voluntaryRestore: !claim.existing.sourceUnavailableAtRequest,
+            createdAtMs: reconciledAtMs,
+          });
+          return reconciledState;
+        }
+      }
       return claim.existing;
     }
     throw new BackupRestoreError(
@@ -234,6 +279,39 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       409,
       "Another workspace restore is already in progress. Wait for it to finish.",
     );
+  }
+
+  // If this claim replaced a stale interrupted restore that left an unverified
+  // copy behind, clean up the abandoned copy best-effort before creating a new one.
+  if (claim.replacedStale?.restoredSandboxId) {
+    const staleCluster = (() => {
+      try {
+        return getE2BClusterRouting(claim.replacedStale.region).createCluster;
+      } catch {
+        return null;
+      }
+    })();
+    if (staleCluster) {
+      const staleInfo = await Sandbox.getInfo(
+        claim.replacedStale.restoredSandboxId,
+        {
+          ...staleCluster.connectionOptions,
+          retries: 0,
+          requestTimeoutMs: 5_000,
+        },
+      ).catch(() => null);
+      if (
+        staleInfo &&
+        staleInfo.state === "running" &&
+        staleInfo.metadata?.userID === args.userId &&
+        staleInfo.metadata?.workspaceCreationToken === claim.replacedStale.token
+      ) {
+        await Sandbox.kill(claim.replacedStale.restoredSandboxId, {
+          ...staleCluster.connectionOptions,
+          requestTimeoutMs: 5_000,
+        }).catch(() => {});
+      }
+    }
   }
 
   trackBackupRestoreRequested({
@@ -341,6 +419,13 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       }),
     );
     restoredSandbox = created.sandbox;
+    // Persist the created sandbox ID while still `restoring` so an interrupted
+    // request or transient final-write error can safely reconcile the copy.
+    await saveBackupRestoreState(args.userId, {
+      ...initialState,
+      restoredSandboxId: restoredSandbox.sandboxId,
+      updatedAtMs: Date.now(),
+    }).catch(() => {});
   } catch {
     await failRestore(
       "create_failed",
@@ -364,7 +449,7 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       throw new Error("ownership_mismatch");
     }
 
-    await ensureCloudNetwork(
+    await ensureCloudNetworkForOwnedSandbox(
       restoredSandbox!,
       args.userId,
       cluster.cluster,
@@ -422,7 +507,21 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     restoredAtMs: verifiedAtMs,
   };
 
-  await saveBackupRestoreState(args.userId, verifiedState);
+  try {
+    await saveBackupRestoreState(args.userId, verifiedState);
+  } catch {
+    // One immediate retry for transient Redis blips before surfacing a clear
+    // retryable error; `restoredSandboxId` is already persisted for reconciliation.
+    try {
+      await saveBackupRestoreState(args.userId, verifiedState);
+    } catch {
+      throw new BackupRestoreError(
+        "verification_failed",
+        503,
+        "Your restored copy was created, but we could not save its status yet. Retry to finish.",
+      );
+    }
+  }
   await recordRestoredCopyLineage(args.userId, {
     restoredSandboxId: restoredSandbox!.sandboxId,
     restoreToken,
@@ -550,7 +649,10 @@ export async function switchToRestoredWorkspace(args: {
   const switchedAtMs = Date.now();
 
   const switched = await redis.eval(
-    `local consentRaw = redis.call('GET', KEYS[4])
+    `if redis.call('EXISTS', KEYS[7]) == 1 then
+       return -1
+     end
+     local consentRaw = redis.call('GET', KEYS[4])
      if consentRaw then
        local ok, consent = pcall(cjson.decode, consentRaw)
        if not ok or type(consent) ~= 'table' or consent.status == 'confirmed' or consent.status == 'executing' then
@@ -588,6 +690,7 @@ export async function switchToRestoredWorkspace(args: {
       cloudRecoveryConsentKey(args.userId),
       cloudResumeFailureKey(args.userId),
       cloudRecoveryHistoryKey(args.userId),
+      activityKeyFor(args.userId),
     ],
     [
       restore.region,
@@ -598,6 +701,13 @@ export async function switchToRestoredWorkspace(args: {
     ],
   );
 
+  if (switched === -1) {
+    throw new BackupSwitchError(
+      "active_tasks",
+      409,
+      "Recent Cloud workspace activity is still settling. Wait a moment and try again.",
+    );
+  }
   if (switched !== 1) {
     throw new BackupSwitchError(
       "switch_conflict",

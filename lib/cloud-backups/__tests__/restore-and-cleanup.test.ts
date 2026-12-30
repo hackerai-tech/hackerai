@@ -41,32 +41,33 @@ jest.mock("@/lib/ai/tools/utils/cloud-workspace-sizing", () => ({
   })),
 }));
 
-jest.mock("@/lib/cloud-network/service", () => ({
-  readNetworkSettings: jest.fn(async () => ({
-    policy: { mode: "restricted", allow: ["example.com"] },
-    revision: 2,
-    status: "applied",
+jest.mock("@/lib/evidence-holds", () => ({
+  claimEvidenceDeletion: jest.fn(async () => ({
+    release: jest.fn(async () => {}),
   })),
-  ensureCloudNetwork: jest.fn(async () => {}),
 }));
 
-jest.mock("@/lib/cloud-network/managed-egress", () => ({
-  resolveManagedEgress: jest.fn(() => null),
-  managedEgressForCluster: jest.fn(() => null),
-  desiredE2BNetwork: jest.fn((policy) => ({
-    allowOut: policy.mode === "restricted" ? policy.allow : undefined,
-    denyOut: policy.mode === "restricted" ? ["0.0.0.0/0"] : undefined,
-  })),
-}));
+jest.mock("@/lib/cloud-network/managed-egress", () => {
+  const actual = jest.requireActual("@/lib/cloud-network/managed-egress");
+  return {
+    ...actual,
+    resolveManagedEgress: jest.fn(() => null),
+    managedEgressForCluster: jest.fn(() => null),
+  };
+});
 
 import { Sandbox } from "@e2b/code-interpreter";
+import { ConvexError } from "convex/values";
+import { getFunctionName } from "convex/server";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { getConvexClient } from "@/lib/db/convex-client";
+import { claimEvidenceDeletion } from "@/lib/evidence-holds";
 import {
   getPostHogBooleanFlagDecisionForUser,
   phLogger,
 } from "@/lib/posthog/server";
 import {
+  activityKeyFor,
   cloudResumeFailureKey,
   cloudWorkspaceRegionKey,
   cloudWorkspaceSelectionHistoryKey,
@@ -75,6 +76,7 @@ import {
 import { hasUnrecognizedWorkspaceMetadata } from "@/lib/ai/tools/utils/e2b-disk-recovery";
 import {
   BackupRestoreError,
+  BackupSwitchError,
   restoreWorkspaceBackupAsNewCopy,
   switchToRestoredWorkspace,
 } from "../restore";
@@ -86,7 +88,10 @@ import {
 } from "../cleanup";
 import {
   CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET,
+  RESTORE_CLAIM_STALE_MS,
   buildBackupSnapshotName,
+  cloudWorkspaceBackupRestoreKey,
+  cloudWorkspaceBackupsKey,
   expiryZsetMember,
   listUserBackupRecords,
   saveUserBackupRecords,
@@ -152,28 +157,89 @@ function createFakeRedis() {
     zrem: jest.fn(async (key: string, member: string) => {
       return zsets.get(key)?.delete(member) ? 1 : 0;
     }),
-    zrange: jest.fn(async (key: string, min: number, max: number) => {
-      const z = zsets.get(key);
-      if (!z) return [];
-      return [...z.entries()]
-        .filter(([, score]) => score >= min && score <= max)
-        .sort((a, b) => a[1] - b[1])
-        .map(([member]) => member);
-    }),
+    zrange: jest.fn(
+      async (
+        key: string,
+        min: number,
+        max: number,
+        opts?: { offset?: number; count?: number },
+      ) => {
+        const z = zsets.get(key);
+        if (!z) return [];
+        const sorted = [...z.entries()]
+          .filter(([, score]) => score >= min && score <= max)
+          .sort((a, b) => a[1] - b[1])
+          .map(([member]) => member);
+        const start = opts?.offset ?? 0;
+        return opts?.count !== undefined
+          ? sorted.slice(start, start + opts.count)
+          : sorted.slice(start);
+      },
+    ),
     eval: jest.fn(async (script: string, keys: string[], args: string[]) => {
-      // claimBackupRestore
-      if (script.includes("current.status == 'restoring'")) {
+      // removeBackupRecordFromStore
+      if (script.includes("item.backupId ~= ARGV[1]")) {
         const raw = kv.get(keys[0]);
-        if (raw) {
-          const cur = JSON.parse(raw);
-          if (cur.token === args[1]) return 2;
-          if (cur.status === "restoring") return 0;
+        if (raw === undefined) {
+          zsets.get(keys[1])?.delete(args[1]);
+          return 1;
         }
-        kv.set(keys[0], args[0]);
+        const list = JSON.parse(raw) as WorkspaceBackupRecord[];
+        const remaining = list.filter((item) => item.backupId !== args[0]);
+        if (remaining.length === 0) kv.delete(keys[0]);
+        else kv.set(keys[0], JSON.stringify(remaining));
+        zsets.get(keys[1])?.delete(args[1]);
         return 1;
       }
-      // switchToRestoredWorkspace
+      // markBackupRecordPendingDelete
+      if (script.includes("item.status = 'pending_delete'")) {
+        const raw = kv.get(keys[0]);
+        if (raw === undefined) return 0;
+        const list = JSON.parse(raw) as WorkspaceBackupRecord[];
+        let changed = false;
+        for (const item of list) {
+          if (item.backupId === args[0]) {
+            item.status = "pending_delete";
+            changed = true;
+          }
+        }
+        if (changed) {
+          kv.set(keys[0], JSON.stringify(list));
+          let z = zsets.get(keys[1]);
+          if (!z) {
+            z = new Map();
+            zsets.set(keys[1], z);
+          }
+          z.set(args[1], 0);
+        }
+        return changed ? 1 : 0;
+      }
+      // claimBackupRestore (with stale takeover)
+      if (script.includes("current.status == 'restoring'")) {
+        const raw = kv.get(keys[0]);
+        const staleCutoff = Number(args[3]);
+        let replaced = null;
+        if (raw) {
+          const cur = JSON.parse(raw);
+          if (cur.token === args[1]) {
+            return JSON.stringify({ status: "same_token", existing: cur });
+          }
+          if (cur.status === "restoring") {
+            const updated = Number(cur.updatedAtMs ?? cur.startedAtMs ?? 0);
+            if (updated > staleCutoff) {
+              return JSON.stringify({ status: "busy", existing: cur });
+            }
+            replaced = cur;
+          }
+        }
+        kv.set(keys[0], args[0]);
+        return JSON.stringify({ status: "claimed", replaced });
+      }
+      // switchToRestoredWorkspace (with activity marker check)
       if (script.includes("priorFailure")) {
+        if (keys[6] && kv.has(keys[6])) {
+          return -1;
+        }
         const consentRaw = kv.get(keys[3]);
         if (consentRaw) {
           const consent = JSON.parse(consentRaw);
@@ -250,8 +316,21 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
     process.env.CONVEX_SERVICE_ROLE_KEY = "svc-key";
     redis = createFakeRedis();
     (createRedisClient as jest.Mock).mockReturnValue(redis);
+    (claimEvidenceDeletion as jest.Mock).mockResolvedValue({
+      release: jest.fn(async () => {}),
+    });
+    (Sandbox.kill as jest.Mock).mockResolvedValue(undefined);
     (getConvexClient as jest.Mock).mockReturnValue({
-      query: jest.fn(async () => false),
+      query: jest.fn(async (ref) => {
+        if (getFunctionName(ref) === "cloudNetwork:get") {
+          return {
+            policy: { mode: "restricted", allow: ["example.com"] },
+            revision: 2,
+            status: "failed",
+          };
+        }
+        return false;
+      }),
     });
     (getPostHogBooleanFlagDecisionForUser as jest.Mock).mockResolvedValue(true);
 
@@ -319,7 +398,13 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
           secure: "true",
           workspaceCreationToken: "22222222-2222-4222-8222-222222222222",
         },
+        network: {
+          allowOut: ["example.com"],
+          denyOut: ["0.0.0.0/0"],
+          rules: {},
+        },
       })),
+      updateNetwork: jest.fn(async () => {}),
       commands: {
         run: jest.fn(async () => ({ exitCode: 0, stdout: "RESTORE_OK\n" })),
       },
@@ -426,7 +511,13 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
           sandboxVersion: "v13",
           secure: "true",
         },
+        network: {
+          allowOut: ["example.com"],
+          denyOut: ["0.0.0.0/0"],
+          rules: {},
+        },
       })),
+      updateNetwork: jest.fn(async () => {}),
       commands: {
         run: jest.fn(async () => ({ exitCode: 0, stdout: "RESTORE_OK\n" })),
       },
@@ -494,12 +585,14 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
     expect(heldRes.deleted).toBe(0);
     expect(Sandbox.deleteSnapshot).not.toHaveBeenCalled();
 
-    // Without evidence hold: deletes expired backup cleanly.
+    // Without evidence hold: next hourly sweep deletes expired backup cleanly.
     (getConvexClient as jest.Mock).mockReturnValue({
       query: jest.fn(async () => false),
     });
     (Sandbox.deleteSnapshot as jest.Mock).mockResolvedValue(true);
-    const cleanRes = await sweepExpiredAndOrphanBackups({ nowMs });
+    const cleanRes = await sweepExpiredAndOrphanBackups({
+      nowMs: nowMs + 60 * 60 * 1000,
+    });
     expect(cleanRes.deleted).toBe(1);
     expect(await listUserBackupRecords(userId)).toHaveLength(0);
   });
@@ -573,5 +666,251 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
       (call) => call[0] === "cloud_workspace_backup_assigned",
     ).length;
     expect(assignedCallsAfter).toBe(assignedCallsBefore);
+  });
+
+  test("applies network policy on unselected restored copy even when saved network status is failed", async () => {
+    const token = "77777777-7777-4777-8777-777777777777";
+    let appliedNetwork = false;
+    const restoredMock = {
+      sandboxId: restoredSandboxId,
+      getInfo: jest.fn(async () => ({
+        sandboxId: restoredSandboxId,
+        state: "running",
+        metadata: {
+          userID: userId,
+          template: "terminal-agent-sandbox",
+          e2bCluster: "us",
+          sandboxVersion: "v13",
+          secure: "true",
+          workspaceCreationToken: token,
+        },
+        network: appliedNetwork
+          ? { allowOut: ["example.com"], denyOut: ["0.0.0.0/0"], rules: {} }
+          : { allowOut: [], denyOut: [], rules: {} },
+      })),
+      updateNetwork: jest.fn(async () => {
+        appliedNetwork = true;
+      }),
+      commands: {
+        run: jest.fn(async () => ({ exitCode: 0, stdout: "RESTORE_OK\n" })),
+      },
+      pause: jest.fn(async () => true),
+    };
+    (Sandbox.create as jest.Mock).mockResolvedValue(restoredMock);
+
+    const restore = await restoreWorkspaceBackupAsNewCopy({
+      userId,
+      backupId: sampleBackup.backupId,
+      restoreToken: token,
+      nowMs,
+    });
+    expect(restore.status).toBe("verified");
+    expect(restoredMock.updateNetwork).toHaveBeenCalledWith(
+      { allowOut: ["example.com"], denyOut: ["0.0.0.0/0"] },
+      expect.any(Object),
+    );
+    // Original workspace remains selected.
+    expect(
+      JSON.parse(redis.kv.get(cloudWorkspaceStateKey(userId))!).destinationId,
+    ).toBe(originalSandboxId);
+  });
+
+  test("reconciles interrupted restore on same-token retry and allows stale-claim takeover", async () => {
+    const token = "88888888-8888-4888-8888-888888888888";
+    // Simulate a restore that created + paused the copy but failed its final verified write.
+    redis.kv.set(
+      cloudWorkspaceBackupRestoreKey(userId),
+      JSON.stringify({
+        token,
+        backupId: sampleBackup.backupId,
+        sourceSandboxId: originalSandboxId,
+        region,
+        cluster: "us",
+        status: "restoring",
+        startedAtMs: nowMs - 10_000,
+        updatedAtMs: nowMs - 5_000,
+        restoredSandboxId,
+        sourceUnavailableAtRequest: false,
+      }),
+    );
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: restoredSandboxId,
+      state: "paused",
+      metadata: {
+        userID: userId,
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+        sandboxVersion: "v13",
+        secure: "true",
+        workspaceCreationToken: token,
+      },
+    });
+
+    const reconciled = await restoreWorkspaceBackupAsNewCopy({
+      userId,
+      backupId: sampleBackup.backupId,
+      restoreToken: token,
+      nowMs,
+    });
+    expect(reconciled.status).toBe("verified");
+    expect(reconciled.restoredSandboxId).toBe(restoredSandboxId);
+    expect(Sandbox.create).not.toHaveBeenCalled();
+
+    // Now simulate a stale restoring claim (>5m old) with a different token taking over.
+    const staleToken = "99999999-9999-4999-8999-999999999999";
+    const freshToken = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    redis.kv.set(
+      cloudWorkspaceBackupRestoreKey(userId),
+      JSON.stringify({
+        token: staleToken,
+        backupId: sampleBackup.backupId,
+        sourceSandboxId: originalSandboxId,
+        region,
+        cluster: "us",
+        status: "restoring",
+        startedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 60_000,
+        updatedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 30_000,
+        sourceUnavailableAtRequest: false,
+      }),
+    );
+    const freshCopy = {
+      sandboxId: "sbx-fresh-copy",
+      getInfo: jest.fn(async () => ({
+        sandboxId: "sbx-fresh-copy",
+        state: "running",
+        metadata: {
+          userID: userId,
+          template: "terminal-agent-sandbox",
+          e2bCluster: "us",
+          sandboxVersion: "v13",
+          secure: "true",
+          workspaceCreationToken: freshToken,
+        },
+        network: {
+          allowOut: ["example.com"],
+          denyOut: ["0.0.0.0/0"],
+          rules: {},
+        },
+      })),
+      updateNetwork: jest.fn(async () => {}),
+      commands: {
+        run: jest.fn(async () => ({ exitCode: 0, stdout: "RESTORE_OK\n" })),
+      },
+      pause: jest.fn(async () => true),
+    };
+    (Sandbox.create as jest.Mock).mockResolvedValueOnce(freshCopy);
+    const takenOver = await restoreWorkspaceBackupAsNewCopy({
+      userId,
+      backupId: sampleBackup.backupId,
+      restoreToken: freshToken,
+      nowMs,
+    });
+    expect(takenOver.status).toBe("verified");
+    expect(takenOver.restoredSandboxId).toBe("sbx-fresh-copy");
+  });
+
+  test("rejects workspace switch when Cloud activity marker is active in Redis", async () => {
+    const token = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    redis.kv.set(
+      cloudWorkspaceBackupRestoreKey(userId),
+      JSON.stringify({
+        token,
+        backupId: sampleBackup.backupId,
+        sourceSandboxId: originalSandboxId,
+        region,
+        cluster: "us",
+        status: "verified",
+        startedAtMs: nowMs - 20_000,
+        updatedAtMs: nowMs - 10_000,
+        restoredSandboxId,
+        restoredAtMs: nowMs - 10_000,
+        sourceUnavailableAtRequest: false,
+      }),
+    );
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: restoredSandboxId,
+      state: "paused",
+      metadata: {
+        userID: userId,
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+        sandboxVersion: "v13",
+        secure: "true",
+      },
+    });
+    // Mark recent Cloud workspace activity.
+    redis.kv.set(activityKeyFor(userId), "1");
+
+    await expect(
+      switchToRestoredWorkspace({ userId, restoreToken: token }),
+    ).rejects.toBeInstanceOf(BackupSwitchError);
+    expect(
+      JSON.parse(redis.kv.get(cloudWorkspaceStateKey(userId))!).destinationId,
+    ).toBe(originalSandboxId);
+  });
+
+  test("expiry sweep fails closed when service key is missing, takes evidence deletion claim, defers held entries, and preserves records on read error", async () => {
+    const heldUser = "user-held-sweep";
+    const heldBackup: WorkspaceBackupRecord = {
+      ...sampleBackup,
+      backupId: "wsb_cccccccccccccccccccccccccccccccc",
+      expiresAtMs: nowMs - 5_000,
+    };
+    const expiredBackup: WorkspaceBackupRecord = {
+      ...sampleBackup,
+      backupId: "wsb_dddddddddddddddddddddddddddddddd",
+      expiresAtMs: nowMs - 1_000,
+    };
+    await saveUserBackupRecords(heldUser, [heldBackup]);
+    await saveUserBackupRecords(userId, [expiredBackup]);
+    await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
+      score: heldBackup.expiresAtMs,
+      member: expiryZsetMember(heldUser, heldBackup.backupId),
+    });
+    await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
+      score: expiredBackup.expiresAtMs,
+      member: expiryZsetMember(userId, expiredBackup.backupId),
+    });
+
+    // 1. Missing CONVEX_SERVICE_ROLE_KEY -> fail closed (skips all, deletes nothing).
+    delete process.env.CONVEX_SERVICE_ROLE_KEY;
+    const noKeyRes = await sweepExpiredAndOrphanBackups({ nowMs, limit: 1 });
+    expect(noKeyRes.skippedHeld).toBe(1);
+    expect(noKeyRes.deleted).toBe(0);
+    expect(Sandbox.deleteSnapshot).not.toHaveBeenCalled();
+
+    // 2. Held entry was deferred past nowMs, so next sweep with limit=1 reaches the deletable entry!
+    process.env.CONVEX_SERVICE_ROLE_KEY = "svc-key";
+    (Sandbox.deleteSnapshot as jest.Mock).mockResolvedValue(true);
+    const secondSweep = await sweepExpiredAndOrphanBackups({ nowMs, limit: 1 });
+    expect(secondSweep.deleted).toBe(1);
+    expect(claimEvidenceDeletion).toHaveBeenCalledWith(userId);
+    expect(await listUserBackupRecords(userId)).toHaveLength(0);
+
+    // 3. Hold placed after initial check is caught by claimEvidenceDeletion throwing EvidenceHoldError.
+    const lateHoldBackup: WorkspaceBackupRecord = {
+      ...sampleBackup,
+      backupId: "wsb_eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      expiresAtMs: nowMs - 500,
+    };
+    await saveUserBackupRecords(userId, [lateHoldBackup]);
+    await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
+      score: lateHoldBackup.expiresAtMs,
+      member: expiryZsetMember(userId, lateHoldBackup.backupId),
+    });
+    (claimEvidenceDeletion as jest.Mock).mockRejectedValueOnce(
+      new ConvexError({ code: "EVIDENCE_HOLD", message: "Account on hold" }),
+    );
+    const lateHoldRes = await sweepExpiredAndOrphanBackups({ nowMs });
+    expect(lateHoldRes.skippedHeld).toBe(1);
+    expect(lateHoldRes.deleted).toBe(0);
+    expect(await listUserBackupRecords(userId)).toHaveLength(1);
+
+    // 4. Bulk deletion aborts on Redis GET error without clearing backup keys.
+    redis.get.mockRejectedValueOnce(new Error("redis timeout"));
+    await expect(
+      deleteAllCloudWorkspaceBackupsForUser(userId, { permanent: true }),
+    ).rejects.toThrow("redis timeout");
+    expect(redis.kv.has(cloudWorkspaceBackupsKey(userId))).toBe(true);
   });
 });

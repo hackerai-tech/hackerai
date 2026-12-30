@@ -3,6 +3,7 @@ import { z } from "zod";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
+import { cloudWorkspaceStateKey } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import {
   AUTOMATIC_BACKUP_SNAPSHOT_PREFIX,
   CLOUD_BACKUP_DISCLOSURE_VERSION,
@@ -67,6 +68,7 @@ export const CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET =
 const DAY_CLAIM_TTL_SECONDS = 36 * 60 * 60;
 const WORKSPACE_LOCK_TTL_SECONDS = 10 * 60;
 const RESTORE_RECORD_TTL_SECONDS = 30 * 24 * 60 * 60;
+export const RESTORE_CLAIM_STALE_MS = 5 * 60 * 1000;
 const FLAG_EVAL_TIMEOUT_MS = 1_000;
 const MAX_STORED_BACKUPS_PER_USER = 30;
 
@@ -324,22 +326,35 @@ export async function saveBackupConfig(
   return next;
 }
 
-export async function listUserBackupRecords(
+/**
+ * Strict reader for destructive cleanup and mutation callers.
+ * Throws if Redis is unavailable, the read fails, or the persisted value is
+ * corrupt so callers NEVER treat an unreadable store as an empty backup list.
+ */
+export async function listUserBackupRecordsStrict(
   userId: string,
 ): Promise<WorkspaceBackupRecord[]> {
   const redis = createRedisClient();
-  if (!redis) return [];
+  if (!redis) throw new Error("Backup store unavailable");
+  const raw = await redis.get<unknown>(cloudWorkspaceBackupsKey(userId));
+  if (raw === null) return [];
+  const parsed = parseJsonValue(raw);
+  if (!Array.isArray(parsed)) {
+    throw new Error("Backup store payload corrupt");
+  }
+  const valid: WorkspaceBackupRecord[] = [];
+  for (const item of parsed) {
+    const check = backupRecordSchema.safeParse(item);
+    if (check.success) valid.push(check.data);
+  }
+  return valid.sort((a, b) => b.createdAtMs - a.createdAtMs);
+}
+
+export async function listUserBackupRecords(
+  userId: string,
+): Promise<WorkspaceBackupRecord[]> {
   try {
-    const raw = await redis.get<unknown>(cloudWorkspaceBackupsKey(userId));
-    if (raw === null) return [];
-    const parsed = parseJsonValue(raw);
-    if (!Array.isArray(parsed)) return [];
-    const valid: WorkspaceBackupRecord[] = [];
-    for (const item of parsed) {
-      const check = backupRecordSchema.safeParse(item);
-      if (check.success) valid.push(check.data);
-    }
-    return valid.sort((a, b) => b.createdAtMs - a.createdAtMs);
+    return await listUserBackupRecordsStrict(userId);
   } catch {
     return [];
   }
@@ -378,108 +393,246 @@ export function parseExpiryZsetMember(
 }
 
 /**
- * Persist a newly verified backup record and register its 30-day expiry in
- * the global expiry ZSET. Returns older verified records for the same
- * workspace that exceed MAX_VERIFIED_BACKUPS_PER_WORKSPACE so the caller can
- * rotate them out ONLY AFTER the new backup is durably saved.
+ * Defer a ZSET expiry entry's next sweep timestamp without mutating the
+ * underlying backup record's `expiresAtMs`, preventing held or transiently
+ * failing entries from starving unrelated expired backups.
+ */
+export async function deferExpiryZsetMember(
+  userId: string,
+  backupId: string,
+  nextAttemptAtMs: number,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) return;
+  await redis
+    .zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
+      score: nextAttemptAtMs,
+      member: expiryZsetMember(userId, backupId),
+    })
+    .catch(() => {});
+}
+
+/**
+ * Atomically register a newly verified backup record in Redis while verifying
+ * that the user's Cloud workspace binding is still active (`phase == "e2b"`
+ * matching `record.sourceSandboxId`, not in cleanup/deletion).
+ *
+ * Uses a single Redis Lua script so concurrent single-backup deletes cannot
+ * overwrite newly registered records, unreadable/corrupt payloads abort without
+ * clobbering existing backups, and rotation is skipped when `allowRotation` is
+ * false (e.g. account under an active evidence hold).
  */
 export async function recordVerifiedBackupAndFindExcess(
   userId: string,
   record: WorkspaceBackupRecord,
-): Promise<{
-  verifiedForWorkspace: WorkspaceBackupRecord[];
-  excessToRotate: WorkspaceBackupRecord[];
-}> {
+  options: { allowRotation?: boolean } = {},
+): Promise<
+  | {
+      registered: false;
+      reason: "cleanup_or_binding_changed";
+      verifiedForWorkspace: WorkspaceBackupRecord[];
+      excessToRotate: WorkspaceBackupRecord[];
+    }
+  | {
+      registered: true;
+      verifiedForWorkspace: WorkspaceBackupRecord[];
+      excessToRotate: WorkspaceBackupRecord[];
+    }
+> {
   const redis = createRedisClient();
   if (!redis) throw new Error("Backup store unavailable");
+  const allowRotation = options.allowRotation !== false;
 
-  const existing = await listUserBackupRecords(userId);
-  const deduped = existing.filter(
-    (item) =>
-      item.backupId !== record.backupId &&
-      item.snapshotId !== record.snapshotId &&
-      item.snapshotName !== record.snapshotName,
-  );
-  const updated = [record, ...deduped].sort(
-    (a, b) => b.createdAtMs - a.createdAtMs,
+  const rawResult = await redis.eval(
+    `local stateRaw = redis.call('GET', KEYS[3])
+     if not stateRaw then
+       return cjson.encode({ status = 'rejected_cleanup' })
+     end
+     local stateOk, state = pcall(cjson.decode, stateRaw)
+     if not stateOk or type(state) ~= 'table' or state.phase ~= 'e2b' or state.destinationId ~= ARGV[4] then
+       return cjson.encode({ status = 'rejected_cleanup' })
+     end
+
+     local listRaw = redis.call('GET', KEYS[1])
+     local list = {}
+     if listRaw then
+       local ok, parsed = pcall(cjson.decode, listRaw)
+       if not ok or type(parsed) ~= 'table' then
+         return cjson.encode({ status = 'corrupt' })
+       end
+       list = parsed
+     end
+
+     local newRec = cjson.decode(ARGV[1])
+     local updated = { newRec }
+     for _, item in ipairs(list) do
+       if type(item) == 'table'
+         and item.backupId ~= newRec.backupId
+         and item.snapshotId ~= newRec.snapshotId
+         and item.snapshotName ~= newRec.snapshotName
+       then
+         table.insert(updated, item)
+       end
+     end
+
+     table.sort(updated, function(a, b)
+       return (tonumber(a.createdAtMs) or 0) > (tonumber(b.createdAtMs) or 0)
+     end)
+
+     local maxStored = tonumber(ARGV[3]) or 30
+     while #updated > maxStored do
+       table.remove(updated)
+     end
+
+     local maxPerWs = tonumber(ARGV[2]) or 3
+     local allowRot = ARGV[6] == '1'
+     local verifiedForWs = {}
+     local excess = {}
+     for _, item in ipairs(updated) do
+       if item.status == 'verified'
+         and item.sourceSandboxId == newRec.sourceSandboxId
+         and item.cluster == newRec.cluster
+       then
+         if allowRot and #verifiedForWs >= maxPerWs then
+           item.status = 'pending_delete'
+           table.insert(excess, item)
+         else
+           table.insert(verifiedForWs, item)
+         end
+       end
+     end
+
+     redis.call('SET', KEYS[1], cjson.encode(updated))
+     redis.call('ZADD', KEYS[2], tonumber(newRec.expiresAtMs) or 0, ARGV[5] .. '|' .. newRec.backupId)
+     for _, old in ipairs(excess) do
+       redis.call('ZADD', KEYS[2], 0, ARGV[5] .. '|' .. old.backupId)
+     end
+
+     return cjson.encode({
+       status = 'ok',
+       verified = verifiedForWs,
+       excess = excess,
+     })`,
+    [
+      cloudWorkspaceBackupsKey(userId),
+      CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET,
+      cloudWorkspaceStateKey(userId),
+    ],
+    [
+      JSON.stringify(record),
+      String(MAX_VERIFIED_BACKUPS_PER_WORKSPACE),
+      String(MAX_STORED_BACKUPS_PER_USER),
+      record.sourceSandboxId,
+      userId,
+      allowRotation ? "1" : "0",
+    ],
   );
 
-  const verifiedForWorkspace = updated.filter(
-    (item) =>
-      item.status === "verified" &&
-      item.sourceSandboxId === record.sourceSandboxId &&
-      item.cluster === record.cluster,
-  );
+  const decoded = parseJsonValue(rawResult) as {
+    status?: string;
+    verified?: unknown[];
+    excess?: unknown[];
+  } | null;
 
-  const excessToRotate = verifiedForWorkspace.slice(
-    MAX_VERIFIED_BACKUPS_PER_WORKSPACE,
-  );
-  const excessIds = new Set(excessToRotate.map((item) => item.backupId));
-  const persisted = updated.map((item) =>
-    excessIds.has(item.backupId)
-      ? { ...item, status: "pending_delete" as const }
-      : item,
-  );
-
-  await saveUserBackupRecords(userId, persisted);
-  await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
-    score: record.expiresAtMs,
-    member: expiryZsetMember(userId, record.backupId),
-  });
-  for (const old of excessToRotate) {
-    // Score 0 prioritizes pending_delete records on the very next orphan sweep
-    // if immediate provider deletion fails transiently.
-    await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
-      score: 0,
-      member: expiryZsetMember(userId, old.backupId),
-    });
+  if (!decoded || decoded.status === "corrupt") {
+    throw new Error("Backup store payload corrupt");
+  }
+  if (decoded.status === "rejected_cleanup") {
+    return {
+      registered: false,
+      reason: "cleanup_or_binding_changed",
+      verifiedForWorkspace: [],
+      excessToRotate: [],
+    };
   }
 
+  const parseArray = (items: unknown): WorkspaceBackupRecord[] => {
+    if (!Array.isArray(items)) return [];
+    const out: WorkspaceBackupRecord[] = [];
+    for (const item of items) {
+      const check = backupRecordSchema.safeParse(item);
+      if (check.success) out.push(check.data);
+    }
+    return out;
+  };
+
   return {
-    verifiedForWorkspace: verifiedForWorkspace.slice(
-      0,
-      MAX_VERIFIED_BACKUPS_PER_WORKSPACE,
-    ),
-    excessToRotate,
+    registered: true,
+    verifiedForWorkspace: parseArray(decoded.verified),
+    excessToRotate: parseArray(decoded.excess),
   };
 }
 
+/** Atomically remove one backup record without clobbering concurrent saves. */
 export async function removeBackupRecordFromStore(
   userId: string,
   backupId: string,
 ): Promise<void> {
   const redis = createRedisClient();
-  if (!redis) return;
-  const existing = await listUserBackupRecords(userId);
-  const remaining = existing.filter((item) => item.backupId !== backupId);
-  await saveUserBackupRecords(userId, remaining);
-  await redis
-    .zrem(
-      CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET,
-      expiryZsetMember(userId, backupId),
-    )
-    .catch(() => {});
+  if (!redis) throw new Error("Backup store unavailable");
+  const status = await redis.eval(
+    `local raw = redis.call('GET', KEYS[1])
+     if not raw then
+       redis.call('ZREM', KEYS[2], ARGV[2])
+       return 1
+     end
+     local ok, list = pcall(cjson.decode, raw)
+     if not ok or type(list) ~= 'table' then
+       return -1
+     end
+     local remaining = {}
+     for _, item in ipairs(list) do
+       if type(item) == 'table' and item.backupId ~= ARGV[1] then
+         table.insert(remaining, item)
+       end
+     end
+     if #remaining == 0 then
+       redis.call('DEL', KEYS[1])
+     else
+       redis.call('SET', KEYS[1], cjson.encode(remaining))
+     end
+     redis.call('ZREM', KEYS[2], ARGV[2])
+     return 1`,
+    [cloudWorkspaceBackupsKey(userId), CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET],
+    [backupId, expiryZsetMember(userId, backupId)],
+  );
+  if (status === -1) {
+    throw new Error("Backup store payload corrupt");
+  }
 }
 
+/** Atomically mark one backup record `pending_delete` without losing concurrent saves. */
 export async function markBackupRecordPendingDelete(
   userId: string,
   backupId: string,
 ): Promise<void> {
   const redis = createRedisClient();
-  if (!redis) return;
-  const existing = await listUserBackupRecords(userId);
-  const next = existing.map((item) =>
-    item.backupId === backupId
-      ? { ...item, status: "pending_delete" as const }
-      : item,
+  if (!redis) throw new Error("Backup store unavailable");
+  const status = await redis.eval(
+    `local raw = redis.call('GET', KEYS[1])
+     if not raw then return 0 end
+     local ok, list = pcall(cjson.decode, raw)
+     if not ok or type(list) ~= 'table' then
+       return -1
+     end
+     local changed = false
+     for _, item in ipairs(list) do
+       if type(item) == 'table' and item.backupId == ARGV[1] then
+         item.status = 'pending_delete'
+         changed = true
+       end
+     end
+     if changed then
+       redis.call('SET', KEYS[1], cjson.encode(list))
+       redis.call('ZADD', KEYS[2], 0, ARGV[2])
+     end
+     return changed and 1 or 0`,
+    [cloudWorkspaceBackupsKey(userId), CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET],
+    [backupId, expiryZsetMember(userId, backupId)],
   );
-  await saveUserBackupRecords(userId, next);
-  await redis
-    .zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
-      score: 0,
-      member: expiryZsetMember(userId, backupId),
-    })
-    .catch(() => {});
+  if (status === -1) {
+    throw new Error("Backup store payload corrupt");
+  }
 }
 
 export async function readBackupDayAttempt(
@@ -576,33 +729,76 @@ export async function saveBackupRestoreState(
   );
 }
 
-/** Atomically claim a restore attempt when no other restore is active. */
+/**
+ * Atomically claim a restore attempt when no fresh restore is active.
+ * Stale `restoring` claims older than `RESTORE_CLAIM_STALE_MS` (5 min, exceeding
+ * the 180s route timeout) can be taken over so interrupted restores never lock
+ * the user out for 30 days.
+ */
 export async function claimBackupRestore(
   userId: string,
   next: WorkspaceBackupRestoreState,
+  nowMs: number = Date.now(),
 ): Promise<
-  | { claimed: true }
+  | { claimed: true; replacedStale?: WorkspaceBackupRestoreState | null }
   | { claimed: false; existing: WorkspaceBackupRestoreState | null }
 > {
   const redis = createRedisClient();
   if (!redis) throw new Error("Backup restore store unavailable");
   const key = cloudWorkspaceBackupRestoreKey(userId);
-  const result = await redis.eval(
+  const staleCutoffMs = nowMs - RESTORE_CLAIM_STALE_MS;
+  const rawResult = await redis.eval(
     `local raw = redis.call('GET', KEYS[1])
+     local staleCutoff = tonumber(ARGV[4])
+     local replaced = nil
      if raw then
        local ok, current = pcall(cjson.decode, raw)
        if ok and type(current) == 'table' then
-         if current.token == ARGV[2] then return 2 end
-         if current.status == 'restoring' then return 0 end
+         if current.token == ARGV[2] then
+           return cjson.encode({ status = 'same_token', existing = current })
+         end
+         if current.status == 'restoring' then
+           local updated = tonumber(current.updatedAtMs) or tonumber(current.startedAtMs) or 0
+           if updated > staleCutoff then
+             return cjson.encode({ status = 'busy', existing = current })
+           end
+           replaced = current
+         end
        end
      end
      redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
-     return 1`,
+     return cjson.encode({ status = 'claimed', replaced = replaced })`,
     [key],
-    [JSON.stringify(next), next.token, String(RESTORE_RECORD_TTL_SECONDS)],
+    [
+      JSON.stringify(next),
+      next.token,
+      String(RESTORE_RECORD_TTL_SECONDS),
+      String(staleCutoffMs),
+    ],
   );
-  if (result === 1) return { claimed: true };
-  return { claimed: false, existing: await readBackupRestoreState(userId) };
+  const decoded = parseJsonValue(rawResult) as {
+    status?: string;
+    existing?: unknown;
+    replaced?: unknown;
+  } | null;
+  if (decoded?.status === "claimed") {
+    const parsedReplaced = decoded.replaced
+      ? restoreStateSchema.safeParse(decoded.replaced)
+      : null;
+    return {
+      claimed: true,
+      replacedStale: parsedReplaced?.success ? parsedReplaced.data : null,
+    };
+  }
+  const parsedExisting = decoded?.existing
+    ? restoreStateSchema.safeParse(decoded.existing)
+    : null;
+  return {
+    claimed: false,
+    existing: parsedExisting?.success
+      ? parsedExisting.data
+      : await readBackupRestoreState(userId),
+  };
 }
 
 export async function recordRestoredCopyLineage(

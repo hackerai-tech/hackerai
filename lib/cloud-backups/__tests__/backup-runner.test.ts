@@ -38,6 +38,22 @@ jest.mock("@/lib/api/agent-run-reconciliation", () => ({
   reconcileActiveAgentRuns: jest.fn(async () => "idle"),
 }));
 
+jest.mock("@/lib/evidence-holds", () => ({
+  claimEvidenceDeletion: jest.fn(async () => ({
+    release: jest.fn(async () => {}),
+  })),
+}));
+
+jest.mock("@/lib/ai/tools/utils/cloud-background-processes", () => ({
+  listCloudBackgroundProcesses: jest.fn(async () => []),
+}));
+
+jest.mock("@trigger.dev/sdk", () => ({
+  tasks: {
+    trigger: jest.fn(async () => ({ id: "run-backup-1" })),
+  },
+}));
+
 jest.mock("@/lib/ai/tools/utils/cloud-workspace-guard", () => {
   const actual = jest.requireActual(
     "@/lib/ai/tools/utils/cloud-workspace-guard",
@@ -55,13 +71,23 @@ import {
   phLogger,
 } from "@/lib/posthog/server";
 import { reconcileActiveAgentRuns } from "@/lib/api/agent-run-reconciliation";
-import { readCloudWorkspaceState } from "@/lib/ai/tools/utils/cloud-workspace-guard";
+import { claimEvidenceDeletion } from "@/lib/evidence-holds";
+import { listCloudBackgroundProcesses } from "@/lib/ai/tools/utils/cloud-background-processes";
+import { tasks } from "@trigger.dev/sdk";
+import {
+  cloudWorkspaceStateKey,
+  readCloudWorkspaceState,
+} from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { runAutomaticWorkspaceBackup } from "../backup-runner";
+import { scheduleAutomaticCloudWorkspaceBackupIfEligible } from "../dispatch";
 import {
   buildBackupSnapshotName,
   cloudWorkspaceBackupDayKey,
   cloudWorkspaceBackupsConfigKey,
+  cloudWorkspaceBackupsKey,
   listUserBackupRecords,
+  markBackupRecordPendingDelete,
+  removeBackupRecordFromStore,
   saveBackupConfig,
   saveUserBackupRecords,
 } from "../store";
@@ -110,7 +136,124 @@ function createFakeRedis() {
     zrem: jest.fn(async (key: string, member: string) => {
       return zsets.get(key)?.delete(member) ? 1 : 0;
     }),
-    eval: jest.fn(async (_script: string, keys: string[], args: string[]) => {
+    eval: jest.fn(async (script: string, keys: string[], args: string[]) => {
+      // recordVerifiedBackupAndFindExcess atomic Lua script
+      if (script.includes("rejected_cleanup")) {
+        const stateRaw = kv.get(keys[2]);
+        if (!stateRaw) return JSON.stringify({ status: "rejected_cleanup" });
+        const state = JSON.parse(stateRaw);
+        if (state.phase !== "e2b" || state.destinationId !== args[3]) {
+          return JSON.stringify({ status: "rejected_cleanup" });
+        }
+        const listRaw = kv.get(keys[0]);
+        let list: WorkspaceBackupRecord[] = [];
+        if (listRaw !== undefined) {
+          try {
+            const parsed = JSON.parse(listRaw);
+            if (!Array.isArray(parsed)) {
+              return JSON.stringify({ status: "corrupt" });
+            }
+            list = parsed;
+          } catch {
+            return JSON.stringify({ status: "corrupt" });
+          }
+        }
+        const newRec = JSON.parse(args[0]) as WorkspaceBackupRecord;
+        const maxPerWs = Number(args[1]) || 3;
+        const maxStored = Number(args[2]) || 30;
+        const userIdArg = args[4];
+        const allowRot = args[5] === "1";
+        const updated = [
+          newRec,
+          ...list.filter(
+            (item) =>
+              item.backupId !== newRec.backupId &&
+              item.snapshotId !== newRec.snapshotId &&
+              item.snapshotName !== newRec.snapshotName,
+          ),
+        ]
+          .sort((a, b) => b.createdAtMs - a.createdAtMs)
+          .slice(0, maxStored);
+        const verified: WorkspaceBackupRecord[] = [];
+        const excess: WorkspaceBackupRecord[] = [];
+        for (const item of updated) {
+          if (
+            item.status === "verified" &&
+            item.sourceSandboxId === newRec.sourceSandboxId &&
+            item.cluster === newRec.cluster
+          ) {
+            if (allowRot && verified.length >= maxPerWs) {
+              item.status = "pending_delete";
+              excess.push(item);
+            } else {
+              verified.push(item);
+            }
+          }
+        }
+        kv.set(keys[0], JSON.stringify(updated));
+        let z = zsets.get(keys[1]);
+        if (!z) {
+          z = new Map();
+          zsets.set(keys[1], z);
+        }
+        z.set(`${userIdArg}|${newRec.backupId}`, newRec.expiresAtMs);
+        for (const old of excess) {
+          z.set(`${userIdArg}|${old.backupId}`, 0);
+        }
+        return JSON.stringify({ status: "ok", verified, excess });
+      }
+      // removeBackupRecordFromStore atomic Lua script
+      if (script.includes("item.backupId ~= ARGV[1]")) {
+        const raw = kv.get(keys[0]);
+        if (raw === undefined) {
+          zsets.get(keys[1])?.delete(args[1]);
+          return 1;
+        }
+        let list: WorkspaceBackupRecord[];
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return -1;
+          list = parsed;
+        } catch {
+          return -1;
+        }
+        const remaining = list.filter((item) => item.backupId !== args[0]);
+        if (remaining.length === 0) kv.delete(keys[0]);
+        else kv.set(keys[0], JSON.stringify(remaining));
+        zsets.get(keys[1])?.delete(args[1]);
+        return 1;
+      }
+      // markBackupRecordPendingDelete atomic Lua script
+      if (script.includes("item.status = 'pending_delete'")) {
+        const raw = kv.get(keys[0]);
+        if (raw === undefined) return 0;
+        let list: WorkspaceBackupRecord[];
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return -1;
+          list = parsed;
+        } catch {
+          return -1;
+        }
+        let changed = false;
+        for (const item of list) {
+          if (item.backupId === args[0]) {
+            item.status = "pending_delete";
+            changed = true;
+          }
+        }
+        if (changed) {
+          kv.set(keys[0], JSON.stringify(list));
+          let z = zsets.get(keys[1]);
+          if (!z) {
+            z = new Map();
+            zsets.set(keys[1], z);
+          }
+          z.set(args[1], 0);
+        }
+        return changed ? 1 : 0;
+      }
+      // Lock release
       if (kv.get(keys[0]) === args[0]) {
         kv.delete(keys[0]);
         return 1;
@@ -145,7 +288,12 @@ describe("runAutomaticWorkspaceBackup", () => {
     (createRedisClient as jest.Mock).mockReturnValue(redis);
     (getPostHogBooleanFlagDecisionForUser as jest.Mock).mockResolvedValue(true);
     (reconcileActiveAgentRuns as jest.Mock).mockResolvedValue("idle");
-    (readCloudWorkspaceState as jest.Mock).mockResolvedValue({
+    (claimEvidenceDeletion as jest.Mock).mockResolvedValue({
+      release: jest.fn(async () => {}),
+    });
+    (listCloudBackgroundProcesses as jest.Mock).mockResolvedValue([]);
+    (Sandbox.connect as jest.Mock).mockResolvedValue({ sandboxId });
+    const activeBinding = {
       version: 1,
       phase: "e2b",
       token: "tok-1",
@@ -153,7 +301,9 @@ describe("runAutomaticWorkspaceBackup", () => {
       destinationId: sandboxId,
       region,
       origin: "created",
-    });
+    };
+    (readCloudWorkspaceState as jest.Mock).mockResolvedValue(activeBinding);
+    redis.kv.set(cloudWorkspaceStateKey(userId), JSON.stringify(activeBinding));
     (Sandbox.getInfo as jest.Mock).mockResolvedValue({
       sandboxId,
       state: "running",
@@ -239,7 +389,8 @@ describe("runAutomaticWorkspaceBackup", () => {
         retries: 0,
       }),
     );
-    expect(Sandbox.connect).not.toHaveBeenCalled();
+    // Real background process registry was inspected on the already-running sandbox.
+    expect(listCloudBackgroundProcesses).toHaveBeenCalledTimes(1);
 
     // Only the oldest (2026-12-27) automatic backup was deleted.
     const oldestName = buildBackupSnapshotName(userId, sandboxId, "2026-12-27");
@@ -300,6 +451,7 @@ describe("runAutomaticWorkspaceBackup", () => {
 
     expect(result.outcome).toBe("skipped_paused");
     expect(Sandbox.connect).not.toHaveBeenCalled();
+    expect(listCloudBackgroundProcesses).not.toHaveBeenCalled();
     expect(Sandbox.createSnapshot).not.toHaveBeenCalled();
   });
 
@@ -420,5 +572,150 @@ describe("runAutomaticWorkspaceBackup", () => {
     });
     expect(result.outcome).toBe("skipped_not_enabled");
     expect(Sandbox.createSnapshot).not.toHaveBeenCalled();
+  });
+
+  test("skips with skipped_busy_background_work when real background registry reports a running process", async () => {
+    (listCloudBackgroundProcesses as jest.Mock).mockResolvedValueOnce([
+      {
+        id: "bg-12345678",
+        pid: 9001,
+        startedAt: nowMs - 10_000,
+        label: "python3 scan.py",
+        logPath: "/tmp/hackerai-background/bg-12345678.log",
+      },
+    ]);
+
+    const result = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay,
+      nowMs,
+    });
+    expect(result.outcome).toBe("skipped_busy_background_work");
+    expect(Sandbox.connect).toHaveBeenCalledTimes(1);
+    expect(Sandbox.createSnapshot).not.toHaveBeenCalled();
+  });
+
+  test("retains excess backups without deleting or marking pending_delete when account is under evidence hold", async () => {
+    const existing: WorkspaceBackupRecord[] = [1, 2, 3].map((daysAgo) => ({
+      backupId: `wsb_0000000000000000000000000000000${daysAgo}`,
+      kind: "automatic_filesystem",
+      snapshotId: `team/hac-wsb-aaa-2026122${9 - daysAgo}:default`,
+      snapshotName: buildBackupSnapshotName(
+        userId,
+        sandboxId,
+        `2026-12-2${9 - daysAgo}`,
+      ),
+      sourceSandboxId: sandboxId,
+      region,
+      cluster: "us",
+      template: "terminal-agent-sandbox",
+      sandboxVersion: "v13",
+      utcDay: `2026-12-2${9 - daysAgo}`,
+      createdAtMs: nowMs - daysAgo * 86_400_000,
+      verifiedAtMs: nowMs - daysAgo * 86_400_000,
+      expiresAtMs: nowMs + CLOUD_BACKUP_RETENTION_MS,
+      durationMs: 4000,
+      status: "verified",
+    }));
+    await saveUserBackupRecords(userId, existing);
+
+    (claimEvidenceDeletion as jest.Mock).mockRejectedValueOnce(
+      new Error("EVIDENCE_HOLD"),
+    );
+    const snapName = buildBackupSnapshotName(userId, sandboxId, utcDay);
+    const snapId = `team/${snapName}:default`;
+    (Sandbox.createSnapshot as jest.Mock).mockResolvedValue({
+      snapshotId: snapId,
+      names: [snapId],
+    });
+    mockListSnapshots([{ snapshotId: snapId, names: [snapId] }]);
+
+    const result = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay,
+      nowMs,
+    });
+
+    expect(result.outcome).toBe("verified");
+    expect(result.rotatedCount).toBe(0);
+    expect(Sandbox.deleteSnapshot).not.toHaveBeenCalled();
+    const stored = await listUserBackupRecords(userId);
+    expect(stored).toHaveLength(4);
+    expect(stored.every((item) => item.status === "verified")).toBe(true);
+  });
+
+  test("deletes newly created snapshot and skips registration if user cleanup started mid-snapshot", async () => {
+    const snapName = buildBackupSnapshotName(userId, sandboxId, utcDay);
+    const snapId = `team/${snapName}:default`;
+    (Sandbox.createSnapshot as jest.Mock).mockImplementationOnce(async () => {
+      // Simulate concurrent account/workspace cleanup transitioning state to cleanup.
+      redis.kv.set(
+        cloudWorkspaceStateKey(userId),
+        JSON.stringify({ version: 1, phase: "cleanup", token: "clean-1" }),
+      );
+      return { snapshotId: snapId, names: [snapId] };
+    });
+    mockListSnapshots([{ snapshotId: snapId, names: [snapId] }]);
+    (Sandbox.deleteSnapshot as jest.Mock).mockResolvedValue(true);
+
+    const result = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay,
+      nowMs,
+    });
+
+    expect(result.outcome).toBe("skipped_recovery_or_cleanup");
+    expect(Sandbox.deleteSnapshot).toHaveBeenCalledWith(
+      snapId,
+      expect.any(Object),
+    );
+    expect(await listUserBackupRecords(userId)).toHaveLength(0);
+  });
+
+  test("rejects atomic list mutations when backup store payload is corrupt without clobbering stored data", async () => {
+    redis.kv.set(cloudWorkspaceBackupsKey(userId), "{corrupt-json");
+    await expect(
+      markBackupRecordPendingDelete(
+        userId,
+        "wsb_11111111111111111111111111111111",
+      ),
+    ).rejects.toThrow(/corrupt/i);
+    await expect(
+      removeBackupRecordFromStore(
+        userId,
+        "wsb_11111111111111111111111111111111",
+      ),
+    ).rejects.toThrow(/corrupt/i);
+    expect(redis.kv.get(cloudWorkspaceBackupsKey(userId))).toBe(
+      "{corrupt-json",
+    );
+  });
+
+  test("dispatch passes workspace region as Trigger execution option", async () => {
+    const scheduled = await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+      userId,
+      region: "eu-central-1",
+      nowMs,
+    });
+    // Binding in setup is us-east-1, so eu-central-1 skips; test matching region.
+    expect(scheduled).toBe(false);
+
+    const scheduledUs = await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+      userId,
+      region,
+      nowMs,
+    });
+    expect(scheduledUs).toBe(true);
+    expect(tasks.trigger).toHaveBeenCalledWith(
+      "cloud-workspace-backup",
+      expect.objectContaining({ userId, sandboxId, region }),
+      expect.objectContaining({ region, delay: "20s" }),
+    );
   });
 });

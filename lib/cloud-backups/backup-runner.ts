@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { Sandbox, SandboxError, type SandboxInfo } from "@e2b/code-interpreter";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { assertUserCanMakeCostIncurringRequest } from "@/lib/suspensions";
+import { claimEvidenceDeletion } from "@/lib/evidence-holds";
 import { reconcileActiveAgentRuns } from "@/lib/api/agent-run-reconciliation";
+import { listCloudBackgroundProcesses } from "@/lib/ai/tools/utils/cloud-background-processes";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import {
   cloudRecoveryConsentKey,
@@ -200,34 +202,87 @@ async function isSandboxHealthyForBackup(
   }
 }
 
-async function hasActiveBackgroundWork(
+/**
+ * Inspect the actual `/tmp/hackerai-background` process registry on a sandbox
+ * ALREADY verified to be `running` (never called on paused sandboxes).
+ * Fails closed (treats probe error as busy) so background work is never paused
+ * mid-execution.
+ */
+async function hasActiveBackgroundWorkOnRunningSandbox(
   sandboxId: string,
-  nowMs: number,
+  connectionOptions?: { apiKey: string; domain: string },
 ): Promise<boolean> {
   try {
-    const redis = createRedisClient();
-    if (!redis) return false;
-    const raw = await redis.get<unknown>(
-      `cloud_workspace_process_snapshot:v1:${sandboxId}`,
-    );
-    if (!raw) return false;
-    const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
-    if (
-      parsed &&
-      typeof parsed === "object" &&
-      parsed.scope === "background_tasks" &&
-      typeof parsed.observedAtMs === "number" &&
-      nowMs - parsed.observedAtMs <= 5 * 60_000 &&
-      Array.isArray(parsed.items) &&
-      parsed.items.some(
-        (item: { status?: unknown }) => item?.status === "running",
-      )
-    ) {
-      return true;
-    }
-    return false;
+    const sandbox = await Sandbox.connect(sandboxId, {
+      ...connectionOptions,
+      timeoutMs: E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+      requestTimeoutMs: INFO_TIMEOUT_MS,
+    });
+    const running = await listCloudBackgroundProcesses(sandbox);
+    return running.length > 0;
   } catch {
-    return false;
+    return true;
+  }
+}
+
+async function registerAndRotateWithHoldCheck(args: {
+  userId: string;
+  record: WorkspaceBackupRecord;
+  connectionOptions?: { apiKey: string; domain: string };
+}): Promise<
+  | { registered: false }
+  | {
+      registered: true;
+      verifiedBackupCount: number;
+      rotatedCount: number;
+    }
+> {
+  // Acquire an evidence-deletion claim BEFORE deciding whether rotation may
+  // mark and delete excess backups. If an evidence hold is active (or hold
+  // status cannot be verified), retain all verified backups beyond the limit.
+  let deletionClaim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null =
+    null;
+  try {
+    deletionClaim = await claimEvidenceDeletion(args.userId);
+  } catch {
+    deletionClaim = null;
+  }
+
+  try {
+    const registration = await recordVerifiedBackupAndFindExcess(
+      args.userId,
+      args.record,
+      { allowRotation: deletionClaim !== null },
+    );
+
+    if (!registration.registered) {
+      // Cleanup or account deletion started while the snapshot was being
+      // created: delete the newly created snapshot immediately and skip
+      // registering it so cleanup never leaves an orphan behind.
+      await Sandbox.deleteSnapshot(args.record.snapshotId, {
+        ...args.connectionOptions,
+        retries: 1,
+        requestTimeoutMs: SNAPSHOT_DELETE_TIMEOUT_MS,
+      }).catch(() => {});
+      return { registered: false };
+    }
+
+    const rotatedCount =
+      deletionClaim !== null && registration.excessToRotate.length > 0
+        ? await deleteRotatedSnapshots(
+            args.userId,
+            registration.excessToRotate,
+            args.connectionOptions,
+          )
+        : 0;
+
+    return {
+      registered: true,
+      verifiedBackupCount: registration.verifiedForWorkspace.length,
+      rotatedCount,
+    };
+  } finally {
+    await deletionClaim?.release().catch(() => {});
   }
 }
 
@@ -415,8 +470,14 @@ export async function runAutomaticWorkspaceBackup(
           durationMs: Math.max(0, verifiedAtMs - lockedAttempt.startedAtMs),
           status: "verified",
         };
-        const { verifiedForWorkspace, excessToRotate } =
-          await recordVerifiedBackupAndFindExcess(args.userId, record);
+        const reg = await registerAndRotateWithHoldCheck({
+          userId: args.userId,
+          record,
+          connectionOptions: cluster.connectionOptions,
+        });
+        if (!reg.registered) {
+          return finish("skipped_recovery_or_cleanup");
+        }
         await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
           attemptId: lockedAttempt.attemptId,
           status: "verified",
@@ -425,15 +486,10 @@ export async function runAutomaticWorkspaceBackup(
           startedAtMs: lockedAttempt.startedAtMs,
           updatedAtMs: verifiedAtMs,
         });
-        const rotatedCount = await deleteRotatedSnapshots(
-          args.userId,
-          excessToRotate,
-          cluster.connectionOptions,
-        );
         return finish("reconciled_verified", {
           backupId: record.backupId,
-          verifiedBackupCount: verifiedForWorkspace.length,
-          rotatedCount,
+          verifiedBackupCount: reg.verifiedBackupCount,
+          rotatedCount: reg.rotatedCount,
         });
       }
     }
@@ -464,12 +520,6 @@ export async function runAutomaticWorkspaceBackup(
     // Active parent or subagent runs must never be interrupted by a snapshot.
     if ((await reconcileActiveAgentRuns(args.userId)) === "active") {
       return finish("skipped_busy_active_tasks");
-    }
-
-    // Skip when detached Cloud background work is actively running so snapshot
-    // pause does not drop active connections.
-    if (await hasActiveBackgroundWork(args.sandboxId, startedAtMs)) {
-      return finish("skipped_busy_background_work");
     }
 
     // Read-only zero-wake inspection of sandbox state, owner, and capability.
@@ -507,6 +557,17 @@ export async function runAutomaticWorkspaceBackup(
 
     if (envdVersionAtLeast(info.envdVersion, [0, 5, 0]) !== true) {
       return finish("skipped_unsupported_envd");
+    }
+
+    // Skip when detached Cloud background processes are actively running in
+    // `/tmp/hackerai-background` (checked ONLY after confirming `state === "running"`).
+    if (
+      await hasActiveBackgroundWorkOnRunningSandbox(
+        args.sandboxId,
+        cluster.connectionOptions,
+      )
+    ) {
+      return finish("skipped_busy_background_work");
     }
 
     if (
@@ -612,8 +673,14 @@ export async function runAutomaticWorkspaceBackup(
       status: "verified",
     };
 
-    const { verifiedForWorkspace, excessToRotate } =
-      await recordVerifiedBackupAndFindExcess(args.userId, record);
+    const reg = await registerAndRotateWithHoldCheck({
+      userId: args.userId,
+      record,
+      connectionOptions: cluster.connectionOptions,
+    });
+    if (!reg.registered) {
+      return finish("skipped_recovery_or_cleanup");
+    }
 
     await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
       attemptId,
@@ -623,12 +690,6 @@ export async function runAutomaticWorkspaceBackup(
       startedAtMs,
       updatedAtMs: verifiedAtMs,
     });
-
-    const rotatedCount = await deleteRotatedSnapshots(
-      args.userId,
-      excessToRotate,
-      cluster.connectionOptions,
-    );
 
     // Keep remaining idle window short after snapshot if still idle so backup
     // does not leave the sandbox running unnecessarily.
@@ -645,8 +706,8 @@ export async function runAutomaticWorkspaceBackup(
 
     return finish("verified", {
       backupId: record.backupId,
-      verifiedBackupCount: verifiedForWorkspace.length,
-      rotatedCount,
+      verifiedBackupCount: reg.verifiedBackupCount,
+      rotatedCount: reg.rotatedCount,
     });
   } finally {
     await lock.release();
