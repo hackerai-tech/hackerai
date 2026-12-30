@@ -119,6 +119,7 @@ export function useCloudTaskNetwork(args: {
       sandboxPreference === "cloud");
 
   const [enabled, setEnabled] = useState(false);
+  const [chatLoaded, setChatLoaded] = useState(false);
   const [transientLoadError, setTransientLoadError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -180,6 +181,7 @@ export function useCloudTaskNetwork(args: {
     setHelpfulnessSampled(false);
     setHelpfulnessSubmitted(false);
     setHelpfulnessDismissed(false);
+    setChatLoaded(false);
     setTransientLoadError(false);
     transientErrorCountRef.current = 0;
   }, []);
@@ -219,6 +221,7 @@ export function useCloudTaskNetwork(args: {
       }
       transientErrorCountRef.current = 0;
       setTransientLoadError(false);
+      setChatLoaded(true);
       const data = (await res.json()) as Partial<TaskNetworkApiResponse> | null;
       if (isStale()) return;
       if (
@@ -301,7 +304,7 @@ export function useCloudTaskNetwork(args: {
     policy.mode === "ask_before_connecting",
   );
   const shouldRetryInitialLoad = Boolean(
-    isPaidCloudAgent && !enabled && transientLoadError,
+    isPaidCloudAgent && !chatLoaded && transientLoadError,
   );
   useEffect(() => {
     if (!shouldPollApprovals && !shouldRetryInitialLoad) {

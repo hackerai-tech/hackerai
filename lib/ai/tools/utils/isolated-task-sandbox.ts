@@ -224,6 +224,10 @@ export class IsolatedTaskSandboxManager
   private readonly denied = new Set<string>();
   private sandbox: Sandbox | null = null;
   private cluster: E2BClusterConfig | null = null;
+  private readonly quarantinedSandboxes: Array<{
+    sandbox: Sandbox;
+    cluster: E2BClusterConfig;
+  }> = [];
   private activeEgress: ManagedEgress | null = null;
   private pending: Promise<{ sandbox: AnySandbox }> | null = null;
   private browserSync: IsolatedTaskNetworkBrowserSync | null = null;
@@ -859,7 +863,15 @@ export class IsolatedTaskSandboxManager
           await clearIsolatedTaskRunSandbox(this.runId).catch(() => undefined);
         }
         const killer = this.options.killSandbox ?? defaultKillSandbox;
-        await killer(active, activeCluster).catch(() => undefined);
+        try {
+          await killer(active, activeCluster);
+        } catch {
+          // Retain quarantined handle so run-end cleanup retries termination.
+          this.quarantinedSandboxes.push({
+            sandbox: active,
+            cluster: activeCluster,
+          });
+        }
       };
 
       // If the main sandbox is already live, apply atomic update + readback verify.
@@ -1043,9 +1055,17 @@ export class IsolatedTaskSandboxManager
     if (this.runId) {
       await clearIsolatedTaskRunSandbox(this.runId).catch(() => undefined);
     }
+    const killer = this.options.killSandbox ?? defaultKillSandbox;
     if (active && activeCluster) {
-      const killer = this.options.killSandbox ?? defaultKillSandbox;
       await killer(active, activeCluster).catch(() => undefined);
+    }
+    if (this.quarantinedSandboxes.length > 0) {
+      const quarantined = this.quarantinedSandboxes.splice(0);
+      await Promise.all(
+        quarantined.map((entry) =>
+          killer(entry.sandbox, entry.cluster).catch(() => undefined),
+        ),
+      );
     }
   }
 }

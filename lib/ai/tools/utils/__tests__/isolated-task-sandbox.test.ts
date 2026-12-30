@@ -719,6 +719,10 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     expect(createSandbox).toHaveBeenCalledTimes(1);
 
     // 2. Concurrent getSandbox during a rollback waits and reuses VM 1 without creating VM 2.
+    let signalRollbackEntered!: () => void;
+    const rollbackEntered = new Promise<void>((r) => {
+      signalRollbackEntered = r;
+    });
     let releaseRollback!: () => void;
     const rollbackGate = new Promise<void>((r) => {
       releaseRollback = r;
@@ -730,6 +734,7 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
         failNextUpdate = false;
         throw new Error("transient write failure");
       }
+      signalRollbackEntered();
       await rollbackGate;
       vmNetwork = { ...next };
     });
@@ -737,6 +742,8 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     const failedExpand = mgr.expandApprovedDestination(
       "rolled-back.example.com",
     );
+    // Ensure rollback has actually started (and cleared verified=false) before getSandbox runs.
+    await rollbackEntered;
     const concurrentGet = mgr.getSandbox();
     releaseRollback();
 
@@ -750,5 +757,52 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     expect(vmNetwork.allowOut).toEqual(["during-boot.example.com"]);
 
     await mgr.cleanup();
+  });
+
+  test("retains quarantined VM handle for run-end cleanup when termination rejects during fail-closed rollback", async () => {
+    let killAttempts = 0;
+    let currentNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+    };
+    const createSandbox = jest.fn(async (_t: string, opts: any) => {
+      currentNetwork = { ...opts.network };
+      return {
+        sandboxId: "sbx-quarantine-1",
+        getInfo: jest.fn(async () => ({
+          metadata: opts.metadata,
+          network: currentNetwork,
+        })),
+        updateNetwork: jest.fn(async () => {
+          throw new Error("update & rollback failed");
+        }),
+        kill: jest.fn(async () => {}),
+      } as any;
+    });
+
+    const mgr = new IsolatedTaskSandboxManager({
+      userId: "user-quar",
+      chatId: "chat-quar",
+      runId: "run-quar",
+      taskKey: "tn_qqqqqqqqqqqqqqqqqqqqqqqq",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      workspacePolicy: { mode: "unrestricted", allow: [] },
+      createSandbox,
+      killSandbox: async () => {
+        killAttempts += 1;
+        if (killAttempts === 1) {
+          throw new Error("provider kill transiently rejected");
+        }
+      },
+    });
+
+    await mgr.getSandbox();
+    const res = await mgr.expandApprovedDestination("api.example.com");
+    expect(res.verified).toBe(false);
+    expect(killAttempts).toBe(1);
+
+    // Run-end cleanup retries termination of the quarantined VM handle.
+    await mgr.cleanup();
+    expect(killAttempts).toBe(2);
   });
 });

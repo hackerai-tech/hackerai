@@ -473,6 +473,122 @@ describe("CloudTaskNetworkSelector & CloudTaskNetworkApprovalPrompt (HAC-361)", 
     }
   });
 
+  test("retries transient 503 after switching from a loaded chat A to chat B", async () => {
+    jest.useFakeTimers();
+    try {
+      let chatBCalls = 0;
+      fetchMock.mockImplementation(async (url: string) => {
+        if (url.includes("chatId=chat-switch-b")) {
+          chatBCalls += 1;
+          if (chatBCalls === 1) {
+            return {
+              ok: false,
+              status: 503,
+              json: async () => ({ error: "unavailable" }),
+            };
+          }
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              enabled: true,
+              workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+              allowedModes: [
+                "workspace_default",
+                "internet",
+                "restricted",
+                "offline",
+                "ask_before_connecting",
+              ],
+              cappedByWorkspace: false,
+              cappedByManagedEgress: false,
+              limitationsCopy:
+                "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+              taskPolicy: {
+                policy: { mode: "ask_before_connecting", allow: [] },
+                locked: true,
+                verified: true,
+                explicitSelection: true,
+                approvedDestinations: [],
+                deniedDestinations: [],
+                taskKey: "tn_bbbbbbbbbbbbbbbbbbbb2222",
+                helpfulnessSampled: false,
+              },
+              pendingApproval: {
+                requestId: "req-switch-b",
+                chatId: "chat-switch-b",
+                destination: "switch-b.example.com",
+                destinationKind: "hostname",
+                reason: "Recover chat B after switch 503",
+                status: "pending",
+                createdAtMs: Date.now(),
+                expiresAtMs: Date.now() + 300_000,
+              },
+            }),
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            enabled: true,
+            workspacePolicy: { mode: "unrestricted", allowCount: 0 },
+            allowedModes: [
+              "workspace_default",
+              "internet",
+              "restricted",
+              "offline",
+              "ask_before_connecting",
+            ],
+            cappedByWorkspace: false,
+            cappedByManagedEgress: false,
+            limitationsCopy:
+              "Hostnames filter HTTP (80) and TLS (443) via Host/SNI.",
+            taskPolicy: {
+              policy: { mode: "offline", allow: [] },
+              locked: true,
+              verified: true,
+              explicitSelection: true,
+              approvedDestinations: [],
+              deniedDestinations: [],
+              taskKey: "tn_aaaaaaaaaaaaaaaaaaaa1111",
+              helpfulnessSampled: false,
+            },
+            pendingApproval: null,
+          }),
+        };
+      });
+
+      const { rerender } = render(
+        <Harness chatId="chat-switch-a" isGenerating={false} hasMessages />,
+      );
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(
+        screen.getByTestId("cloud-task-network-trigger"),
+      ).toHaveTextContent(/Isolated · Offline/i);
+
+      // Switch to chat B whose first GET returns 503.
+      rerender(<Harness chatId="chat-switch-b" isGenerating hasMessages />);
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(0);
+      });
+      expect(chatBCalls).toBe(1);
+
+      // Backoff retry recovers chat B's Ask policy and pending approval.
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(8_000);
+      });
+      expect(chatBCalls).toBeGreaterThanOrEqual(2);
+      expect(
+        screen.getByTestId("cloud-task-network-approval-destination"),
+      ).toHaveTextContent("switch-b.example.com");
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
   test("ignores stale chat A responses after switching to chat B", async () => {
     let resolveChatA: ((value: unknown) => void) | undefined;
     fetchMock.mockImplementation((url: string) => {
