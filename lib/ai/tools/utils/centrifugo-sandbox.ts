@@ -10,6 +10,7 @@ import {
   readAttachmentCommandReceiverClientError,
   classifyRunnerSpawnError,
   classifyAttachmentCommandWait,
+  uploadCurl28Hint,
   type AttachmentClientSelection,
   type AttachmentCommandTerminal,
   type AttachmentCommandReceiverClientError,
@@ -5055,6 +5056,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               ...(result.exitCode === 6 && desktopWindowsCurl
                 ? desktopUploadResolveEvidence(uploadUrl, result.stderr)
                 : {}),
+              // The failed PUT's own timeout wording, on every curl route.
+              ...(result.exitCode === 28 &&
+                httpClient === "curl" &&
+                this.connectionInfo.isDesktop === true && {
+                  desktop_upload_curl28_hint_v1: uploadCurl28Hint(
+                    result.stderr,
+                  ),
+                }),
               // The failed PUT's own TLS wording, not the later HEAD probe's.
               ...(result.exitCode === 35 &&
                 desktopWindowsCurl && {

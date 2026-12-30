@@ -16426,8 +16426,8 @@ describe("CentrifugoSandbox", () => {
           const error = await sandbox.files
             .uploadToUrl("C:\\private\\report-secret.txt", url, "text/plain")
             .catch((caught: Error & { exitCode?: number }) => caught);
-          // The upload itself is the only command: no connectivity probe.
-          expect(run).toHaveBeenCalledTimes(1);
+          // No connectivity probe: only the upload, after wget's version check.
+          expect(run).toHaveBeenCalledTimes(client === "wget" ? 2 : 1);
           expect(warn).toHaveBeenCalledTimes(1);
           const serialized = warn.mock.calls[0][1] as string;
           return { error, serialized, event: JSON.parse(serialized) };
@@ -16844,6 +16844,155 @@ describe("CentrifugoSandbox", () => {
         });
         expect(event).toEqual(expected);
         expect(error).toMatchObject({ exitCode: 35 });
+      });
+
+      const resolvingTimeout =
+        "curl: (28) Resolving timed out after 10001 milliseconds";
+      const operationTimeout = "curl: (28) Operation timed out";
+      const timeoutEvent = { ...curlEvent, exit_code: 28 };
+      const posix = { platform: "linux" };
+
+      it.each<[string, { platform?: string; cmd?: boolean }, string, string]>([
+        [
+          "TLS on POSIX",
+          posix,
+          "curl: (28) SSL connection timeout",
+          "tls_handshake",
+        ],
+        ["POSIX", posix, `${resolvingTimeout}\n`, "resolving"],
+        [
+          "Git Bash",
+          {},
+          "curl: (28) Failed to connect to storage.example.com port 443 after 21044 ms: Timeout was reached\r\n",
+          "connect",
+        ],
+        [
+          "cmd",
+          { cmd: true },
+          `${operationTimeout} after 120000 milliseconds with 0 bytes received\r\n`,
+          "operation",
+        ],
+        [
+          "conflicting",
+          posix,
+          `${resolvingTimeout}\n${operationTimeout}\n`,
+          "multiple",
+        ],
+        ["unknown", {}, `private-canary ${url}`, "unclassified"],
+        ["empty", posix, "", "unclassified"],
+        // The scanned prefix alone would look like a recognized timeout.
+        [
+          "truncated",
+          posix,
+          `${"x".repeat(8191 - operationTimeout.length)}\n${operationTimeout} private-canary`,
+          "unclassified",
+        ],
+        [
+          "complete before truncation",
+          posix,
+          `${resolvingTimeout}\n${"private-canary ".repeat(600)}`,
+          "resolving",
+        ],
+      ])(
+        "reports only the Desktop curl 28 hint (%s)",
+        async (_, route, stderr, hint) => {
+          const options = { ...route, exitCode: 28 };
+          const { error, serialized, event } = await failUpload(
+            stderr,
+            options,
+          );
+          const local = await failUpload(stderr, {
+            ...options,
+            desktop: false,
+          });
+          const expected = {
+            ...timeoutEvent,
+            platform: route.platform === "linux" ? "posix" : "windows",
+          };
+          expect(event).toEqual({
+            ...expected,
+            desktop_upload_curl28_hint_v1: hint,
+          });
+          expect(local.event).toEqual({ ...expected, sandbox_type: "local" });
+          expect(error).toBeInstanceOf(Error);
+          expect(error).toMatchObject({
+            message: local.error.message,
+            exitCode: 28,
+          });
+          expect(serialized).not.toMatch(
+            /private|canary|secret|example|443|Amz|timed out|milliseconds/,
+          );
+        },
+      );
+
+      it.each<[string, { platform?: string; client?: string }, object, number]>(
+        [
+          [
+            "wget",
+            { ...posix, client: "wget" },
+            { ...commandFailed, platform: "posix", http_client: "wget" },
+            28,
+          ],
+          [
+            "PowerShell",
+            { client: "powershell" },
+            { ...commandFailed, http_client: "powershell" },
+            28,
+          ],
+          ["exit 56", posix, { ...curlEvent, platform: "posix" }, 56],
+        ],
+      )(
+        "adds no timeout hint for %s",
+        async (_, options, expected, exitCode) => {
+          const { error, event } = await failUpload(resolvingTimeout, {
+            ...options,
+            exitCode,
+          });
+          expect(event).toEqual({ ...expected, exit_code: exitCode });
+          expect(error).toMatchObject({ exitCode });
+        },
+      );
+
+      it("takes the timeout hint from the PUT, not the separate HEAD probe", async () => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const { sandbox } = createWindowsBashSandbox();
+        (sandbox as any).connectionInfo.isDesktop = true;
+        const run = jest.fn(async (command: string) => ({
+          stdout: "",
+          stderr: command.includes("--head")
+            ? operationTimeout
+            : resolvingTimeout,
+          exitCode: 28,
+        }));
+        (sandbox as any).commands.run = run;
+        try {
+          await expect(
+            sandbox.files.uploadToUrl(
+              "C:/private/file.txt",
+              "https://qa-bucket.s3.us-east-1.amazonaws.com/private-key",
+              "text/plain",
+            ),
+          ).rejects.toMatchObject({
+            message: `Failed to upload file: ${resolvingTimeout}`,
+            exitCode: 28,
+          });
+          expect(
+            run.mock.calls.filter(([command]) => command.includes("--head")),
+          ).toHaveLength(1);
+          const events = warn.mock.calls.map(([, value]) =>
+            JSON.parse(value as string),
+          );
+          expect(events).toEqual([
+            { ...timeoutEvent, desktop_upload_curl28_hint_v1: "resolving" },
+            expect.objectContaining({
+              event: "sandbox_file_upload_network_diagnostic",
+              upload_exit_code: 28,
+            }),
+          ]);
+          expect(events[1]).not.toHaveProperty("desktop_upload_curl28_hint_v1");
+        } finally {
+          warn.mockRestore();
+        }
       });
 
       const curlMissing = "/bin/sh: line 107: curl: command not found";
