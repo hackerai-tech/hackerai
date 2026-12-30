@@ -170,6 +170,24 @@ function createCtx(identitySubject: string | null = OWNER) {
                   index === "by_user_source_message_id"
                     ? matchedBySource().slice(0, limit)
                     : [],
+                paginate: async ({
+                  cursor,
+                  numItems,
+                }: {
+                  cursor: string | null;
+                  numItems: number;
+                }) => {
+                  const rows =
+                    index === "by_user_source_message_id"
+                      ? matchedBySource()
+                      : [];
+                  const offset = Number(cursor ?? 0);
+                  return {
+                    page: rows.slice(offset, offset + numItems),
+                    isDone: offset + numItems >= rows.length,
+                    continueCursor: String(offset + numItems),
+                  };
+                },
                 // by_chat_id newest-first walk
                 order: () => ({
                   async *[Symbol.asyncIterator]() {

@@ -278,7 +278,7 @@ it("preserves files dropped by an edit in the original chat while a branch still
   expect(chat.deletedObjects()).toEqual(["question-file", "report"]);
 });
 
-it("preserves files across multi-hop branches and legacy chained branches until the last copy is deleted", async () => {
+it("preserves files across multi-hop tracked branches in any edit or delete order until the last copy is deleted", async () => {
   const chat = await savedChat();
   await chat.save("user", [await chat.upload("question-file")]);
   await chat.save("assistant", [await chat.upload("report")]);
@@ -291,19 +291,12 @@ it("preserves files across multi-hop branches and legacy chained branches until 
     messageId: branch1Assistant.id,
   });
 
-  // Also simulate a legacy branch-of-a-branch row pointing directly to branch1's message id.
-  const branch2Assistant = chat.tables.messages.find(
-    (msg) => msg.chat_id === branch2 && msg.role === "assistant",
-  )!;
-  branch2Assistant.source_message_id = branch1Assistant.id;
-
-  // Deleting intermediate branch1 reparents legacy branch2 to the root before removing branch1.
+  // Delete intermediate branch1 first: original and branch2 still hold refs.
   await run(deleteChat, chat.ctx, { chatId: branch1 });
-  expect(branch2Assistant.source_message_id).toBe("assistant");
   expect(chat.fileNames()).toEqual(["question-file", "report"]);
   expect(chat.deletedObjects()).toEqual([]);
 
-  // Deleting the original still preserves files because branch2 survives.
+  // Delete original chat: branch2 still holds refs.
   await run(deleteChat, chat.ctx, { chatId: "original" });
   expect(chat.fileNames()).toEqual(["question-file", "report"]);
   expect(chat.deletedObjects()).toEqual([]);
@@ -315,28 +308,137 @@ it("preserves files across multi-hop branches and legacy chained branches until 
   expect(chat.deletedObjects()).toEqual(["question-file", "report"]);
 });
 
-it("fails safe and keeps shared files when surviving copies exceed the reference scan cap", async () => {
-  const chat = await savedChat();
-  const reportId = await chat.upload("report");
-  await chat.save("user", []);
-  await chat.save("assistant", [reportId]);
+it("preserves legacy chained-branch files when the middle branch drops a file and either the deepest branch or root is deleted", async () => {
+  // Case A: deepest legacy branch M2 deleted first after middle branch M1 dropped F; M0 still uses F.
+  const chatA = await savedChat();
+  const fileA = await chatA.upload("legacy-report-a");
+  await chatA.ctx.db.patch(fileA, { is_attached: true }); // Legacy untracked file (ref_tracked unset)
+  await chatA.ctx.db.insert("messages", {
+    id: "m0",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "file", fileId: fileA }],
+    file_ids: [fileA],
+    update_time: 1,
+  });
+  await chatA.ctx.db.insert("chats", {
+    id: "branch-1",
+    title: "B1",
+    user_id: OWNER,
+    update_time: 2,
+  });
+  await chatA.ctx.db.insert("messages", {
+    id: "m1",
+    chat_id: "branch-1",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "text", text: "edited without attachment" }],
+    source_message_id: "m0",
+    update_time: 2,
+  });
+  await chatA.ctx.db.insert("chats", {
+    id: "branch-2",
+    title: "B2",
+    user_id: OWNER,
+    update_time: 3,
+  });
+  await chatA.ctx.db.insert("messages", {
+    id: "m2",
+    chat_id: "branch-2",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "file", fileId: fileA }],
+    file_ids: [fileA],
+    source_message_id: "m1",
+    update_time: 3,
+  });
 
-  // Seed 26 copies pointing to the root assistant message where only the 26th
-  // still references the file (first 25 dropped their files).
-  for (let i = 0; i < 26; i++) {
+  await run(deleteChat, chatA.ctx, { chatId: "branch-2" });
+  expect(chatA.fileNames()).toEqual(["legacy-report-a"]);
+  expect(chatA.deletedObjects()).toEqual([]);
+
+  // Case B: middle legacy branch M1 dropped F, then root M0 is deleted while grandchild M2 still uses F.
+  const chatB = await savedChat();
+  const fileB = await chatB.upload("legacy-report-b");
+  await chatB.ctx.db.patch(fileB, { is_attached: true }); // Legacy untracked file
+  await chatB.ctx.db.insert("messages", {
+    id: "m0",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "file", fileId: fileB }],
+    file_ids: [fileB],
+    update_time: 1,
+  });
+  await chatB.ctx.db.insert("chats", {
+    id: "branch-1",
+    title: "B1",
+    user_id: OWNER,
+    update_time: 2,
+  });
+  await chatB.ctx.db.insert("messages", {
+    id: "m1",
+    chat_id: "branch-1",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "text", text: "edited without attachment" }],
+    source_message_id: "m0",
+    update_time: 2,
+  });
+  await chatB.ctx.db.insert("chats", {
+    id: "branch-2",
+    title: "B2",
+    user_id: OWNER,
+    update_time: 3,
+  });
+  await chatB.ctx.db.insert("messages", {
+    id: "m2",
+    chat_id: "branch-2",
+    user_id: OWNER,
+    role: "user",
+    parts: [{ type: "file", fileId: fileB }],
+    file_ids: [fileB],
+    source_message_id: "m1",
+    update_time: 3,
+  });
+
+  await run(deleteChat, chatB.ctx, { chatId: "original" });
+  expect(chatB.fileNames()).toEqual(["legacy-report-b"]);
+  expect(chatB.deletedObjects()).toEqual([]);
+});
+
+it("fails safe within the legacy byte budget on large branched messages without reading the full set", async () => {
+  const chat = await savedChat();
+  const reportId = await chat.upload("large-legacy-report");
+  await chat.ctx.db.patch(reportId, { is_attached: true }); // Legacy untracked file
+  await chat.ctx.db.insert("messages", {
+    id: "root-msg",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "root" }],
+    file_ids: [reportId],
+    update_time: 1,
+  });
+
+  // Seed 6 legacy copies of ~750 KiB each (~4.5 MiB total > 2 MiB legacy scan budget)
+  // where only the 6th copy still references the file.
+  const largeText = "x".repeat(750 * 1024);
+  for (let i = 0; i < 6; i++) {
     await chat.ctx.db.insert("messages", {
-      id: `branch-msg-${i}`,
-      chat_id: `branch-chat-${i}`,
+      id: `large-branch-msg-${i}`,
+      chat_id: `large-branch-chat-${i}`,
       user_id: OWNER,
       role: "assistant",
-      parts: [{ type: "text", text: "copy" }],
-      source_message_id: "assistant",
-      ...(i === 25 ? { file_ids: [reportId] } : {}),
+      parts: [{ type: "text", text: largeText }],
+      source_message_id: "root-msg",
+      ...(i === 5 ? { file_ids: [reportId] } : {}),
       update_time: i + 10,
     });
   }
 
   await run(deleteChat, chat.ctx, { chatId: "original" });
-  expect(chat.fileNames()).toEqual(["report"]);
+  expect(chat.fileNames()).toEqual(["large-legacy-report"]);
   expect(chat.deletedObjects()).toEqual([]);
 });

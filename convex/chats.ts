@@ -10,8 +10,9 @@ import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
 import {
+  createLegacyFileRefScanBudget,
   filterUnreferencedMessageFileIds,
-  reparentBranchedChildrenOnDelete,
+  type LegacyFileRefScanBudget,
 } from "./lib/messageFileReferences";
 import { deleteModelHistory } from "./lib/modelHistoryHelpers";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
@@ -296,9 +297,15 @@ async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
 async function deleteMessageForChatDeletion(
   ctx: MutationCtx,
   message: Doc<"messages">,
+  scanBudget?: LegacyFileRefScanBudget,
 ) {
   const fileIdsToDelete = message.file_ids?.length
-    ? await filterUnreferencedMessageFileIds(ctx, message, message.file_ids)
+    ? await filterUnreferencedMessageFileIds(
+        ctx,
+        message,
+        message.file_ids,
+        scanBudget,
+      )
     : [];
   const [files, feedback] = await Promise.all([
     fileIdsToDelete.length > 0
@@ -320,7 +327,6 @@ async function deleteMessageForChatDeletion(
     await ctx.db.delete(message.feedback_id);
   }
 
-  await reparentBranchedChildrenOnDelete(ctx, message);
   await deleteLoadedDocument(ctx.db, "messages", message);
 }
 
@@ -497,11 +503,12 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
 
   if (messages.length > 0) {
+    const scanBudget = createLegacyFileRefScanBudget();
     for (const message of messages.slice(
       0,
       DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
     )) {
-      await deleteMessageForChatDeletion(ctx, message);
+      await deleteMessageForChatDeletion(ctx, message, scanBudget);
     }
 
     if (messages.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
@@ -594,8 +601,9 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE);
 
   if (messages.length > 0) {
+    const scanBudget = createLegacyFileRefScanBudget();
     for (const message of messages) {
-      await deleteMessageForChatDeletion(ctx, message);
+      await deleteMessageForChatDeletion(ctx, message, scanBudget);
     }
 
     await scheduleDeleteAllChatsBatch(ctx, userId);

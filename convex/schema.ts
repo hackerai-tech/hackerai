@@ -1217,11 +1217,27 @@ export default defineSchema({
     image_validated: v.optional(v.boolean()),
     validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
+    // Set when newly attached files are tracked in `message_file_refs` from birth,
+    // allowing O(1) reference-count cleanup without scanning historical messages.
+    ref_tracked: v.optional(v.boolean()),
     upload_reservation_id: v.optional(v.id("file_upload_reservations")),
   })
     .index("by_user_id", ["user_id"])
     .index("by_is_attached", ["is_attached"])
     .index("by_s3_key", ["s3_key"]),
+
+  // Compact per-(file, message) reference rows (~120 bytes each) so deleting or
+  // editing original or branched messages can check surviving file references in
+  // O(1) without reading full message payloads.
+  message_file_refs: defineTable({
+    user_id: v.string(),
+    file_id: v.id("files"),
+    message_id: v.string(),
+    chat_id: v.string(),
+  })
+    .index("by_file_id", ["file_id"])
+    .index("by_message_id", ["message_id"])
+    .index("by_user_id", ["user_id"]),
 
   // Count only outstanding reservations without indexing historical files
   // or loading their contents. Released on confirmation or file deletion.
