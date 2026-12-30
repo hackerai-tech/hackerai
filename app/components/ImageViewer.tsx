@@ -204,9 +204,11 @@ export const ImageViewer = ({
         ) {
           return;
         }
-        const nativeFilename = fileName
-          ? downloadName
-          : ensureNativeImageExtension(downloadName, blob.type);
+        const isFallbackLabel =
+          !fileName || /^Uploaded image \d+$/i.test(fileName.trim());
+        const nativeFilename = isFallbackLabel
+          ? ensureNativeImageExtension(downloadName, blob.type)
+          : downloadName;
         const result = await downloadFile({
           filename: nativeFilename,
           content: bytes,

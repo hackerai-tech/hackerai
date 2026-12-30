@@ -201,6 +201,21 @@ describe("ImageViewer downloads", () => {
           expect.any(Uint8Array),
         ),
       );
+
+      // Fallback labels passed through fileName also receive an extension from blob.type on Desktop.
+      showImage("Uploaded image 1", "Uploaded image 1");
+      fetchMock.mockResolvedValueOnce({
+        ok: true,
+        blob: async () => new Blob(["png-bytes"], { type: "image/png" }),
+      });
+      saveBinaryFileToLocal.mockResolvedValueOnce("/tmp/Uploaded image 1.png");
+      await download();
+      await waitFor(() =>
+        expect(saveBinaryFileToLocal).toHaveBeenLastCalledWith(
+          "Uploaded image 1.png",
+          expect.any(Uint8Array),
+        ),
+      );
     } finally {
       isTauriEnvironment.mockReturnValue(false);
     }
