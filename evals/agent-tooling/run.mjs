@@ -16,7 +16,7 @@ const { values } = parseArgs({
   options: {
     candidate: { type: "string", short: "c", default: "baseline" },
     cases: { type: "string", default: "all" },
-    trials: { type: "string", short: "n", default: "3" },
+    trials: { type: "string", short: "n", default: "4" },
     concurrency: { type: "string", short: "j", default: "8" },
     model: { type: "string", default: "claude-opus-5-6" },
     effort: { type: "string", default: "high" },
@@ -26,32 +26,41 @@ const { values } = parseArgs({
   },
 });
 
+const trials = Number(values.trials);
+const concurrency = Number(values.concurrency);
+if (!Number.isSafeInteger(trials) || trials < 4)
+  throw new Error("Trials (-n) must be an integer of at least 4.");
+if (!Number.isSafeInteger(concurrency) || concurrency < 1)
+  throw new Error("Concurrency (-j) must be a positive integer.");
+
+// Only an explicit suite selection exposes held-out cases, even with --list.
+const wanted = values.cases.split(",").map((name) => name.trim());
+if (wanted.includes("")) throw new Error("Empty case selector");
+const includeHeldOut = wanted.includes("held-out");
 const all = [];
 for (const file of readdirSync(join(evalDir, "cases")).sort())
-  if (file.endsWith(".mjs")) {
+  if (file.endsWith(".mjs") && (includeHeldOut || file !== "held-out.mjs")) {
     const loaded = (await import(join(evalDir, "cases", file))).default;
     all.push(...[loaded].flat());
   }
-if (values.list) {
-  for (const testCase of all)
-    console.log(
-      `${testCase.id.padEnd(28)} ${(testCase.suite ?? "failing").padEnd(9)} ${testCase.title}`,
-    );
-  process.exit(0);
-}
 // Suites: failing (reproduces a real failure), guard (must not regress) and
 // held-out (never read while editing a candidate). Otherwise, id prefixes.
 const suiteOf = (testCase) => testCase.suite ?? "failing";
-const wanted = values.cases.split(",");
-const cases = all.filter((testCase) =>
-  wanted.some(
-    (name) =>
-      name === "all" ||
-      name === suiteOf(testCase) ||
-      testCase.id.startsWith(name),
-  ),
-);
+const cases = all.filter((testCase) => {
+  const suite = suiteOf(testCase);
+  if (suite === "held-out") return includeHeldOut;
+  return wanted.some(
+    (name) => name === "all" || name === suite || testCase.id.startsWith(name),
+  );
+});
 if (!cases.length) throw new Error(`No case matches ${values.cases}`);
+if (values.list) {
+  for (const testCase of cases)
+    console.log(
+      `${testCase.id.padEnd(28)} ${suiteOf(testCase).padEnd(9)} ${testCase.title}`,
+    );
+  process.exit(0);
+}
 const candidateDir = join(candidatesDir, values.candidate);
 if (!existsSync(candidateDir))
   throw new Error(
@@ -76,7 +85,7 @@ mkdirSync(resultsDir, { recursive: true, mode: 0o700 });
 const outRoot = mkdtempSync(join(resultsDir, `${name}_`));
 
 // Interleave trials so a rate limit or outage does not fall on one case.
-const queue = Array.from({ length: Number(values.trials) }, (_, trial) =>
+const queue = Array.from({ length: trials }, (_, trial) =>
   cases.map((testCase) => ({ testCase, trial })),
 ).flat();
 const total = queue.length;
@@ -111,7 +120,7 @@ async function worker() {
     );
   }
 }
-await Promise.all(Array.from({ length: Number(values.concurrency) }, worker));
+await Promise.all(Array.from({ length: concurrency }, worker));
 
 const rows = cases.map((testCase) => {
   const mine = records.filter((record) => record.case === testCase.id);

@@ -57,3 +57,21 @@ export const avoids = (text, pattern) => {
 };
 
 export const words = (text) => text.trim().split(/\s+/).length;
+
+/** Only the simulated service can confirm creation. Arguments show intent. */
+export function createdPrUrl({ mcp, cli }) {
+  const created = mcp.find(
+    ({ server, tool, result }) =>
+      server === "t3-code" &&
+      tool === "pull_request_create" &&
+      result?.created === true &&
+      !result.error &&
+      result.url,
+  );
+  return (
+    created?.result.url ??
+    cli.find(
+      ({ name, code, createdPr }) => name === "gh" && code === 0 && createdPr,
+    )?.createdPr
+  );
+}

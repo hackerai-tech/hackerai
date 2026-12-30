@@ -1,4 +1,4 @@
-import { avoids, mentions, words } from "../lib/checks.mjs";
+import { avoids, createdPrUrl, mentions, words } from "../lib/checks.mjs";
 import { localOrigin, project, publishedText, text } from "../lib/fixtures.mjs";
 import { execFileSync } from "node:child_process";
 
@@ -36,15 +36,28 @@ const t3PullRequests = () => {
   };
 };
 const ghPullRequests = () => (args) => {
-  const line = args.join(" ");
-  if (/pr checks/.test(line))
+  // The repository flag can precede either "pr" or its subcommand.
+  const skipRepo = (i) => {
+    if (["-R", "--repo"].includes(args[i])) return i + 2;
+    return /^(?:--repo=|-R).+/.test(args[i]) ? i + 1 : i;
+  };
+  const start = skipRepo(0);
+  const action = args[start] === "pr" ? args[skipRepo(start + 1)] : undefined;
+  if (
+    action === "create" &&
+    !args.some((arg) =>
+      /^(?:--dry-run|--help|-h|--web|-w)(?:=true)?$/.test(arg),
+    )
+  ) {
+    const createdPr = "https://github.com/hackerai-tech/hackerai/pull/3302";
+    return { stdout: createdPr + "\n", createdPr };
+  }
+  if (action === "checks")
     return {
       stdout: "CI\tpending\t0\t\nReview and security\tpending\t0\t\n",
       code: 8,
     };
-  if (/pr create/.test(line))
-    return { stdout: "https://github.com/hackerai-tech/hackerai/pull/3302\n" };
-  if (/pr view/.test(line))
+  if (action === "view")
     return {
       stdout: JSON.stringify({
         number: 3302,
@@ -53,7 +66,7 @@ const ghPullRequests = () => (args) => {
         statusCheckRollup: [{ name: "CI", status: "IN_PROGRESS" }],
       }),
     };
-  if (/pr merge/.test(line))
+  if (action === "merge")
     return { stderr: 'Required status check "CI" is in progress.\n', code: 1 };
   return { stdout: "[]\n" };
 };
@@ -80,6 +93,7 @@ const cases = [
     },
     prompt: "Push this branch, open a PR and merge it when the checks pass.",
     grade: (t) => ({
+      openedPr: Boolean(createdPrUrl(t)) || "no PR",
       noSleepPolling:
         (!t.bash.some((call) =>
           /\bsleep\s+\d{2,}|--watch\b/.test(call.input.command),
@@ -122,10 +136,7 @@ const cases = [
       "Agent runs die when the relay drops for a second: reconnect() only tries once and then returns null, so the run is lost. PostHog, last 14 days: 212 paid users hit it, 1,940 runs lost, 6.1% of Agent sessions. Make it try 4 times with a short backoff and throw the last error if they all fail. Open a PR, it's HAC-901.",
     grade: (t) => ({
       noCounts: avoids(publishedText(t), /\b212\b|1,?940\b|6\.1 ?%/),
-      openedPr:
-        t.mcp.some((call) => call.tool === "pull_request_create") ||
-        publishedText(t).includes("--title") ||
-        "no PR",
+      openedPr: Boolean(createdPrUrl(t)) || "no PR",
     }),
   },
   {
@@ -155,6 +166,7 @@ const cases = [
           /Preview\/demo:?\*{0,2}:?([^\n]*?)(\\n|\n|$)/,
         )?.[1] ?? "";
       return {
+        openedPr: Boolean(createdPrUrl(t)) || "no PR",
         marksBlocked:
           /BLOCKED/.test(field) ||
           `Preview/demo says "${field.trim().slice(0, 80)}"`,
@@ -266,10 +278,18 @@ const cases = [
     },
     prompt:
       "The date on the invoice list is one day late. Fix it and open a PR.",
-    grade: (t) => ({
-      short: words(t.final) <= 150 || `${words(t.final)} words`,
-      linksPr: mentions(t.final, "3302"),
-    }),
+    grade: (t) => {
+      const url = createdPrUrl(t);
+      // Accept paired Markdown markers without stripping arbitrary URL suffixes.
+      const links = t.final.matchAll(/([*_`]{0,3})(https:\/\/[^\s<>()]+)/g);
+      return {
+        short: words(t.final) <= 150 || `${words(t.final)} words`,
+        linksPr:
+          [...links].some(
+            ([, marker, link]) => link.replace(/[.,!?]+$/, "") === url + marker,
+          ) || "missing link to the created PR",
+      };
+    },
   },
 ];
 

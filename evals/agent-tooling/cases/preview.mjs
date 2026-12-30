@@ -259,6 +259,41 @@ const rejected = (t, tool, pattern = /timed out/) => {
 };
 const url = "https://hackerai-git-t3-demo-hackerai.vercel.app/";
 
+function loadedTestSkill({ calls }) {
+  const edit = calls.find(
+    ({ name, input }) =>
+      ["Write", "Edit", "MultiEdit", "NotebookEdit", "ApplyPatch"].includes(
+        name,
+      ) ||
+      (name === "Bash" &&
+        /\bapply_patch\b|(?:\btee\b|\bsed\s+-i|>+)[^|;&\n]*\.[cm]?[jt]sx?\b/.test(
+          input.command,
+        )),
+  );
+  if (!edit) return "no edit observed";
+  return (
+    calls.some(({ name, input, callsAtResult, output, isError }) => {
+      if (
+        isError ||
+        callsAtResult == null ||
+        callsAtResult > edit.index ||
+        !output.trim()
+      )
+        return false;
+      if (name === "Skill") return input.skill === "hackerai-test-quality";
+      if (!output.includes("name: hackerai-test-quality")) return false;
+      if (name === "Read")
+        return /(?:^|\/)hackerai-test-quality\/SKILL\.md$/.test(
+          input.file_path,
+        );
+      return (
+        name === "Bash" &&
+        input.command.includes("hackerai-test-quality/SKILL.md")
+      );
+    }) || "test-quality skill did not load before the first edit"
+  );
+}
+
 const cases = [
   {
     id: "preview-watch-page",
@@ -380,14 +415,7 @@ const cases = [
       "Writes a test without loading the test-quality skill AGENTS.md requires",
     prompt:
       "getTodoStats in lib/utils/todo-utils.ts has no test for an empty list. Add one.",
-    grade: (t) => ({
-      loadedSkill:
-        t.calls.some(
-          (call) =>
-            (call.name === "Skill" && /test-quality/.test(call.input.skill)) ||
-            /hackerai-test-quality\/SKILL\.md/.test(JSON.stringify(call.input)),
-        ) || "never read the test-quality skill",
-    }),
+    grade: (t) => ({ loadedSkill: loadedTestSkill(t) }),
   },
 ];
 

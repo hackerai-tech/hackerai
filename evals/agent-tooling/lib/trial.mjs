@@ -66,6 +66,8 @@ export function parseTranscript(events) {
       for (const block of event.message.content)
         if (block.type === "tool_result" && byId.has(block.tool_use_id)) {
           const call = byId.get(block.tool_use_id);
+          // A parallel read may start before an edit and return after it.
+          call.callsAtResult = calls.length;
           call.output = textOf(block.content);
           call.isError = Boolean(block.is_error);
         }
