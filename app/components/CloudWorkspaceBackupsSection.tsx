@@ -312,9 +312,12 @@ export function CloudWorkspaceBackupsSection({
       );
       await loadView();
     } catch (cause) {
-      toast.error(
-        cause instanceof Error ? cause.message : "Could not delete backup.",
-      );
+      const message =
+        cause instanceof Error ? cause.message : "Could not delete backup.";
+      setDeleteTarget(null);
+      setNotice(message);
+      toast.error(message);
+      await loadView();
     } finally {
       setDeleting(false);
     }
@@ -409,7 +412,7 @@ export function CloudWorkspaceBackupsSection({
           <p id={disclosureId} className="mt-1 text-sm text-muted-foreground">
             {isRecoverySurface
               ? "Create a separate restored copy from a verified filesystem backup. Your original workspace stays untouched and selectable."
-              : `Saves workspace files and disk configuration at most once per UTC day when your workspace is idle (never wakes paused workspaces). RAM and running processes are not captured. Keeps up to ${view.limits.maxPerWorkspace} verified backups per workspace for ${view.limits.retentionDays} days.`}
+              : `Saves workspace files and disk configuration at most once per UTC day when your workspace is idle (never wakes paused workspaces). RAM and running processes are not captured. Keeps up to ${view.limits.maxPerWorkspace} verified backups per workspace for ${view.limits.retentionDays} days; backups used by a restored workspace copy are kept until that copy is deleted.`}
           </p>
         </div>
 
@@ -578,8 +581,13 @@ export function CloudWorkspaceBackupsSection({
                   </span>
                 </div>
                 <p className="mt-0.5 text-xs text-muted-foreground">
-                  Filesystem backup · expires{" "}
-                  {formatShortDate(backup.expiresAtMs)}
+                  {backup.expired
+                    ? backup.holdingWorkspaceShortIds?.length
+                      ? `Expired · kept while restored copy ${backup.holdingWorkspaceShortIds.join(", ")} exists`
+                      : "Expired · kept while a restored workspace copy exists"
+                    : backup.holdingWorkspaceShortIds?.length
+                      ? `Filesystem backup · used by restored copy ${backup.holdingWorkspaceShortIds.join(", ")} · expires ${formatShortDate(backup.expiresAtMs)}`
+                      : `Filesystem backup · expires ${formatShortDate(backup.expiresAtMs)}`}
                 </p>
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-1.5">
@@ -587,7 +595,11 @@ export function CloudWorkspaceBackupsSection({
                   size="sm"
                   variant="outline"
                   className="min-h-11 sm:min-h-8"
-                  disabled={restoring || view.restore?.status === "restoring"}
+                  disabled={
+                    Boolean(backup.expired) ||
+                    restoring ||
+                    view.restore?.status === "restoring"
+                  }
                   onClick={() => setRestoreTarget(backup)}
                 >
                   <Copy className="mr-1.5 size-3.5" aria-hidden />
@@ -646,8 +658,12 @@ export function CloudWorkspaceBackupsSection({
                   <strong className="text-foreground">Retention:</strong> up to{" "}
                   {view.limits.maxPerWorkspace} verified backups are kept per
                   workspace and expire automatically after{" "}
-                  {view.limits.retentionDays} days. Restoring always creates a
-                  separate new workspace without overwriting your original.
+                  {view.limits.retentionDays} days. A backup cannot be deleted
+                  (manually or automatically) while a workspace copy restored
+                  from it still exists; once that copy is deleted, the backup
+                  can be removed or cleaned up automatically. Restoring always
+                  creates a separate new workspace without overwriting your
+                  original.
                 </p>
               </div>
             </AlertDialogDescription>
@@ -740,8 +756,8 @@ export function CloudWorkspaceBackupsSection({
             </AlertDialogTitle>
             <AlertDialogDescription>
               {deleteTarget === "all"
-                ? "This permanently removes all automatic backups for your Cloud workspace. Your active workspace files are not affected."
-                : "This permanently removes this backup snapshot. Your active workspace files are not affected."}
+                ? "This permanently removes all automatic backups for your Cloud workspace. Backups still used by a restored workspace copy will be kept until that copy is deleted. Your active workspace files are not affected."
+                : "This permanently removes this backup snapshot. Backups still used by a restored workspace copy cannot be deleted until that copy is deleted. Your active workspace files are not affected."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

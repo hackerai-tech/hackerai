@@ -29,6 +29,7 @@ import {
   claimBackupAssignmentOnce,
   evaluateCloudBackupsFlagDecision,
   getActiveVerifiedBackups,
+  getVisibleUserBackups,
   listUserBackupRecords,
   readBackupConfig,
   readBackupRestoreState,
@@ -37,8 +38,10 @@ import {
   toPublicRestoreState,
 } from "@/lib/cloud-backups/store";
 import {
+  BackupInUseByRestoredWorkspaceError,
   deleteAllCloudWorkspaceBackupsForUser,
   deleteSingleUserBackup,
+  formatBackupInUseMessage,
 } from "@/lib/cloud-backups/cleanup";
 import {
   trackBackupAssignment,
@@ -105,6 +108,7 @@ export async function GET(request: NextRequest) {
       ]);
 
     const verified = getActiveVerifiedBackups(records, nowMs);
+    const visibleBackups = getVisibleUserBackups(records, nowMs);
     const flagEnabled = flagDecision === true;
 
     const currentSandboxId =
@@ -141,7 +145,7 @@ export async function GET(request: NextRequest) {
 
     // Preserve read/restore/delete access to existing backups even if the
     // rollout flag is turned off or new writes are paused.
-    if (!flagEnabled && verified.length === 0 && !restoreState) {
+    if (!flagEnabled && visibleBackups.length === 0 && !restoreState) {
       return json({ enabled: false } satisfies CloudBackupViewResponse, 200);
     }
 
@@ -162,7 +166,9 @@ export async function GET(request: NextRequest) {
         binding?.phase === "recovery" ||
         (binding?.phase === "e2b" && binding.recoveryPending !== undefined),
       lastSuccessfulBackupAtMs: verified[0]?.verifiedAtMs ?? null,
-      backups: verified.map((item) => toPublicBackup(item, currentSandboxId)),
+      backups: visibleBackups.map((item) =>
+        toPublicBackup(item, currentSandboxId, nowMs),
+      ),
       restore: toPublicRestoreState(restoreState),
       limits: {
         maxPerWorkspace: MAX_VERIFIED_BACKUPS_PER_WORKSPACE,
@@ -254,6 +260,32 @@ export async function DELETE(request: NextRequest) {
           reason: "user_requested",
         });
         flushPostHogBestEffort();
+        if (result.heldByRestoredCopies?.length) {
+          const holdingWorkspaces = result.heldByRestoredCopies.flatMap(
+            (entry) => entry.holdingWorkspaces,
+          );
+          const uniqueHolding = Array.from(
+            new Map(
+              holdingWorkspaces.map((w) => [w.sandboxId, w] as const),
+            ).values(),
+          );
+          return json(
+            {
+              error: formatBackupInUseMessage(uniqueHolding, {
+                deletedCount: result.deleted,
+                pluralBackups: true,
+              }),
+              code: "backup_in_use",
+              deleted: result.deleted,
+              failed: result.failed,
+              holdingWorkspaces: uniqueHolding.map((w) => ({
+                shortId: w.shortId,
+                region: w.region,
+              })),
+            },
+            409,
+          );
+        }
         if (result.failed > 0) {
           return json(
             {
@@ -284,6 +316,19 @@ export async function DELETE(request: NextRequest) {
   } catch (error) {
     if (error instanceof ChatSDKError) return error.toResponse();
     if (isEvidenceHoldError(error)) return evidenceHoldResponse();
+    if (error instanceof BackupInUseByRestoredWorkspaceError) {
+      return json(
+        {
+          error: error.message,
+          code: error.code,
+          holdingWorkspaces: error.holdingWorkspaces.map((w) => ({
+            shortId: w.shortId,
+            region: w.region,
+          })),
+        },
+        error.status,
+      );
+    }
     return json({ error: "Could not delete backup. Try again." }, 503);
   }
 }

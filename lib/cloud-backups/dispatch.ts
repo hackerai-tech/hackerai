@@ -8,6 +8,7 @@ import {
   isBackupRegionEnabled,
   readBackupConfig,
   readBackupDayAttempt,
+  readCurrentConvexUrlBestEffort,
 } from "./store";
 
 const DISPATCH_COALESCE_WINDOW_MS = 5 * 60_000;
@@ -29,6 +30,7 @@ const IN_PROGRESS_ATTEMPT_STALE_MS = 10 * 60_000;
 export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
   userId: string;
   region: TriggerRunRegion;
+  convexUrl?: string;
   nowMs?: number;
   isTest?: boolean;
 }): Promise<boolean> {
@@ -75,6 +77,7 @@ export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
     const idempotencyKey = await idempotencyKeys.create(
       `cloud-backup:${snapshotName}:${bucket}`,
     );
+    const convexUrl = args.convexUrl ?? readCurrentConvexUrlBestEffort();
     // Detach delayed backup runs from parent cancellation unless this is a
     // dashboard test run, and pin to the current worker deployment version.
     const client = new TriggerClient({ inheritContext: Boolean(args.isTest) });
@@ -85,6 +88,7 @@ export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
         sandboxId: binding.destinationId,
         region: args.region,
         utcDay,
+        ...(convexUrl ? { convexUrl } : {}),
       },
       {
         delay: "20s",

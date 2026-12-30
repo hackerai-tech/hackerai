@@ -57,6 +57,12 @@ export type WorkspaceBackupRecord = {
   expiresAtMs: number;
   durationMs: number;
   status: CloudBackupStatus;
+  /** Originating Convex deployment URL (used by Preview scheduled cleanup). */
+  convexUrl?: string;
+  /** Marked for automatic pruning once no restored workspace copy uses it. */
+  pruneWhenUnused?: boolean;
+  /** Restored workspace IDs observed holding this snapshot when E2B refused delete. */
+  holdingRestoredSandboxIds?: string[];
 };
 
 /**
@@ -79,6 +85,8 @@ export type PendingBackupAttemptRecord = {
   updatedAtMs: number;
   cleanupAfterMs: number;
   expiresAtMs: number;
+  /** Originating Convex deployment URL (used by Preview scheduled cleanup). */
+  convexUrl?: string;
 };
 
 /** Public client-safe view of a single backup (never exposes raw snapshotId). */
@@ -91,6 +99,9 @@ export type PublicWorkspaceBackup = {
   expiresAtMs: number;
   sourceWorkspaceShortId: string;
   matchesCurrentWorkspace: boolean;
+  expired?: boolean;
+  retainedByRestoredCopy?: boolean;
+  holdingWorkspaceShortIds?: string[];
 };
 
 export type CloudBackupRestoreStatus =

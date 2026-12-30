@@ -1,6 +1,7 @@
 import { task } from "@trigger.dev/sdk";
 import { z } from "zod";
 import { assertTriggerRunRegion } from "@/lib/api/trigger-region";
+import { setConvexUrl } from "@/lib/db/convex-client";
 import { phLogger } from "@/lib/posthog/server";
 import { runAutomaticWorkspaceBackup } from "@/lib/cloud-backups/backup-runner";
 
@@ -11,6 +12,7 @@ const payloadSchema = z
     region: z.enum(["us-east-1", "us-west-2", "eu-central-1"]),
     utcDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     attemptId: z.string().uuid().optional(),
+    convexUrl: z.string().url().optional(),
   })
   .strict();
 
@@ -39,6 +41,9 @@ export const cloudWorkspaceBackupTask = task({
       actualRegion: ctx.run.region,
       environmentType: ctx.environment.type,
     });
+    if (payload.convexUrl) {
+      setConvexUrl(payload.convexUrl);
+    }
     try {
       return await runAutomaticWorkspaceBackup(payload);
     } finally {

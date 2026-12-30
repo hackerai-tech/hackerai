@@ -251,4 +251,86 @@ describe("CloudWorkspaceBackupsSection", () => {
       ),
     );
   });
+
+  test("keeps backup visible and shows holding copy notice when delete returns 409", async () => {
+    const now = Date.parse("2026-12-30T15:00:00.000Z");
+    const backup = {
+      backupId: "wsb_11111111111111111111111111111111",
+      region: "eu-central-1",
+      utcDay: "2026-12-30",
+      createdAtMs: now - 3_600_000,
+      verifiedAtMs: now - 3_600_000,
+      expiresAtMs: now + 30 * 86_400_000,
+      sourceWorkspaceShortId: "a1b2c3",
+      matchesCurrentWorkspace: true,
+    };
+    const heldErrorMessage =
+      "This backup cannot be deleted while restored workspace copy xyz987 (Europe) still exists. Delete that copy first, then try again.";
+
+    mockFetch
+      .mockResolvedValueOnce(
+        jsonResponse({
+          enabled: true,
+          writesPaused: false,
+          config: { enabled: true, disclosureVersion: 1, updatedAtMs: now },
+          currentWorkspaceRegion: "eu-central-1",
+          currentWorkspaceUnavailable: false,
+          lastSuccessfulBackupAtMs: backup.verifiedAtMs,
+          backups: [backup],
+          restore: null,
+          limits: { maxPerWorkspace: 3, retentionDays: 30 },
+        }),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse(
+          {
+            error: heldErrorMessage,
+            code: "backup_in_use",
+            holdingWorkspaces: [{ shortId: "xyz987", region: "eu-central-1" }],
+          },
+          409,
+        ),
+      )
+      .mockResolvedValueOnce(
+        jsonResponse({
+          enabled: true,
+          writesPaused: false,
+          config: { enabled: true, disclosureVersion: 1, updatedAtMs: now },
+          currentWorkspaceRegion: "eu-central-1",
+          currentWorkspaceUnavailable: false,
+          lastSuccessfulBackupAtMs: backup.verifiedAtMs,
+          backups: [
+            {
+              ...backup,
+              retainedByRestoredCopy: true,
+              holdingWorkspaceShortIds: ["xyz987"],
+            },
+          ],
+          restore: null,
+          limits: { maxPerWorkspace: 3, retentionDays: 30 },
+        }),
+      );
+
+    render(<CloudWorkspaceBackupsSection />);
+
+    expect(
+      await screen.findByText(/backups used by a restored workspace copy/i),
+    ).toBeInTheDocument();
+
+    const deleteTrigger = screen.getByRole("button", {
+      name: /Delete backup from/i,
+    });
+    fireEvent.click(deleteTrigger);
+
+    const confirmBtn = await screen.findByRole("button", { name: "Delete" });
+    fireEvent.click(confirmBtn);
+
+    expect(await screen.findByTestId("cloud-backups-notice")).toHaveTextContent(
+      /restored workspace copy xyz987 \(Europe\)/i,
+    );
+    expect(await screen.findByTestId("cloud-backups-list")).toBeInTheDocument();
+    expect(
+      screen.getByText(/used by restored copy xyz987/i),
+    ).toBeInTheDocument();
+  });
 });

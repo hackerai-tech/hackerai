@@ -14,6 +14,10 @@ jest.mock("@/lib/rate-limit/redis", () => ({
 
 jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: jest.fn(),
+  getConvexUrl: jest.fn(
+    () => process.env.NEXT_PUBLIC_CONVEX_URL ?? "https://default.convex.cloud",
+  ),
+  setConvexUrl: jest.fn(),
 }));
 
 jest.mock("@/lib/posthog/server", () => ({
@@ -60,7 +64,7 @@ import { Sandbox } from "@e2b/code-interpreter";
 import { ConvexError } from "convex/values";
 import { getFunctionName } from "convex/server";
 import { createRedisClient } from "@/lib/rate-limit/redis";
-import { getConvexClient } from "@/lib/db/convex-client";
+import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { claimEvidenceDeletion } from "@/lib/evidence-holds";
 import {
   getPostHogBooleanFlagDecisionForUser,
@@ -81,7 +85,9 @@ import {
   switchToRestoredWorkspace,
 } from "../restore";
 import {
+  BackupInUseByRestoredWorkspaceError,
   deleteAllCloudWorkspaceBackupsForUser,
+  deleteSingleUserBackup,
   observeCloudTaskCompletedForBackupExperiment,
   observeQualifyingResumeFailureForBackupExperiment,
   sweepExpiredAndOrphanBackups,
@@ -96,6 +102,7 @@ import {
   listPendingBackupAttemptsStrict,
   listUserBackupRecords,
   recordPendingBackupAttempt,
+  recordRestoredCopyLineage,
   saveUserBackupRecords,
 } from "../store";
 import {
@@ -224,6 +231,41 @@ function createFakeRedis() {
             zsets.set(keys[1], z);
           }
           z.set(args[1], 0);
+        }
+        return changed ? 1 : 0;
+      }
+      // markBackupRecordRetainedByRestoredCopy
+      if (script.includes("holdingRestoredSandboxIds")) {
+        const raw = kv.get(keys[0]);
+        if (raw === undefined) return 0;
+        const list = JSON.parse(raw) as WorkspaceBackupRecord[];
+        const setPrune = args[2] === "1";
+        const hasIds = args[3] !== "";
+        const ids = hasIds ? (JSON.parse(args[3]) as string[]) : null;
+        const hasNext = args[4] !== "";
+        const nextAt = hasNext ? Number(args[4]) : null;
+        let changed = false;
+        for (const item of list) {
+          if (item.backupId === args[0]) {
+            item.status = "verified";
+            if (setPrune) item.pruneWhenUnused = true;
+            if (hasIds) {
+              if (ids && ids.length > 0) item.holdingRestoredSandboxIds = ids;
+              else delete item.holdingRestoredSandboxIds;
+            }
+            changed = true;
+          }
+        }
+        if (changed) {
+          kv.set(keys[0], JSON.stringify(list));
+          if (hasNext && nextAt !== null) {
+            let z = zsets.get(keys[1]);
+            if (!z) {
+              z = new Map();
+              zsets.set(keys[1], z);
+            }
+            z.set(args[1], nextAt);
+          }
         }
         return changed ? 1 : 0;
       }
@@ -1200,5 +1242,226 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
         .get(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET)
         ?.has(expiryZsetMember(userId, concurrentBackup.backupId)),
     ).toBe(true);
+  });
+
+  test("keeps backup visible and names holding restored copy when E2B refuses deletion with 400 template-in-use", async () => {
+    await recordRestoredCopyLineage(userId, {
+      restoredSandboxId,
+      restoreToken: "88888888-8888-4888-8888-888888888888",
+      backupId: sampleBackup.backupId,
+      region,
+      cluster: "us",
+      voluntaryRestore: true,
+      createdAtMs: nowMs - 60_000,
+    });
+    const inUseError = Object.assign(
+      new Error(
+        "400: cannot delete template snap_123 because there are paused sandboxes using it",
+      ),
+      { statusCode: 400 },
+    );
+    (Sandbox.deleteSnapshot as jest.Mock).mockRejectedValueOnce(inUseError);
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: restoredSandboxId,
+      state: "paused",
+    });
+
+    await expect(
+      deleteSingleUserBackup({
+        userId,
+        backupId: sampleBackup.backupId,
+      }),
+    ).rejects.toThrow(BackupInUseByRestoredWorkspaceError);
+
+    // Backup MUST stay visible (`verified`), NOT marked `pending_delete`.
+    const afterRefusal = await listUserBackupRecords(userId);
+    expect(afterRefusal).toHaveLength(1);
+    expect(afterRefusal[0].status).toBe("verified");
+    expect(afterRefusal[0].holdingRestoredSandboxIds).toEqual([
+      restoredSandboxId,
+    ]);
+
+    // Verify exact message includes short workspace ID.
+    (Sandbox.deleteSnapshot as jest.Mock).mockRejectedValueOnce(inUseError);
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: restoredSandboxId,
+      state: "paused",
+    });
+    await expect(
+      deleteSingleUserBackup({
+        userId,
+        backupId: sampleBackup.backupId,
+      }),
+    ).rejects.toThrow(
+      new RegExp(
+        `restored workspace copy ${restoredSandboxId.slice(-6)} \\(US\\)`,
+        "i",
+      ),
+    );
+
+    // Once the restored copy is deleted and E2B allows deleteSnapshot, deletion succeeds at once.
+    (Sandbox.deleteSnapshot as jest.Mock).mockResolvedValueOnce(true);
+    await expect(
+      deleteSingleUserBackup({
+        userId,
+        backupId: sampleBackup.backupId,
+      }),
+    ).resolves.toEqual({ deleted: true });
+    expect(await listUserBackupRecords(userId)).toHaveLength(0);
+  });
+
+  test("deleteAll and expiry sweep keep backups held by restored copies visible and retry cleanly later", async () => {
+    const freeBackup: WorkspaceBackupRecord = {
+      ...sampleBackup,
+      backupId: "wsb_22222222222222222222222222222222",
+      snapshotId: "snap_free",
+      snapshotName: buildBackupSnapshotName(
+        userId,
+        originalSandboxId,
+        "2026-12-28",
+      ),
+      utcDay: "2026-12-28",
+      createdAtMs: nowMs - 2 * 86_400_000,
+      verifiedAtMs: nowMs - 2 * 86_400_000,
+    };
+    const heldExpiredBackup: WorkspaceBackupRecord = {
+      ...sampleBackup,
+      backupId: "wsb_33333333333333333333333333333333",
+      snapshotId: "snap_held_expired",
+      snapshotName: buildBackupSnapshotName(
+        userId,
+        originalSandboxId,
+        "2026-11-01",
+      ),
+      utcDay: "2026-11-01",
+      expiresAtMs: nowMs - 5_000,
+      convexUrl: "https://pr-3488-preview.convex.cloud",
+    };
+    await saveUserBackupRecords(userId, [freeBackup, heldExpiredBackup]);
+    await recordRestoredCopyLineage(userId, {
+      restoredSandboxId,
+      restoreToken: "88888888-8888-4888-8888-888888888889",
+      backupId: heldExpiredBackup.backupId,
+      region,
+      cluster: "us",
+      voluntaryRestore: true,
+      createdAtMs: nowMs - 60_000,
+    });
+
+    const inUseError = Object.assign(
+      new Error(
+        "400: cannot delete template snap_held_expired because there are paused sandboxes using it",
+      ),
+      { statusCode: 400 },
+    );
+    (Sandbox.deleteSnapshot as jest.Mock).mockImplementation(
+      async (id: string) => {
+        if (id === "snap_held_expired") throw inUseError;
+        return true;
+      },
+    );
+    (Sandbox.getInfo as jest.Mock).mockResolvedValue({
+      sandboxId: restoredSandboxId,
+      state: "paused",
+    });
+
+    const delAll = await deleteAllCloudWorkspaceBackupsForUser(userId, {
+      permanent: false,
+      clearKeys: false,
+      reason: "user_requested",
+    });
+    expect(delAll.deleted).toBe(1);
+    expect(delAll.failed).toBe(0);
+    expect(delAll.heldByRestoredCopies).toHaveLength(1);
+    expect(delAll.heldByRestoredCopies?.[0].backupId).toBe(
+      heldExpiredBackup.backupId,
+    );
+    const remainingAfterDeleteAll = await listUserBackupRecords(userId);
+    expect(remainingAfterDeleteAll).toHaveLength(1);
+    expect(remainingAfterDeleteAll[0].status).toBe("verified");
+
+    // Hourly expiry sweep with allowRecordConvexUrl switches Convex URL on Preview,
+    // keeps held backup visible with skippedInUse=1, and restores default URL.
+    await redis.zadd(CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET, {
+      score: heldExpiredBackup.expiresAtMs,
+      member: expiryZsetMember(userId, heldExpiredBackup.backupId),
+    });
+    process.env.CONVEX_SERVICE_ROLE_KEY = "svc-key";
+    (getConvexClient as jest.Mock).mockReturnValue({
+      query: jest.fn(async () => false),
+    });
+    const sweepHeld = await sweepExpiredAndOrphanBackups({
+      nowMs,
+      allowRecordConvexUrl: true,
+    });
+    expect(sweepHeld.skippedInUse).toBe(1);
+    expect(sweepHeld.failed).toBe(0);
+    expect(setConvexUrl).toHaveBeenCalledWith(
+      "https://pr-3488-preview.convex.cloud",
+    );
+    expect(setConvexUrl).toHaveBeenLastCalledWith(
+      process.env.NEXT_PUBLIC_CONVEX_URL ?? "https://default.convex.cloud",
+    );
+    const stillVisible = await listUserBackupRecords(userId);
+    expect(stillVisible[0].status).toBe("verified");
+    expect(stillVisible[0].pruneWhenUnused).toBe(true);
+
+    // Once restored copy is deleted, next sweep deletes the held expired backup cleanly.
+    (Sandbox.deleteSnapshot as jest.Mock).mockResolvedValue(true);
+    const sweepClean = await sweepExpiredAndOrphanBackups({
+      nowMs: nowMs + 2 * 60 * 60 * 1000,
+      allowRecordConvexUrl: true,
+    });
+    expect(sweepClean.deleted).toBe(1);
+    expect(await listUserBackupRecords(userId)).toHaveLength(0);
+  });
+
+  test("post-failure 7-day completion ignores runs without Cloud sandbox usage or started before the failure", async () => {
+    (getPostHogBooleanFlagDecisionForUser as jest.Mock).mockResolvedValue(
+      false,
+    );
+
+    await observeQualifyingResumeFailureForBackupExperiment({
+      userId,
+      sandboxId: originalSandboxId,
+      region,
+      failureReason: "guest_agent_unresponsive",
+      nowMs,
+    });
+
+    // 1. Run that never acquired a Cloud sandbox (e.g. failed to connect or local/text-only) must not count.
+    await observeCloudTaskCompletedForBackupExperiment({
+      userId,
+      sandboxId: null,
+      runStartedAtMs: nowMs + 5_000,
+      nowMs: nowMs + 10_000,
+    });
+    // 2. Same run that started before the failure occurred must not count even if it finishes after.
+    await observeCloudTaskCompletedForBackupExperiment({
+      userId,
+      sandboxId: originalSandboxId,
+      runStartedAtMs: nowMs - 1_000,
+      nowMs: nowMs + 20_000,
+    });
+    expect(
+      (phLogger.event as jest.Mock).mock.calls.filter(
+        ([name]) =>
+          name === "cloud_workspace_backup_post_failure_task_completed",
+      ),
+    ).toHaveLength(0);
+
+    // 3. Strictly later run that really acquired a Cloud workspace counts as recovery.
+    await observeCloudTaskCompletedForBackupExperiment({
+      userId,
+      sandboxId: originalSandboxId,
+      runStartedAtMs: nowMs + 60_000,
+      nowMs: nowMs + 120_000,
+    });
+    expect(
+      (phLogger.event as jest.Mock).mock.calls.filter(
+        ([name]) =>
+          name === "cloud_workspace_backup_post_failure_task_completed",
+      ),
+    ).toHaveLength(1);
   });
 });

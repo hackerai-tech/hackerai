@@ -109,6 +109,7 @@ import {
   listPendingBackupAttemptsStrict,
   listUserBackupRecords,
   markBackupRecordPendingDelete,
+  recordRestoredCopyLineage,
   removeBackupRecordFromStore,
   saveBackupConfig,
   saveUserBackupRecords,
@@ -223,11 +224,12 @@ function createFakeRedis() {
         for (const item of updated) {
           if (
             item.status === "verified" &&
+            !item.pruneWhenUnused &&
             item.sourceSandboxId === newRec.sourceSandboxId &&
             item.cluster === newRec.cluster
           ) {
             if (allowRot && verified.length >= maxPerWs) {
-              item.status = "pending_delete";
+              item.pruneWhenUnused = true;
               excess.push(item);
             } else {
               verified.push(item);
@@ -294,6 +296,48 @@ function createFakeRedis() {
             zsets.set(keys[1], z);
           }
           z.set(args[1], 0);
+        }
+        return changed ? 1 : 0;
+      }
+      // markBackupRecordRetainedByRestoredCopy atomic Lua script
+      if (script.includes("holdingRestoredSandboxIds")) {
+        const raw = kv.get(keys[0]);
+        if (raw === undefined) return 0;
+        let list: WorkspaceBackupRecord[];
+        try {
+          const parsed = JSON.parse(raw);
+          if (!Array.isArray(parsed)) return -1;
+          list = parsed;
+        } catch {
+          return -1;
+        }
+        const setPrune = args[2] === "1";
+        const hasIds = args[3] !== "";
+        const ids = hasIds ? (JSON.parse(args[3]) as string[]) : null;
+        const hasNext = args[4] !== "";
+        const nextAt = hasNext ? Number(args[4]) : null;
+        let changed = false;
+        for (const item of list) {
+          if (item.backupId === args[0]) {
+            item.status = "verified";
+            if (setPrune) item.pruneWhenUnused = true;
+            if (hasIds) {
+              if (ids && ids.length > 0) item.holdingRestoredSandboxIds = ids;
+              else delete item.holdingRestoredSandboxIds;
+            }
+            changed = true;
+          }
+        }
+        if (changed) {
+          kv.set(keys[0], JSON.stringify(list));
+          if (hasNext && nextAt !== null) {
+            let z = zsets.get(keys[1]);
+            if (!z) {
+              z = new Map();
+              zsets.set(keys[1], z);
+            }
+            z.set(args[1], nextAt);
+          }
         }
         return changed ? 1 : 0;
       }
@@ -757,6 +801,7 @@ describe("runAutomaticWorkspaceBackup", () => {
         {
           userId,
           region,
+          convexUrl: "https://pr-3488-preview.convex.cloud",
           nowMs,
         },
       );
@@ -767,7 +812,12 @@ describe("runAutomaticWorkspaceBackup", () => {
       expect(idempotencyKeys.create).toHaveBeenCalledTimes(1);
       expect(mockClientTrigger).toHaveBeenCalledWith(
         "cloud-workspace-backup",
-        expect.objectContaining({ userId, sandboxId, region }),
+        expect.objectContaining({
+          userId,
+          sandboxId,
+          region,
+          convexUrl: "https://pr-3488-preview.convex.cloud",
+        }),
         expect.objectContaining({
           region,
           delay: "20s",
@@ -1073,5 +1123,94 @@ describe("runAutomaticWorkspaceBackup", () => {
       status: "uncertain",
       cleanupAfterMs: 0,
     });
+  });
+
+  test("rotation keeps oldest backup visible with pruneWhenUnused when E2B refuses deletion because a restored copy exists", async () => {
+    const oldestId = "wsb_33333333333333333333333333333333";
+    const older: WorkspaceBackupRecord[] = [
+      { day: "2026-12-29", id: "wsb_11111111111111111111111111111111" },
+      { day: "2026-12-28", id: "wsb_22222222222222222222222222222222" },
+      { day: "2026-12-27", id: oldestId },
+    ].map(({ day, id }, idx) => {
+      const name = buildBackupSnapshotName(userId, sandboxId, day);
+      const ts = nowMs - (idx + 1) * 86_400_000;
+      return {
+        backupId: id,
+        kind: "automatic_filesystem",
+        snapshotId: `team/${name}:default`,
+        snapshotName: name,
+        sourceSandboxId: sandboxId,
+        region,
+        cluster: "us",
+        template: "terminal-agent-sandbox",
+        sandboxVersion: "v13",
+        utcDay: day,
+        createdAtMs: ts,
+        verifiedAtMs: ts,
+        expiresAtMs: ts + CLOUD_BACKUP_RETENTION_MS,
+        durationMs: 4200,
+        status: "verified",
+      };
+    });
+    await saveUserBackupRecords(userId, older);
+    await recordRestoredCopyLineage(userId, {
+      restoredSandboxId: "sbx-restored-copy99",
+      restoreToken: "55555555-5555-4555-8555-555555555555",
+      backupId: oldestId,
+      region,
+      cluster: "us",
+      voluntaryRestore: true,
+      createdAtMs: nowMs - 10_000,
+    });
+
+    const snapName = buildBackupSnapshotName(userId, sandboxId, utcDay);
+    const snapId = `team/${snapName}:default`;
+    (Sandbox.createSnapshot as jest.Mock).mockResolvedValueOnce({
+      snapshotId: snapId,
+      names: [snapId],
+    });
+    mockListSnapshots([{ snapshotId: snapId, names: [snapId] }]);
+    (Sandbox.deleteSnapshot as jest.Mock).mockRejectedValueOnce(
+      new SandboxError(
+        "400: cannot delete template old because there are paused sandboxes using it",
+        400,
+      ),
+    );
+    (Sandbox.getInfo as jest.Mock)
+      .mockResolvedValueOnce({
+        sandboxId,
+        state: "running",
+        envdVersion: "0.10.2",
+        metadata: {
+          userID: userId,
+          template: "terminal-agent-sandbox",
+          e2bCluster: "us",
+          sandboxVersion: "v13",
+          secure: "true",
+        },
+      })
+      .mockResolvedValueOnce({
+        sandboxId: "sbx-restored-copy99",
+        state: "paused",
+      });
+
+    const result = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay,
+      nowMs,
+    });
+    expect(result.outcome).toBe("verified");
+    expect(result.rotatedCount).toBe(0);
+
+    const stored = await listUserBackupRecords(userId);
+    const keptOldest = stored.find((item) => item.backupId === oldestId);
+    expect(keptOldest).toBeDefined();
+    expect(keptOldest?.status).toBe("verified");
+    expect(keptOldest?.pruneWhenUnused).toBe(true);
+    expect(keptOldest?.holdingRestoredSandboxIds).toEqual([
+      "sbx-restored-copy99",
+    ]);
   });
 });

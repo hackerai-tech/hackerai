@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
+import { getConvexUrl } from "@/lib/db/convex-client";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
@@ -7,7 +8,6 @@ import { cloudWorkspaceStateKey } from "@/lib/ai/tools/utils/cloud-workspace-gua
 import {
   AUTOMATIC_BACKUP_SNAPSHOT_PREFIX,
   CLOUD_BACKUP_DISCLOSURE_VERSION,
-  CLOUD_BACKUP_RETENTION_MS,
   CLOUD_WORKSPACE_BACKUPS_FLAG,
   MAX_VERIFIED_BACKUPS_PER_WORKSPACE,
   isAutomaticBackupSnapshotName,
@@ -77,6 +77,7 @@ export const PENDING_ATTEMPT_SWEEP_GRACE_MS = 15 * 60 * 1000;
 const DAY_CLAIM_TTL_SECONDS = 36 * 60 * 60;
 const WORKSPACE_LOCK_TTL_SECONDS = 10 * 60;
 const RESTORE_RECORD_TTL_SECONDS = 30 * 24 * 60 * 60;
+const RESTORED_COPIES_LINEAGE_TTL_SECONDS = 90 * 24 * 60 * 60;
 export const RESTORE_CLAIM_STALE_MS = 5 * 60 * 1000;
 const FLAG_EVAL_TIMEOUT_MS = 1_000;
 const MAX_STORED_BACKUPS_PER_USER = 30;
@@ -112,6 +113,12 @@ const backupRecordSchema = z
     expiresAtMs: z.number().int().nonnegative(),
     durationMs: z.number().int().nonnegative(),
     status: z.enum(["verified", "pending_delete"]),
+    convexUrl: z.string().url().max(256).optional(),
+    pruneWhenUnused: z.boolean().optional(),
+    holdingRestoredSandboxIds: z
+      .array(z.string().min(1).max(128))
+      .max(20)
+      .optional(),
   })
   .strict();
 
@@ -188,6 +195,7 @@ const pendingAttemptSchema = z
     updatedAtMs: z.number().int().nonnegative(),
     cleanupAfterMs: z.number().int().nonnegative(),
     expiresAtMs: z.number().int().nonnegative(),
+    convexUrl: z.string().url().max(256).optional(),
   })
   .strict();
 
@@ -245,6 +253,29 @@ function parseJsonValue(raw: unknown): unknown {
     }
   }
   return raw;
+}
+
+/**
+ * Validate that a stored Convex deployment URL targets a Convex Cloud host
+ * before Preview scheduled cleanup temporarily overrides the Convex client.
+ */
+export function isAllowedConvexCloudUrl(url: unknown): url is string {
+  if (typeof url !== "string") return false;
+  const trimmed = url.trim().replace(/\/$/, "");
+  return /^https:\/\/[a-z0-9-]+\.convex\.cloud$/i.test(trimmed);
+}
+
+/**
+ * Read the currently active Convex URL (including any Trigger `setConvexUrl`
+ * override) without throwing when unset in isolated unit tests.
+ */
+export function readCurrentConvexUrlBestEffort(): string | undefined {
+  try {
+    const url = getConvexUrl()?.trim();
+    return url ? url : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -614,11 +645,12 @@ export async function recordVerifiedBackupAndFindExcess(
      local excess = {}
      for _, item in ipairs(updated) do
        if item.status == 'verified'
+         and not item.pruneWhenUnused
          and item.sourceSandboxId == newRec.sourceSandboxId
          and item.cluster == newRec.cluster
        then
          if allowRot and #verifiedForWs >= maxPerWs then
-           item.status = 'pending_delete'
+           item.pruneWhenUnused = true
            table.insert(excess, item)
          else
            table.insert(verifiedForWs, item)
@@ -753,6 +785,85 @@ export async function markBackupRecordPendingDelete(
      return changed and 1 or 0`,
     [cloudWorkspaceBackupsKey(userId), CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET],
     [backupId, expiryZsetMember(userId, backupId)],
+  );
+  if (status === -1) {
+    throw new Error("Backup store payload corrupt");
+  }
+}
+
+/**
+ * Keep a backup record visible (`status: "verified"`) when E2B refuses
+ * deletion because one or more restored workspace copies still use it,
+ * recording the holding copy IDs and optionally flagging automatic pruning
+ * once those copies are deleted.
+ */
+export async function markBackupRecordRetainedByRestoredCopy(
+  userId: string,
+  backupId: string,
+  options: {
+    pruneWhenUnused?: boolean;
+    holdingRestoredSandboxIds?: readonly string[];
+    nextAttemptAtMs?: number;
+  } = {},
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Backup store unavailable");
+  const dedupedIds =
+    options.holdingRestoredSandboxIds !== undefined
+      ? Array.from(
+          new Set(
+            options.holdingRestoredSandboxIds
+              .map((id) => id.trim())
+              .filter(Boolean),
+          ),
+        ).slice(0, 20)
+      : null;
+  const status = await redis.eval(
+    `local raw = redis.call('GET', KEYS[1])
+     if not raw then return 0 end
+     local ok, list = pcall(cjson.decode, raw)
+     if not ok or type(list) ~= 'table' then
+       return -1
+     end
+     local setPrune = ARGV[3] == '1'
+     local hasIds = ARGV[4] ~= ''
+     local ids = hasIds and cjson.decode(ARGV[4]) or nil
+     local hasNext = ARGV[5] ~= ''
+     local nextAt = hasNext and tonumber(ARGV[5]) or nil
+     local changed = false
+     for _, item in ipairs(list) do
+       if type(item) == 'table' and item.backupId == ARGV[1] then
+         item.status = 'verified'
+         if setPrune then
+           item.pruneWhenUnused = true
+         end
+         if hasIds then
+           if #ids > 0 then
+             item.holdingRestoredSandboxIds = ids
+           else
+             item.holdingRestoredSandboxIds = nil
+           end
+         end
+         changed = true
+       end
+     end
+     if changed then
+       redis.call('SET', KEYS[1], cjson.encode(list))
+       if hasNext and nextAt ~= nil then
+         redis.call('ZADD', KEYS[2], nextAt, ARGV[2])
+       end
+     end
+     return changed and 1 or 0`,
+    [cloudWorkspaceBackupsKey(userId), CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET],
+    [
+      backupId,
+      expiryZsetMember(userId, backupId),
+      options.pruneWhenUnused ? "1" : "0",
+      dedupedIds !== null ? JSON.stringify(dedupedIds) : "",
+      options.nextAttemptAtMs !== undefined
+        ? String(options.nextAttemptAtMs)
+        : "",
+    ],
   );
   if (status === -1) {
     throw new Error("Backup store payload corrupt");
@@ -964,10 +1075,10 @@ export async function recordRestoredCopyLineage(
     });
     await redis.expire(
       cloudWorkspaceBackupRestoredCopiesKey(userId),
-      CLOUD_BACKUP_RETENTION_MS / 1000,
+      RESTORED_COPIES_LINEAGE_TTL_SECONDS,
     );
   } catch {
-    // Best-effort analytics lineage only.
+    // Best-effort analytics and holding-copy lineage only.
   }
 }
 
@@ -987,6 +1098,40 @@ export async function readRestoredCopyLineage(
     return parsed.success ? parsed.data : null;
   } catch {
     return null;
+  }
+}
+
+export async function listRestoredCopyLineages(
+  userId: string,
+): Promise<RestoredCopyLineage[]> {
+  const redis = createRedisClient();
+  if (!redis) return [];
+  try {
+    const raw = await redis.hgetall<Record<string, unknown>>(
+      cloudWorkspaceBackupRestoredCopiesKey(userId),
+    );
+    if (!raw || typeof raw !== "object") return [];
+    const results: RestoredCopyLineage[] = [];
+    for (const value of Object.values(raw)) {
+      const parsed = restoredCopySchema.safeParse(parseJsonValue(value));
+      if (parsed.success) results.push(parsed.data);
+    }
+    return results.sort((a, b) => b.createdAtMs - a.createdAtMs);
+  } catch {
+    return [];
+  }
+}
+
+export async function removeRestoredCopyLineage(
+  userId: string,
+  sandboxId: string,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) return;
+  try {
+    await redis.hdel(cloudWorkspaceBackupRestoredCopiesKey(userId), sandboxId);
+  } catch {
+    // Best-effort cleanup only.
   }
 }
 
@@ -1086,7 +1231,23 @@ export async function markRestoredCopyTaskCompleted(
 export function toPublicBackup(
   record: WorkspaceBackupRecord,
   currentSandboxId: string | null,
+  nowMs: number = Date.now(),
 ): PublicWorkspaceBackup {
+  const expired = record.expiresAtMs <= nowMs;
+  const holdingShortIds =
+    record.holdingRestoredSandboxIds &&
+    record.holdingRestoredSandboxIds.length > 0
+      ? Array.from(
+          new Set(
+            record.holdingRestoredSandboxIds.map((id) => shortWorkspaceId(id)),
+          ),
+        )
+      : undefined;
+  const retainedByRestoredCopy = Boolean(
+    record.pruneWhenUnused ||
+    (holdingShortIds && holdingShortIds.length > 0) ||
+    expired,
+  );
   return {
     backupId: record.backupId,
     region: record.region,
@@ -1097,6 +1258,9 @@ export function toPublicBackup(
     sourceWorkspaceShortId: shortWorkspaceId(record.sourceSandboxId),
     matchesCurrentWorkspace:
       currentSandboxId !== null && record.sourceSandboxId === currentSandboxId,
+    ...(expired ? { expired: true } : {}),
+    ...(retainedByRestoredCopy ? { retainedByRestoredCopy: true } : {}),
+    ...(holdingShortIds ? { holdingWorkspaceShortIds: holdingShortIds } : {}),
   };
 }
 
@@ -1133,6 +1297,26 @@ export function getActiveVerifiedBackups(
 ): WorkspaceBackupRecord[] {
   return records
     .filter((item) => item.status === "verified" && item.expiresAtMs > nowMs)
+    .sort((a, b) => b.createdAtMs - a.createdAtMs);
+}
+
+/**
+ * Backups that must stay visible to the user in Settings: all unexpired
+ * verified backups plus any expired backup still retained in E2B because a
+ * restored workspace copy depends on it.
+ */
+export function getVisibleUserBackups(
+  records: readonly WorkspaceBackupRecord[],
+  nowMs: number = Date.now(),
+): WorkspaceBackupRecord[] {
+  return records
+    .filter(
+      (item) =>
+        item.status === "verified" &&
+        (item.expiresAtMs > nowMs ||
+          item.pruneWhenUnused === true ||
+          (item.holdingRestoredSandboxIds?.length ?? 0) > 0),
+    )
     .sort((a, b) => b.createdAtMs - a.createdAtMs);
 }
 

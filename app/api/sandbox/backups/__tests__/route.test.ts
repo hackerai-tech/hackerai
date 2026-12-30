@@ -57,13 +57,17 @@ jest.mock("@/lib/cloud-backups/restore", () => {
   };
 });
 
-jest.mock("@/lib/cloud-backups/cleanup", () => ({
-  deleteSingleUserBackup: jest.fn(async () => ({ deleted: true })),
-  deleteAllCloudWorkspaceBackupsForUser: jest.fn(async () => ({
-    deleted: 2,
-    failed: 0,
-  })),
-}));
+jest.mock("@/lib/cloud-backups/cleanup", () => {
+  const actual = jest.requireActual("@/lib/cloud-backups/cleanup");
+  return {
+    ...actual,
+    deleteSingleUserBackup: jest.fn(async () => ({ deleted: true })),
+    deleteAllCloudWorkspaceBackupsForUser: jest.fn(async () => ({
+      deleted: 2,
+      failed: 0,
+    })),
+  };
+});
 
 import { NextRequest } from "next/server";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
@@ -73,6 +77,11 @@ import { createRedisClient } from "@/lib/rate-limit/redis";
 import { GET, PUT, DELETE } from "../route";
 import { POST as RESTORE_POST } from "../restore/route";
 import { POST as SWITCH_POST } from "../switch/route";
+import {
+  BackupInUseByRestoredWorkspaceError,
+  deleteAllCloudWorkspaceBackupsForUser,
+  deleteSingleUserBackup,
+} from "@/lib/cloud-backups/cleanup";
 import {
   restoreWorkspaceBackupAsNewCopy,
   switchToRestoredWorkspace,
@@ -331,5 +340,106 @@ describe("/api/sandbox/backups routes", () => {
     );
     expect(disableRes.status).toBe(200);
     expect((await disableRes.json()).config.enabled).toBe(false);
+  });
+
+  test("DELETE returns 409 naming holding restored copy on single and bulk backup-in-use refusals", async () => {
+    (deleteSingleUserBackup as jest.Mock).mockRejectedValueOnce(
+      new BackupInUseByRestoredWorkspaceError(
+        "wsb_11111111111111111111111111111111",
+        [
+          {
+            sandboxId: "sbx-copy-abc123",
+            shortId: "abc123",
+            region: "eu-central-1",
+          },
+        ],
+      ),
+    );
+
+    const singleRes = await DELETE(
+      new NextRequest(
+        "https://app.hackerai.co/api/sandbox/backups?backupId=wsb_11111111111111111111111111111111",
+        {
+          method: "DELETE",
+          headers: { origin: "https://app.hackerai.co" },
+        },
+      ),
+    );
+    expect(singleRes.status).toBe(409);
+    const singleBody = await singleRes.json();
+    expect(singleBody.code).toBe("backup_in_use");
+    expect(singleBody.error).toContain("abc123 (Europe)");
+    expect(singleBody.holdingWorkspaces).toEqual([
+      { shortId: "abc123", region: "eu-central-1" },
+    ]);
+
+    (deleteAllCloudWorkspaceBackupsForUser as jest.Mock).mockResolvedValueOnce({
+      deleted: 1,
+      failed: 0,
+      heldByRestoredCopies: [
+        {
+          backupId: "wsb_11111111111111111111111111111111",
+          holdingWorkspaces: [
+            {
+              sandboxId: "sbx-copy-abc123",
+              shortId: "abc123",
+              region: "eu-central-1",
+            },
+          ],
+        },
+      ],
+    });
+
+    const bulkRes = await DELETE(
+      new NextRequest("https://app.hackerai.co/api/sandbox/backups?all=1", {
+        method: "DELETE",
+        headers: { origin: "https://app.hackerai.co" },
+      }),
+    );
+    expect(bulkRes.status).toBe(409);
+    const bulkBody = await bulkRes.json();
+    expect(bulkBody.code).toBe("backup_in_use");
+    expect(bulkBody.deleted).toBe(1);
+    expect(bulkBody.error).toContain("abc123 (Europe)");
+  });
+
+  test("GET keeps expired backups visible when still held by a restored workspace copy", async () => {
+    const snapName = buildBackupSnapshotName(
+      userId,
+      "sbx-111111",
+      "2026-11-01",
+    );
+    const now = Date.now();
+    await saveUserBackupRecords(userId, [
+      {
+        backupId: "wsb_11111111111111111111111111111111",
+        kind: "automatic_filesystem",
+        snapshotId: `team/${snapName}:default`,
+        snapshotName: snapName,
+        sourceSandboxId: "sbx-111111",
+        region: "eu-central-1",
+        cluster: "eu",
+        template: "terminal-agent-sandbox",
+        sandboxVersion: "v13",
+        utcDay: "2026-11-01",
+        createdAtMs: now - 40 * 86_400_000,
+        verifiedAtMs: now - 40 * 86_400_000,
+        expiresAtMs: now - 10 * 86_400_000,
+        durationMs: 2500,
+        status: "verified",
+        pruneWhenUnused: true,
+        holdingRestoredSandboxIds: ["sbx-copy-abc123"],
+      },
+    ]);
+
+    const res = await GET(
+      new NextRequest("https://app.hackerai.co/api/sandbox/backups"),
+    );
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    expect(body.backups).toHaveLength(1);
+    expect(body.backups[0].expired).toBe(true);
+    expect(body.backups[0].retainedByRestoredCopy).toBe(true);
+    expect(body.backups[0].holdingWorkspaceShortIds).toEqual(["abc123"]);
   });
 });

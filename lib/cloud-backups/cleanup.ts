@@ -1,7 +1,7 @@
 import { Sandbox } from "@e2b/code-interpreter";
 import { api } from "@/convex/_generated/api";
 import { isEvidenceHoldError } from "@/convex/lib/evidenceHolds";
-import { getConvexClient } from "@/lib/db/convex-client";
+import { getConvexClient, setConvexUrl } from "@/lib/db/convex-client";
 import { claimEvidenceDeletion } from "@/lib/evidence-holds";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
@@ -11,6 +11,7 @@ import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import {
   CLOUD_BACKUP_FAILURE_RECOVERY_WINDOW_MS,
   isAutomaticBackupSnapshotName,
+  shortWorkspaceId,
   toBackupExperimentArm,
   type PendingBackupAttemptRecord,
   type WorkspaceBackupRecord,
@@ -25,20 +26,26 @@ import {
   deferPendingAttemptZsetMember,
   evaluateCloudBackupsFlagDecision,
   getActiveVerifiedBackups,
+  isAllowedConvexCloudUrl,
   listPendingBackupAttemptsStrict,
+  listRestoredCopyLineages,
   listUserBackupRecords,
   listUserBackupRecordsStrict,
   markBackupRecordPendingDelete,
+  markBackupRecordRetainedByRestoredCopy,
   markPostFailureTaskCompleted,
   markRestoredCopyTaskCompleted,
   parseExpiryZsetMember,
   parsePendingAttemptZsetMember,
   readBackupConfig,
   readBackupExperimentFailureState,
+  readBackupRestoreState,
+  readCurrentConvexUrlBestEffort,
   readRestoredCopyLineage,
   recordFirstQualifyingFailureForExperiment,
   removeBackupRecordFromStore,
   removePendingBackupAttempt,
+  removeRestoredCopyLineage,
 } from "./store";
 import {
   trackBackupAssignment,
@@ -50,11 +57,191 @@ import {
 
 const DELETE_TIMEOUT_MS = 30_000;
 const LIST_TIMEOUT_MS = 20_000;
+const HOLDING_COPY_INFO_TIMEOUT_MS = 5_000;
 const MAX_SNAPSHOT_LOOKUP_PAGES = 10;
 const DEFAULT_SWEEP_LIMIT = 100;
 const TIMEOUT_WINDOW_SECONDS = 2 * 60 * 60;
 const HOLD_RETRY_DEFER_MS = 60 * 60 * 1000;
 const FAILURE_RETRY_DEFER_MS = 15 * 60 * 1000;
+
+export type HoldingRestoredWorkspace = {
+  sandboxId: string;
+  shortId: string;
+  region: TriggerRunRegion;
+};
+
+export type HeldBackupSummary = {
+  backupId: string;
+  holdingWorkspaces: HoldingRestoredWorkspace[];
+};
+
+function formatRegionName(region: TriggerRunRegion): string {
+  return region === "eu-central-1" ? "Europe" : "US";
+}
+
+/**
+ * True when E2B refuses snapshot deletion because one or more paused/running
+ * restored sandboxes still depend on the underlying snapshot template.
+ */
+export function isSnapshotInUseBySandboxError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const status =
+    "statusCode" in error && typeof error.statusCode === "number"
+      ? error.statusCode
+      : "status" in error && typeof error.status === "number"
+        ? error.status
+        : undefined;
+  const message =
+    error instanceof Error
+      ? error.message
+      : "message" in error && typeof error.message === "string"
+        ? error.message
+        : "";
+  if (status !== undefined && status !== 400 && status !== 409) {
+    return false;
+  }
+  return (
+    (/cannot delete template\b/i.test(message) &&
+      /sandbox(?:es)?\s+using\s+it/i.test(message)) ||
+    /template\b.*\bin use\b.*sandbox/i.test(message)
+  );
+}
+
+export function formatBackupInUseMessage(
+  holdingWorkspaces: readonly HoldingRestoredWorkspace[],
+  options: { deletedCount?: number; pluralBackups?: boolean } = {},
+): string {
+  const uniqueCopies = Array.from(
+    new Map(
+      holdingWorkspaces.map((item) => [item.sandboxId, item] as const),
+    ).values(),
+  );
+  const copyPhrase =
+    uniqueCopies.length === 1
+      ? `restored workspace copy ${uniqueCopies[0].shortId} (${formatRegionName(uniqueCopies[0].region)}) still exists. Delete that copy first, then try again.`
+      : uniqueCopies.length > 1
+        ? `restored workspace copies ${uniqueCopies
+            .map((item) => `${item.shortId} (${formatRegionName(item.region)})`)
+            .join(
+              ", ",
+            )} still exist. Delete those copies first, then try again.`
+        : "a workspace copy restored from it still exists. Delete that restored copy first, then try again.";
+
+  if (options.pluralBackups) {
+    const prefix =
+      options.deletedCount && options.deletedCount > 0
+        ? `Deleted ${options.deletedCount} backup${options.deletedCount === 1 ? "" : "s"}. `
+        : "";
+    return `${prefix}Some backups cannot be deleted while ${copyPhrase}`;
+  }
+  return `This backup cannot be deleted while ${copyPhrase}`;
+}
+
+export class BackupInUseByRestoredWorkspaceError extends Error {
+  readonly code = "backup_in_use" as const;
+  readonly status = 409 as const;
+
+  constructor(
+    readonly backupId: string,
+    readonly holdingWorkspaces: HoldingRestoredWorkspace[],
+  ) {
+    super(formatBackupInUseMessage(holdingWorkspaces));
+    this.name = "BackupInUseByRestoredWorkspaceError";
+  }
+}
+
+/**
+ * Identify live restored workspace copies created from `backupId` so we can
+ * tell the user exactly which copy is preventing snapshot deletion.
+ */
+export async function resolveHoldingRestoredWorkspacesForBackup(args: {
+  userId: string;
+  backupId: string;
+  region: TriggerRunRegion;
+}): Promise<HoldingRestoredWorkspace[]> {
+  const [lineages, restoreState] = await Promise.all([
+    listRestoredCopyLineages(args.userId),
+    readBackupRestoreState(args.userId),
+  ]);
+
+  const candidates = new Map<string, TriggerRunRegion>();
+  for (const lineage of lineages) {
+    if (lineage.backupId === args.backupId) {
+      candidates.set(lineage.restoredSandboxId, lineage.region);
+    }
+  }
+  if (
+    restoreState &&
+    restoreState.backupId === args.backupId &&
+    restoreState.restoredSandboxId &&
+    !candidates.has(restoreState.restoredSandboxId)
+  ) {
+    candidates.set(restoreState.restoredSandboxId, restoreState.region);
+  }
+
+  const confirmed: HoldingRestoredWorkspace[] = [];
+  for (const [sandboxId, region] of candidates.entries()) {
+    let cluster;
+    try {
+      cluster = getE2BClusterRouting(region).createCluster;
+    } catch {
+      confirmed.push({
+        sandboxId,
+        shortId: shortWorkspaceId(sandboxId),
+        region,
+      });
+      continue;
+    }
+    try {
+      const info = await Sandbox.getInfo(sandboxId, {
+        ...cluster.connectionOptions,
+        retries: 0,
+        requestTimeoutMs: HOLDING_COPY_INFO_TIMEOUT_MS,
+      });
+      if (!info || info.state === "running" || info.state === "paused") {
+        confirmed.push({
+          sandboxId,
+          shortId: shortWorkspaceId(sandboxId),
+          region,
+        });
+      }
+    } catch (error) {
+      if (isExpectedMissingResourceCleanupError(error)) {
+        await removeRestoredCopyLineage(args.userId, sandboxId);
+        continue;
+      }
+      confirmed.push({
+        sandboxId,
+        shortId: shortWorkspaceId(sandboxId),
+        region,
+      });
+    }
+  }
+  return confirmed;
+}
+
+async function withRecordConvexUrl<T>(
+  allowRecordConvexUrl: boolean,
+  recordConvexUrl: string | undefined,
+  fn: (effectiveConvexKey: string) => Promise<T>,
+): Promise<T> {
+  if (!allowRecordConvexUrl || !isAllowedConvexCloudUrl(recordConvexUrl)) {
+    return fn("default");
+  }
+  const normalized = recordConvexUrl.trim().replace(/\/$/, "");
+  const previousUrl = readCurrentConvexUrlBestEffort();
+  if (previousUrl && previousUrl.replace(/\/$/, "") === normalized) {
+    return fn(normalized);
+  }
+  setConvexUrl(normalized);
+  try {
+    return await fn(normalized);
+  } finally {
+    if (previousUrl) {
+      setConvexUrl(previousUrl);
+    }
+  }
+}
 
 async function isHeldAccount(userId: string): Promise<boolean> {
   const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY;
@@ -226,6 +413,26 @@ export async function deleteSingleUserBackup(args: {
     });
     return { deleted: true };
   } catch (error) {
+    if (isSnapshotInUseBySandboxError(error)) {
+      const holdingWorkspaces = await resolveHoldingRestoredWorkspacesForBackup(
+        {
+          userId: args.userId,
+          backupId: target.backupId,
+          region: target.region,
+        },
+      );
+      await markBackupRecordRetainedByRestoredCopy(
+        args.userId,
+        target.backupId,
+        {
+          holdingRestoredSandboxIds: holdingWorkspaces.map((w) => w.sandboxId),
+        },
+      ).catch(() => {});
+      throw new BackupInUseByRestoredWorkspaceError(
+        target.backupId,
+        holdingWorkspaces,
+      );
+    }
     await markBackupRecordPendingDelete(args.userId, target.backupId).catch(
       () => {},
     );
@@ -249,7 +456,11 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
     clearKeys?: boolean;
     reason?: "user_requested" | "workspace_deleted" | "account_deleted";
   } = {},
-): Promise<{ deleted: number; failed: number }> {
+): Promise<{
+  deleted: number;
+  failed: number;
+  heldByRestoredCopies?: HeldBackupSummary[];
+}> {
   const redis = createRedisClient();
   const [records, pendingAttempts] = await Promise.all([
     listUserBackupRecordsStrict(userId),
@@ -257,7 +468,9 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
   ]);
   let deleted = 0;
   let failed = 0;
+  const heldByRestoredCopies: HeldBackupSummary[] = [];
   const deletedSnapshotNames = new Set<string>();
+  const shouldClearKeys = options.clearKeys ?? Boolean(options.permanent);
 
   for (const record of records) {
     try {
@@ -267,7 +480,29 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
         deletedSnapshotNames.add(record.snapshotName);
         deleted += 1;
       }
-    } catch {
+    } catch (error) {
+      if (isSnapshotInUseBySandboxError(error)) {
+        const holdingWorkspaces =
+          await resolveHoldingRestoredWorkspacesForBackup({
+            userId,
+            backupId: record.backupId,
+            region: record.region,
+          });
+        await markBackupRecordRetainedByRestoredCopy(userId, record.backupId, {
+          ...(shouldClearKeys
+            ? {
+                pruneWhenUnused: true,
+                nextAttemptAtMs: Date.now() + HOLD_RETRY_DEFER_MS,
+              }
+            : {}),
+          holdingRestoredSandboxIds: holdingWorkspaces.map((w) => w.sandboxId),
+        }).catch(() => {});
+        heldByRestoredCopies.push({
+          backupId: record.backupId,
+          holdingWorkspaces,
+        });
+        continue;
+      }
       failed += 1;
       await markBackupRecordPendingDelete(userId, record.backupId).catch(
         () => {},
@@ -301,7 +536,15 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
       }
       const res = await cleanupPendingBackupAttempt(userId, attempt);
       deleted += res.deletedProviderSnapshots;
-    } catch {
+    } catch (error) {
+      if (isSnapshotInUseBySandboxError(error)) {
+        await deferPendingAttemptZsetMember(
+          userId,
+          attempt.snapshotName,
+          Date.now() + HOLD_RETRY_DEFER_MS,
+        );
+        continue;
+      }
       failed += 1;
       await deferPendingAttemptZsetMember(userId, attempt.snapshotName, 0);
     }
@@ -312,8 +555,7 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
   // backups" leaves the workspace binding active, so removing only the
   // individually deleted records prevents wiping a backup registered
   // concurrently during the delete loop.
-  const shouldClearKeys = options.clearKeys ?? Boolean(options.permanent);
-  if (failed === 0 && shouldClearKeys) {
+  if (failed === 0 && heldByRestoredCopies.length === 0 && shouldClearKeys) {
     await clearAllUserBackupKeys(userId, { permanent: options.permanent });
   }
 
@@ -327,29 +569,46 @@ export async function deleteAllCloudWorkspaceBackupsForUser(
     });
   }
 
-  return { deleted, failed };
+  return {
+    deleted,
+    failed,
+    ...(heldByRestoredCopies.length > 0 ? { heldByRestoredCopies } : {}),
+  };
 }
 
 /**
  * Scheduled hourly sweep that expires automatic backups past their 30-day
  * retention window and retries orphaned `pending_delete` snapshots.
  * Respects account evidence holds with an atomic deletion claim around each
- * snapshot deletion, and defers held/failing entries in the ZSET so later
- * unrelated expired backups always make progress.
+ * snapshot deletion, keeps backups held by restored copies visible until
+ * those copies are deleted, and defers held/failing entries in the ZSET so
+ * later unrelated expired backups always make progress.
  */
 export async function sweepExpiredAndOrphanBackups(
-  options: { nowMs?: number; limit?: number } = {},
+  options: {
+    nowMs?: number;
+    limit?: number;
+    allowRecordConvexUrl?: boolean;
+  } = {},
 ): Promise<{
   scanned: number;
   deleted: number;
   skippedHeld: number;
+  skippedInUse: number;
   failed: number;
 }> {
   const nowMs = options.nowMs ?? Date.now();
   const limit = options.limit ?? DEFAULT_SWEEP_LIMIT;
+  const allowRecordConvexUrl = options.allowRecordConvexUrl === true;
   const redis = createRedisClient();
   if (!redis) {
-    return { scanned: 0, deleted: 0, skippedHeld: 0, failed: 0 };
+    return {
+      scanned: 0,
+      deleted: 0,
+      skippedHeld: 0,
+      skippedInUse: 0,
+      failed: 0,
+    };
   }
 
   const dueMembers = await redis.zrange<string[]>(
@@ -361,6 +620,7 @@ export async function sweepExpiredAndOrphanBackups(
 
   let deleted = 0;
   let skippedHeld = 0;
+  let skippedInUse = 0;
   let failed = 0;
   const holdCache = new Map<string, boolean>();
 
@@ -373,20 +633,6 @@ export async function sweepExpiredAndOrphanBackups(
       continue;
     }
     const { userId, backupId } = parsed;
-    let held = holdCache.get(userId);
-    if (held === undefined) {
-      held = await isHeldAccount(userId);
-      holdCache.set(userId, held);
-    }
-    if (held) {
-      skippedHeld += 1;
-      await deferExpiryZsetMember(
-        userId,
-        backupId,
-        nowMs + HOLD_RETRY_DEFER_MS,
-      );
-      continue;
-    }
 
     let records: WorkspaceBackupRecord[];
     try {
@@ -409,53 +655,101 @@ export async function sweepExpiredAndOrphanBackups(
       continue;
     }
 
-    if (target.status !== "pending_delete" && target.expiresAtMs > nowMs) {
+    if (
+      target.status !== "pending_delete" &&
+      target.pruneWhenUnused !== true &&
+      target.expiresAtMs > nowMs
+    ) {
       await deferExpiryZsetMember(userId, backupId, target.expiresAtMs);
       continue;
     }
 
-    let claim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null = null;
-    try {
-      claim = await claimEvidenceDeletion(userId);
-    } catch (error) {
-      if (isEvidenceHoldError(error)) {
-        holdCache.set(userId, true);
-        skippedHeld += 1;
-        await deferExpiryZsetMember(
-          userId,
-          backupId,
-          nowMs + HOLD_RETRY_DEFER_MS,
-        );
-      } else {
-        failed += 1;
-        await deferExpiryZsetMember(
-          userId,
-          backupId,
-          nowMs + FAILURE_RETRY_DEFER_MS,
-        );
-      }
-      continue;
-    }
+    await withRecordConvexUrl(
+      allowRecordConvexUrl,
+      target.convexUrl,
+      async (convexKey) => {
+        const holdCacheKey = `${convexKey}|${userId}`;
+        let held = holdCache.get(holdCacheKey);
+        if (held === undefined) {
+          held = await isHeldAccount(userId);
+          holdCache.set(holdCacheKey, held);
+        }
+        if (held) {
+          skippedHeld += 1;
+          await deferExpiryZsetMember(
+            userId,
+            backupId,
+            nowMs + HOLD_RETRY_DEFER_MS,
+          );
+          return;
+        }
 
-    try {
-      await deleteProviderSnapshotSafely(target);
-      await removeBackupRecordFromStore(userId, target.backupId);
-      trackBackupDeleted({
-        userId,
-        reason: "expired",
-        count: 1,
-      });
-      deleted += 1;
-    } catch {
-      failed += 1;
-      await deferExpiryZsetMember(
-        userId,
-        backupId,
-        nowMs + FAILURE_RETRY_DEFER_MS,
-      );
-    } finally {
-      await claim.release().catch(() => {});
-    }
+        let claim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null =
+          null;
+        try {
+          claim = await claimEvidenceDeletion(userId);
+        } catch (error) {
+          if (isEvidenceHoldError(error)) {
+            holdCache.set(holdCacheKey, true);
+            skippedHeld += 1;
+            await deferExpiryZsetMember(
+              userId,
+              backupId,
+              nowMs + HOLD_RETRY_DEFER_MS,
+            );
+          } else {
+            failed += 1;
+            await deferExpiryZsetMember(
+              userId,
+              backupId,
+              nowMs + FAILURE_RETRY_DEFER_MS,
+            );
+          }
+          return;
+        }
+
+        try {
+          await deleteProviderSnapshotSafely(target);
+          await removeBackupRecordFromStore(userId, target.backupId);
+          trackBackupDeleted({
+            userId,
+            reason: "expired",
+            count: 1,
+          });
+          deleted += 1;
+        } catch (error) {
+          if (isSnapshotInUseBySandboxError(error)) {
+            const holdingWorkspaces =
+              await resolveHoldingRestoredWorkspacesForBackup({
+                userId,
+                backupId: target.backupId,
+                region: target.region,
+              });
+            await markBackupRecordRetainedByRestoredCopy(
+              userId,
+              target.backupId,
+              {
+                pruneWhenUnused: true,
+                holdingRestoredSandboxIds: holdingWorkspaces.map(
+                  (w) => w.sandboxId,
+                ),
+                nextAttemptAtMs: nowMs + HOLD_RETRY_DEFER_MS,
+              },
+            ).catch(() => {});
+            skippedInUse += 1;
+          } else {
+            failed += 1;
+            await deferExpiryZsetMember(
+              userId,
+              backupId,
+              nowMs + FAILURE_RETRY_DEFER_MS,
+            );
+          }
+        } finally {
+          await claim.release().catch(() => {});
+        }
+      },
+    );
   }
 
   // Also sweep durably recorded in-progress / uncertain snapshot attempts so
@@ -538,70 +832,88 @@ export async function sweepExpiredAndOrphanBackups(
       continue;
     }
 
-    let held = holdCache.get(userId);
-    if (held === undefined) {
-      held = await isHeldAccount(userId);
-      holdCache.set(userId, held);
-    }
-    if (held) {
-      skippedHeld += 1;
-      await deferPendingAttemptZsetMember(
-        userId,
-        snapshotName,
-        nowMs + HOLD_RETRY_DEFER_MS,
-      );
-      continue;
-    }
+    await withRecordConvexUrl(
+      allowRecordConvexUrl,
+      attempt.convexUrl,
+      async (convexKey) => {
+        const holdCacheKey = `${convexKey}|${userId}`;
+        let held = holdCache.get(holdCacheKey);
+        if (held === undefined) {
+          held = await isHeldAccount(userId);
+          holdCache.set(holdCacheKey, held);
+        }
+        if (held) {
+          skippedHeld += 1;
+          await deferPendingAttemptZsetMember(
+            userId,
+            snapshotName,
+            nowMs + HOLD_RETRY_DEFER_MS,
+          );
+          return;
+        }
 
-    let claim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null = null;
-    try {
-      claim = await claimEvidenceDeletion(userId);
-    } catch (error) {
-      if (isEvidenceHoldError(error)) {
-        holdCache.set(userId, true);
-        skippedHeld += 1;
-        await deferPendingAttemptZsetMember(
-          userId,
-          snapshotName,
-          nowMs + HOLD_RETRY_DEFER_MS,
-        );
-      } else {
-        failed += 1;
-        await deferPendingAttemptZsetMember(
-          userId,
-          snapshotName,
-          nowMs + FAILURE_RETRY_DEFER_MS,
-        );
-      }
-      continue;
-    }
+        let claim: Awaited<ReturnType<typeof claimEvidenceDeletion>> | null =
+          null;
+        try {
+          claim = await claimEvidenceDeletion(userId);
+        } catch (error) {
+          if (isEvidenceHoldError(error)) {
+            holdCache.set(holdCacheKey, true);
+            skippedHeld += 1;
+            await deferPendingAttemptZsetMember(
+              userId,
+              snapshotName,
+              nowMs + HOLD_RETRY_DEFER_MS,
+            );
+          } else {
+            failed += 1;
+            await deferPendingAttemptZsetMember(
+              userId,
+              snapshotName,
+              nowMs + FAILURE_RETRY_DEFER_MS,
+            );
+          }
+          return;
+        }
 
-    try {
-      const res = await cleanupPendingBackupAttempt(userId, attempt);
-      if (res.deletedProviderSnapshots > 0) {
-        trackBackupDeleted({
-          userId,
-          reason: "expired",
-          count: res.deletedProviderSnapshots,
-        });
-        deleted += res.deletedProviderSnapshots;
-      }
-    } catch {
-      failed += 1;
-      await deferPendingAttemptZsetMember(
-        userId,
-        snapshotName,
-        nowMs + FAILURE_RETRY_DEFER_MS,
-      );
-    } finally {
-      await claim.release().catch(() => {});
-    }
+        try {
+          const res = await cleanupPendingBackupAttempt(userId, attempt);
+          if (res.deletedProviderSnapshots > 0) {
+            trackBackupDeleted({
+              userId,
+              reason: "expired",
+              count: res.deletedProviderSnapshots,
+            });
+            deleted += res.deletedProviderSnapshots;
+          }
+        } catch (error) {
+          if (isSnapshotInUseBySandboxError(error)) {
+            skippedInUse += 1;
+            await deferPendingAttemptZsetMember(
+              userId,
+              snapshotName,
+              nowMs + HOLD_RETRY_DEFER_MS,
+            );
+          } else {
+            failed += 1;
+            await deferPendingAttemptZsetMember(
+              userId,
+              snapshotName,
+              nowMs + FAILURE_RETRY_DEFER_MS,
+            );
+          }
+        } finally {
+          await claim.release().catch(() => {});
+        }
+      },
+    );
   }
 
   return {
     scanned: dueMembers.length + duePendingMembers.length,
     deleted,
     skippedHeld,
+    skippedInUse,
     failed,
   };
 }
@@ -662,21 +974,30 @@ export async function observeQualifyingResumeFailureForBackupExperiment(args: {
 /**
  * Record primary 7-day post-failure task completion (symmetric treatment +
  * control) and secondary restored-copy task completion (including voluntary
- * restores) when a Cloud Agent task completes successfully.
+ * restores) when a Cloud Agent task actually used a Cloud workspace and
+ * completed successfully.
  */
 export async function observeCloudTaskCompletedForBackupExperiment(args: {
   userId: string;
   sandboxId?: string | null;
+  runStartedAtMs?: number;
   nowMs?: number;
 }): Promise<void> {
   try {
+    const sandboxId =
+      typeof args.sandboxId === "string" && args.sandboxId.trim().length > 0
+        ? args.sandboxId.trim()
+        : null;
+    // Require a Cloud workspace sandbox that was actually acquired during this
+    // run so failed-to-connect runs, pure-text replies, or local runs never
+    // inflate post-failure recovery metrics.
+    if (!sandboxId) return;
+
     const nowMs = args.nowMs ?? Date.now();
+    const runStartedAtMs = args.runStartedAtMs ?? nowMs;
     const binding = await readCloudWorkspaceState(args.userId).catch(
       () => null,
     );
-    const sandboxId =
-      args.sandboxId ??
-      (binding?.phase === "e2b" ? binding.destinationId : null);
     const region = binding?.phase === "e2b" ? binding.region : null;
 
     // Emit one deduplicated experiment assignment event symmetrically for both
@@ -712,9 +1033,10 @@ export async function observeCloudTaskCompletedForBackupExperiment(args: {
       }
     }
 
-    const restoredLineage = sandboxId
-      ? await readRestoredCopyLineage(args.userId, sandboxId)
-      : null;
+    const restoredLineage = await readRestoredCopyLineage(
+      args.userId,
+      sandboxId,
+    );
 
     if (restoredLineage && !restoredLineage.completedTaskRecordedAtMs) {
       const marked = await markRestoredCopyTaskCompleted(
@@ -738,7 +1060,8 @@ export async function observeCloudTaskCompletedForBackupExperiment(args: {
     if (
       failureState &&
       !failureState.postFailureTaskRecordedAtMs &&
-      nowMs >= failureState.firstFailureAtMs
+      runStartedAtMs > failureState.firstFailureAtMs &&
+      nowMs > failureState.firstFailureAtMs
     ) {
       const msSinceFailure = nowMs - failureState.firstFailureAtMs;
       if (msSinceFailure <= CLOUD_BACKUP_FAILURE_RECOVERY_WINDOW_MS) {

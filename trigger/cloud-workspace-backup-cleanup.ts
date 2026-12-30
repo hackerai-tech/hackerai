@@ -17,9 +17,11 @@ export const cloudWorkspaceBackupCleanupTask = schedules.task({
   maxDuration: 5 * 60,
   retry: { maxAttempts: 1 },
   queue: { name: "cloud-workspace-backup-cleanup", concurrencyLimit: 1 },
-  run: async () => {
+  run: async (_payload, { ctx }) => {
     try {
-      const summary = await sweepExpiredAndOrphanBackups();
+      const summary = await sweepExpiredAndOrphanBackups({
+        allowRecordConvexUrl: ctx.environment.type === "PREVIEW",
+      });
       logger.info("Cloud workspace backup expiry sweep completed", summary);
       return summary;
     } finally {

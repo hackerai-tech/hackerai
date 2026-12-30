@@ -34,14 +34,20 @@ import {
   isBackupRegionEnabled,
   listUserBackupRecords,
   markBackupRecordPendingDelete,
+  markBackupRecordRetainedByRestoredCopy,
   readBackupConfig,
   readBackupDayAttempt,
+  readCurrentConvexUrlBestEffort,
   recordPendingBackupAttempt,
   recordVerifiedBackupAndFindExcess,
   removeBackupRecordFromStore,
   removePendingBackupAttempt,
   writeBackupDayAttempt,
 } from "./store";
+import {
+  isSnapshotInUseBySandboxError,
+  resolveHoldingRestoredWorkspacesForBackup,
+} from "./cleanup";
 import { trackBackupAttemptCompleted } from "./analytics";
 
 const INFO_TIMEOUT_MS = 15_000;
@@ -49,6 +55,7 @@ const METRICS_TIMEOUT_MS = 5_000;
 const SNAPSHOT_CREATE_TIMEOUT_MS = 120_000;
 const SNAPSHOT_VERIFY_TIMEOUT_MS = 30_000;
 const SNAPSHOT_DELETE_TIMEOUT_MS = 30_000;
+const IN_USE_RETRY_DEFER_MS = 60 * 60 * 1000;
 const MAX_SNAPSHOT_LIST_PAGES = 10;
 
 const UNHEALTHY_CPU_PCT = 95;
@@ -366,6 +373,9 @@ async function registerAndRotateWithHoldCheck(args: {
           updatedAtMs: Date.now(),
           cleanupAfterMs: 0,
           expiresAtMs: args.record.expiresAtMs,
+          ...(args.record.convexUrl
+            ? { convexUrl: args.record.convexUrl }
+            : {}),
         }).catch(() => {});
       }
       return { registered: false };
@@ -418,7 +428,21 @@ async function deleteRotatedSnapshots(
       });
       await removeBackupRecordFromStore(userId, old.backupId);
       rotatedCount += 1;
-    } catch {
+    } catch (error) {
+      if (isSnapshotInUseBySandboxError(error)) {
+        const holdingWorkspaces =
+          await resolveHoldingRestoredWorkspacesForBackup({
+            userId,
+            backupId: old.backupId,
+            region: old.region,
+          });
+        await markBackupRecordRetainedByRestoredCopy(userId, old.backupId, {
+          pruneWhenUnused: true,
+          holdingRestoredSandboxIds: holdingWorkspaces.map((w) => w.sandboxId),
+          nextAttemptAtMs: Date.now() + IN_USE_RETRY_DEFER_MS,
+        }).catch(() => {});
+        continue;
+      }
       // Leave marked pending_delete in expiry ZSET for scheduled orphan cleanup.
       await markBackupRecordPendingDelete(userId, old.backupId).catch(() => {});
     }
@@ -444,6 +468,7 @@ export async function runAutomaticWorkspaceBackup(
   const startedAtMs = args.nowMs ?? Date.now();
   const utcDay = args.utcDay ?? formatUtcDay(startedAtMs);
   const attemptId = args.attemptId ?? randomUUID();
+  const activeConvexUrl = readCurrentConvexUrlBestEffort();
   const cluster = getE2BClusterRouting(args.region).createCluster;
 
   const finish = async (
@@ -578,6 +603,7 @@ export async function runAutomaticWorkspaceBackup(
           expiresAtMs: verifiedAtMs + CLOUD_BACKUP_RETENTION_MS,
           durationMs: Math.max(0, verifiedAtMs - lockedAttempt.startedAtMs),
           status: "verified",
+          ...(activeConvexUrl ? { convexUrl: activeConvexUrl } : {}),
         };
         const reg = await registerAndRotateWithHoldCheck({
           userId: args.userId,
@@ -718,6 +744,7 @@ export async function runAutomaticWorkspaceBackup(
       utcDay,
       startedAtMs,
       expiresAtMs: attemptExpiresAtMs,
+      ...(activeConvexUrl ? { convexUrl: activeConvexUrl } : {}),
     };
 
     // Durably register the in-progress attempt BEFORE calling createSnapshot
@@ -859,6 +886,7 @@ export async function runAutomaticWorkspaceBackup(
       expiresAtMs: verifiedAtMs + CLOUD_BACKUP_RETENTION_MS,
       durationMs: Math.max(0, verifiedAtMs - startedAtMs),
       status: "verified",
+      ...(activeConvexUrl ? { convexUrl: activeConvexUrl } : {}),
     };
 
     const reg = await registerAndRotateWithHoldCheck({

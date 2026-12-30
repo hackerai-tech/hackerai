@@ -842,6 +842,7 @@ export const createTools = (
     sandboxManager,
     getSandboxSessionCost,
     getSandboxSessionUsage,
+    getLastUsedCloudSandboxId: () => lastE2BSandbox?.sandboxId ?? null,
     releaseE2BSandboxIdleLease,
     stopE2BSandboxRunLeaseHeartbeat,
     suspendE2BSandboxLeaseForWait,
