@@ -4484,6 +4484,7 @@ describe("returned Agent start 403 receipts", () => {
     endpoint: string,
     stage: string,
     guardBoundary: string,
+    guardFields: Record<string, unknown> = {},
   ) => {
     expect(response.status).toBe(403);
     // The handler returns the one Response built from the typed error.
@@ -4508,6 +4509,7 @@ describe("returned Agent start 403 receipts", () => {
       error_code: "forbidden:chat",
       request_id_kind: "vercel",
       request_id: requestId,
+      ...guardFields,
     });
     expect(JSON.stringify(warn.mock.calls)).not.toContain("PRIVATE");
   };
@@ -4536,26 +4538,38 @@ describe("returned Agent start 403 receipts", () => {
     );
   });
 
-  it("attributes the free cloud Agent denial on /api/agent-long", async () => {
-    mockGetUserIDAndPro.mockResolvedValue({
-      userId: "PRIVATE_USER",
-      subscription: "free",
-    });
-    const response = await start("/api/agent-long", {
-      sandboxPreference: undefined,
-    });
-    expect(await response.json()).toMatchObject({
-      cause: expect.stringContaining("requires a local sandbox"),
-    });
-    expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
-    expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
-    await expectReceipt(
-      response,
-      "/api/agent-long",
-      "access_gates",
-      "free_agent_sandbox_gate",
-    );
-  });
+  it.each([
+    ["/api/agent", "e2b", "e2b"],
+    ["/api/agent-long", "e2b", "e2b"],
+    ["/api/agent", undefined, "unset"],
+    ["/api/agent-long", undefined, "unset"],
+    ["/api/agent", "", "empty"],
+    ["/api/agent-long", "", "empty"],
+    // The parser drops a non-string; its contents must not reach the receipt.
+    ["/api/agent", { value: "PRIVATE_PREFERENCE" }, "unset"],
+  ] as const)(
+    "attributes the free cloud Agent denial on %s with preference %j as %s",
+    async (endpoint, sandboxPreference, recorded) => {
+      mockGetUserIDAndPro.mockResolvedValue({
+        userId: "PRIVATE_USER",
+        subscription: "free",
+      });
+      const response = await start(endpoint, { sandboxPreference });
+      expect(await response.json()).toMatchObject({
+        cause:
+          "Agent mode on the free plan requires a local sandbox. Install the desktop app or upgrade to Pro for cloud access.",
+      });
+      expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      await expectReceipt(
+        response,
+        endpoint,
+        "access_gates",
+        "free_agent_sandbox_gate",
+        { free_sandbox_preference_v1: recorded },
+      );
+    },
+  );
 
   it("attributes an ineligible persistent goal request on /api/agent", async () => {
     const response = await start("/api/agent", {

@@ -56,6 +56,7 @@ import {
   handleAgentRouteError,
   unavailableAgentChat,
   type AgentStartGuardBoundary,
+  type FreeSandboxPreference,
 } from "@/lib/api/agent-route-errors";
 import {
   getRegionalExecutionContextForVercelRequest,
@@ -578,6 +579,7 @@ export const createAgentTriggerPost = ({
       | undefined;
     // Observational only: names the existing guard callsite still in progress.
     let guardBoundary: AgentStartGuardBoundary | undefined;
+    let freeSandboxPreference: FreeSandboxPreference | undefined;
     let goalReconciliationStep: GoalReconciliationStep | undefined;
     let runFinalizationStep: AgentRunFinalizationStep | undefined;
     const diagnosticContext: {
@@ -796,6 +798,10 @@ export const createAgentTriggerPost = ({
       const genericDelegationEnabled = true;
 
       guardBoundary = "free_agent_sandbox_gate";
+      // The parsed value: "unset" also covers a non-string the parser dropped.
+      if (sandboxPreference === undefined) freeSandboxPreference = "unset";
+      else if (sandboxPreference === "") freeSandboxPreference = "empty";
+      else if (sandboxPreference === "e2b") freeSandboxPreference = "e2b";
       assertFreeAgentGates({
         mode: "agent",
         subscription,
@@ -1747,6 +1753,7 @@ export const createAgentTriggerPost = ({
           stage,
           initialPersistenceStep,
           guardBoundary,
+          freeSandboxPreference,
           goalReconciliationStep,
         },
       });
