@@ -686,6 +686,21 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       ),
     ).toBe("process");
 
+    // Grouped shells and command separators strip leading env assignments cleanly.
+    expect(
+      sanitizeProcessDisplayName("(VAR=example-value python3 worker.py)"),
+    ).toBe("python3");
+    expect(
+      sanitizeProcessDisplayName("(VAR='quoted value' /usr/bin/node app.js) &"),
+    ).toBe("node");
+    expect(sanitizeProcessDisplayName("VAR=abc;login example-arg")).toBe(
+      "login",
+    );
+    expect(sanitizeProcessDisplayName("{ VAR=1 && python3 script.py; }")).toBe(
+      "python3",
+    );
+    expect(sanitizeProcessDisplayName("(VAR=only-assignment)")).toBe("process");
+
     // Older companion temp_storage snapshot must not falsely clear newer live pressure.
     const freshTracker = createCloudHealthExperimentTracker({
       userId: "user-shm-fresh-1",

@@ -252,16 +252,36 @@ const SHELL_WRAPPER_NAMES = new Set([
   "time",
 ]);
 
+const SHELL_CONTROL_TOKENS = new Set([
+  "(",
+  ")",
+  "{",
+  "}",
+  ";",
+  "&&",
+  "||",
+  "&",
+  "|",
+  "!",
+]);
+
 /**
- * Quote-aware shell word splitter so quoted environment assignments such as
- * `PASSWORD='secret phrase' python3 task.py` stay a single token and never
- * leak quoted fragments into `displayName`. Returns `null` on unclosed quotes.
+ * Quote-aware shell word splitter that separates unquoted grouping and control
+ * operators while keeping quoted values intact as a single token. Returns
+ * `null` on unclosed quotes or trailing escapes.
  */
 function tokenizeShellWordsSafely(input: string): string[] | null {
   const words: string[] = [];
   let current = "";
   let quote: "'" | '"' | null = null;
   let escaping = false;
+
+  const flush = () => {
+    if (current.length > 0) {
+      words.push(current);
+      current = "";
+    }
+  };
 
   for (let i = 0; i < input.length; i += 1) {
     const ch = input[i];
@@ -297,9 +317,24 @@ function tokenizeShellWordsSafely(input: string): string[] | null {
       continue;
     }
     if (/\s/.test(ch)) {
-      if (current.length > 0) {
-        words.push(current);
-        current = "";
+      flush();
+      continue;
+    }
+    if (
+      ch === "(" ||
+      ch === ")" ||
+      ch === "{" ||
+      ch === "}" ||
+      ch === ";" ||
+      ch === "&" ||
+      ch === "|"
+    ) {
+      flush();
+      if ((ch === "&" || ch === "|") && input[i + 1] === ch) {
+        words.push(ch + ch);
+        i += 1;
+      } else {
+        words.push(ch);
       }
       continue;
     }
@@ -307,7 +342,7 @@ function tokenizeShellWordsSafely(input: string): string[] | null {
   }
 
   if (quote !== null || escaping) return null;
-  if (current.length > 0) words.push(current);
+  flush();
   return words;
 }
 
@@ -331,7 +366,12 @@ export function sanitizeProcessDisplayName(raw: string): string {
   let sawFlagAfterWrapper = false;
   for (const token of tokens) {
     if (!token) continue;
-    if (ENV_ASSIGNMENT_TOKEN.test(token)) {
+    if (SHELL_CONTROL_TOKENS.has(token)) {
+      if (candidate) return candidate;
+      sawFlagAfterWrapper = false;
+      continue;
+    }
+    if (ENV_ASSIGNMENT_TOKEN.test(token) || token.includes("=")) {
       continue;
     }
     if (token.startsWith("-")) {
