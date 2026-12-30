@@ -108,9 +108,11 @@ import {
   buildPosixCurlUploadCommand,
   isCurlLoaderFailure,
   wrapDesktopPosixUpload,
+  desktopPowerShellUploadStatus,
   desktopUploadConnectEvidence,
   desktopUploadEvidence,
   desktopUploadResolveEvidence,
+  type DesktopPowerShellUploadStatus,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
@@ -4790,6 +4792,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         http?: DesktopUploadHttp,
         responseBytesObserved?: boolean,
         redirected?: boolean,
+        powerShellStatus?: DesktopPowerShellUploadStatus,
       ) => void,
     ): Promise<void> => {
       const { useBash, path, nativePath, escapePath, escapeValue } =
@@ -4894,6 +4897,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                 onDesktopDeliveredExit0(
                   route,
                   ...desktopUploadEvidence(result.stdout),
+                );
+              else if (route === "powershell")
+                onDesktopDeliveredExit0(
+                  route,
+                  undefined,
+                  undefined,
+                  undefined,
+                  desktopPowerShellUploadStatus(result.stdout),
                 );
               else onDesktopDeliveredExit0(route);
             }

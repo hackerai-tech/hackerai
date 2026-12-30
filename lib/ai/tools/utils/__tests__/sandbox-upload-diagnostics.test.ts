@@ -1,4 +1,5 @@
 import {
+  desktopPowerShellUploadStatus,
   desktopUploadConnectEvidence,
   desktopUploadResolveEvidence,
   getUploadFailureDiagnostics,
@@ -99,6 +100,51 @@ test("unusual errors and invalid clocks cannot break failure logging", () => {
   expect(
     getUploadFailureDiagnostics(signedUrl, error, NaN).upload_signature_age_ms,
   ).toBeNull();
+});
+
+describe("PowerShell upload status", () => {
+  const formatted = (code: string, description = "OK") =>
+    `StatusCode        : ${code}\r\nStatusDescription : ${description}\r\n`;
+  const body = "Content           : {}\r\nRawContent        : HTTP/1.1 ";
+
+  test.each([
+    ["Windows PowerShell", `\r\n\r\n${formatted("200")}${body}`, "200"],
+    ["PowerShell 7", `\n${formatted("200").replaceAll("\r", "")}`, "200"],
+    ["an empty reason phrase", formatted("200", ""), "200"],
+    ["a later conflicting body", formatted("200") + formatted("403"), "200"],
+    ["another 2xx", `\r\n\r\n${formatted("204", "No Content")}`, "other"],
+    ["a redirect", formatted("307", "Temporary Redirect"), "other"],
+    ["a later 200 in the body", formatted("503") + formatted("200"), "other"],
+  ])("classifies the leading status for %s", (_, stdout, expected) => {
+    expect(desktopPowerShellUploadStatus(stdout)).toBe(
+      expected === "200" ? "apparent_200" : "other_http",
+    );
+  });
+
+  test.each([
+    ["only blank lines", "\r\n\r\n"],
+    ["a status only in the body", `PRIVATE\r\n${formatted("200")}`],
+    ["an indented status", ` ${formatted("200")}`],
+    ["a status after many blank lines", "\r\n".repeat(5) + formatted("200")],
+    ["a status beyond the prefix", "\n".repeat(200) + formatted("200")],
+    ["no description", "StatusCode        : 200\r\n"],
+    ["another second line", `StatusCode        : 200\r\n${body}`],
+    ["a truncated description label", formatted("200").slice(0, 40)],
+    ["a reason on the status line", formatted("200 OK")],
+    ["a long number", formatted("2000")],
+    ["an impossible status", formatted("999")],
+    ["a named status", formatted("OK")],
+    ["a duplicated status line", `StatusCode : 403\r\n${formatted("200")}`],
+    ["overlong padding", formatted("200").replace(" :", `${" ".repeat(20)}:`)],
+    ["the POSIX marker", "__HACKERAI_PUT__:200:1\n"],
+    ["non-string output", undefined as unknown as string],
+  ])("does not recognize %s", (_, stdout) => {
+    expect(desktopPowerShellUploadStatus(stdout)).toBe("unrecognized");
+  });
+
+  test("separates empty output", () => {
+    expect(desktopPowerShellUploadStatus("")).toBe("empty");
+  });
 });
 
 describe("Windows curl connect hints", () => {

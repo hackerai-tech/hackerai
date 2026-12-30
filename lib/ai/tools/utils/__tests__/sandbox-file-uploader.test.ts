@@ -1761,6 +1761,91 @@ describe("uploadSandboxFileToConvex", () => {
       },
     );
 
+    test.each(["apparent_200", "other_http", "empty", "unrecognized"])(
+      "appends only the closed PowerShell status %s to an access-denied verification failure",
+      async (status) => {
+        const unknown = await registrationFailure(
+          makeDesktopSandbox("powershell"),
+          denied,
+        );
+        // POSIX evidence on this route must still be dropped.
+        const reported = await registrationFailure(
+          makeDesktopSandbox("powershell", desktop, "200", true, true, status),
+          denied,
+        );
+
+        const { desktop_upload_powershell_status_v1: logged, ...rest } =
+          reported.event;
+        expect(logged).toBe(status);
+        expect(rest.desktop_upload_exit_route_v1).toBe("powershell");
+        expect(unknown.event).not.toHaveProperty(
+          "desktop_upload_powershell_status_v1",
+        );
+        // One closed field is the only change to the existing record.
+        expect(withoutVolatile(rest)).toEqual(withoutVolatile(unknown.event));
+        expect(reported.outcome).toEqual(unknown.outcome);
+      },
+    );
+
+    test.each([
+      ["the posix_curl route", "posix_curl", desktop, "apparent_200", denied],
+      [
+        "the windows_cmd_curl route",
+        "windows_cmd_curl",
+        desktop,
+        "apparent_200",
+        denied,
+      ],
+      ["the wget route", "wget", desktop, "apparent_200", denied],
+      ["an unrecognized label", "powershell", desktop, "PRIVATE", denied],
+      ["a missing label", "powershell", desktop, undefined, denied],
+      [
+        "a remote connection",
+        "powershell",
+        { isDesktop: false },
+        "apparent_200",
+        denied,
+      ],
+      [
+        "a different storage reason",
+        "powershell",
+        desktop,
+        "apparent_200",
+        verificationFailure("not_found", 404),
+      ],
+      [
+        "access denied without 403",
+        "powershell",
+        desktop,
+        "apparent_200",
+        verificationFailure("access_denied", null),
+      ],
+      [
+        "an untyped error",
+        "powershell",
+        desktop,
+        "apparent_200",
+        new Error("access_denied 403"),
+      ],
+    ])(
+      "omits the PowerShell status for %s",
+      async (_case, route, connection, status, error) => {
+        const { event } = await registrationFailure(
+          makeDesktopSandbox(
+            route,
+            connection,
+            undefined,
+            undefined,
+            undefined,
+            status,
+          ),
+          error,
+        );
+        expect(event).not.toHaveProperty("desktop_upload_powershell_status_v1");
+        expect(JSON.stringify(event)).not.toContain("PRIVATE");
+      },
+    );
+
     test.each([
       ["the other_2xx class", "posix_curl", "other_2xx", true],
       ["the 3xx class", "posix_curl", "3xx", false],

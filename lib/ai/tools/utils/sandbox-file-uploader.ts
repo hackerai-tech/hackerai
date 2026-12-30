@@ -36,7 +36,9 @@ import {
   buildGnuWgetUploadCommand,
   buildPosixCurlUploadCommand,
   wrapDesktopPosixUpload,
+  isDesktopPowerShellUploadStatus,
   isDesktopUploadHttp,
+  type DesktopPowerShellUploadStatus,
   type DesktopUploadHttp,
   getUploadFailureDiagnostics,
 } from "./sandbox-upload-diagnostics";
@@ -527,6 +529,7 @@ type DesktopUploadExit = {
   http?: DesktopUploadHttp;
   responseBytesObserved?: boolean;
   redirected?: boolean;
+  powerShellStatus?: DesktopPowerShellUploadStatus;
 };
 
 async function uploadGeneratedFileFromSandboxToUrl(args: {
@@ -610,7 +613,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
       let exit: DesktopUploadExit | undefined;
       await sandbox.files.uploadToUrl(
         ...uploadArgs,
-        (route, http, responseBytesObserved, redirected) => {
+        (route, http, responseBytesObserved, redirected, powerShellStatus) => {
           if (DESKTOP_UPLOAD_EXIT_ROUTES.has(route)) {
             exit = {
               route,
@@ -624,6 +627,10 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
               ...(route === "posix_curl" &&
                 http === "200" &&
                 typeof redirected === "boolean" && { redirected }),
+              ...(route === "powershell" &&
+                isDesktopPowerShellUploadStatus(powerShellStatus) && {
+                  powerShellStatus,
+                }),
             };
           }
         },
@@ -1215,6 +1222,10 @@ export async function uploadSandboxFileToConvex(args: {
             }),
             ...(desktopUploadExit.redirected !== undefined && {
               desktop_upload_redirected_v1: desktopUploadExit.redirected,
+            }),
+            ...(desktopUploadExit.powerShellStatus && {
+              desktop_upload_powershell_status_v1:
+                desktopUploadExit.powerShellStatus,
             }),
           }),
       },

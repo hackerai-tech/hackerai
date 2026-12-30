@@ -54,6 +54,37 @@ export function desktopUploadEvidence(
   return isDesktopUploadHttp(value) ? [value] : [];
 }
 
+const POWERSHELL_UPLOAD_STATUSES = [
+  "apparent_200",
+  "other_http",
+  "empty",
+  "unrecognized",
+] as const;
+export type DesktopPowerShellUploadStatus =
+  (typeof POWERSHELL_UPLOAD_STATUSES)[number];
+
+export function isDesktopPowerShellUploadStatus(
+  value: unknown,
+): value is DesktopPowerShellUploadStatus {
+  return POWERSHELL_UPLOAD_STATUSES.some((status) => status === value);
+}
+
+/** Classify only how Invoke-WebRequest's formatted output begins. The response
+ * body follows these two lines, so never look past them. This is the host's
+ * unverified text: a hint about the PUT, never proof that storage kept it. */
+export function desktopPowerShellUploadStatus(
+  stdout: string,
+): DesktopPowerShellUploadStatus {
+  if (stdout === "") return "empty";
+  if (typeof stdout !== "string") return "unrecognized";
+  const status =
+    /^(?:\r?\n){0,4}StatusCode {1,16}: ([1-5]\d{2})\r?\nStatusDescription {1,16}:/.exec(
+      stdout.slice(0, 128),
+    )?.[1];
+  if (!status) return "unrecognized";
+  return status === "200" ? "apparent_200" : "other_http";
+}
+
 // Desktop only: split curl's "status:redirects" write-out before any status
 // check. Reduce the count to one bit here, so the count never leaves the host.
 // An absent or malformed count stays unknown and keeps the shorter marker.
