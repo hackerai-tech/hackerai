@@ -327,6 +327,8 @@ type AgentTriggerRequestBody = {
   projectId?: string;
   /** The composer's saved logins, sent while the chat does not exist yet. */
   savedLoginIds?: string[];
+  /** Optional per-task Cloud network permission policy (HAC-361). */
+  taskNetworkPolicy?: unknown;
   /** Only the server's automatic continuation of a claimed stop sends this. */
   localAutoContinue?: { stoppedRunId: string };
 };
@@ -525,6 +527,9 @@ const parseAgentTriggerRequestBody = async (
         body.savedLoginIds.length > 0 && {
           savedLoginIds: body.savedLoginIds as string[],
         }),
+      ...(body.taskNetworkPolicy !== undefined && {
+        taskNetworkPolicy: body.taskNetworkPolicy,
+      }),
       ...(localAutoContinue && {
         localAutoContinue: {
           stoppedRunId: localAutoContinue.stoppedRunId as string,
@@ -1355,9 +1360,139 @@ export const createAgentTriggerPost = ({
       // Approval protocol rollout order is Convex -> Trigger worker -> Vercel.
       // The v2 worker must reject unsupported approvalProtocolVersion values;
       // old workers ignore this field, so the route that emits v2 deploys last.
+      let resolvedTaskNetwork:
+        | {
+            taskKey: string;
+            policy: import("@/lib/cloud-network/task-policy").TaskNetworkPolicy;
+            workspacePolicySnapshot: import("@/lib/cloud-network/policy").NetworkPolicy;
+            approvedDestinations: string[];
+            deniedDestinations: string[];
+            explicitSelection: boolean;
+          }
+        | undefined;
+      const isPaidCloudRequest =
+        subscription !== "free" &&
+        ((sandboxPreference ?? "e2b") === "e2b" ||
+          sandboxPreference === "cloud");
+      if (isPaidCloudRequest) {
+        const {
+          evaluateCloudTaskNetworkFlagDecision,
+          toTaskNetworkExperimentArm,
+        } = await import("@/lib/cloud-network/task-flag");
+        const flagDecision = await evaluateCloudTaskNetworkFlagDecision(userId);
+        const arm = toTaskNetworkExperimentArm(flagDecision);
+        if (arm !== "unknown") {
+          const { claimTaskNetworkAssignmentOnce } =
+            await import("@/lib/cloud-network/task-store");
+          const { trackTaskNetworkAssigned } =
+            await import("@/lib/cloud-network/task-analytics");
+          const claimed = await claimTaskNetworkAssignmentOnce(userId, arm);
+          if (claimed) {
+            trackTaskNetworkAssigned({ userId, arm, subscription });
+          }
+        }
+        if (flagDecision === true) {
+          const {
+            computeOpaqueTaskKey,
+            isIsolatedTaskNetworkMode,
+            normalizeTaskNetworkPolicy,
+          } = await import("@/lib/cloud-network/task-policy");
+          const { DEFAULT_NETWORK_POLICY } =
+            await import("@/lib/cloud-network/policy");
+          const { readNetworkSettings } =
+            await import("@/lib/cloud-network/service");
+          const { managedEgressForCluster, resolveManagedEgress } =
+            await import("@/lib/cloud-network/managed-egress");
+          const { readChatTaskNetworkStateStrict, saveChatTaskNetworkState } =
+            await import("@/lib/cloud-network/task-store");
+          const storedChatNetwork = await readChatTaskNetworkStateStrict(
+            chatId,
+          ).catch(() => null);
+          const candidateInput =
+            storedChatNetwork?.locked && storedChatNetwork.userId === userId
+              ? storedChatNetwork.policy
+              : parsedBody.body.taskNetworkPolicy !== undefined
+                ? parsedBody.body.taskNetworkPolicy
+                : storedChatNetwork && storedChatNetwork.userId === userId
+                  ? storedChatNetwork.policy
+                  : undefined;
+
+          if (candidateInput !== undefined) {
+            const wsSettings = await readNetworkSettings(userId).catch(
+              () => null,
+            );
+            const workspacePolicySnapshot =
+              wsSettings?.policy ?? DEFAULT_NETWORK_POLICY;
+            let managedEgress = null;
+            try {
+              const cfg = resolveManagedEgress(userId);
+              managedEgress =
+                managedEgressForCluster(cfg, "us") ??
+                managedEgressForCluster(cfg, "eu");
+            } catch {
+              managedEgress = null;
+            }
+            let normalizedPolicy: import("@/lib/cloud-network/task-policy").TaskNetworkPolicy;
+            try {
+              normalizedPolicy = normalizeTaskNetworkPolicy(candidateInput, {
+                workspacePolicy: workspacePolicySnapshot,
+                managedEgress,
+              });
+            } catch (error) {
+              throw new ChatSDKError(
+                "bad_request:api",
+                error instanceof Error
+                  ? error.message
+                  : "Invalid per-task network policy.",
+              );
+            }
+            if (isIsolatedTaskNetworkMode(normalizedPolicy.mode)) {
+              const taskKey =
+                storedChatNetwork?.taskKey ?? computeOpaqueTaskKey(chatId);
+              const approvedDestinations = [
+                ...new Set([
+                  ...normalizedPolicy.allow,
+                  ...(storedChatNetwork?.approvedDestinations ?? []),
+                ]),
+              ].sort();
+              const deniedDestinations =
+                storedChatNetwork?.deniedDestinations ?? [];
+              const explicitSelection =
+                storedChatNetwork?.explicitSelection ??
+                parsedBody.body.taskNetworkPolicy !== undefined;
+              await saveChatTaskNetworkState({
+                userId,
+                chatId,
+                taskKey,
+                policy: normalizedPolicy,
+                workspacePolicySnapshot,
+                approvedDestinations,
+                deniedDestinations,
+                explicitSelection,
+                locked: true,
+                verified: storedChatNetwork?.verified ?? false,
+                ...(storedChatNetwork?.activeSandboxId
+                  ? { activeSandboxId: storedChatNetwork.activeSandboxId }
+                  : {}),
+                updatedAtMs: Date.now(),
+              });
+              resolvedTaskNetwork = {
+                taskKey,
+                policy: normalizedPolicy,
+                workspacePolicySnapshot,
+                approvedDestinations,
+                deniedDestinations,
+                explicitSelection,
+              };
+            }
+          }
+        }
+      }
+
       const freeAllowanceReset = await freeAllowanceResetPromise;
       const agentPayload = {
         ...(reservedGoal ? { goalGeneration: reservedGoal.generation } : {}),
+        ...(resolvedTaskNetwork ? { taskNetwork: resolvedTaskNetwork } : {}),
         chatId,
         userId,
         subscription,

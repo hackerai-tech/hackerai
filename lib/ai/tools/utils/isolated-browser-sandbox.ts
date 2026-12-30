@@ -5,12 +5,18 @@ import {
   desiredE2BNetwork,
   managedEgressForCluster,
   resolveManagedEgress,
+  type ManagedEgress,
 } from "@/lib/cloud-network/managed-egress";
 import {
   CloudNetworkOfflineError,
   DEFAULT_NETWORK_POLICY,
 } from "@/lib/cloud-network/policy";
 import { readNetworkSettings } from "@/lib/cloud-network/service";
+import {
+  verifyTaskNetworkReadback,
+  type TaskE2BNetworkConfig,
+} from "@/lib/cloud-network/task-policy";
+import type { IsolatedTaskNetworkController } from "./isolated-task-sandbox";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import { getE2BClusterRouting, type E2BClusterConfig } from "./e2b-cluster";
 import { e2bCostPerMs } from "./e2b-cost";
@@ -71,12 +77,55 @@ export type IsolatedBrowserSandboxOptions = {
   nowWall?: () => number;
   createSandbox?: (args: IsolatedBrowserSandboxCreateArgs) => Promise<Sandbox>;
   killSandbox?: (sandbox: Sandbox, cluster: E2BClusterConfig) => Promise<void>;
+  /** Isolated per-task network controller (HAC-361); enforces task policy on browser VM too. */
+  taskNetwork?: IsolatedTaskNetworkController;
 };
 
 async function prepareSandboxCreation(
   args: IsolatedBrowserSandboxCreateArgs,
   resolveBuild = resolveE2BTemplateBuild,
-): Promise<() => Promise<Sandbox>> {
+  taskNetwork?: IsolatedTaskNetworkController,
+): Promise<{
+  create: () => Promise<Sandbox>;
+  expectedTaskNetwork?: TaskE2BNetworkConfig;
+  expectedTaskEgress?: ManagedEgress | null;
+}> {
+  if (taskNetwork) {
+    // Refuse protected browser creation when task policy blocks all outbound traffic.
+    if (taskNetwork.policy.mode === "offline") {
+      taskNetwork.recordDeniedAccess();
+      throw new CloudNetworkOfflineError();
+    }
+    const { network, egress } = await taskNetwork.buildDesiredNetworkForCluster(
+      args.cluster,
+    );
+    if (
+      (taskNetwork.policy.mode === "restricted" ||
+        taskNetwork.policy.mode === "ask_before_connecting") &&
+      network.allowOut.length === 0
+    ) {
+      taskNetwork.recordDeniedAccess();
+      throw new CloudNetworkOfflineError();
+    }
+    const { template } = await resolveBuild(
+      args.template,
+      args.cluster.connectionOptions,
+    );
+    return {
+      expectedTaskNetwork: network,
+      expectedTaskEgress: egress,
+      create: () =>
+        Sandbox.create(template, {
+          ...args.cluster.connectionOptions,
+          network,
+          retries: 0,
+          timeoutMs: args.timeoutMs,
+          lifecycle: { onTimeout: "kill", autoResume: false },
+          secure: true,
+          metadata: args.metadata,
+        }),
+    };
+  }
   const egress = managedEgressForCluster(
     resolveManagedEgress(args.userId),
     args.cluster.cluster,
@@ -88,24 +137,26 @@ async function prepareSandboxCreation(
     args.template,
     args.cluster.connectionOptions,
   );
-  return () =>
-    Sandbox.create(template, {
-      ...args.cluster.connectionOptions,
-      network: {
-        ...desiredE2BNetwork(
-          settings?.policy ?? DEFAULT_NETWORK_POLICY,
-          egress,
-        ),
-        // envd >= 0.12.0. Older builds must refuse creation. The takeover
-        // relay binds to all interfaces, so it remains reachable.
-        exposeLocalhostPorts: false,
-      },
-      retries: 0,
-      timeoutMs: args.timeoutMs,
-      lifecycle: { onTimeout: "kill", autoResume: false },
-      secure: true,
-      metadata: args.metadata,
-    });
+  return {
+    create: () =>
+      Sandbox.create(template, {
+        ...args.cluster.connectionOptions,
+        network: {
+          ...desiredE2BNetwork(
+            settings?.policy ?? DEFAULT_NETWORK_POLICY,
+            egress,
+          ),
+          // envd >= 0.12.0. Older builds must refuse creation. The takeover
+          // relay binds to all interfaces, so it remains reachable.
+          exposeLocalhostPorts: false,
+        },
+        retries: 0,
+        timeoutMs: args.timeoutMs,
+        lifecycle: { onTimeout: "kill", autoResume: false },
+        secure: true,
+        metadata: args.metadata,
+      }),
+  };
 }
 
 async function defaultKillSandbox(
@@ -142,6 +193,7 @@ export class IsolatedBrowserSandboxManager {
 
   private sandbox: Sandbox | null = null;
   private cluster: E2BClusterConfig | null = null;
+  private taskEgress: ManagedEgress | null = null;
   private pending: Promise<Sandbox> | null = null;
   private startedAtPerf: number | null = null;
   private leaseExpiresAtPerf = 0;
@@ -174,6 +226,33 @@ export class IsolatedBrowserSandboxManager {
     this.nowPerf = options.nowPerf ?? (() => performance.now());
     this.nowWall = options.nowWall ?? (() => Date.now());
     this.killSandboxFn = options.killSandbox ?? defaultKillSandbox;
+    this.options.taskNetwork?.attachBrowserSync({
+      syncTaskNetwork: async (expected, verify) => {
+        await this.syncTaskNetwork(expected, verify);
+      },
+    });
+  }
+
+  /**
+   * Synchronize a live `ask_before_connecting` network expansion onto an
+   * active protected browser sandbox and verify live `getInfo()` readback.
+   */
+  async syncTaskNetwork(
+    expected: TaskE2BNetworkConfig,
+    verify: (
+      actual: Awaited<ReturnType<Sandbox["getInfo"]>>["network"],
+      egress: ManagedEgress | null,
+      cluster: E2BClusterConfig["cluster"],
+    ) => boolean,
+  ): Promise<void> {
+    if (this.closed || !this.sandbox || !this.cluster) return;
+    const active = this.sandbox;
+    const cluster = this.cluster;
+    await active.updateNetwork(expected, { requestTimeoutMs: 15_000 });
+    const info = await active.getInfo({ requestTimeoutMs: 15_000 });
+    if (!verify(info.network, this.taskEgress, cluster.cluster)) {
+      throw new Error("Protected browser network readback mismatch");
+    }
   }
 
   get active(): boolean {
@@ -251,20 +330,41 @@ export class IsolatedBrowserSandboxManager {
         metadata,
         resources: this.resources,
       };
-      const { createSandbox, resolveTemplateBuild } = this.options;
-      const create = createSandbox
-        ? () => createSandbox(args)
-        : await prepareSandboxCreation(args, resolveTemplateBuild);
+      const { createSandbox, resolveTemplateBuild, taskNetwork } = this.options;
+      const prepared = createSandbox
+        ? { create: () => createSandbox(args) }
+        : await prepareSandboxCreation(args, resolveTemplateBuild, taskNetwork);
       signal?.throwIfAborted();
       if (this.closed) throw new Error("Protected browser session has ended.");
       const requestedAt = this.nowPerf();
-      const created = await create();
+      const created = await prepared.create();
       // Failed creation attempts cost nothing. Settle the successful round
       // trip once, separately from the live VM's sliding lease.
       const createdAtPerf = this.nowPerf();
       this.settledRuntimeMs += Math.max(0, createdAtPerf - requestedAt);
       const createdAtWall = this.nowWall();
       rememberE2BSandboxBilledResources(created, this.resources);
+
+      if (prepared.expectedTaskNetwork) {
+        const readback = await created
+          .getInfo({ signal, requestTimeoutMs: 15_000 })
+          .catch(() => null);
+        if (
+          !readback ||
+          !verifyTaskNetworkReadback(
+            readback.network,
+            prepared.expectedTaskNetwork,
+            prepared.expectedTaskEgress ?? null,
+            cluster.cluster,
+          )
+        ) {
+          this.settledRuntimeMs += Math.max(0, this.nowPerf() - createdAtPerf);
+          await this.killSandboxFn(created, cluster).catch(() => undefined);
+          throw new Error(
+            "Protected browser network policy could not be verified.",
+          );
+        }
+      }
 
       if (this.closed || signal?.aborted) {
         this.settledRuntimeMs += Math.max(0, this.nowPerf() - createdAtPerf);
@@ -275,6 +375,7 @@ export class IsolatedBrowserSandboxManager {
 
       this.sandbox = created;
       this.cluster = cluster;
+      this.taskEgress = prepared.expectedTaskEgress ?? null;
       this.startedAtPerf = createdAtPerf;
       this.leaseExpiresAtPerf = createdAtPerf + initialTimeoutMs;
       this.hardDeadlinePerf = createdAtPerf + this.maxLifetimeMs;
@@ -337,6 +438,7 @@ export class IsolatedBrowserSandboxManager {
   /** Hard-kills the ephemeral browser VM and settles its billable runtime. */
   kill(): Promise<void> {
     this.closed = true;
+    this.options.taskNetwork?.attachBrowserSync(null);
     this.killPromise ??= this.killOnce();
     return this.killPromise;
   }

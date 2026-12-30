@@ -38,6 +38,7 @@ import {
   getE2BClusterRouting,
 } from "./e2b-cluster";
 import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "./isolated-browser-sandbox";
+import { ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE } from "./isolated-task-sandbox";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
   readCloudWorkspaceState,
@@ -466,6 +467,13 @@ export async function terminateCloudSandboxesForUser(
           state: ("running" | "paused")[];
         }> = [
           { metadata: { userID: userId }, state: ["running", "paused"] },
+          {
+            metadata: {
+              taskUserID: userId,
+              purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+            },
+            state: ["running", "paused"] as ("running" | "paused")[],
+          },
           ...(hasSavedLoginRuntimeIsolation()
             ? [
                 {

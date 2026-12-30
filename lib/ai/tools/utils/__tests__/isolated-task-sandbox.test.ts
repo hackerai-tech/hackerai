@@ -1,0 +1,468 @@
+/**
+ * @jest-environment node
+ */
+
+jest.mock("@e2b/code-interpreter", () => ({
+  Sandbox: {
+    create: jest.fn(),
+    getInfo: jest.fn(),
+    connect: jest.fn(),
+    kill: jest.fn(),
+  },
+}));
+
+jest.mock("@trigger.dev/sdk", () => ({
+  wait: {
+    createToken: jest.fn(),
+    forToken: jest.fn(),
+    completeToken: jest.fn(),
+  },
+}));
+
+jest.mock("@/lib/rate-limit/redis", () => ({
+  createRedisClient: jest.fn(),
+}));
+
+jest.mock("@/lib/posthog/server", () => ({
+  phLogger: { event: jest.fn(), flush: jest.fn(async () => {}) },
+}));
+
+jest.mock("@/lib/security/saved-login-runtime-isolation", () => ({
+  hasSavedLoginRuntimeIsolation: jest.fn(() => true),
+}));
+
+import { Sandbox } from "@e2b/code-interpreter";
+import { wait } from "@trigger.dev/sdk";
+import { createRedisClient } from "@/lib/rate-limit/redis";
+import { phLogger } from "@/lib/posthog/server";
+import { CloudNetworkOfflineError } from "@/lib/cloud-network/policy";
+import {
+  AttachedIsolatedTaskSandboxManager,
+  ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+  IsolatedTaskSandboxManager,
+  TaskNetworkVerificationError,
+} from "../isolated-task-sandbox";
+import { IsolatedBrowserSandboxManager } from "../isolated-browser-sandbox";
+import { createRequestNetworkAccessTool } from "../../request-network-access";
+import type { ToolContext } from "@/types";
+
+function createFakeRedis() {
+  const kv = new Map<string, string>();
+  return {
+    kv,
+    get: jest.fn(async (k: string) => kv.get(k) ?? null),
+    set: jest.fn(async (k: string, v: string) => {
+      kv.set(k, typeof v === "string" ? v : JSON.stringify(v));
+      return "OK";
+    }),
+    del: jest.fn(async (...keys: string[]) => {
+      let n = 0;
+      for (const k of keys) if (kv.delete(k)) n++;
+      return n;
+    }),
+    eval: jest.fn(async (script: string, keys: string[], args: string[]) => {
+      if (
+        script.includes("cur.status == 'pending'") &&
+        !script.includes("already_decided")
+      ) {
+        const raw = kv.get(keys[0]);
+        if (raw) {
+          const cur = JSON.parse(raw);
+          if (
+            cur.status === "pending" &&
+            Number(cur.expiresAtMs) > Number(args[1])
+          ) {
+            return 0;
+          }
+        }
+        kv.set(keys[0], args[0]);
+        return 1;
+      }
+      if (script.includes("already_decided")) {
+        const raw = kv.get(keys[0]);
+        if (!raw) return JSON.stringify({ kind: "not_found" });
+        const cur = JSON.parse(raw);
+        cur.status = args[2];
+        cur.decidedAtMs = Number(args[3]);
+        kv.set(keys[0], JSON.stringify(cur));
+        return JSON.stringify({ kind: "decided", approval: cur });
+      }
+      if (script.includes("cur.requestId == ARGV[1]")) {
+        kv.delete(keys[0]);
+        return 1;
+      }
+      return null;
+    }),
+  };
+}
+
+describe("HAC-361 isolated task sandbox, browser enforcement, and request_network_access tool", () => {
+  beforeEach(() => {
+    jest.clearAllMocks();
+    process.env.E2B_API_KEY = "test-e2b-key";
+    (createRedisClient as jest.Mock).mockReturnValue(createFakeRedis());
+  });
+
+  test("runs simultaneous Internet and Offline tasks in dedicated sandboxes omitting metadata.userID and hard-kills on cleanup", async () => {
+    const killedIds: string[] = [];
+    const makeFakeSandbox = (
+      id: string,
+      network: Record<string, unknown>,
+      metadata: Record<string, string>,
+    ) => {
+      const currentNetwork = { ...network, rules: {} };
+      return {
+        sandboxId: id,
+        getInfo: jest.fn(async () => ({
+          sandboxId: id,
+          state: "running",
+          metadata,
+          network: currentNetwork,
+        })),
+        updateNetwork: jest.fn(async (next: Record<string, unknown>) => {
+          Object.assign(currentNetwork, next);
+        }),
+        setTimeout: jest.fn(async () => {}),
+        kill: jest.fn(async () => {
+          killedIds.push(id);
+        }),
+      } as unknown as Sandbox;
+    };
+
+    const internetTask = new IsolatedTaskSandboxManager({
+      userId: "user-dual-1",
+      chatId: "chat-online",
+      runId: "run-online",
+      taskKey: "tn_111111111111111111111111",
+      policy: { mode: "internet", allow: [] },
+      createSandbox: async (_tpl, opts) =>
+        makeFakeSandbox(
+          "sbx-online",
+          opts.network as Record<string, unknown>,
+          opts.metadata as Record<string, string>,
+        ),
+    });
+
+    const offlineTask = new IsolatedTaskSandboxManager({
+      userId: "user-dual-1",
+      chatId: "chat-offline",
+      runId: "run-offline",
+      taskKey: "tn_222222222222222222222222",
+      policy: { mode: "offline", allow: [] },
+      createSandbox: async (_tpl, opts) =>
+        makeFakeSandbox(
+          "sbx-offline",
+          opts.network as Record<string, unknown>,
+          opts.metadata as Record<string, string>,
+        ),
+    });
+
+    const [onlineSbx, offlineSbx] = await Promise.all([
+      internetTask.getSandbox(),
+      offlineTask.getSandbox(),
+    ]);
+
+    expect(onlineSbx.sandbox.sandboxId).toBe("sbx-online");
+    expect(offlineSbx.sandbox.sandboxId).toBe("sbx-offline");
+    expect(internetTask.isPolicyVerified()).toBe(true);
+    expect(offlineTask.isPolicyVerified()).toBe(true);
+
+    const onlineInfo = await (onlineSbx.sandbox as Sandbox).getInfo();
+    const offlineInfo = await (offlineSbx.sandbox as Sandbox).getInfo();
+    // MUST omit `metadata.userID` so shared workspace discovery never adopts isolated task VMs.
+    expect(onlineInfo.metadata?.userID).toBeUndefined();
+    expect(offlineInfo.metadata?.userID).toBeUndefined();
+    expect(onlineInfo.metadata?.purpose).toBe(
+      ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+    );
+    expect(onlineInfo.metadata?.taskUserID).toBe("user-dual-1");
+    expect(offlineInfo.network?.denyOut).toEqual(["0.0.0.0/0"]);
+
+    await Promise.all([internetTask.cleanup(), offlineTask.cleanup()]);
+    expect(killedIds.sort()).toEqual(["sbx-offline", "sbx-online"]);
+  });
+
+  test("fails closed and immediately kills sandbox when readback network verification fails", async () => {
+    const killSpy = jest.fn(async () => {});
+    const manager = new IsolatedTaskSandboxManager({
+      userId: "user-fail-1",
+      chatId: "chat-fail",
+      runId: "run-fail",
+      taskKey: "tn_333333333333333333333333",
+      policy: { mode: "offline", allow: [] },
+      createSandbox: async (_tpl, opts) =>
+        ({
+          sandboxId: "sbx-mismatch",
+          getInfo: jest.fn(async () => ({
+            sandboxId: "sbx-mismatch",
+            state: "running",
+            metadata: opts.metadata,
+            // Provider returned unrestricted instead of offline!
+            network: { allowOut: [], denyOut: [], rules: {} },
+          })),
+          kill: killSpy,
+        }) as unknown as Sandbox,
+    });
+
+    await expect(manager.getSandbox()).rejects.toBeInstanceOf(
+      TaskNetworkVerificationError,
+    );
+    expect(killSpy).toHaveBeenCalledTimes(1);
+    expect(manager.isPolicyVerified()).toBe(false);
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "cloud_task_network_applied",
+      expect.objectContaining({
+        status: "failed",
+        stage: "readback",
+        failure_reason: "readback_mismatch",
+      }),
+    );
+  });
+
+  test("enforces task policy on protected browser sandbox and syncs live ask_before_connecting approvals", async () => {
+    const offlineController = new IsolatedTaskSandboxManager({
+      userId: "user-br-1",
+      chatId: "chat-br-off",
+      taskKey: "tn_444444444444444444444444",
+      policy: { mode: "offline", allow: [] },
+    });
+    const offlineBrowser = new IsolatedBrowserSandboxManager({
+      userId: "user-br-1",
+      taskNetwork: offlineController,
+      resolveTemplateBuild: async () => ({ template: "tpl-1", buildId: "b1" }),
+    });
+    await expect(offlineBrowser.acquire()).rejects.toBeInstanceOf(
+      CloudNetworkOfflineError,
+    );
+
+    // Ask mode starts blocked for protected browser until first destination is approved.
+    let mainNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+      rules: {},
+    };
+    const mainSandbox = {
+      sandboxId: "sbx-ask-main",
+      getInfo: jest.fn(async () => ({
+        sandboxId: "sbx-ask-main",
+        state: "running",
+        metadata: {
+          purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+          taskUserID: "user-br-1",
+          taskId: "tn_555555555555555555555555",
+        },
+        network: mainNetwork,
+      })),
+      updateNetwork: jest.fn(async (next: Record<string, unknown>) => {
+        mainNetwork = { ...next, rules: {} };
+      }),
+      setTimeout: jest.fn(async () => {}),
+      kill: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+
+    const askController = new IsolatedTaskSandboxManager({
+      userId: "user-br-1",
+      chatId: "chat-br-ask",
+      taskKey: "tn_555555555555555555555555",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      createSandbox: async () => mainSandbox,
+    });
+    await askController.getSandbox();
+
+    const browserSyncSpy = jest.fn(async () => {});
+    askController.attachBrowserSync({ syncTaskNetwork: browserSyncSpy });
+
+    const expanded =
+      await askController.expandApprovedDestination("api.example.com");
+    expect(expanded.verified).toBe(true);
+    expect(mainSandbox.updateNetwork).toHaveBeenCalledWith(
+      expect.objectContaining({
+        allowOut: ["api.example.com"],
+        denyOut: ["0.0.0.0/0"],
+        exposeLocalhostPorts: false,
+      }),
+      expect.any(Object),
+    );
+    expect(browserSyncSpy).toHaveBeenCalledTimes(1);
+    await askController.cleanup();
+  });
+
+  test("request_network_access handles approve, deny, timeout, short-circuits, and never leaks destinations to PostHog", async () => {
+    let liveNetwork: Record<string, unknown> = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+      rules: {},
+    };
+    const fakeMain = {
+      sandboxId: "sbx-ask-tool",
+      getInfo: jest.fn(async () => ({
+        sandboxId: "sbx-ask-tool",
+        state: "running",
+        metadata: {
+          purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+          taskUserID: "user-tool-1",
+          taskId: "tn_666666666666666666666666",
+        },
+        network: liveNetwork,
+      })),
+      updateNetwork: jest.fn(async (next: Record<string, unknown>) => {
+        liveNetwork = { ...next, rules: {} };
+      }),
+      setTimeout: jest.fn(async () => {}),
+      kill: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+
+    const controller = new IsolatedTaskSandboxManager({
+      userId: "user-tool-1",
+      chatId: "chat-ask-tool",
+      runId: "run-ask-tool",
+      taskKey: "tn_666666666666666666666666",
+      policy: { mode: "ask_before_connecting", allow: [] },
+      createSandbox: async () => fakeMain,
+    });
+    await controller.getSandbox();
+
+    const toolContext = {
+      userID: "user-tool-1",
+      chatId: "chat-ask-tool",
+      triggerRunId: "run-ask-tool",
+      writer: { write: jest.fn() },
+    } as unknown as ToolContext;
+
+    const reqTool = createRequestNetworkAccessTool(toolContext, controller);
+
+    // 1. Policy-blocked metadata IP short-circuits without prompting.
+    const blocked = await reqTool.execute!(
+      {
+        destination: "169.254.169.254",
+        reason: "Check metadata endpoint",
+      },
+      { toolCallId: "tc-1", messages: [] },
+    );
+    expect(blocked).toMatchObject({
+      approved: false,
+      status: "blocked_by_policy",
+    });
+    expect(wait.createToken).not.toHaveBeenCalled();
+
+    // 2. Explicit user approval expands network and verifies readback.
+    (wait.createToken as jest.Mock).mockResolvedValueOnce({ id: "wt-approve" });
+    (wait.forToken as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      output: { decision: "approved", decidedAtMs: Date.now() },
+    });
+    const approved = await reqTool.execute!(
+      {
+        destination: "secret-target.example.com",
+        reason: "Fetch authorized staging API schema",
+      },
+      { toolCallId: "tc-2", messages: [] },
+    );
+    expect(approved).toMatchObject({
+      approved: true,
+      status: "approved",
+      destination: "secret-target.example.com",
+    });
+
+    // 3. Repeat request for already-approved host short-circuits with zero prompt!
+    const repeatApproved = await reqTool.execute!(
+      {
+        destination: "secret-target.example.com",
+        reason: "Fetch again",
+      },
+      { toolCallId: "tc-3", messages: [] },
+    );
+    expect(repeatApproved).toMatchObject({
+      approved: true,
+      status: "already_approved",
+    });
+    expect(wait.createToken).toHaveBeenCalledTimes(1);
+
+    // 4. Explicit user denial blocks destination and short-circuits repeat prompts!
+    (wait.createToken as jest.Mock).mockResolvedValueOnce({ id: "wt-deny" });
+    (wait.forToken as jest.Mock).mockResolvedValueOnce({
+      ok: true,
+      output: { decision: "denied", decidedAtMs: Date.now() },
+    });
+    const denied = await reqTool.execute!(
+      {
+        destination: "blocked-host.example.com",
+        reason: "Download third-party script",
+      },
+      { toolCallId: "tc-4", messages: [] },
+    );
+    expect(denied).toMatchObject({ approved: false, status: "denied" });
+
+    const repeatDenied = await reqTool.execute!(
+      {
+        destination: "blocked-host.example.com",
+        reason: "Try again",
+      },
+      { toolCallId: "tc-5", messages: [] },
+    );
+    expect(repeatDenied).toMatchObject({
+      approved: false,
+      status: "already_denied",
+    });
+    expect(wait.createToken).toHaveBeenCalledTimes(2);
+
+    // 5. Timeout leaves destination blocked without updating E2B network.
+    (wait.createToken as jest.Mock).mockResolvedValueOnce({ id: "wt-timeout" });
+    (wait.forToken as jest.Mock).mockResolvedValueOnce({ ok: false });
+    const timedOut = await reqTool.execute!(
+      {
+        destination: "slow-host.example.com",
+        reason: "Check docs",
+      },
+      { toolCallId: "tc-6", messages: [] },
+    );
+    expect(timedOut).toMatchObject({ approved: false, status: "timed_out" });
+
+    // Privacy invariant: NEVER leak destinations, reasons, or tokens to PostHog!
+    const serialized = JSON.stringify((phLogger.event as jest.Mock).mock.calls);
+    expect(serialized).not.toContain("secret-target.example.com");
+    expect(serialized).not.toContain("blocked-host.example.com");
+    expect(serialized).not.toContain("Fetch authorized staging API schema");
+    expect(serialized).not.toContain("wt-approve");
+
+    await controller.cleanup();
+  });
+
+  test("AttachedIsolatedTaskSandboxManager connects only to verified parent isolated sandbox", async () => {
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: "sbx-parent-iso",
+      state: "running",
+      metadata: {
+        purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+        taskUserID: "user-other",
+        taskId: "tn_777777777777777777777777",
+      },
+    });
+    const wrongOwner = new AttachedIsolatedTaskSandboxManager({
+      sandboxId: "sbx-parent-iso",
+      userId: "user-sub-1",
+      taskKey: "tn_777777777777777777777777",
+    });
+    await expect(wrongOwner.getSandbox()).rejects.toThrow(/ownership/i);
+
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId: "sbx-parent-iso",
+      state: "running",
+      metadata: {
+        purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+        taskUserID: "user-sub-1",
+        taskId: "tn_777777777777777777777777",
+      },
+    });
+    (Sandbox.connect as jest.Mock).mockResolvedValueOnce({
+      sandboxId: "sbx-parent-iso",
+    });
+    const rightOwner = new AttachedIsolatedTaskSandboxManager({
+      sandboxId: "sbx-parent-iso",
+      userId: "user-sub-1",
+      taskKey: "tn_777777777777777777777777",
+    });
+    const res = await rightOwner.getSandbox();
+    expect(res.sandbox.sandboxId).toBe("sbx-parent-iso");
+  });
+});

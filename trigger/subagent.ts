@@ -48,6 +48,9 @@ import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-re
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
 import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
+import { AttachedIsolatedTaskSandboxManager } from "@/lib/ai/tools/utils/isolated-task-sandbox";
+import { shouldDisableServerWebToolsForTaskPolicy } from "@/lib/cloud-network/task-policy";
+import { readIsolatedTaskRunSandbox } from "@/lib/cloud-network/task-store";
 import {
   createTrackedProvider,
   supportsMultimodalToolResults,
@@ -1467,6 +1470,27 @@ export const subagentTask = task({
                 row.capability_bundles ?? [],
                 permissionMode,
               );
+            const parentIsolatedTaskSandbox = row.parent_trigger_run_id
+              ? await readIsolatedTaskRunSandbox(row.parent_trigger_run_id)
+              : null;
+            const attachedIsolatedManager =
+              parentIsolatedTaskSandbox &&
+              parentIsolatedTaskSandbox.userId === row.user_id &&
+              parentIsolatedTaskSandbox.chatId === row.chat_id
+                ? new AttachedIsolatedTaskSandboxManager({
+                    sandboxId: parentIsolatedTaskSandbox.sandboxId,
+                    userId: row.user_id,
+                    taskKey: parentIsolatedTaskSandbox.taskKey,
+                    region: parentIsolatedTaskSandbox.region ?? triggerRegion,
+                    signal: activeAbort.signal,
+                  })
+                : undefined;
+            const disableSubagentWebTools = parentIsolatedTaskSandbox
+              ? shouldDisableServerWebToolsForTaskPolicy({
+                  mode: parentIsolatedTaskSandbox.mode,
+                  allow: [],
+                })
+              : false;
             const {
               cloudNetworkPrompt,
               sandboxManager,
@@ -1509,6 +1533,10 @@ export const subagentTask = task({
                   ...allowedToolNames,
                   profile.finalResultTool.name,
                 ],
+                ...(attachedIsolatedManager && {
+                  attachedSandboxManager: attachedIsolatedManager,
+                  disableServerWebTools: disableSubagentWebTools,
+                }),
                 browserAgentId: row.subagent_id,
                 localConnectionPin: payload.localConnectionPin,
                 signal: activeAbort.signal,

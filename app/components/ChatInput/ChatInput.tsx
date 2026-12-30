@@ -73,6 +73,9 @@ import { ChatInputTextarea } from "./ChatInputTextarea";
 import { ChatInputToolbar } from "./ChatInputToolbar";
 import type { ContextMeterData } from "../ChatContextDetails";
 import { AgentApprovalPrompt } from "./AgentApprovalPrompt";
+import { CloudTaskNetworkSelector } from "./CloudTaskNetworkSelector";
+import { CloudTaskNetworkApprovalPrompt } from "./CloudTaskNetworkApprovalPrompt";
+import { useCloudTaskNetwork } from "@/app/hooks/useCloudTaskNetwork";
 import { AgentInputNotificationPrompt } from "../AgentInputNotificationPrompt";
 import {
   WaitingForReplyBanner,
@@ -497,6 +500,13 @@ const ChatInputContent = ({
       ? "space"
       : undefined;
   const composerTextareaRef = useRef<HTMLTextAreaElement>(null);
+
+  const taskNetworkController = useCloudTaskNetwork({
+    chatId,
+    chatMode: user ? chatMode : "ask",
+    isGenerating: isGenerating && !isStoppingAgent,
+    hasMessages,
+  });
 
   const showAgentApprovalPrompt =
     !!user && !!approvalRequest && !isStoppingAgent;
@@ -1787,6 +1797,9 @@ const ChatInputContent = ({
             onStop={() => void handleAgentStop()}
           />
         )}
+        {!showAgentApprovalPrompt && user && isAgent && (
+          <CloudTaskNetworkApprovalPrompt controller={taskNetworkController} />
+        )}
         {/* One stable mount keeps setup open across placement changes. The tab
             tucks behind the composer unless another panel already joins it. */}
         {user && freeAgentGateActive && freeAgentActivationStatus && (
@@ -1982,6 +1995,14 @@ const ChatInputContent = ({
               savedLoginControl={
                 user && isAgent && chatId && !isWaitingForReply ? (
                   <SavedLoginPicker chatId={chatId} />
+                ) : undefined
+              }
+              taskNetworkControl={
+                user && isAgent && chatId && !isWaitingForReply ? (
+                  <CloudTaskNetworkSelector
+                    controller={taskNetworkController}
+                    compact={isMobile === true}
+                  />
                 ) : undefined
               }
               goalControl={

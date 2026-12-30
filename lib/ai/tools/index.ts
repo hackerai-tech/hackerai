@@ -1,6 +1,9 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
+import { renderTaskNetworkPrompt } from "@/lib/cloud-network/task-prompt";
+import { shouldDisableServerWebToolsForTaskPolicy } from "@/lib/cloud-network/task-policy";
 import { BrowserSessions } from "./utils/browser-sessions";
 import { IsolatedBrowserSandboxManager } from "./utils/isolated-browser-sandbox";
+import type { IsolatedTaskNetworkController } from "./utils/isolated-task-sandbox";
 import { createRunTemplateResolver } from "./utils/e2b-template-build";
 import { guardSavedLoginOutput } from "@/lib/saved-logins/shared/output-guard";
 import type { SavedLoginRunHooks } from "@/lib/saved-logins/shared/run-hooks";
@@ -174,6 +177,12 @@ export type CreateToolsRuntimePolicy = {
   allowSavedLoginSaves?: boolean;
   /** Test hook: inject a custom isolated browser sandbox manager. */
   isolatedBrowserSandbox?: IsolatedBrowserSandboxManager;
+  /** Isolated per-task Cloud network controller (HAC-361); dedicated VM per task. */
+  isolatedTaskNetwork?: IsolatedTaskNetworkController;
+  /** Subagent-only attachment manager bound to a parent's isolated task VM. */
+  attachedSandboxManager?: SandboxManager;
+  /** Disable server-side web_search/open_url tools when task policy restricts outbound access. */
+  disableServerWebTools?: boolean;
 };
 
 export type SandboxSessionUsage = {
@@ -353,30 +362,40 @@ export const createTools = (
     }
   }
 
-  // Use HybridSandboxManager if sandboxPreference and serviceKey are provided
-  const sandboxManager: SandboxManager =
-    sandboxPreference && serviceKey
-      ? new HybridSandboxManager(
-          userID,
-          trackSandboxUsage,
-          sandboxPreference,
-          serviceKey,
-          isE2BSandbox(sandbox) ? sandbox : null,
-          subscription,
-          recordSandboxBoot,
-          workingDirectory,
-          triggerRunId,
-          chatId,
-          cloudSandboxContext,
-          runtimePolicy.localConnectionPin,
-        )
-      : new DefaultSandboxManager(
-          userID,
-          trackSandboxUsage,
-          isE2BSandbox(sandbox) ? sandbox : null,
-          recordSandboxBoot,
-          cloudSandboxContext,
-        );
+  const isolatedTaskNetwork = runtimePolicy.isolatedTaskNetwork;
+  const disableServerWebTools =
+    runtimePolicy.disableServerWebTools === true ||
+    shouldDisableServerWebToolsForTaskPolicy(isolatedTaskNetwork?.policy);
+
+  // Use dedicated isolated task sandbox manager when per-task network policy
+  // is active (HAC-361), or attached subagent manager, never mutating the
+  // shared workspace sandbox.
+  const sandboxManager: SandboxManager = isolatedTaskNetwork
+    ? isolatedTaskNetwork.sandboxManager
+    : runtimePolicy.attachedSandboxManager
+      ? runtimePolicy.attachedSandboxManager
+      : sandboxPreference && serviceKey
+        ? new HybridSandboxManager(
+            userID,
+            trackSandboxUsage,
+            sandboxPreference,
+            serviceKey,
+            isE2BSandbox(sandbox) ? sandbox : null,
+            subscription,
+            recordSandboxBoot,
+            workingDirectory,
+            triggerRunId,
+            chatId,
+            cloudSandboxContext,
+            runtimePolicy.localConnectionPin,
+          )
+        : new DefaultSandboxManager(
+            userID,
+            trackSandboxUsage,
+            isE2BSandbox(sandbox) ? sandbox : null,
+            recordSandboxBoot,
+            cloudSandboxContext,
+          );
 
   const todoManager = new TodoManager(initialTodos);
   const fileAccumulator = new FileAccumulator();
@@ -397,6 +416,7 @@ export const createTools = (
         runId: triggerRunId,
         triggerRegion: runtimePolicy.triggerRegion,
         resolveTemplateBuild,
+        taskNetwork: isolatedTaskNetwork,
       }))
     : undefined;
   const browserSessions = triggerRunId
@@ -610,12 +630,14 @@ export const createTools = (
         delete_note: createDeleteNote(context),
         ...(notesRecall && { get_note: createGetNote(context) }),
       }),
-      ...(process.env.PERPLEXITY_API_KEY && {
-        web_search: createWebSearch(context),
-      }),
-      ...(process.env.JINA_API_KEY && {
-        open_url: createOpenUrlTool(context),
-      }),
+      ...(process.env.PERPLEXITY_API_KEY &&
+        !disableServerWebTools && {
+          web_search: createWebSearch(context),
+        }),
+      ...(process.env.JINA_API_KEY &&
+        !disableServerWebTools && {
+          open_url: createOpenUrlTool(context),
+        }),
       ...(runtimePolicy.additionalTools?.(context) ?? {}),
     };
 
@@ -735,6 +757,11 @@ export const createTools = (
       runtimeMs.e2b += browserUsage.runtimeMs;
       e2bCostDollars += browserUsage.costDollars;
     }
+    const taskVmUsage = isolatedTaskNetwork?.getUsage();
+    if (taskVmUsage && taskVmUsage.runtimeMs > 0 && runtimeMs.e2b === 0) {
+      runtimeMs.e2b += taskVmUsage.runtimeMs;
+      e2bCostDollars += taskVmUsage.costDollars;
+    }
     return {
       totalCostDollars: e2bCostDollars,
       e2bRuntimeMs: runtimeMs.e2b,
@@ -747,6 +774,9 @@ export const createTools = (
   };
 
   const releaseE2BSandboxIdleLease = async (): Promise<boolean> => {
+    // Dedicated per-task sandboxes auto-kill at run end and never share the
+    // persistent user workspace idle lease or memory sizing observations.
+    if (isolatedTaskNetwork) return false;
     if (!lastE2BSandbox) return false;
     // Before the workspace pauses, so its next resume can grow its memory.
     const [, released] = await Promise.all([
@@ -817,11 +847,20 @@ export const createTools = (
   };
 
   return {
-    cloudNetworkPrompt: createCloudNetworkPrompt(
-      userID,
-      () =>
-        isAgentMode(mode) && sandboxManager.getEffectivePreference() === "e2b",
-    ),
+    cloudNetworkPrompt: isolatedTaskNetwork
+      ? async () =>
+          renderTaskNetworkPrompt({
+            policy: isolatedTaskNetwork.policy,
+            approvedDestinations: isolatedTaskNetwork.getApprovedDestinations(),
+            deniedDestinations: isolatedTaskNetwork.getDeniedDestinations(),
+            verified: isolatedTaskNetwork.isPolicyVerified(),
+          })
+      : createCloudNetworkPrompt(
+          userID,
+          () =>
+            isAgentMode(mode) &&
+            sandboxManager.getEffectivePreference() === "e2b",
+        ),
     tools,
     canRecoverBrowserHandoff: (signal?: AbortSignal) =>
       browserSessions?.canRecoverHumanHandoff(signal ?? runtimePolicy.signal) ??

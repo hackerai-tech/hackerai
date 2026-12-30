@@ -15,6 +15,7 @@ import {
   savedLoginCommand,
 } from "@/lib/ai/tools/utils/browser-session-program";
 import { ISOLATED_BROWSER_SANDBOX_PURPOSE } from "@/lib/ai/tools/utils/isolated-browser-sandbox";
+import { ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE } from "@/lib/ai/tools/utils/isolated-task-sandbox";
 import { stripUrlQueryAndFragment } from "@/lib/saved-logins/shared/navigation-lock";
 import { buildSandboxCommandOptions } from "@/lib/ai/tools/utils/sandbox-command-options";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
@@ -730,7 +731,9 @@ export async function connectBrowserSandbox(
             session.isolatedBrowser
               ? info.metadata?.purpose !== ISOLATED_BROWSER_SANDBOX_PURPOSE ||
                 info.metadata?.browserUserID !== session.userId
-              : info.metadata?.userID !== session.userId
+              : info.metadata?.purpose === ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE
+                ? info.metadata?.taskUserID !== session.userId
+                : info.metadata?.userID !== session.userId
           )
         ? "user_mismatch"
         : // Older reusable sandboxes predate cluster metadata. The selected E2B

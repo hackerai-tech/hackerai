@@ -11,6 +11,30 @@ import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
+  IsolatedTaskSandboxManager,
+  type IsolatedTaskNetworkController,
+} from "@/lib/ai/tools/utils/isolated-task-sandbox";
+import { createRequestNetworkAccessTool } from "@/lib/ai/tools/request-network-access";
+import {
+  computeOpaqueTaskKey,
+  isIsolatedTaskNetworkMode,
+  type TaskNetworkPolicy,
+} from "@/lib/cloud-network/task-policy";
+import type { NetworkPolicy } from "@/lib/cloud-network/policy";
+import {
+  evaluateCloudTaskNetworkFlagDecision,
+  toTaskNetworkExperimentArm,
+  type CloudTaskNetworkExperimentArm,
+} from "@/lib/cloud-network/task-flag";
+import {
+  claimTaskNetworkAnalyticsDedupe,
+  claimTaskNetworkAssignmentOnce,
+} from "@/lib/cloud-network/task-store";
+import {
+  trackTaskNetworkAssigned,
+  trackTaskNetworkTaskCompleted,
+} from "@/lib/cloud-network/task-analytics";
+import {
   getLatestUserTaskText,
   NOTES_RELEVANT_RECALL_FLAG,
   preloadRelevantNotesSection,
@@ -1687,6 +1711,15 @@ export type AgentLongPayload = {
   };
   /** Set when a schedule started this run: it stops at the cap. */
   scheduledRun?: { capDollars: number };
+  /** Validated isolated per-task Cloud network policy (HAC-361). */
+  taskNetwork?: {
+    taskKey: string;
+    policy: TaskNetworkPolicy;
+    workspacePolicySnapshot: NetworkPolicy;
+    approvedDestinations: string[];
+    deniedDestinations: string[];
+    explicitSelection: boolean;
+  };
 };
 
 export const agentLongTask = task({
@@ -2133,6 +2166,11 @@ export const agentLongTask = task({
         });
     };
     let cleanupBrowserSessions = async () => {};
+    let isolatedTaskNetworkController:
+      IsolatedTaskNetworkController | undefined;
+    let taskNetworkArm: CloudTaskNetworkExperimentArm = "unknown";
+    let taskNetworkEligible = false;
+    let taskNetworkOutcomeRecorded = false;
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
     let cloudSandboxLifecyclePromise: Promise<void> | undefined;
@@ -2141,13 +2179,66 @@ export const agentLongTask = task({
       // onCancel can arrive while finally is still closing the session. Do not
       // cache that pending result and prevent finally from clearing it later.
       if (approvalSessionId && !approvalSessionClosed) return Promise.resolve();
-      cloudSandboxLifecyclePromise ??= finishCloudSandboxLifecycleForParentRun({
-        chatId,
-        userId,
-        triggerRunId: ctx.run.id,
-        approvalSessionId,
-        approvalSessionClosed,
-      });
+      cloudSandboxLifecyclePromise ??= (async () => {
+        if (isolatedTaskNetworkController) {
+          await isolatedTaskNetworkController.cleanup().catch(() => undefined);
+        }
+        if (taskNetworkEligible && !taskNetworkOutcomeRecorded) {
+          taskNetworkOutcomeRecorded = true;
+          const taskKey =
+            isolatedTaskNetworkController?.taskKey ??
+            payload.taskNetwork?.taskKey ??
+            computeOpaqueTaskKey(chatId, ctx.run.id);
+          const fresh = await claimTaskNetworkAnalyticsDedupe(
+            "completed",
+            `${taskKey}:${ctx.run.id}`,
+          );
+          if (fresh) {
+            const counters = isolatedTaskNetworkController?.getCounters() ?? {
+              deniedAccessCount: 0,
+              infraErrorCount: 0,
+              approvalRequestedCount: 0,
+              approvalApprovedCount: 0,
+              approvalDeniedCount: 0,
+            };
+            const usage = isolatedTaskNetworkController?.getUsage();
+            const outcome: "completed" | "canceled" | "failed" =
+              triggerSignal.aborted || userStopSignal.signal.aborted
+                ? "canceled"
+                : "completed";
+            trackTaskNetworkTaskCompleted({
+              userId,
+              arm: taskNetworkArm,
+              taskKey,
+              mode:
+                isolatedTaskNetworkController?.policy.mode ??
+                "workspace_default",
+              policyVerified:
+                isolatedTaskNetworkController?.isPolicyVerified() ?? true,
+              explicitSelection:
+                payload.taskNetwork?.explicitSelection ?? false,
+              outcome,
+              deniedAccessCount: counters.deniedAccessCount,
+              infraErrorCount: counters.infraErrorCount,
+              approvalRequestedCount: counters.approvalRequestedCount,
+              approvalApprovedCount: counters.approvalApprovedCount,
+              approvalDeniedCount: counters.approvalDeniedCount,
+              startupDurationMs:
+                isolatedTaskNetworkController?.getStartupDurationMs(),
+              sandboxCostDollars: usage?.costDollars,
+              utcDay: new Date().toISOString().slice(0, 10),
+              subscription,
+            });
+          }
+        }
+        await finishCloudSandboxLifecycleForParentRun({
+          chatId,
+          userId,
+          triggerRunId: ctx.run.id,
+          approvalSessionId,
+          approvalSessionClosed,
+        });
+      })();
       return cloudSandboxLifecyclePromise;
     };
     const goalRunMessageIds = new Set([ctx.run.id]);
@@ -3765,6 +3856,61 @@ export const agentLongTask = task({
                     }),
                     allowSavedLoginSaves: !payload.scheduledRun,
                   }),
+                ...(await (async () => {
+                  const isPaidCloud =
+                    subscription !== "free" &&
+                    ((sandboxPreference ?? "e2b") === "e2b" ||
+                      sandboxPreference === "cloud");
+                  if (!isPaidCloud) return {};
+                  const flagDecision =
+                    await evaluateCloudTaskNetworkFlagDecision(userId);
+                  taskNetworkArm = toTaskNetworkExperimentArm(flagDecision);
+                  taskNetworkEligible = taskNetworkArm !== "unknown";
+                  if (taskNetworkEligible) {
+                    const claimed = await claimTaskNetworkAssignmentOnce(
+                      userId,
+                      taskNetworkArm,
+                    );
+                    if (claimed) {
+                      trackTaskNetworkAssigned({
+                        userId,
+                        arm: taskNetworkArm,
+                        subscription,
+                      });
+                    }
+                  }
+                  if (
+                    flagDecision === true &&
+                    payload.taskNetwork &&
+                    isIsolatedTaskNetworkMode(payload.taskNetwork.policy.mode)
+                  ) {
+                    const controller = new IsolatedTaskSandboxManager({
+                      userId,
+                      chatId,
+                      runId: ctx.run.id,
+                      taskKey: payload.taskNetwork.taskKey,
+                      policy: {
+                        mode: payload.taskNetwork.policy.mode,
+                        allow: payload.taskNetwork.policy.allow,
+                      },
+                      workspacePolicy:
+                        payload.taskNetwork.workspacePolicySnapshot,
+                      initialApprovedDestinations:
+                        payload.taskNetwork.approvedDestinations,
+                      initialDeniedDestinations:
+                        payload.taskNetwork.deniedDestinations,
+                      triggerRegion,
+                      subscription,
+                      signal: userStopSignal.signal,
+                      onBoot: (info) => {
+                        chatLogger?.setSandboxBoot(info);
+                      },
+                    });
+                    isolatedTaskNetworkController = controller;
+                    return { isolatedTaskNetwork: controller };
+                  }
+                  return {};
+                })()),
                 findingBountyReportToolsEnabled:
                   await findingBountyReportAssignment,
                 projectFindingsEnabled: await projectFindingsAssignment,
@@ -3815,6 +3961,22 @@ export const agentLongTask = task({
                     new BrowserHandoffAbandonedError(),
                   ),
                 additionalTools: (toolContext) => ({
+                  ...(isolatedTaskNetworkController?.policy.mode ===
+                    "ask_before_connecting" && {
+                    request_network_access: createRequestNetworkAccessTool(
+                      toolContext,
+                      isolatedTaskNetworkController,
+                      {
+                        signal: userStopSignal.signal,
+                        onWaitSuspend: prepareForSuspension,
+                        onWaitResume: () => {
+                          resumeE2BLeaseAfterWait?.();
+                        },
+                        pauseActiveTime: runtimeBudget.pause,
+                        resumeActiveTime: runtimeBudget.resume,
+                      },
+                    ),
+                  }),
                   wait_for_user: createWaitForUserTool(toolContext, {
                     signal: userStopSignal.signal,
                     beforeSuspend:
