@@ -8188,10 +8188,12 @@ describe("CentrifugoSandbox", () => {
     async function uploadWithFrames(
       connection: object,
       frames: object[],
+      setup?: (sandbox: CentrifugoSandbox) => void,
     ): Promise<{ observer: jest.Mock; outcome: unknown }> {
       const sandbox = createSandbox({ osInfo: linux, ...connection });
       (sandbox as any).shellKind = "bash";
       (sandbox as any).httpClient = "curl";
+      setup?.(sandbox);
       const observer = jest.fn();
       const upload = sandbox.files
         .uploadToUrl(
@@ -8290,6 +8292,82 @@ describe("CentrifugoSandbox", () => {
       ]);
       expect(observer.mock.calls).toEqual([["posix_curl"]]);
     });
+
+    // Leaves only the upload itself to run through the relay.
+    const windowsClient =
+      (httpClient: "curl" | "powershell") => (sandbox: CentrifugoSandbox) => {
+        Object.assign(sandbox, {
+          shellKind: "cmd",
+          httpClient,
+          powerShellExecutable: "powershell",
+          curlCaps: { sslNoRevoke: true },
+        });
+        sandbox.files.write = jest.fn(async () => undefined);
+        sandbox.files.remove = jest.fn(async () => undefined);
+      };
+    const formattedStatus = (code: number) => [
+      { type: "stdout", data: `\r\n\r\nStatusCode        : ${code}\r\nStat` },
+      { type: "stdout", data: "usDescription : PRIVATE\r\nContent : PRIVATE" },
+    ];
+    const exit0 = { type: "exit", exitCode: 0 };
+
+    it.each([
+      ["a formatted 200", formattedStatus(200), "apparent_200"],
+      ["another formatted status", formattedStatus(202), "other_http"],
+      ["no output", [], "empty"],
+      [
+        "a 200 only inside other output",
+        [{ type: "stdout", data: "PRIVATE" }, ...formattedStatus(200)],
+        "unrecognized",
+      ],
+    ])(
+      "reports only a closed PowerShell status for %s",
+      async (_case, frames, status) => {
+        const { observer, outcome } = await uploadWithFrames(
+          { isDesktop: true, osInfo: windows },
+          [...frames, exit0],
+          windowsClient("powershell"),
+        );
+        expect(outcome).toBe("resolved");
+        expect(observer.mock.calls).toEqual([
+          ["powershell", undefined, undefined, undefined, status],
+        ]);
+      },
+    );
+
+    it("does not read a PowerShell status from another route", async () => {
+      const frames = [...formattedStatus(200), exit0];
+      const posix = await uploadWithFrames({ isDesktop: true }, frames);
+      expect(posix.observer.mock.calls).toEqual([["posix_curl"]]);
+      mockSubscriptions.length = 0;
+      const cmd = await uploadWithFrames(
+        { isDesktop: true, osInfo: windows },
+        frames,
+        windowsClient("curl"),
+      );
+      expect(cmd.observer.mock.calls).toEqual([["windows_cmd_curl"]]);
+    });
+
+    it.each([
+      ["a non-Desktop host", false, exit0],
+      ["a delivered failure", true, { type: "exit", exitCode: 1 }],
+      ["a runner error frame", true, { type: "error", message: "failed" }],
+    ])(
+      "stays silent about a PowerShell 200 for %s",
+      async (_case, isDesktop, terminal) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        try {
+          const { observer } = await uploadWithFrames(
+            { isDesktop, osInfo: windows },
+            [...formattedStatus(200), terminal],
+            windowsClient("powershell"),
+          );
+          expect(observer).not.toHaveBeenCalled();
+        } finally {
+          warn.mockRestore();
+        }
+      },
+    );
 
     it("names the POSIX curl route from this call's own delivered exit 0", async () => {
       const { observer, outcome } = await uploadWithFrames(
@@ -8502,7 +8580,12 @@ describe("CentrifugoSandbox", () => {
           observer,
         );
         expect(observer).toHaveBeenCalledTimes(1);
-        expect(observer).toHaveBeenCalledWith(expected);
+        expect(observer).toHaveBeenCalledWith(
+          expected,
+          ...(expected === "powershell"
+            ? [undefined, undefined, undefined, "empty"]
+            : []),
+        );
         expect(commands.some((cmd) => cmd.includes("__HACKERAI_PUT__:"))).toBe(
           expected === "posix_curl",
         );
