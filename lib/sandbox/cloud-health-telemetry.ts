@@ -50,8 +50,8 @@ const MAX_STORED_PROCESSES = 12;
  *
  * Privacy guarantee:
  * - Reads ONLY `findmnt` / `df -k` for `/tmp` and `/dev/shm`
- * - Reads ONLY kernel `comm` (`ps -eo pid=,stat=,rss=,pcpu=,comm=`), NEVER
- *   command-line arguments, `/proc/PID/cmdline`, or environment variables.
+ * - Reads ONLY kernel metadata and `comm` (`ps -eo pid=,ppid=,vsz=,stat=,rss=,pcpu=,comm=`),
+ *   NEVER command-line arguments, `/proc/PID/cmdline`, or environment variables.
  */
 export const SANDBOX_HEALTH_GUEST_PROBE_SCRIPT = String.raw`
 probe_mount() {
@@ -75,12 +75,12 @@ probe_mount() {
 }
 probe_mount /tmp
 probe_mount /dev/shm
-LC_ALL=C ps -eo pid=,stat=,rss=,pcpu=,comm= 2>/dev/null | LC_ALL=C awk '
-  NF >= 5 {
-    pid = $1; stat = $2; rss = $3; cpu = $4;
-    comm = $5;
-    for (i = 6; i <= NF; i++) comm = comm " " $i;
-    printf "PROC\t%s\t%s\t%s\t%s\t%s\n", pid, stat, rss, cpu, comm;
+LC_ALL=C ps -eo pid=,ppid=,vsz=,stat=,rss=,pcpu=,comm= 2>/dev/null | LC_ALL=C awk '
+  NF >= 7 {
+    pid = $1; ppid = $2; vsz = $3; stat = $4; rss = $5; cpu = $6;
+    comm = $7;
+    for (i = 8; i <= NF; i++) comm = comm " " $i;
+    printf "PROC\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", pid, ppid, vsz, stat, rss, cpu, comm;
   }
 '
 exit 0
@@ -92,12 +92,16 @@ const SYSTEM_DAEMON_NAMES = new Set([
   "systemd-udevd",
   "systemd-logind",
   "systemd-resolve",
+  "systemd-resolved",
+  "systemd-network",
   "systemd-timesyn",
+  "chronyd",
   "init",
   "envd",
   "envd.next",
   "sshd",
   "dbus-daemon",
+  "dbus-broker",
   "cron",
   "crond",
   "rsyslogd",
@@ -411,11 +415,35 @@ export function parseSandboxHealthGuestProbe(
     }
 
     if (parts[0] === "PROC" && parts.length >= 6) {
-      const [, pidStr, statStr, rssStr, cpuStr, commRaw] = parts;
+      let pidStr: string;
+      let ppid: number | null = null;
+      let vsz: number | null = null;
+      let statStr: string;
+      let rssStr: string;
+      let cpuStr: string;
+      let commRaw: string;
+
+      if (parts.length >= 8) {
+        [, pidStr, , , statStr, rssStr, cpuStr, commRaw] = parts;
+        ppid = parsePositiveInt(parts[2]);
+        vsz = parsePositiveInt(parts[3]);
+      } else {
+        [, pidStr, statStr, rssStr, cpuStr, commRaw] = parts;
+      }
+
       const pid = parsePositiveInt(pidStr);
-      if (pid === null || pid <= 1) continue;
-      // Ignore kernel threads (bracketed names like [kworker/0:1]) and zombie procs.
-      if (commRaw.startsWith("[") || statStr.startsWith("Z")) continue;
+      if (pid === null || pid <= 2) continue;
+      // Exclude Linux kernel threads (kthreadd children have ppid === 2 and
+      // kernel threads have vsz === 0, whereas `ps -o comm=` omits brackets),
+      // bracketed names, and zombie processes.
+      if (
+        ppid === 2 ||
+        vsz === 0 ||
+        commRaw.startsWith("[") ||
+        statStr.startsWith("Z")
+      ) {
+        continue;
+      }
       const displayName = sanitizeProcessDisplayName(commRaw);
       if (SYSTEM_DAEMON_NAMES.has(displayName.toLowerCase())) continue;
 
@@ -469,24 +497,32 @@ export function parseSandboxHealthGuestProbe(
  */
 export function observeConnectedSandboxHealthSnapshot(
   sandbox: Pick<Sandbox, "sandboxId" | "commands">,
-  options?: { force?: boolean },
-): void {
+  options?: {
+    force?: boolean;
+    onObserved?: (observed: {
+      tempStorage: TempStorageSnapshot;
+      observedAtMs: number;
+    }) => void;
+  },
+): Promise<void> {
+  if (process.env.CLOUD_SANDBOX_HEALTH_PROBE_DISABLED === "true") {
+    return Promise.resolve();
+  }
   if (!sandbox?.sandboxId || typeof sandbox.commands?.run !== "function") {
-    return;
+    return Promise.resolve();
   }
   const now = Date.now();
   if (
     !options?.force &&
     now - (lastGuestProbeAt.get(sandbox) ?? -Infinity) < GUEST_PROBE_THROTTLE_MS
   ) {
-    return;
+    return Promise.resolve();
   }
-  if (guestProbeInFlight.has(sandbox)) return;
+  const existing = guestProbeInFlight.get(sandbox);
+  if (existing) return existing;
   lastGuestProbeAt.set(sandbox, now);
 
   const task = (async () => {
-    const redis = createRedisClient();
-    if (!redis) return;
     const result = await sandbox.commands.run(
       SANDBOX_HEALTH_GUEST_PROBE_SCRIPT,
       {
@@ -494,10 +530,27 @@ export function observeConnectedSandboxHealthSnapshot(
         requestTimeoutMs: GUEST_PROBE_TIMEOUT_MS,
       },
     );
+    const observedAtMs = Date.now();
     const parsed = parseSandboxHealthGuestProbe(
       result.stdout ?? "",
-      Date.now(),
+      observedAtMs,
     );
+    const hydratedTempStorage = hydrateTempStorageSnapshot(
+      parsed.tempStorage,
+      observedAtMs,
+    );
+    if (options?.onObserved) {
+      try {
+        options.onObserved({
+          tempStorage: hydratedTempStorage,
+          observedAtMs,
+        });
+      } catch {
+        // Observer callbacks must never disrupt telemetry persistence.
+      }
+    }
+    const redis = createRedisClient();
+    if (!redis) return;
     const pipeline = redis.pipeline();
     pipeline.set(
       cloudWorkspaceTempStorageStateKey(sandbox.sandboxId),
@@ -521,6 +574,7 @@ export function observeConnectedSandboxHealthSnapshot(
     });
 
   guestProbeInFlight.set(sandbox, task);
+  return task;
 }
 
 /**

@@ -216,6 +216,10 @@ export type CloudHealthExperimentTracker = {
       nowMs?: number;
     },
   ) => void;
+  observeTempStorage: (
+    tempStorage: TempStorageSnapshot,
+    nowMs?: number,
+  ) => void;
   recordResourceInterruption: (reason: string) => void;
   complete: (outcome: CloudHealthTaskOutcome, nowMs?: number) => Promise<void>;
 };
@@ -225,9 +229,19 @@ type CloudHealthWindowListener = (
   sandboxId?: string,
 ) => void;
 
+type CloudHealthTempStorageListener = (
+  tempStorage: TempStorageSnapshot,
+  observedAtMs?: number,
+) => void;
+
 const windowListeners = new WeakMap<
   SandboxResourceMetricsObserver,
   CloudHealthWindowListener
+>();
+
+const tempStorageListeners = new WeakMap<
+  SandboxResourceMetricsObserver,
+  CloudHealthTempStorageListener
 >();
 
 /** Attach a sustained-window listener to an observer without altering its observation shape. */
@@ -248,6 +262,29 @@ export function notifyCloudHealthWindowObserver(
   if (!listener) return;
   try {
     listener(samples, sandboxId);
+  } catch {
+    // Analytics must never disrupt sandbox health checks.
+  }
+}
+
+/** Attach a live temp-storage listener so mid-command and post-command `/tmp` & `/dev/shm` pressure is tracked symmetrically. */
+export function registerCloudHealthTempStorageObserver(
+  observer: SandboxResourceMetricsObserver,
+  listener: CloudHealthTempStorageListener,
+): void {
+  tempStorageListeners.set(observer, listener);
+}
+
+export function notifyCloudHealthTempStorageObserver(
+  observer: SandboxResourceMetricsObserver | undefined,
+  tempStorage: TempStorageSnapshot,
+  observedAtMs?: number,
+): void {
+  if (!observer) return;
+  const listener = tempStorageListeners.get(observer);
+  if (!listener) return;
+  try {
+    listener(tempStorage, observedAtMs);
   } catch {
     // Analytics must never disrupt sandbox health checks.
   }
@@ -288,6 +325,8 @@ export function createCloudHealthExperimentTracker(args: {
   let acceptingObservations = true;
   let pendingAsyncCount = 0;
   let observationChain: Promise<void> = Promise.resolve();
+  let latestSamples: CloudHealthSample[] = [];
+  let latestTempStorage: TempStorageSnapshot | null = null;
   const activePressuredSince = new Map<
     CloudHealthResource,
     { startedAtMs: number; affectedMounts: Set<"/tmp" | "/dev/shm"> }
@@ -301,6 +340,12 @@ export function createCloudHealthExperimentTracker(args: {
     nowMs: number,
   ) => {
     if (completed) return;
+    if (samples.length > 0) {
+      latestSamples = samples.slice();
+    }
+    if (tempStorage.status !== "unavailable") {
+      latestTempStorage = tempStorage;
+    }
     const { metrics, warnings } = evaluateCloudHealthMetricsAndWarnings({
       state: "running",
       samples,
@@ -395,7 +440,11 @@ export function createCloudHealthExperimentTracker(args: {
           .catch(() => createUnavailableTempStorageSnapshot());
         observationChain = observationChain.then(async () => {
           try {
-            const tempStorage = await companionRead;
+            const companionTemp = await companionRead;
+            const tempStorage =
+              companionTemp.status !== "unavailable"
+                ? companionTemp
+                : (latestTempStorage ?? companionTemp);
             evaluateAndRecord(snapshotSamples, tempStorage, nowMs);
           } finally {
             pendingAsyncCount -= 1;
@@ -403,22 +452,31 @@ export function createCloudHealthExperimentTracker(args: {
         });
         return;
       }
+      const fallbackTemp =
+        latestTempStorage ?? createUnavailableTempStorageSnapshot();
       if (pendingAsyncCount === 0) {
-        evaluateAndRecord(
-          snapshotSamples,
-          createUnavailableTempStorageSnapshot(),
-          nowMs,
-        );
+        evaluateAndRecord(snapshotSamples, fallbackTemp, nowMs);
         return;
       }
       pendingAsyncCount += 1;
       observationChain = observationChain.then(() => {
         try {
-          evaluateAndRecord(
-            snapshotSamples,
-            createUnavailableTempStorageSnapshot(),
-            nowMs,
-          );
+          evaluateAndRecord(snapshotSamples, fallbackTemp, nowMs);
+        } finally {
+          pendingAsyncCount -= 1;
+        }
+      });
+    },
+    observeTempStorage: (tempStorage, nowMs = Date.now()) => {
+      if (!acceptingObservations || completed) return;
+      if (pendingAsyncCount === 0) {
+        evaluateAndRecord(latestSamples, tempStorage, nowMs);
+        return;
+      }
+      pendingAsyncCount += 1;
+      observationChain = observationChain.then(() => {
+        try {
+          evaluateAndRecord(latestSamples, tempStorage, nowMs);
         } finally {
           pendingAsyncCount -= 1;
         }

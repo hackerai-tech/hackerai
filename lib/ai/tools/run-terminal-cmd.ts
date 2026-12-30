@@ -34,6 +34,7 @@ import {
   observeSandboxResourceFailure,
   observeSandboxRecovery,
   observeTerminalTimeoutRecovery,
+  withConnectedSandboxHealthMonitoring,
 } from "./utils/sandbox-health";
 import {
   isE2BPermanentError,
@@ -707,7 +708,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               ),
             );
           const delta = await (isE2B
-            ? withE2BSandboxLeaseHeartbeat(sandbox, waitForInitialOutput)
+            ? withE2BSandboxLeaseHeartbeat(sandbox, () =>
+                withConnectedSandboxHealthMonitoring(
+                  sandbox,
+                  {
+                    onResourceMetrics: context.onSandboxResourceMetrics,
+                    signal: abortSignal,
+                  },
+                  waitForInitialOutput,
+                ),
+              )
             : waitForInitialOutput());
           await drainEmitQueue();
           const snapshots = await getSessionSnapshots(
@@ -987,7 +997,14 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           if (blockedAfterReconnect) return blockedAfterReconnect;
           return await (isE2BSandbox(recovery.sandbox) && !is_background
             ? withE2BSandboxLeaseHeartbeat(recovery.sandbox, () =>
-                executeWithLocalRelayRecovery(recovery.sandbox, false),
+                withConnectedSandboxHealthMonitoring(
+                  recovery.sandbox,
+                  {
+                    onResourceMetrics: context.onSandboxResourceMetrics,
+                    signal: abortSignal,
+                  },
+                  () => executeWithLocalRelayRecovery(recovery.sandbox, false),
+                ),
               )
             : executeWithLocalRelayRecovery(recovery.sandbox, false));
         };
@@ -1015,7 +1032,15 @@ export const createRunTerminalCmd = (context: ToolContext) => {
         try {
           return await (isE2BSandbox(sandbox) && !is_background
             ? withE2BSandboxLeaseHeartbeat(sandbox, () =>
-                executeWithLocalRelayRecovery(sandbox, usedCachedReadiness),
+                withConnectedSandboxHealthMonitoring(
+                  sandbox,
+                  {
+                    onResourceMetrics: context.onSandboxResourceMetrics,
+                    signal: abortSignal,
+                  },
+                  () =>
+                    executeWithLocalRelayRecovery(sandbox, usedCachedReadiness),
+                ),
               )
             : executeWithLocalRelayRecovery(sandbox, usedCachedReadiness));
         } catch (error) {
@@ -1091,7 +1116,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               },
             };
           }
-          markSandboxReady(sandboxInstance);
+          markSandboxReady(sandboxInstance, context.onSandboxResourceMetrics);
           capture(
             started.kind,
             started.kind === "cap_reached" ? started.running.length : null,
@@ -1723,7 +1748,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 abortSignal?.removeEventListener("abort", onAbort);
                 execution = exec;
                 if (isE2BSandbox(sandboxInstance)) {
-                  markSandboxReady(sandboxInstance);
+                  markSandboxReady(
+                    sandboxInstance,
+                    context.onSandboxResourceMetrics,
+                  );
                 }
 
                 if (exec?.pid) {
@@ -1889,7 +1917,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   // Handle CommandExitError as a valid result (non-zero exit code)
                   if (error instanceof CommandExitError) {
                     if (isE2BSandbox(sandboxInstance)) {
-                      markSandboxReady(sandboxInstance);
+                      markSandboxReady(
+                        sandboxInstance,
+                        context.onSandboxResourceMetrics,
+                      );
                     }
                     // Save full output to file when truncated (show path at top so AI sees it first)
                     let savedOutputPath: string | undefined;

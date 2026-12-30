@@ -11,6 +11,7 @@ import { getE2BClusterRouting } from "@/lib/ai/tools/utils/e2b-cluster";
 import { fingerprintE2BTarget } from "@/lib/ai/tools/utils/e2b-target-fingerprint";
 import { NotFoundError, TimeoutError } from "@/lib/ai/tools/utils/e2b-errors";
 import {
+  CLOUD_HEALTH_PROCESS_STALE_MS,
   CLOUD_HEALTH_STALE_SAMPLE_MS,
   CLOUD_HEALTH_TEMP_STORAGE_STALE_MS,
   CLOUD_HEALTH_THRESHOLDS,
@@ -111,18 +112,16 @@ function parseObjectRecord(raw: unknown): Record<string, unknown> | null {
 }
 
 /**
- * Match `cloud-workspace-guard.ts` admission semantics so retained completed
- * recovery results (`verified_ready`) and non-blocking consent states
- * (`offered`, `declined`, `failed`) never stick health in `recovering`.
+ * Match `cloud-workspace-guard.ts` `assertCloudWorkspaceAvailable` admission
+ * semantics so retained completed recovery results (`verified_ready`),
+ * non-blocking consent states (`offered`, `declined`, `failed`), and leftover
+ * `cloud_resume_failures` markers (which only gate destructive reset, not
+ * normal Agent execution) never stick health in `recovering`.
  */
 function isActiveRecoveryState(
   recoveryConsent: unknown,
   recoveryResult: unknown,
-  resumeFailures: unknown,
 ): boolean {
-  if (resumeFailures !== null && resumeFailures !== undefined) {
-    return true;
-  }
   if (recoveryConsent === null || recoveryConsent === undefined) {
     return false;
   }
@@ -308,15 +307,14 @@ async function fetchCloudSandboxHealthUncoalesced(
   let existingRaw: unknown;
   let recoveryConsent: unknown;
   let recoveryResult: unknown;
-  let resumeFailures: unknown;
   try {
-    [existingRaw, recoveryConsent, recoveryResult, resumeFailures] =
-      await redis.mget<unknown[]>(
-        cloudWorkspaceStateKey(userId),
-        `cloud_recovery_consent:v1:${userId}`,
-        `cloud_workspace_recovery_result:v1:${userId}`,
-        `cloud_resume_failures:v1:${userId}`,
-      );
+    [existingRaw, recoveryConsent, recoveryResult] = await redis.mget<
+      unknown[]
+    >(
+      cloudWorkspaceStateKey(userId),
+      `cloud_recovery_consent:v1:${userId}`,
+      `cloud_workspace_recovery_result:v1:${userId}`,
+    );
   } catch (error) {
     if (isTimeoutOrAbort(error, options.signal)) {
       return {
@@ -338,7 +336,7 @@ async function fetchCloudSandboxHealthUncoalesced(
     };
   }
 
-  if (isActiveRecoveryState(recoveryConsent, recoveryResult, resumeFailures)) {
+  if (isActiveRecoveryState(recoveryConsent, recoveryResult)) {
     return {
       ok: true,
       snapshot: buildNonRunningSnapshot({
@@ -496,6 +494,10 @@ async function fetchCloudSandboxHealthUncoalesced(
               ageMs: tempAgeMs,
               status: tempStale ? ("stale" as const) : ("available" as const),
             };
+      const processStale =
+        cached.state === "running" &&
+        cached.processes.observedAtMs !== null &&
+        nowMs - cached.processes.observedAtMs > CLOUD_HEALTH_PROCESS_STALE_MS;
 
       const refreshedSnapshot: CloudHealthSnapshot = {
         ...cached,
@@ -506,6 +508,10 @@ async function fetchCloudSandboxHealthUncoalesced(
           stale,
         },
         tempStorage: refreshedTempStorage,
+        processes: {
+          ...cached.processes,
+          stale: cached.processes.stale || processStale,
+        },
         // Drop expired metric warnings when metrics crossed 90s, and drop
         // expired temp_storage warnings when tempStorage crossed 90s.
         warnings: cached.warnings.filter((w) =>

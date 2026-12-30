@@ -25,6 +25,7 @@ import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import {
   CLOUD_HEALTH_EVENT_VERSION,
+  CLOUD_HEALTH_PROCESS_STALE_MS,
   CLOUD_HEALTH_STALE_SAMPLE_MS,
   CLOUD_SANDBOX_HEALTH_FLAG,
   formatBytesBinary,
@@ -884,6 +885,17 @@ export function CloudSandboxHealthPanel({
       snapshot.tempStorage.observedAtMs !== null &&
       nowMs - snapshot.tempStorage.observedAtMs > staleLimitMs),
   );
+  const processAgeMs =
+    snapshot?.processes.observedAtMs !== null &&
+    snapshot?.processes.observedAtMs !== undefined
+      ? Math.max(0, nowMs - snapshot.processes.observedAtMs)
+      : null;
+  const isProcessesStale = Boolean(
+    snapshot?.processes.stale ||
+    (snapshot?.state === "running" &&
+      processAgeMs !== null &&
+      processAgeMs > CLOUD_HEALTH_PROCESS_STALE_MS),
+  );
   const hideExpiredRunningMetrics =
     snapshot?.state === "running" && isMetricsStale;
 
@@ -1240,27 +1252,31 @@ export function CloudSandboxHealthPanel({
                       </p>
                     ) : (
                       <div className="mt-1 space-y-0.5 text-muted-foreground">
-                        <p>
-                          <span className="font-mono text-foreground">
+                        <p className="flex items-baseline justify-between gap-2">
+                          <span className="shrink-0 font-mono text-foreground">
                             /tmp
-                          </span>{" "}
-                          {snapshot.tempStorage.tmp.fstype === "disk"
-                            ? "on root disk"
-                            : snapshot.tempStorage.tmp.fstype === "tmpfs" &&
-                                snapshot.tempStorage.tmp.usedPct !== null
-                              ? `${Math.round(snapshot.tempStorage.tmp.usedPct)}% used (${formatBytesBinary(snapshot.tempStorage.tmp.availableBytes)} free)`
-                              : "Unavailable"}
-                        </p>
-                        <p>
-                          <span className="font-mono text-foreground">
-                            /dev/shm
-                          </span>{" "}
-                          {snapshot.tempStorage.shm.fstype === "tmpfs" &&
-                          snapshot.tempStorage.shm.usedPct !== null
-                            ? `${Math.round(snapshot.tempStorage.shm.usedPct)}% used (${formatBytesBinary(snapshot.tempStorage.shm.availableBytes)} free)`
-                            : snapshot.tempStorage.shm.fstype === "disk"
+                          </span>
+                          <span className="whitespace-nowrap">
+                            {snapshot.tempStorage.tmp.fstype === "disk"
                               ? "on root disk"
-                              : "Unavailable"}
+                              : snapshot.tempStorage.tmp.fstype === "tmpfs" &&
+                                  snapshot.tempStorage.tmp.usedPct !== null
+                                ? `${Math.round(snapshot.tempStorage.tmp.usedPct)}% used (${formatBytesBinary(snapshot.tempStorage.tmp.availableBytes)} free)`
+                                : "Unavailable"}
+                          </span>
+                        </p>
+                        <p className="flex items-baseline justify-between gap-2">
+                          <span className="shrink-0 font-mono text-foreground">
+                            /dev/shm
+                          </span>
+                          <span className="whitespace-nowrap">
+                            {snapshot.tempStorage.shm.fstype === "tmpfs" &&
+                            snapshot.tempStorage.shm.usedPct !== null
+                              ? `${Math.round(snapshot.tempStorage.shm.usedPct)}% used (${formatBytesBinary(snapshot.tempStorage.shm.availableBytes)} free)`
+                              : snapshot.tempStorage.shm.fstype === "disk"
+                                ? "on root disk"
+                                : "Unavailable"}
+                          </span>
                         </p>
                       </div>
                     )}
@@ -1304,13 +1320,27 @@ export function CloudSandboxHealthPanel({
                   <span className="font-medium text-foreground">
                     {snapshot.processes.label}
                   </span>
-                  {snapshot.processes.stale && (
+                  {isProcessesStale ? (
                     <span className="text-[11px] text-amber-600 dark:text-amber-400">
-                      Stale
+                      {processAgeMs !== null
+                        ? `Stale (${formatRelativeAge(processAgeMs)})`
+                        : "Stale"}
                     </span>
+                  ) : (
+                    snapshot.state === "running" &&
+                    processAgeMs !== null && (
+                      <span className="text-[11px] text-muted-foreground">
+                        Captured {formatRelativeAge(processAgeMs)}
+                      </span>
+                    )
                   )}
                 </div>
-                {snapshot.processes.items.length === 0 ? (
+                {snapshot.state === "running" && isProcessesStale ? (
+                  <p className="mt-1 text-muted-foreground">
+                    Process snapshot is outdated. It refreshes while Agent
+                    commands run.
+                  </p>
+                ) : snapshot.processes.items.length === 0 ? (
                   <p className="mt-1 text-muted-foreground">
                     {snapshot.state === "paused"
                       ? "Processes are paused while the workspace is asleep."
@@ -1354,15 +1384,16 @@ export function CloudSandboxHealthPanel({
                     ))}
                   </ul>
                 )}
-                {snapshot.processes.totalCount >
-                  snapshot.processes.items.length && (
-                  <p className="mt-1 text-[11px] text-muted-foreground">
-                    +
-                    {snapshot.processes.totalCount -
-                      snapshot.processes.items.length}{" "}
-                    more
-                  </p>
-                )}
+                {!(snapshot.state === "running" && isProcessesStale) &&
+                  snapshot.processes.totalCount >
+                    snapshot.processes.items.length && (
+                    <p className="mt-1 text-[11px] text-muted-foreground">
+                      +
+                      {snapshot.processes.totalCount -
+                        snapshot.processes.items.length}{" "}
+                      more
+                    </p>
+                  )}
               </div>
             </div>
           )}

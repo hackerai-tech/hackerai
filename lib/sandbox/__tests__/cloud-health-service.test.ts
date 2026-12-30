@@ -419,4 +419,39 @@ describe("getCloudSandboxHealth service invariants (HAC-362)", () => {
       jest.useRealTimers();
     }
   });
+
+  test("does not report recovering when only a leftover cloud_resume_failures marker exists", async () => {
+    const nowMs = Date.parse("2026-12-30T15:00:00.000Z");
+    redis.kv.set(
+      `cloud_resume_failures:v1:${userId}`,
+      JSON.stringify({ sandboxId: "sbx-older", region: "us-east-1" }),
+    );
+    (Sandbox.getInfo as jest.Mock).mockResolvedValueOnce({
+      sandboxId,
+      state: "running",
+      cpuCount: 4,
+      memoryMB: 4096,
+      startedAt: new Date(nowMs - 60_000),
+      endAt: new Date(nowMs + 120_000),
+      metadata: { userID: userId, e2bCluster: "us" },
+    });
+    (Sandbox.getMetrics as jest.Mock).mockResolvedValueOnce([
+      {
+        timestamp: new Date(nowMs - 5_000),
+        cpuUsedPct: 10,
+        cpuCount: 4,
+        memUsed: 500_000_000,
+        memTotal: 4_000_000_000,
+        diskUsed: 3_000_000_000,
+        diskTotal: 20_000_000_000,
+      },
+    ]);
+
+    const outcome = await getCloudSandboxHealth(userId, { nowMs });
+    expect(outcome.ok).toBe(true);
+    if (outcome.ok) {
+      expect(outcome.snapshot.state).toBe("running");
+      expect(outcome.snapshot.metrics.cpuUsedPct).toBe(10);
+    }
+  });
 });

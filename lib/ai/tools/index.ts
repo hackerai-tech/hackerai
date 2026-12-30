@@ -92,6 +92,7 @@ import { getSandboxWithFallbackGuard } from "./utils/sandbox-fallback";
 import { SANDBOX_ENVIRONMENT_TOOLS } from "./utils/sandbox-tools";
 import {
   createE2BResourcePressureObserver,
+  registerCloudHealthTempStorageObserver,
   registerCloudHealthWindowObserver,
   type CloudHealthExperimentTracker,
 } from "@/lib/analytics/sandbox-resource-pressure";
@@ -412,6 +413,12 @@ export const createTools = (
       onSandboxResourceMetrics,
       (samples, sandboxId) => {
         cloudHealthExperiment.observeSamples(samples, { sandboxId });
+      },
+    );
+    registerCloudHealthTempStorageObserver(
+      onSandboxResourceMetrics,
+      (tempStorage, observedAtMs) => {
+        cloudHealthExperiment.observeTempStorage(tempStorage, observedAtMs);
       },
     );
   }

@@ -24,8 +24,8 @@ export const CLOUD_HEALTH_STALE_SAMPLE_MS = 90_000;
 /** Cached mount telemetry older than 90s is marked stale (matches sample freshness limit). */
 export const CLOUD_HEALTH_TEMP_STORAGE_STALE_MS = 90_000;
 
-/** Cached process snapshots older than 5 minutes are marked stale. */
-export const CLOUD_HEALTH_PROCESS_STALE_MS = 5 * 60_000;
+/** Cached process snapshots older than 90s are marked stale (matches sample freshness limit). */
+export const CLOUD_HEALTH_PROCESS_STALE_MS = 90_000;
 
 /** Primary experiment evaluation window after first qualifying pressure episode. */
 export const CLOUD_HEALTH_RECOVERY_WINDOW_MS = 30 * 60_000;
@@ -665,7 +665,6 @@ export function evaluateCloudHealthMetricsAndWarnings(
             "Ask the Agent to remove large temporary or build files before running more tools.",
           usagePct: diskUsedPct,
           usageBucket: toUsageBucket(diskUsedPct),
-          action: "data_controls",
         });
       }
     }
@@ -724,7 +723,6 @@ export function evaluateCloudHealthMetricsAndWarnings(
         usagePct: worstMount.usedPct,
         usageBucket: toUsageBucket(worstMount.usedPct),
         affectedMount: worstMount.mount,
-        action: "data_controls",
       });
     }
   }

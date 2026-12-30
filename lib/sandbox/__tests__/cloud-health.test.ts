@@ -14,7 +14,9 @@ import {
   type TempStorageSnapshot,
 } from "../cloud-health";
 import {
+  buildProcessInventoryView,
   cloudWorkspaceTempStorageStateKey,
+  hydrateTempStorageSnapshot,
   parseSandboxHealthGuestProbe,
   readWorkspaceHealthCompanionState,
   recordBackgroundProcessesSnapshot,
@@ -404,10 +406,10 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       "nmap",
     ]);
 
-    // Retain per-entry observation age: after 302s, entries from t0 drop off and totalCount adjusts.
+    // Retain per-entry observation age: after 92s (past 90s staleness), entries from t0 drop off and totalCount adjusts.
     const agedState = await readWorkspaceHealthCompanionState(
       "sbx-bg-merge",
-      t0 + 302_000,
+      t0 + 92_000,
     );
     expect(agedState.processSnapshot?.items.map((p) => p.pid)).toEqual([103]);
     expect(agedState.processSnapshot?.totalCount).toBe(1);
@@ -584,5 +586,95 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       had_pressure_episode: true,
       outcome: "completed",
     });
+  });
+
+  test("excludes unbracketed Linux kernel threads (ppid=2 or vsz=0) and marks 2-minute-old process snapshots stale", () => {
+    const nowMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const stdout = [
+      "MOUNT\t/tmp\ttmpfs\t2097152\t2048",
+      "MOUNT\t/dev/shm\ttmpfs\t2097152\t1761608",
+      // Kernel threads reported without brackets by `ps -o comm=` (ppid=2, vsz=0)
+      "PROC\t2\t0\t0\tS\t0\t0.0\tkthreadd",
+      "PROC\t14\t2\t0\tI\t0\t0.0\tkworker/u8:2",
+      "PROC\t19\t2\t0\tI\t0\t0.0\trcu_preempt",
+      "PROC\t45\t2\t0\tS\t0\t0.0\tcpuhp/0",
+      "PROC\t88\t2\t0\tS\t0\t0.0\tjbd2/vda-8",
+      // System daemons
+      "PROC\t318\t1\t15200\tSs\t10240\t0.0\tsystemd-network",
+      "PROC\t364\t1\t12400\tSs\t5800\t0.0\tchronyd",
+      // Real user-space sandbox processes
+      "PROC\t91262\t1\t180000\tR\t40960\t35.4\tpython3",
+      "PROC\t93749\t91262\t12000\tS\t3500\t1.2\tnmap",
+    ].join("\n");
+
+    const parsed = parseSandboxHealthGuestProbe(stdout, nowMs);
+    expect(parsed.processes.totalCount).toBe(2);
+    expect(parsed.processes.items.map((p) => p.displayName)).toEqual([
+      "python3",
+      "nmap",
+    ]);
+
+    // 2 minutes later (120s > 90s), process snapshot is marked stale rather than fresh.
+    const agedView = buildProcessInventoryView({
+      sandboxState: "running",
+      processSnapshot: parsed.processes,
+      activeAgentRunCount: 0,
+      activeSubagentCount: 0,
+      nowMs: nowMs + 120_000,
+    });
+    expect(agedView.stale).toBe(true);
+  });
+
+  test("records temp_storage pressure in experiment analytics via observeTempStorage without waiting for E2B metrics", async () => {
+    const startMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const tracker = createCloudHealthExperimentTracker({
+      userId: "user-shm-1",
+      taskId: "run_shm_50s",
+      flagDecision: true,
+      subscription: "ultra",
+    });
+
+    const tempStorage = hydrateTempStorageSnapshot(
+      {
+        observedAtMs: startMs,
+        tmp: { fstype: "tmpfs", sizeKb: 2_000_000, usedKb: 10_000 },
+        shm: { fstype: "tmpfs", sizeKb: 2_000_000, usedKb: 1_700_000 }, // 85%
+      },
+      startMs,
+    );
+
+    tracker.observeTempStorage(tempStorage, startMs);
+    await tracker.complete("completed", startMs + 50_000);
+
+    const episodeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_pressure_episode_started",
+    );
+    expect(episodeCalls).toHaveLength(1);
+    expect(episodeCalls[0][1]).toMatchObject({
+      primary_resource: "temp_storage",
+      severity: "warning",
+    });
+
+    const outcomeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_task_completed",
+    );
+    expect(outcomeCalls).toHaveLength(1);
+    expect(outcomeCalls[0][1]).toMatchObject({
+      had_pressure_episode: true,
+      primary_pressure_resource: "temp_storage",
+      outcome: "completed",
+    });
+
+    // Disk and temp_storage warnings do not link to Data controls deletion UI.
+    const { warnings } = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [makeSample(startMs, { diskUsedBytes: 18 * GIB })],
+      tempStorage,
+      nowMs: startMs,
+    });
+    const diskWarn = warnings.find((w) => w.resource === "disk");
+    const tempWarn = warnings.find((w) => w.resource === "temp_storage");
+    expect(diskWarn?.action).toBeUndefined();
+    expect(tempWarn?.action).toBeUndefined();
   });
 });
