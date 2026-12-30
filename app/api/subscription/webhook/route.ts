@@ -91,6 +91,7 @@ import {
 } from "@/lib/billing/payment-risk-shadow-intake";
 import { isAutoReloadShadowCandidate } from "@/lib/billing/payment-risk-shadow-rule";
 import { evaluateRenewalSwitchBilling } from "@/lib/billing/renewal-switch.server";
+import { queueTopCustomerEmail } from "@/lib/billing/top-customer-email-queue";
 
 const WEBHOOK_LOG_PREFIX = "[Subscription Webhook]";
 const WEBHOOK_LOG_CONTEXT = {
@@ -2318,60 +2319,6 @@ async function handleInvoicePaymentFailed(
       occurredAt: firstFailureAt ?? eventOccurredAtMs,
     });
   }
-}
-
-/**
- * Convex decides whether this is a top customer. Optional: it must not delay,
- * fail or retry the billing webhook.
- */
-function queueTopCustomerEmail({
-  userIds,
-  tier,
-  ...email
-}: {
-  kind: "payment_failed" | "canceled";
-  sourceId: string;
-  userIds: string[];
-  tier: SubscriptionTier | null;
-  customerId: string;
-  subscriptionId: string;
-  occurredAt: number;
-}): void {
-  const appUrl = process.env.NEXT_PUBLIC_BASE_URL;
-  if (
-    !appUrl ||
-    userIds.length !== 1 ||
-    (tier !== "pro" && tier !== "pro-plus" && tier !== "ultra")
-  )
-    return;
-  const userId = userIds[0];
-  after(async () => {
-    const logFields = {
-      userId,
-      kind: email.kind,
-      stripe_subscription_id: email.subscriptionId,
-    };
-    try {
-      const result = await getConvexClient().mutation(
-        api.topCustomerEmails.enqueue,
-        {
-          serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!,
-          appUrl,
-          userId,
-          tier,
-          ...email,
-        },
-      );
-      phLogger.info("top_customer_email_queued", {
-        ...logFields,
-        queued: result.queued,
-        reason: result.reason,
-      });
-    } catch (error) {
-      phLogger.warn("top_customer_email_queue_failed", { ...logFields, error });
-    }
-    await phLogger.flush();
-  });
 }
 
 async function queueRenewalSwitchEmail(renewal: {
