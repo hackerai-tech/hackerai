@@ -6438,7 +6438,10 @@ describe("POST /api/subscription/webhook", () => {
               is_default: true,
               payment: {
                 type: "payment_intent",
-                payment_intent: hydratedPaymentIntent(),
+                payment_intent: {
+                  ...hydratedPaymentIntent(),
+                  status: "requires_payment_method",
+                },
               },
             },
           ],
@@ -6503,6 +6506,12 @@ describe("POST /api/subscription/webhook", () => {
         webhook_phase: phase,
         payment_method_recovery_diagnostic_version: 1,
         payment_method_recovery_step: step,
+        ...(step === "pay_invoice"
+          ? {
+              payment_method_recovery_intent_status_v1:
+                "requires_payment_method",
+            }
+          : {}),
         request_id: request,
         web_build_commit: build,
       },

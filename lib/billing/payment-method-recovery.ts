@@ -26,9 +26,19 @@ const PAYMENT_METHOD_RECOVERY_STEPS = [
 export type PaymentMethodRecoveryStep =
   (typeof PAYMENT_METHOD_RECOVERY_STEPS)[number];
 
+const intentStates = [
+  "requires_payment_method",
+  "requires_confirmation",
+  "requires_action",
+  "absent",
+  "other",
+] as const;
+type IntentState = (typeof intentStates)[number];
+
 /** Request-local, optional failure location; never shared between deliveries. */
 export type PaymentMethodRecoveryDiagnostic = {
   step?: PaymentMethodRecoveryStep;
+  intentState?: IntentState;
 };
 
 const recoveryStepSet: ReadonlySet<unknown> = new Set(
@@ -39,10 +49,12 @@ const recoveryStepSet: ReadonlySet<unknown> = new Set(
 export function markPaymentMethodRecoveryStep(
   diagnostic: PaymentMethodRecoveryDiagnostic | undefined,
   step: PaymentMethodRecoveryStep,
+  intentState?: IntentState,
 ): void {
   if (!diagnostic) return;
   try {
     diagnostic.step = step;
+    if (step === "pay_invoice") diagnostic.intentState = intentState;
   } catch {
     // A frozen or hostile diagnostic must not change the financial outcome.
   }
@@ -55,15 +67,27 @@ export function paymentMethodRecoveryFailureFields(
   | {
       payment_method_recovery_diagnostic_version: 1;
       payment_method_recovery_step: PaymentMethodRecoveryStep;
+      payment_method_recovery_intent_status_v1?: IntentState;
     }
   | Record<string, never> {
   try {
     const step: unknown = diagnostic?.step;
     if (typeof step !== "string" || !recoveryStepSet.has(step)) return {};
-    return {
+    const fields = {
       payment_method_recovery_diagnostic_version: 1,
       payment_method_recovery_step: step as PaymentMethodRecoveryStep,
-    };
+    } as const;
+    if (step === "pay_invoice") {
+      try {
+        const state = diagnostic?.intentState;
+        if (state && intentStates.includes(state)) {
+          return { ...fields, payment_method_recovery_intent_status_v1: state };
+        }
+      } catch {
+        // Preserve the step even if the optional snapshot is unreadable.
+      }
+    }
+    return fields;
   } catch {
     return {};
   }
@@ -145,14 +169,29 @@ export async function recoverSubscriptionPayment({
     invoice.status !== "open" ||
     invoice.collection_method !== "charge_automatically" ||
     invoice.billing_reason !== "subscription_cycle" ||
-    invoice.amount_remaining <= 0 ||
-    (paymentIntent &&
-      // A portal-canceled payment can still belong to an open renewal invoice.
-      ["processing", "succeeded", "requires_capture", "canceled"].includes(
-        paymentIntent.status,
-      ))
+    invoice.amount_remaining <= 0
   ) {
     return "skipped";
+  }
+
+  // Use the guard's single read before any asynchronous default-card work.
+  let intentState: IntentState = "absent";
+  if (paymentIntent) {
+    const status: string = paymentIntent.status;
+    // A portal-canceled payment can still belong to an open renewal invoice.
+    if (
+      ["processing", "succeeded", "requires_capture", "canceled"].includes(
+        status,
+      )
+    ) {
+      return "skipped";
+    }
+    intentState =
+      status === "requires_action" ||
+      status === "requires_confirmation" ||
+      status === "requires_payment_method"
+        ? status
+        : "other";
   }
 
   // A subscription-level default wins over the customer's new default. Keep
@@ -182,7 +221,7 @@ export async function recoverSubscriptionPayment({
     );
   }
 
-  markPaymentMethodRecoveryStep(diagnostic, "pay_invoice");
+  markPaymentMethodRecoveryStep(diagnostic, "pay_invoice", intentState);
   try {
     const paid = await stripe.invoices.pay(
       invoice.id,

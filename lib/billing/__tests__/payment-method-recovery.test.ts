@@ -354,8 +354,43 @@ describe("payment method recovery failure step", () => {
           diagnostic,
         }),
       ).rejects.toBe(error);
-      expect(diagnostic).toEqual({ step });
+      expect(diagnostic).toEqual(
+        step === "pay_invoice" ? { step, intentState: "absent" } : { step },
+      );
       expect(f.listEvents).toHaveBeenCalledTimes(customerScope ? 1 : 0);
+    },
+  );
+
+  it.each([
+    [undefined, "absent"],
+    ["requires_action", "requires_action"],
+    ["PRIVATE_NONSTANDARD", "other"],
+  ])(
+    "reports only the pre-payment intent state for %s",
+    async (status, expected) => {
+      const f = fixture();
+      const diagnostic: PaymentMethodRecoveryDiagnostic = {};
+      const failure = new Stripe.errors.StripeInvalidRequestError({
+        code: "payment_intent_unexpected_state",
+        message: "PRIVATE_FAILURE",
+      });
+      const paymentIntent = status
+        ? ({ status } as Stripe.PaymentIntent)
+        : undefined;
+      f.pay.mockImplementationOnce(async () => {
+        if (paymentIntent) paymentIntent.status = "canceled";
+        throw failure;
+      });
+
+      await expect(
+        recoverSubscriptionPayment({ ...f, paymentIntent, diagnostic }),
+      ).rejects.toBe(failure);
+      expect(f.pay).toHaveBeenCalledTimes(1);
+      expect(paymentMethodRecoveryFailureFields(diagnostic)).toEqual({
+        payment_method_recovery_diagnostic_version: 1,
+        payment_method_recovery_step: "pay_invoice",
+        payment_method_recovery_intent_status_v1: expected,
+      });
     },
   );
 
@@ -406,6 +441,28 @@ describe("payment method recovery failure step", () => {
       expect(f.pay).toHaveBeenCalledTimes(1);
     },
   );
+
+  it("keeps the step without exposing stale, invalid or unreadable intent state", () => {
+    for (const diagnostic of [
+      { step: "retrieve_invoice", intentState: "requires_action" },
+      { step: "pay_invoice", intentState: "PRIVATE_STATE" },
+      {
+        step: "pay_invoice",
+        get intentState() {
+          return throwing();
+        },
+      },
+    ]) {
+      expect(
+        paymentMethodRecoveryFailureFields(
+          diagnostic as PaymentMethodRecoveryDiagnostic,
+        ),
+      ).toEqual({
+        payment_method_recovery_diagnostic_version: 1,
+        payment_method_recovery_step: diagnostic.step,
+      });
+    }
+  });
 
   it("returns only the closed version and step pair", () => {
     expect(paymentMethodRecoveryFailureFields({ step: "pay_invoice" })).toEqual(
