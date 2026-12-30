@@ -2577,6 +2577,28 @@ describe("remote curl exit 23 wording", () => {
     });
   });
 
+  it("keeps only an own boolean destination observation", () => {
+    const key = "attachment_download_curl23_destination_is_directory";
+    for (const destinationIsDirectory of [true, false])
+      expect(contextFor({ ...remote, destinationIsDirectory })).toHaveProperty(
+        key,
+        destinationIsDirectory,
+      );
+    const getter = jest.fn(() => true);
+    for (const candidate of [
+      remote,
+      { ...remote, destinationIsDirectory: "PRIVATE" },
+      Object.defineProperty({ ...remote }, "destinationIsDirectory", {
+        get: getter,
+      }),
+    ]) {
+      const context = contextFor(candidate);
+      expect(context).toHaveProperty("attachment_download_curl23_hint");
+      expect(context).not.toHaveProperty(key);
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
   it("stays absent outside the remote POSIX Bash curl exit 23 scope", () => {
     const getter = jest.fn(() => "under_half");
     const { remoteCommandWait: _optIn, ...withoutOptIn } = remote;
@@ -2594,10 +2616,16 @@ describe("remote curl exit 23 wording", () => {
       { ...remote, exitCode: 124 },
     ]) {
       const context = contextFor(
-        Object.defineProperty(candidate, "stderr", { value: openWarning }),
+        Object.defineProperties(candidate, {
+          stderr: { value: openWarning },
+          destinationIsDirectory: { value: true },
+        }),
       );
       expect(context).toHaveProperty("attachment_download_exit_code");
       expect(context).not.toHaveProperty("attachment_download_curl23_hint");
+      expect(context).not.toHaveProperty(
+        "attachment_download_curl23_destination_is_directory",
+      );
     }
     expect(getter).not.toHaveBeenCalled();
   });

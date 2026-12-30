@@ -23,7 +23,7 @@ import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
  */
 
 import { EventEmitter } from "events";
-import { execFile } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
@@ -12920,6 +12920,155 @@ describe("CentrifugoSandbox", () => {
           expect(commands).toHaveLength(4);
         },
       );
+
+      describe("curl exit 23 destination observation", () => {
+        const FIELD = "attachment_download_curl23_destination_is_directory";
+        const MARKER = "destination_is_directory=";
+        /** Fail every transfer and answer the one existing diagnostic. */
+        async function failTransfer(
+          sandbox: CentrifugoSandbox,
+          destination: string,
+          exitCode: number,
+          answer: (command: string) => string,
+        ) {
+          const run = jest.mocked(sandbox.commands.run);
+          const fallback = run.getMockImplementation()!;
+          const probes: unknown[][] = [];
+          run.mockImplementation(async (command, ...rest) => {
+            if (/curl -fsSL|wget -q/.test(command))
+              return { stdout: "", stderr: WRITE_FAILURE, exitCode };
+            if (!command.includes("target_dir_exists"))
+              return fallback(command, ...rest);
+            probes.push([command, ...rest]);
+            return { stdout: answer(command), stderr: "", exitCode: 0 };
+          });
+          const pending = sandbox.files
+            .downloadFromUrl(URL, destination)
+            .catch((error: unknown) => error);
+          await jest.advanceTimersByTimeAsync(1_500);
+          const error = (await pending) as Error;
+          expect(probes).toHaveLength(1);
+          return {
+            message: error.message,
+            context: getAttachmentDownloadFailureContext(error),
+            probe: probes[0],
+          };
+        }
+
+        (process.platform === "win32" ? it.skip : it).each([
+          ["directory", true],
+          ["file", false],
+          ["missing", false],
+        ] as const)(
+          "observes a %s destination through the actual shell",
+          async (kind, expected) => {
+            const parent = mkdtempSync("/tmp/hackerai-PRIVATE-");
+            const destination = `${parent}/it's PRIVATE "$(echo test)".pdf`;
+            try {
+              if (kind === "directory") mkdirSync(destination);
+              if (kind === "file") writeFileSync(destination, "");
+              const { sandbox } = sandboxFor(false, "linux", () => false);
+              let stdout = "";
+              const { message, context, probe } = await failTransfer(
+                sandbox,
+                destination,
+                23,
+                (command) =>
+                  (stdout = execFileSync("bash", ["-c", command], {
+                    encoding: "utf8",
+                  })),
+              );
+              expect(probe[1]).toEqual({
+                displayName: "",
+                timeoutMs: 5_000,
+                signal: undefined,
+              });
+              expect(context).toMatchObject({
+                [FIELD]: expected,
+                attachment_download_curl23_hint: "generic_write_failure",
+                attachment_download_target_dir_exists: true,
+                attachment_download_target_dir_writable: true,
+              });
+              // The error keeps exactly the output that follows the marker.
+              const kept = stdout.slice(`${MARKER}${expected}\n`.length);
+              expect(kept).toMatch(/^target_dir_exists=true\n/);
+              expect(message.endsWith(`  diagnostics: ${kept}`)).toBe(true);
+              expect(message).not.toContain(MARKER);
+              expect(message + JSON.stringify(context)).not.toMatch(
+                /PRIVATE|\.pdf/,
+              );
+            } finally {
+              rmSync(parent, { recursive: true, force: true });
+            }
+          },
+        );
+
+        it("does not count the marker against the existing output cap", async () => {
+          const { sandbox } = sandboxFor(false, "linux", () => false);
+          const existing = "target_dir_exists=true\n".padEnd(1024, "x");
+          const { message, context } = await failTransfer(
+            sandbox,
+            DEST,
+            23,
+            () => `${MARKER}true\r\n${existing}`,
+          );
+          expect(message.endsWith(`  diagnostics: ${existing}`)).toBe(true);
+          expect(context).toMatchObject({
+            [FIELD]: true,
+            attachment_download_directory_probe_truncated: false,
+          });
+        });
+
+        it.each([
+          "target_dir_exists=true\n",
+          `${MARKER}true`,
+          `${MARKER}TRUE\n`,
+          `${MARKER}true \n`,
+          `noise\n${MARKER}true\n`,
+        ])(
+          "leaves a missing or invalid marker unmeasured: %j",
+          async (stdout) => {
+            const { sandbox } = sandboxFor(false, "linux", () => false);
+            const { message, context } = await failTransfer(
+              sandbox,
+              DEST,
+              23,
+              () => stdout,
+            );
+            expect(context).toHaveProperty("attachment_download_curl23_hint");
+            expect(context).not.toHaveProperty(FIELD);
+            expect(message.endsWith(`  diagnostics: ${stdout}`)).toBe(true);
+          },
+        );
+
+        it.each([
+          ["Desktop", true, "linux", "curl", 23],
+          ["an undeclared host", undefined, "linux", "curl", 23],
+          ["Windows", false, "win32", "curl", 23],
+          ["an unrecognized OS", false, "PRIVATE_OS", "curl", 23],
+          ["wget", false, "linux", "wget", 23],
+          ["another exit", false, "linux", "curl", 22],
+        ] as const)(
+          "leaves the diagnostic unchanged for %s",
+          async (_label, isDesktop, platform, client, exitCode) => {
+            const { sandbox } = sandboxFor(isDesktop, platform, () => false);
+            (sandbox as any).httpClient = client;
+            const stdout = `${MARKER}true\ntarget_dir_exists=true\n`;
+            const { message, context, probe } = await failTransfer(
+              sandbox,
+              DEST,
+              exitCode,
+              () => stdout,
+            );
+            // Windows resolves /tmp to its own directory.
+            expect(probe[0]).toMatch(
+              /^test -d '\/(?:tmp|c\/temp)\/hackerai-upload' && echo target_dir_exists=true /,
+            );
+            expect(message.endsWith(`  diagnostics: ${stdout}`)).toBe(true);
+            expect(context).not.toHaveProperty(FIELD);
+          },
+        );
+      });
 
       it("marks a result without a relay receipt as unavailable", async () => {
         const { sandbox } = sandboxFor(false, "darwin", () => false);
