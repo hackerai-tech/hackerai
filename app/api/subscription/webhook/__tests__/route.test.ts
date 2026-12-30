@@ -43,7 +43,9 @@ const mockResetRateLimitBucketAfterPayment = jest.fn();
 const mockRestoreAnnualAllowanceSchedule = jest.fn();
 const mockStashTierChangeBucketState = jest.fn();
 const mockApplyProratedTierChangeBucket = jest.fn();
-const mockClearOrgRemovedUsage = jest.fn();
+const mockStartTeamSeatCycle = jest.fn();
+const mockTakeTeamSeats = jest.fn();
+const mockAddTeamSeats = jest.fn();
 const mockPostHogEvent = jest.fn();
 const mockPostHogInfo = jest.fn();
 const mockPostHogWarn = jest.fn();
@@ -168,7 +170,10 @@ jest.mock("@/lib/rate-limit", () => ({
   restoreAnnualAllowanceSchedule: mockRestoreAnnualAllowanceSchedule,
   stashTierChangeBucketState: mockStashTierChangeBucketState,
   applyProratedTierChangeBucket: mockApplyProratedTierChangeBucket,
-  clearOrgRemovedUsage: mockClearOrgRemovedUsage,
+  startTeamSeatCycle: mockStartTeamSeatCycle,
+  takeTeamSeats: mockTakeTeamSeats,
+  addTeamSeats: mockAddTeamSeats,
+  TEAM_SEAT_POINTS: 400_000,
 }));
 
 const mockEvaluateRenewalSwitchBilling = jest.fn();
@@ -2309,7 +2314,7 @@ describe("POST /api/subscription/webhook", () => {
       },
     );
 
-    it("refreshes all Team members and clears seat debt idempotently for a credit-balance Team renewal", async () => {
+    it("refreshes all Team members and forgets last cycle's vacant seats for a credit-balance Team renewal", async () => {
       mockCreditCoveredRenewal({
         team: true,
         members: ["user_team_1", "user_team_2"],
@@ -2378,12 +2383,16 @@ describe("POST /api/subscription/webhook", () => {
         periodEnd,
         undefined,
       );
-      expect(mockClearOrgRemovedUsage).toHaveBeenCalledTimes(1);
-      expect(mockClearOrgRemovedUsage).toHaveBeenCalledWith("org_credit", {
-        subscriptionId: "sub_credit",
-        invoiceId: "in_credit",
-        occurredAtMs: paidAt * 1000,
-      });
+      expect(mockStartTeamSeatCycle).toHaveBeenCalledTimes(1);
+      expect(mockStartTeamSeatCycle).toHaveBeenCalledWith(
+        "org_credit",
+        {
+          subscriptionId: "sub_credit",
+          invoiceId: "in_credit",
+          occurredAtMs: paidAt * 1000,
+        },
+        periodEnd,
+      );
       expect(mockRestartPeriodAfterLateRenewal).not.toHaveBeenCalled();
       expect(mockConvexMutation).not.toHaveBeenCalledWith(
         "unitEconomics.recordRevenueEvent",
@@ -2531,11 +2540,15 @@ describe("POST /api/subscription/webhook", () => {
             undefined,
           );
         }
-        expect(mockClearOrgRemovedUsage).toHaveBeenCalledWith("org_credit", {
-          subscriptionId: "sub_credit",
-          invoiceId: "in_credit",
-          occurredAtMs: paidAt * 1000,
-        });
+        expect(mockStartTeamSeatCycle).toHaveBeenCalledWith(
+          "org_credit",
+          {
+            subscriptionId: "sub_credit",
+            invoiceId: "in_credit",
+            occurredAtMs: paidAt * 1000,
+          },
+          periodEnd,
+        );
       },
     );
 
@@ -2549,7 +2562,7 @@ describe("POST /api/subscription/webhook", () => {
       const { POST } = await import("../route");
       expect((await POST(makeWebhookRequest())).status).toBe(200);
 
-      expect(mockClearOrgRemovedUsage).not.toHaveBeenCalled();
+      expect(mockStartTeamSeatCycle).not.toHaveBeenCalled();
       expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
       expect(mockPostHogInfo).toHaveBeenCalledWith(
         "billing_customer_balance_renewal_not_applicable",
@@ -2560,7 +2573,7 @@ describe("POST /api/subscription/webhook", () => {
       );
     });
 
-    it("clears org seat debt before resetting Team member buckets so a failed clear never leaves a split retry window", async () => {
+    it("forgets last cycle's vacant seats before resetting Team member buckets so a failure never leaves a split retry window", async () => {
       mockCreditCoveredRenewal({
         team: true,
         members: ["user_team_1", "user_team_2"],
@@ -2604,8 +2617,8 @@ describe("POST /api/subscription/webhook", () => {
       } as never);
 
       const callOrder: string[] = [];
-      mockClearOrgRemovedUsage.mockImplementationOnce(async () => {
-        callOrder.push("clearOrgRemovedUsage");
+      mockStartTeamSeatCycle.mockImplementationOnce(async () => {
+        callOrder.push("startTeamSeatCycle");
         return "applied";
       });
       mockResetRateLimitBucketAfterPayment.mockImplementation(async (uid) => {
@@ -2615,15 +2628,15 @@ describe("POST /api/subscription/webhook", () => {
 
       const { POST } = await import("../route");
       expect((await POST(makeWebhookRequest())).status).toBe(200);
-      expect(callOrder[0]).toBe("clearOrgRemovedUsage");
+      expect(callOrder[0]).toBe("startTeamSeatCycle");
       expect(callOrder.slice(1)).toEqual([
         "reset:user_team_1",
         "reset:user_team_2",
       ]);
 
-      mockClearOrgRemovedUsage.mockClear();
+      mockStartTeamSeatCycle.mockClear();
       mockResetRateLimitBucketAfterPayment.mockClear();
-      mockClearOrgRemovedUsage.mockRejectedValueOnce(new Error("redis down"));
+      mockStartTeamSeatCycle.mockRejectedValueOnce(new Error("redis down"));
 
       await expect(POST(makeWebhookRequest())).rejects.toThrow("redis down");
       expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
@@ -3976,6 +3989,154 @@ describe("POST /api/subscription/webhook", () => {
       mockApplyProratedTierChangeBucket.mock.calls[0][2].proratedRatio,
     ).toBeCloseTo(0.4, 4);
     expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+  });
+
+  describe("seats bought partway through a period", () => {
+    const DAY = 24 * 60 * 60;
+    const nowSeconds = Math.floor(Date.now() / 1000);
+    const boughtAt = nowSeconds - 60;
+    // Three of the month's 30 days are left.
+    const periodEnd = boughtAt + 3 * DAY;
+
+    function mockSeatPurchase({
+      yearly = false,
+      from = { priceId: "price_team", quantity: 2 },
+      to = 4,
+      latestInvoice = "in_seats",
+      amountPaid = 400,
+    } = {}) {
+      const line = (priceId: string, amount: number, quantity: number) => ({
+        ...subscriptionInvoiceLine("sub_team", priceId, amount, quantity),
+        parent: {
+          type: "subscription_item_details",
+          subscription_item_details: {
+            subscription: "sub_team",
+            proration: true,
+          },
+        },
+        period: { start: boughtAt, end: periodEnd },
+      });
+      mockConstructEvent.mockReturnValue({
+        id: "evt_seats",
+        type: "invoice.paid",
+        data: {
+          object: {
+            id: "in_seats",
+            customer: "cus_team",
+            amount_paid: amountPaid,
+            currency: "usd",
+            billing_reason: "subscription_update",
+            parent: { subscription_details: { subscription: "sub_team" } },
+            lines: {
+              data: [
+                line(from.priceId, -400, from.quantity),
+                line("price_team", 800, to),
+              ],
+              has_more: false,
+            },
+            status_transitions: { paid_at: nowSeconds },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_team",
+        metadata: { workOSOrganizationId: "org_team" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_a" }, { userId: "user_b" }]),
+      } as never);
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_team",
+        status: "active",
+        latest_invoice: latestInvoice,
+        metadata: {},
+        items: {
+          data: [
+            {
+              quantity: to,
+              current_period_start: periodEnd - (yearly ? 365 : 30) * DAY,
+              current_period_end: periodEnd,
+              price: {
+                id: "price_team",
+                lookup_key: yearly ? "team-yearly-plan" : "team-monthly-plan",
+                recurring: {
+                  interval: yearly ? "year" : "month",
+                  interval_count: 1,
+                },
+                product: {
+                  id: "prod_team",
+                  name: "HackerAI Team",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+    }
+
+    it.each([
+      { name: "on a monthly Team", purchase: {}, seats: 2, isYearly: false },
+      {
+        name: "in the last month of a yearly Team",
+        purchase: { yearly: true },
+        seats: 2,
+        isYearly: true,
+      },
+      {
+        name: "with an upgrade from a personal plan",
+        purchase: { from: { priceId: "price_pro", quantity: 1 } },
+        seats: 3,
+        isYearly: false,
+      },
+      {
+        name: "just before another seat change",
+        purchase: { latestInvoice: "in_newer" },
+        seats: 2,
+        isYearly: false,
+      },
+      {
+        name: "with account credit",
+        purchase: { amountPaid: 0 },
+        seats: 2,
+        isYearly: false,
+      },
+    ])(
+      "gives seats bought $name the usage their price paid for",
+      async ({ purchase, seats, isYearly }) => {
+        mockSeatPurchase(purchase);
+        const steps: string[] = [];
+        mockTakeTeamSeats.mockImplementation(async (_orgId, userIds) => {
+          steps.push(`take:${userIds}`);
+        });
+        mockAddTeamSeats.mockImplementation(async () => {
+          steps.push("add");
+        });
+
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+        expect(mockAddTeamSeats).toHaveBeenCalledWith("org_team", "in_seats", {
+          seats,
+          allocationPoints: 40_000,
+          isYearly,
+          periodEndMs: periodEnd * 1000,
+        });
+        // Members who have not started yet keep the seats bought before.
+        expect(steps).toEqual(["take:user_a,user_b", "add"]);
+      },
+    );
+
+    it("lets Stripe retry when the seats cannot be recorded", async () => {
+      mockSeatPurchase();
+      mockAddTeamSeats.mockRejectedValueOnce(new Error("redis down"));
+
+      const { POST } = await import("../route");
+      await expect(POST(makeWebhookRequest())).rejects.toThrow("redis down");
+    });
   });
 
   it("finishes a tier migration when invoice.paid arrived before subscription.updated", async () => {

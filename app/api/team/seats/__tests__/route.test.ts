@@ -9,9 +9,10 @@ import {
   TeamInvitationLockUnavailableError,
 } from "@/lib/billing/team-invitation-lock";
 import {
-  claimOrgRemovedSeats,
-  getOrgRemovedSeats,
-  releaseOrgRemovedSeats,
+  getVacantSeats,
+  removeVacantSeats,
+  restoreVacantSeats,
+  takeTeamSeats,
 } from "@/lib/rate-limit";
 
 jest.mock("next/server", () => ({
@@ -56,10 +57,12 @@ jest.mock("@/lib/billing/team-invitation-lock", () => ({
 }));
 
 jest.mock("@/lib/rate-limit", () => ({
-  getBudgetLimits: () => ({ monthly: 400_000 }),
-  getOrgRemovedSeats: jest.fn(),
-  claimOrgRemovedSeats: jest.fn(),
-  releaseOrgRemovedSeats: jest.fn(),
+  POINTS_PER_DOLLAR: 10_000,
+  TEAM_SEAT_POINTS: 400_000,
+  getVacantSeats: jest.fn(),
+  removeVacantSeats: jest.fn(),
+  restoreVacantSeats: jest.fn(),
+  takeTeamSeats: jest.fn(),
 }));
 
 // Jest maps @workos-inc/node to an app mock; use the installed SDK paginator so
@@ -125,14 +128,17 @@ const mockUpdateInvoiceItem = stripe.invoiceItems.update as jest.MockedFunction<
 const mockAcquireLock = acquireTeamInvitationLock as jest.MockedFunction<
   typeof acquireTeamInvitationLock
 >;
-const mockGetRemovedSeats = getOrgRemovedSeats as jest.MockedFunction<
-  typeof getOrgRemovedSeats
+const mockGetVacantSeats = getVacantSeats as jest.MockedFunction<
+  typeof getVacantSeats
 >;
-const mockClaimSeats = claimOrgRemovedSeats as jest.MockedFunction<
-  typeof claimOrgRemovedSeats
+const mockRemoveSeats = removeVacantSeats as jest.MockedFunction<
+  typeof removeVacantSeats
 >;
-const mockReleaseSeats = releaseOrgRemovedSeats as jest.MockedFunction<
-  typeof releaseOrgRemovedSeats
+const mockRestoreSeats = restoreVacantSeats as jest.MockedFunction<
+  typeof restoreVacantSeats
+>;
+const mockTakeSeats = takeTeamSeats as jest.MockedFunction<
+  typeof takeTeamSeats
 >;
 const teamLock = { assertOwned: jest.fn(), release: jest.fn() };
 
@@ -164,9 +170,10 @@ describe("/api/team/seats", () => {
     mockAcquireLock.mockResolvedValue(teamLock);
     teamLock.assertOwned.mockResolvedValue(undefined);
     teamLock.release.mockResolvedValue(undefined);
-    mockGetRemovedSeats.mockResolvedValue([]);
-    mockClaimSeats.mockResolvedValue(true);
-    mockReleaseSeats.mockResolvedValue(undefined);
+    mockGetVacantSeats.mockResolvedValue([]);
+    mockRemoveSeats.mockResolvedValue(true);
+    mockRestoreSeats.mockResolvedValue(undefined);
+    mockTakeSeats.mockResolvedValue(undefined);
     mockListInvoiceItems.mockResolvedValue({ data: [] } as never);
     mockRequireAdminOrg.mockResolvedValue({
       ok: true,
@@ -262,18 +269,21 @@ describe("/api/team/seats", () => {
   describe("when a removed member had already used the vacant seat", () => {
     // Half the allowance used in a third of the month: 5 of the 20 days left
     // are withheld from the $26.67 credit.
-    const seat = { usedPoints: 200_000, usedUntilMs: NOW_SECONDS * 1000 };
-    const claims = [
-      { userId: "user_gone", usedPoints: 200_000, settledPoints: 66_667 },
-    ];
+    const seat = {
+      id: "seat_half",
+      allocationPoints: 400_000,
+      remainingPoints: 200_000,
+      refreshesAtMs: 0,
+      usedUntilMs: NOW_SECONDS * 1000,
+    };
     const adjustment = { type: "seat_usage_adjustment" };
 
     beforeEach(() => {
-      // The two invited seats hold on to the more heavily used records.
-      mockGetRemovedSeats.mockResolvedValue([
-        { ...seat, userId: "user_heavy_1", usedPoints: 400_000 },
-        { ...seat, userId: "user_gone" },
-        { ...seat, userId: "user_heavy_2", usedPoints: 400_000 },
+      // The two invited seats keep the ones with nothing left.
+      mockGetVacantSeats.mockResolvedValue([
+        { ...seat, id: "seat_empty_1", remainingPoints: 0 },
+        seat,
+        { ...seat, id: "seat_empty_2", remainingPoints: 0 },
       ]);
       mockCreatePreview.mockResolvedValue({
         amount_due: 0,
@@ -291,8 +301,8 @@ describe("/api/team/seats", () => {
 
     it("PATCH withholds the used part of Stripe's credit in the same update", async () => {
       const steps: string[] = [];
-      mockClaimSeats.mockImplementation(async () => {
-        steps.push("claim");
+      mockRemoveSeats.mockImplementation(async () => {
+        steps.push("remove");
         return true;
       });
       mockUpdateSubscription.mockImplementation((async () => {
@@ -330,9 +340,9 @@ describe("/api/team/seats", () => {
           },
         ],
       });
-      expect(mockClaimSeats).toHaveBeenCalledWith("org_team", claims);
-      expect(steps).toEqual(["claim", "stripe"]);
-      expect(mockReleaseSeats).not.toHaveBeenCalled();
+      expect(mockRemoveSeats).toHaveBeenCalledWith("org_team", [seat]);
+      expect(steps).toEqual(["remove", "stripe"]);
+      expect(mockRestoreSeats).not.toHaveBeenCalled();
       expect(mockUpdateInvoiceItem).toHaveBeenCalledWith("ii_adjustment", {
         description: "Included usage already used on removed seats",
       });
@@ -348,15 +358,15 @@ describe("/api/team/seats", () => {
         usedSeatAllowance: 6.67,
         proratedPerSeat: 26.67,
       });
-      expect(mockClaimSeats).not.toHaveBeenCalled();
+      expect(mockRemoveSeats).not.toHaveBeenCalled();
     });
 
-    it("PATCH credits an unused seat in full when that member is back", async () => {
-      mockGetRemovedSeats.mockResolvedValue([
-        { ...seat, userId: "user_heavy_1" },
-        { ...seat, userId: "user_m3" },
-        { ...seat, userId: "user_heavy_2" },
-      ]);
+    it("PATCH credits a full seat when a member who has not started takes the used one", async () => {
+      let vacant = [seat];
+      mockTakeSeats.mockImplementation(async (_orgId, userIds) => {
+        if (userIds.includes("user_m3")) vacant = [];
+      });
+      mockGetVacantSeats.mockImplementation(async () => vacant);
 
       const response = await PATCH(request(5));
 
@@ -364,11 +374,11 @@ describe("/api/team/seats", () => {
       expect(mockUpdateSubscription.mock.calls[0][1]).not.toHaveProperty(
         "add_invoice_items",
       );
-      expect(mockClaimSeats).toHaveBeenCalledWith("org_team", []);
+      expect(mockRemoveSeats).toHaveBeenCalledWith("org_team", []);
     });
 
     it("PATCH changes nothing when usage moved after pricing", async () => {
-      mockClaimSeats.mockResolvedValue(false);
+      mockRemoveSeats.mockResolvedValue(false);
 
       const response = await PATCH(request(5));
 
@@ -391,8 +401,8 @@ describe("/api/team/seats", () => {
         const response = await PATCH(request(5));
 
         expect(response.status).toBe(500);
-        expect(mockReleaseSeats.mock.calls).toEqual(
-          restored ? [["org_team", claims]] : [],
+        expect(mockRestoreSeats.mock.calls).toEqual(
+          restored ? [["org_team", [seat]]] : [],
         );
         expect(teamLock.release).toHaveBeenCalledTimes(1);
       },
@@ -417,7 +427,7 @@ describe("/api/team/seats", () => {
     ])(
       "%s refuses to price the credit when usage is unreadable",
       async (_, handler) => {
-        mockGetRemovedSeats.mockRejectedValue(new Error("Redis unavailable"));
+        mockGetVacantSeats.mockRejectedValue(new Error("Redis unavailable"));
         jest.spyOn(console, "error").mockImplementation(() => {});
 
         const response = await handler(request(5));
@@ -456,6 +466,9 @@ describe("/api/team/seats", () => {
       isIncrease: true,
       totalDue: 21.67,
       proratedCredit: 0,
+      // Two thirds of the month is left, so a new seat gets two thirds of $40.
+      newSeatAllowance: 26.67,
+      fullSeatAllowance: 40,
     });
   });
 

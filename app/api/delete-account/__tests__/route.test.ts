@@ -2,11 +2,8 @@ import { after } from "next/server";
 import { phLogger } from "@/lib/posthog/server";
 import { POST } from "../route";
 import { getUserIDWithFreshLoginContext } from "@/lib/auth/get-user-id";
-import {
-  addOrgRemovedUsage,
-  deleteUserRateLimitKeys,
-  getTeamMemberUsage,
-} from "@/lib/rate-limit/token-bucket";
+import { vacateTeamSeat } from "@/lib/rate-limit/team-seats";
+import { deleteUserRateLimitKeys } from "@/lib/rate-limit/token-bucket";
 import { stripe } from "../../stripe";
 import { workos } from "../../workos";
 import { fenceAndGetActiveAgentResourcesForUser } from "@/lib/db/actions";
@@ -42,10 +39,12 @@ jest.mock("@/lib/auth/get-user-id", () => ({
   getUserIDWithFreshLoginContext: jest.fn(),
 }));
 
+jest.mock("@/lib/rate-limit/team-seats", () => ({
+  vacateTeamSeat: jest.fn(),
+}));
+
 jest.mock("@/lib/rate-limit/token-bucket", () => ({
-  addOrgRemovedUsage: jest.fn(),
   deleteUserRateLimitKeys: jest.fn(),
-  getTeamMemberUsage: jest.fn(),
 }));
 
 jest.mock("@/lib/db/convex-client", () => ({
@@ -151,16 +150,13 @@ const mockGetUserIDWithFreshLoginContext =
   getUserIDWithFreshLoginContext as jest.MockedFunction<
     typeof getUserIDWithFreshLoginContext
   >;
-const mockAddOrgRemovedUsage = addOrgRemovedUsage as jest.MockedFunction<
-  typeof addOrgRemovedUsage
+const mockVacateTeamSeat = vacateTeamSeat as jest.MockedFunction<
+  typeof vacateTeamSeat
 >;
 const mockDeleteUserRateLimitKeys =
   deleteUserRateLimitKeys as jest.MockedFunction<
     typeof deleteUserRateLimitKeys
   >;
-const mockGetTeamMemberUsage = getTeamMemberUsage as jest.MockedFunction<
-  typeof getTeamMemberUsage
->;
 const mockListOrganizationMemberships = workos.userManagement
   .listOrganizationMemberships as jest.MockedFunction<
   typeof workos.userManagement.listOrganizationMemberships
@@ -233,9 +229,8 @@ describe("POST /api/delete-account", () => {
       userId: "user_123",
       freeQuotaSubject: "free_quota:v1:identity_hash",
     });
-    mockAddOrgRemovedUsage.mockResolvedValue(undefined);
+    mockVacateTeamSeat.mockResolvedValue(undefined);
     mockDeleteUserRateLimitKeys.mockResolvedValue(undefined);
-    mockGetTeamMemberUsage.mockResolvedValue({ consumedPoints: 0 });
     mockListInvitations.mockResolvedValue({ data: [] } as never);
     mockMembershipLockAssertOwned.mockResolvedValue(undefined);
     mockMembershipLockRelease.mockResolvedValue(undefined);
@@ -1290,7 +1285,7 @@ describe("POST /api/delete-account", () => {
     expect(mockDeleteUser).not.toHaveBeenCalled();
   });
 
-  it("records consumed org usage before clearing rate-limit keys when a non-sole member deletes their account", async () => {
+  it("vacates the Team seat before clearing rate-limit keys when a non-sole member deletes their account", async () => {
     const callOrder: string[] = [];
     const memberMembership = {
       id: "membership_member",
@@ -1312,15 +1307,11 @@ describe("POST /api/delete-account", () => {
           memberMembership,
         ],
       } as never);
-    mockGetTeamMemberUsage.mockImplementation(async () => {
-      callOrder.push("getTeamMemberUsage");
-      return { consumedPoints: 350_000 };
-    });
     mockDeleteOrganizationMembership.mockImplementation(async () => {
       callOrder.push("deleteOrganizationMembership");
     });
-    mockAddOrgRemovedUsage.mockImplementation(async () => {
-      callOrder.push("addOrgRemovedUsage");
+    mockVacateTeamSeat.mockImplementation(async () => {
+      callOrder.push("vacateTeamSeat");
     });
     mockDeleteUserRateLimitKeys.mockImplementation(async () => {
       callOrder.push("deleteUserRateLimitKeys");
@@ -1330,23 +1321,15 @@ describe("POST /api/delete-account", () => {
     const response = await POST(request() as any);
 
     expect(response.status).toBe(200);
-    expect(mockGetTeamMemberUsage).toHaveBeenCalledWith("user_123");
-    // The org keeps the usage, not the deleted user's ID.
-    expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith(
-      "org_team",
-      "user_123",
-      { consumedPoints: 350_000 },
-      expect.stringMatching(/^deleted:(?!.*user_123)/),
-    );
+    expect(mockVacateTeamSeat).toHaveBeenCalledWith("org_team", "user_123");
     expect(callOrder).toEqual([
-      "getTeamMemberUsage",
       "deleteOrganizationMembership",
-      "addOrgRemovedUsage",
+      "vacateTeamSeat",
       "deleteUserRateLimitKeys",
     ]);
   });
 
-  it("does not record org usage when membership removal fails or when deleting a sole-admin organization", async () => {
+  it("does not vacate a seat when membership removal fails or when deleting a sole-admin organization", async () => {
     const memberMembership = {
       id: "membership_member",
       organizationId: "org_team",
@@ -1366,16 +1349,13 @@ describe("POST /api/delete-account", () => {
           memberMembership,
         ],
       } as never);
-    mockGetTeamMemberUsage.mockResolvedValueOnce({
-      consumedPoints: 400_000,
-    });
     mockDeleteOrganizationMembership.mockRejectedValueOnce(
       new Error("workos membership delete failed"),
     );
 
     const failedResponse = await POST(request() as any);
     expect(failedResponse.status).toBe(500);
-    expect(mockAddOrgRemovedUsage).not.toHaveBeenCalled();
+    expect(mockVacateTeamSeat).not.toHaveBeenCalled();
 
     // Sole admin deleting the whole organization does not transfer usage.
     jest.clearAllMocks();
@@ -1383,9 +1363,8 @@ describe("POST /api/delete-account", () => {
       userId: "user_123",
       freeQuotaSubject: "free_quota:v1:identity_hash",
     });
-    mockAddOrgRemovedUsage.mockResolvedValue(undefined);
+    mockVacateTeamSeat.mockResolvedValue(undefined);
     mockDeleteUserRateLimitKeys.mockResolvedValue(1);
-    mockGetTeamMemberUsage.mockResolvedValue({ consumedPoints: 400_000 });
     mockListInvitations.mockResolvedValue({ data: [] } as never);
     mockMembershipLockAssertOwned.mockResolvedValue(undefined);
     mockMembershipLockRelease.mockResolvedValue(undefined);
@@ -1434,6 +1413,6 @@ describe("POST /api/delete-account", () => {
     const soleResponse = await POST(request() as any);
     expect(soleResponse.status).toBe(200);
     expect(mockDeleteOrganization).toHaveBeenCalledWith("org_solo");
-    expect(mockAddOrgRemovedUsage).not.toHaveBeenCalled();
+    expect(mockVacateTeamSeat).not.toHaveBeenCalled();
   });
 });

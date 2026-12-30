@@ -404,6 +404,47 @@ describe("POST /api/subscription-details", () => {
     expect(mockUpdateSubscription).not.toHaveBeenCalled();
   });
 
+  it.each(["team-monthly-plan", "team-yearly-plan", "pro-monthly-plan"])(
+    "leaves a Team's seats to the seat settings when asked for %s",
+    async (plan) => {
+      mockListSubscriptions.mockResolvedValueOnce({
+        data: [
+          {
+            id: "sub_team",
+            status: "active",
+            metadata: {},
+            items: {
+              data: [
+                {
+                  id: "si_team",
+                  quantity: 5,
+                  price: {
+                    id: "price_team",
+                    lookup_key: "team-monthly-plan",
+                    recurring: { interval: "month" },
+                  },
+                },
+              ],
+            },
+          },
+        ],
+      } as never);
+
+      const { POST } = await import("../route");
+      const response = await POST(
+        makeRequest({
+          plan,
+          confirm: true,
+          ...(plan.startsWith("team") && { quantity: 2 }),
+        }),
+      );
+
+      expect(response.status).toBe(409);
+      expect(mockCreatePreview).not.toHaveBeenCalled();
+      expect(mockUpdateSubscription).not.toHaveBeenCalled();
+    },
+  );
+
   it("defaults omitted team quantity to two seats", async () => {
     const { POST } = await import("../route");
 

@@ -309,6 +309,9 @@ interface SeatPreview {
   proratedCredit: number;
   /** Withheld from the credit because removed members already used it. */
   usedSeatAllowance?: number;
+  /** Included usage of each added seat until the renewal, and after it. */
+  newSeatAllowance?: number;
+  fullSeatAllowance?: number;
   totalDue: number;
   pricePerSeat: number;
   proratedPerSeat: number;
@@ -350,6 +353,8 @@ export const ManageSeatsDialog = ({
   const maxSeats = 999;
   const minSeats = Math.max(2, totalUsedSeats);
   const usedSeatAllowance = preview?.usedSeatAllowance ?? 0;
+  const newSeatAllowance = preview?.newSeatAllowance ?? 0;
+  const fullSeatAllowance = preview?.fullSeatAllowance ?? 0;
 
   // Fetch preview when dialog opens or targetSeats changes
   useEffect(() => {
@@ -538,6 +543,20 @@ export const ManageSeatsDialog = ({
                     : `+$${(preview.proratedCredit + usedSeatAllowance).toFixed(2)}`}
                 </span>
               </div>
+              {newSeatAllowance < fullSeatAllowance && (
+                <div className="flex justify-between gap-4 text-sm">
+                  <span>
+                    Included usage per new seat
+                    <span className="block text-xs text-muted-foreground">
+                      Until the next invoice, then $
+                      {fullSeatAllowance.toFixed(2)}
+                    </span>
+                  </span>
+                  <span className="font-medium">
+                    ${newSeatAllowance.toFixed(2)}
+                  </span>
+                </div>
+              )}
               {usedSeatAllowance > 0 && (
                 <div className="flex justify-between gap-4 text-sm">
                   <span>

@@ -7,8 +7,10 @@ const ALLOWANCE = 400_000;
 /** Seats left on day 1 of the period, by the share of their allowance used. */
 const left = (...shares: number[]) =>
   shares.map((share, index) => ({
-    userId: `user_${index}`,
-    usedPoints: share * ALLOWANCE,
+    id: `seat_${index}`,
+    allocationPoints: ALLOWANCE,
+    remainingPoints: (1 - share) * ALLOWANCE,
+    refreshesAtMs: 0,
     usedUntilMs: start + DAY,
   }));
 
@@ -19,7 +21,7 @@ const reduce = (
   priceSeatReduction({
     seatsRemoved: 1,
     vacantSeats: 1,
-    removedSeats: [],
+    usedSeats: [],
     isYearly: false,
     periodStartMs: start,
     periodEndMs: start + 30 * DAY,
@@ -32,31 +34,42 @@ describe("priceSeatReduction", () => {
   it("keeps the full time-based credit for seats nobody used", () => {
     expect(reduce(3, { seatsRemoved: 3, vacantSeats: 3 })).toEqual({
       withheldShare: 0,
-      claims: [],
+      givenUp: [],
     });
   });
 
   it.each([
-    { name: "everything used", day: 3, used: 1, share: 1, settled: 360_000 },
+    { name: "everything used", day: 3, used: 1, share: 1 },
     { name: "used in line with time", day: 15, used: 0.5, share: 0 },
     // 15 of 20 days left are unused, so 5 are withheld.
     { name: "used ahead of time", day: 10, used: 0.5, share: 5 / 20 },
   ])("withholds only usage beyond the elapsed time: $name", (example) => {
-    const { withheldShare, claims } = reduce(example.day, {
-      removedSeats: left(example.used),
+    const { withheldShare, givenUp } = reduce(example.day, {
+      usedSeats: left(example.used),
     });
 
     expect(withheldShare).toBeCloseTo(example.share);
-    expect(claims).toEqual([
-      {
-        userId: "user_0",
-        usedPoints: example.used * ALLOWANCE,
-        settledPoints:
-          example.settled ??
-          Math.round((ALLOWANCE * example.share * (30 - example.day)) / 30),
-      },
-    ]);
+    expect(givenUp.map(({ id }) => id)).toEqual(["seat_0"]);
   });
+
+  it.each([
+    // Bought on day 27 for three days, so its allowance matches its price.
+    { name: "nobody used it", remaining: 40_000, share: 0 },
+    { name: "someone used it up", remaining: 0, share: 1 },
+  ])(
+    "credits a seat bought late for the time it was paid for when $name",
+    ({ remaining, share }) => {
+      const usedSeats = [
+        {
+          ...left(0)[0],
+          allocationPoints: 40_000,
+          remainingPoints: remaining,
+          usedUntilMs: start + 27 * DAY,
+        },
+      ];
+      expect(reduce(27, { usedSeats }).withheldShare).toBeCloseTo(share);
+    },
+  );
 
   it("does not let an unused seat offset a used one", () => {
     // Half the time is left. One seat earns all of it back, the other none.
@@ -64,7 +77,7 @@ describe("priceSeatReduction", () => {
       reduce(15, {
         seatsRemoved: 2,
         vacantSeats: 2,
-        removedSeats: left(1),
+        usedSeats: left(1),
       }).withheldShare,
     ).toBeCloseTo(0.5);
   });
@@ -75,7 +88,7 @@ describe("priceSeatReduction", () => {
       reduce(3, {
         seatsRemoved: 10,
         vacantSeats: 10,
-        removedSeats: left(1),
+        usedSeats: left(1),
       }).withheldShare,
     ).toBeCloseTo(0.1);
   });
@@ -87,16 +100,16 @@ describe("priceSeatReduction", () => {
     const together = reduce(8, {
       seatsRemoved: 5,
       vacantSeats,
-      removedSeats: seats,
+      usedSeats: seats,
     });
     while (vacantSeats > 0) {
-      const { withheldShare, claims } = reduce(8, {
+      const { withheldShare, givenUp } = reduce(8, {
         vacantSeats,
-        removedSeats: seats,
+        usedSeats: seats,
       });
       oneAtATime += withheldShare;
       vacantSeats -= 1;
-      seats = seats.filter(({ userId }) => userId !== claims[0]?.userId);
+      seats = seats.filter(({ id }) => id !== givenUp[0]?.id);
     }
 
     expect(together.withheldShare).toBeGreaterThan(0);
@@ -104,13 +117,13 @@ describe("priceSeatReduction", () => {
   });
 
   it("gives up the least used seats while others stay vacant", () => {
-    const { withheldShare, claims } = reduce(3, {
+    const { withheldShare, givenUp } = reduce(3, {
       seatsRemoved: 2,
       vacantSeats: 3,
-      removedSeats: left(1, 0.05),
+      usedSeats: left(1, 0.05),
     });
     expect(withheldShare).toBe(0);
-    expect(claims.map(({ userId }) => userId)).toEqual(["user_1"]);
+    expect(givenUp.map(({ id }) => id)).toEqual(["seat_1"]);
   });
 
   it.each([
@@ -125,13 +138,13 @@ describe("priceSeatReduction", () => {
     },
   ])(
     "does not charge an unpaid renewal for a member who $name",
-    ({ usedUntilMs, refreshesAtMs }) => {
+    ({ usedUntilMs, refreshesAtMs = 0 }) => {
       const [seat] = left(1);
-      const removedSeats = [{ ...seat, usedUntilMs, refreshesAtMs }];
+      const usedSeats = [{ ...seat, usedUntilMs, refreshesAtMs }];
       const renewed = {
         periodStartMs: start + 30 * DAY,
         periodEndMs: start + 60 * DAY,
-        removedSeats,
+        usedSeats,
       };
       expect(reduce(30.6, renewed).withheldShare).toBe(0);
     },
@@ -139,14 +152,14 @@ describe("priceSeatReduction", () => {
 
   it("withholds usage of a member who joined during this monthly period", () => {
     const [seat] = left(1);
-    const removedSeats = [
+    const usedSeats = [
       {
         ...seat,
         usedUntilMs: start + 20 * DAY,
         refreshesAtMs: start + 45 * DAY,
       },
     ];
-    expect(reduce(20, { removedSeats }).withheldShare).toBeCloseTo(1);
+    expect(reduce(20, { usedSeats }).withheldShare).toBeCloseTo(1);
   });
 
   describe("yearly seats", () => {
@@ -160,7 +173,7 @@ describe("priceSeatReduction", () => {
         periodEndMs: start + 365 * DAY,
         seatsRemoved,
         vacantSeats: refreshDays.length,
-        removedSeats: left(...refreshDays.map(() => 1)).map((seat, index) => {
+        usedSeats: left(...refreshDays.map(() => 1)).map((seat, index) => {
           const refreshDay = refreshDays[index];
           return {
             ...seat,
@@ -170,9 +183,7 @@ describe("priceSeatReduction", () => {
       });
 
     it("withholds at most what is left of the seat's 30-day cycle", () => {
-      const { withheldShare, claims } = yearly(40, [60]);
-      expect(withheldShare).toBeCloseTo(20 / 325);
-      expect(claims[0].settledPoints).toBe(266_667);
+      expect(yearly(40, [60]).withheldShare).toBeCloseTo(20 / 325);
     });
 
     it("prices each seat from its own cycle", () => {

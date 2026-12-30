@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { workos } from "../../workos";
 import { stripe } from "../../stripe";
-import { getTeamMemberUsage, addOrgRemovedUsage } from "@/lib/rate-limit";
+import { vacateTeamSeat } from "@/lib/rate-limit";
 import {
   acquireTeamInvitationLock,
   TeamInvitationLockUnavailableError,
@@ -264,8 +264,8 @@ export const DELETE = async (req: NextRequest) => {
       }
     }
 
-    // A seat change prices vacant seats from recorded usage, so it must not run
-    // between the removal and the record. Removing access never waits on Redis:
+    // A seat change prices vacant seats by what they have left, so it must not
+    // run between the removal and the record. Removing access never waits on Redis:
     // seat changes refuse to run while the lock is unavailable.
     const teamLock = await acquireTeamInvitationLock(organizationId).catch(
       (error) => {
@@ -280,19 +280,11 @@ export const DELETE = async (req: NextRequest) => {
       );
     }
     try {
-      // Snapshot consumed credits before deletion (bucket is still accessible)
-      const usage = await getTeamMemberUsage(membershipToDelete.userId);
-
-      // Delete the membership first — only record debt if deletion succeeds
       await workos.userManagement.deleteOrganizationMembership(membershipId);
 
-      // Record removed member's consumed credits to org counter
-      // so the next new member inherits the "used seat" debt
-      await addOrgRemovedUsage(
-        organizationId,
-        membershipToDelete.userId,
-        usage,
-      );
+      // Only a completed removal vacates the seat. The next member who takes it
+      // continues with the included usage it has left.
+      await vacateTeamSeat(organizationId, membershipToDelete.userId);
     } finally {
       await teamLock?.release().catch((error) => {
         console.error("Failed to release team lock:", error);

@@ -115,6 +115,10 @@ jest.mock("@/lib/suspensions", () => ({
     .fn<any>()
     .mockResolvedValue(undefined),
 }));
+const mockEnsureTeamSeat = jest.fn<any>().mockResolvedValue(undefined);
+jest.mock("@/lib/billing/team-seat-admission", () => ({
+  ensureTeamSeat: mockEnsureTeamSeat,
+}));
 jest.mock("@/app/posthog", () => ({
   __esModule: true,
   default: () => ({
@@ -4364,6 +4368,50 @@ describe("Agent trigger route lifecycle", () => {
   ] as const)("uses %s Agent runs on %s", (subscription, machine) => {
     expect(getAgentTriggerMachine(subscription)).toBe(machine);
   });
+});
+
+describe("Team seat before Agent dispatch", () => {
+  it.each(["/api/agent", "/api/agent-long"] as const)(
+    "%s starts nothing for someone the Team removed",
+    async (endpoint) => {
+      jest.clearAllMocks();
+      jest.spyOn(console, "warn").mockImplementation(() => {});
+      mockGetUserIDAndPro.mockResolvedValue({
+        userId: "user-removed",
+        subscription: "team",
+        organizationId: "org-team",
+      });
+      const { ChatSDKError } =
+        require("@/lib/errors") as typeof import("@/lib/errors");
+      mockEnsureTeamSeat.mockRejectedValueOnce(
+        new ChatSDKError("forbidden:chat", "No longer a member"),
+      );
+
+      const response = await createAgentTriggerPost({ endpoint })({
+        headers: new Headers(),
+        cookies: { get: () => undefined },
+        json: async () => ({
+          chatId: "test-chat",
+          messages: [
+            {
+              id: "message-1",
+              role: "user",
+              parts: [{ type: "text", text: "Explain HTTP headers." }],
+            },
+          ],
+        }),
+      } as any);
+
+      expect(response.status).toBe(403);
+      expect(mockEnsureTeamSeat).toHaveBeenCalledWith(
+        "user-removed",
+        "org-team",
+      );
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      jest.restoreAllMocks();
+    },
+  );
 });
 
 describe("regional subscription gate before Agent dispatch", () => {
