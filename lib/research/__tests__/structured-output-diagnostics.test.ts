@@ -2,11 +2,20 @@
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn() },
 }));
-import { generateText, NoOutputGeneratedError, Output } from "ai";
+import {
+  APICallError,
+  generateText,
+  NoOutputGeneratedError,
+  Output,
+  RetryError,
+} from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 import { phLogger } from "@/lib/posthog/server";
-import { readResearchStructuredOutput } from "../structured-output-diagnostics";
+import {
+  describeResearchFallbackFailure,
+  readResearchStructuredOutput,
+} from "../structured-output-diagnostics";
 
 const event = phLogger.event as jest.Mock;
 const flush = phLogger.flush as jest.Mock;
@@ -259,6 +268,130 @@ it("omits metadata that fails validation instead of forwarding it", async () => 
     configured_model_key: "model-grok-4.6",
   });
   expect(JSON.stringify(fields)).not.toMatch(/private|secret|user/);
+});
+
+describe("fallback failure summary", () => {
+  const apiError = (fields: object = {}) =>
+    new APICallError({
+      message: "private message",
+      url: "https://private.example",
+      requestBodyValues: { prompt: "private" },
+      responseBody: "private body",
+      ...fields,
+    });
+  const retryError = (errors: unknown[], reason = "maxRetriesExceeded") =>
+    new RetryError({
+      message: "private retry message",
+      reason: reason as RetryError["reason"],
+      errors,
+    });
+  const throwingGetter = (target: object, key: string) =>
+    Object.defineProperty(target, key, {
+      get() {
+        throw new Error("private getter");
+      },
+    });
+
+  it("reads the code of an error carried by an HTTP 200 response", () => {
+    const error = apiError({
+      statusCode: 200,
+      data: { code: 502, metadata: { provider_name: "Amazon Bedrock" } },
+    });
+    expect(describeResearchFallbackFailure("synthesis", error)).toEqual({
+      diagnostic_version: 1,
+      operation: "synthesis",
+      retry_reason: "none",
+      attempts: [
+        {
+          api_call_error: true,
+          http_status: 200,
+          retryable: false,
+          provider_error_code: 502,
+          upstream_is_bedrock: true,
+        },
+      ],
+    });
+  });
+
+  it("keeps only the first and last of several attempts", () => {
+    const error = retryError(
+      [429, 500, 403].map((statusCode) => apiError({ statusCode })),
+      "errorNotRetryable",
+    );
+    expect(describeResearchFallbackFailure("profile", error)).toMatchObject({
+      retry_reason: "errorNotRetryable",
+      attempts: [{ http_status: 429 }, { http_status: 403 }],
+    });
+  });
+
+  it("drops values outside the closed fields", () => {
+    const error = retryError(
+      [
+        apiError({
+          statusCode: "429 private",
+          isRetryable: "private",
+          data: {
+            error: {
+              code: "private",
+              type: "private",
+              metadata: { provider_name: "private", raw: "private" },
+            },
+          },
+        }),
+        apiError({ statusCode: 4_290, data: { error: { code: 1e9 } } }),
+      ],
+      "private reason",
+    );
+    expect(describeResearchFallbackFailure("profile", error)).toEqual({
+      diagnostic_version: 1,
+      operation: "profile",
+      retry_reason: "unavailable",
+      attempts: [
+        { api_call_error: true, upstream_is_bedrock: false },
+        { api_call_error: true, retryable: true },
+      ],
+    });
+  });
+
+  it.each([
+    ["an empty retry list", retryError([]), "maxRetriesExceeded", []],
+    ["undefined", undefined, "none", [{ api_call_error: false }]],
+    ["a string", "private", "none", [{ api_call_error: false }]],
+    [
+      "a throwing marker check",
+      new Proxy(new Error("private"), {
+        has() {
+          throw new Error("private marker");
+        },
+      }),
+      "none",
+      [{ api_call_error: false }],
+    ],
+    [
+      "throwing attempt fields",
+      retryError([
+        throwingGetter(
+          throwingGetter(apiError({ isRetryable: true }), "statusCode"),
+          "data",
+        ),
+      ]),
+      "maxRetriesExceeded",
+      [{ api_call_error: true, retryable: true }],
+    ],
+    [
+      "throwing retry fields",
+      throwingGetter(throwingGetter(retryError([]), "errors"), "reason"),
+      "unavailable",
+      [],
+    ],
+  ])("tolerates %s", (_label, error, retryReason, attempts) => {
+    expect(describeResearchFallbackFailure("profile", error)).toEqual({
+      diagnostic_version: 1,
+      operation: "profile",
+      retry_reason: retryReason,
+      attempts,
+    });
+  });
 });
 
 describe("bounded flush", () => {

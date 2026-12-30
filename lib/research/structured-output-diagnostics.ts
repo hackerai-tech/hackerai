@@ -1,4 +1,9 @@
-import { NoObjectGeneratedError, NoOutputGeneratedError } from "ai";
+import {
+  APICallError,
+  NoObjectGeneratedError,
+  NoOutputGeneratedError,
+  RetryError,
+} from "ai";
 import { phLogger } from "@/lib/posthog/server";
 import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { USER_RESEARCH_MODEL_KEY } from "@/lib/research/user-research";
@@ -83,6 +88,78 @@ const withDefinedValues = (fields: Record<string, unknown>) =>
   Object.fromEntries(
     Object.entries(fields).filter(([, value]) => value !== undefined),
   );
+
+const RETRY_REASONS = new Set<unknown>([
+  "maxRetriesExceeded",
+  "errorNotRetryable",
+  "abort",
+]);
+
+const readPath = (value: unknown, ...keys: string[]): unknown =>
+  readSafely(() =>
+    keys.reduce<unknown>(
+      (current, key) =>
+        (current as Record<string, unknown> | null | undefined)?.[key],
+      value,
+    ),
+  );
+
+const httpStatus = (value: unknown) =>
+  Number.isInteger(value) && (value as number) >= 100 && (value as number) < 600
+    ? (value as number)
+    : undefined;
+
+const describeAttempt = (error: unknown) => {
+  if (readSafely(() => APICallError.isInstance(error)) !== true) {
+    return { api_call_error: false };
+  }
+  const retryable = readPath(error, "isRetryable");
+  // The OpenRouter adapter nests HTTP failures under data.error, but sets data
+  // to the error itself when an HTTP 200 response carries one.
+  const providerError =
+    readPath(error, "data", "error") ?? readPath(error, "data");
+  const providerName = readPath(providerError, "metadata", "provider_name");
+  return withDefinedValues({
+    api_call_error: true,
+    http_status: httpStatus(readPath(error, "statusCode")),
+    retryable: typeof retryable === "boolean" ? retryable : undefined,
+    // OpenRouter's numeric codes are HTTP statuses; string codes are dropped.
+    provider_error_code: httpStatus(readPath(providerError, "code")),
+    upstream_is_bedrock:
+      typeof providerName === "string"
+        ? providerName === "Amazon Bedrock"
+        : undefined,
+  });
+};
+
+/**
+ * Content-free summary of a thrown Bedrock fallback: the SDK retry reason and
+ * its first and last attempts. Observational only; it must not feed retries,
+ * refusal handling, or the error.
+ */
+export const describeResearchFallbackFailure = (
+  operation: ResearchStructuredOutputOperation,
+  error: unknown,
+) => {
+  const retried = readSafely(() => RetryError.isInstance(error)) === true;
+  const reason = readPath(error, "reason");
+  const attempts = readSafely(() => {
+    if (!retried) return [error];
+    const { errors } = error as RetryError;
+    if (!Array.isArray(errors) || errors.length === 0) return [];
+    return errors.length > 1 ? [errors[0], errors.at(-1)] : [errors[0]];
+  }) as unknown[] | undefined;
+  return {
+    diagnostic_version: 1,
+    operation,
+    retry_reason: !retried
+      ? "none"
+      : RETRY_REASONS.has(reason)
+        ? reason
+        : "unavailable",
+    attempts: (attempts ?? []).map(describeAttempt),
+  };
+};
 
 // Every property is rebuilt from a closed set or a validated scalar. Never
 // spread the result, error, response, or provider metadata: they can carry

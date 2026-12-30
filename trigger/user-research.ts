@@ -36,6 +36,7 @@ import {
   type ResearchRunFailureReason,
 } from "@/lib/research/user-research";
 import {
+  describeResearchFallbackFailure,
   isResearchContentFilterRefusal,
   readResearchStructuredOutput,
   type ResearchModelKey,
@@ -81,7 +82,19 @@ const generateWithBedrockFallback = async <T>(
       operation,
       contentFilter: isResearchContentFilterRefusal(error),
     });
-    return generate(BEDROCK_RESEARCH_ROUTE);
+    try {
+      return await generate(BEDROCK_RESEARCH_ROUTE);
+    } catch (fallbackError) {
+      try {
+        triggerLogger.warn(
+          "[user-research] Bedrock fallback failed",
+          describeResearchFallbackFailure(operation, fallbackError),
+        );
+      } catch {
+        // Diagnostics must not replace the fallback failure.
+      }
+      throw fallbackError;
+    }
   }
 };
 const PROFILE_MAX_ATTEMPTS = 2;

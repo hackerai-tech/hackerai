@@ -19,7 +19,13 @@ jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn() },
 }));
 import { logger as triggerLogger } from "@trigger.dev/sdk";
-import { generateText, NoOutputGeneratedError, Output } from "ai";
+import {
+  APICallError,
+  generateText,
+  NoOutputGeneratedError,
+  Output,
+  RetryError,
+} from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { mockMutation, mockQuery } from "@/__mocks__/convex/browser";
 import { myProvider } from "@/lib/ai/providers";
@@ -42,8 +48,14 @@ const child = analyzeUserResearchProfile as unknown as {
 const parent = pmUserResearch as unknown as {
   run: (payload: object, options: object) => Promise<any>;
 };
-// Routes one research call through the installed SDK with an in-memory model
-// whose final step stops without text (for length by default), so
+// Routes one research call through the installed SDK with an in-memory model.
+const useModelOnce = (model: MockLanguageModelV3) => {
+  (generateText as jest.Mock).mockImplementationOnce(actualAi.generateText);
+  (Output.object as jest.Mock).mockImplementationOnce(actualAi.Output.object);
+  (myProvider.languageModel as jest.Mock).mockReturnValueOnce(model);
+  return model;
+};
+// The model's final step stops without text (for length by default), so
 // result.output throws.
 const useNoOutputModelOnce = (
   finishReason: "length" | "content-filter" = "length",
@@ -70,10 +82,7 @@ const useNoOutputModelOnce = (
       },
     },
   });
-  (generateText as jest.Mock).mockImplementationOnce(actualAi.generateText);
-  (Output.object as jest.Mock).mockImplementationOnce(actualAi.Output.object);
-  (myProvider.languageModel as jest.Mock).mockReturnValueOnce(model);
-  return model;
+  return useModelOnce(model);
 };
 // The xAI route and its Bedrock fallback both return the same response.
 const useNoOutputModel = (
@@ -337,6 +346,15 @@ it("reports a synthesis with no structured output and keeps the run failed", asy
       finish_reason: "length",
     }),
   );
+  expect(triggerLogger.warn).toHaveBeenLastCalledWith(
+    "[user-research] Bedrock fallback failed",
+    {
+      diagnostic_version: 1,
+      operation: "synthesis",
+      retry_reason: "none",
+      attempts: [{ api_call_error: false }],
+    },
+  );
   const mutationArgs = mockMutation.mock.calls.map(([, args]) => args);
   expect(mutationArgs).not.toContainEqual(
     expect.objectContaining({ report: expect.anything() }),
@@ -560,6 +578,96 @@ describe("model content-filter exclusions", () => {
       { operation: "profile", contentFilter: true },
     );
   });
+
+  it.each([false, true])(
+    "summarizes a thrown Bedrock fallback and rethrows it unchanged (logger throws: %s)",
+    async (loggerThrows) => {
+      mockProfileEvidence();
+      const canary = "syntheticPrivateCanary7f3a";
+      const rejection = (statusCode: number, metadata?: object) =>
+        new APICallError({
+          message: canary,
+          url: `https://${canary}.example`,
+          requestBodyValues: { prompt: canary },
+          statusCode,
+          // Zero delay keeps the SDK's real retry immediate.
+          responseHeaders: { "retry-after-ms": "0", "x-request-id": canary },
+          responseBody: canary,
+          data: {
+            error: {
+              code: statusCode,
+              message: canary,
+              type: canary,
+              metadata,
+            },
+          },
+        });
+      const rejections = [
+        rejection(429, { provider_name: "Amazon Bedrock", raw: canary }),
+        rejection(403),
+      ];
+      const xaiModel = useNoOutputModelOnce("content-filter");
+      const bedrockModel = useModelOnce(
+        new MockLanguageModelV3({
+          doGenerate: async () => {
+            throw rejections.shift();
+          },
+        }),
+      );
+      const warn = triggerLogger.warn as jest.Mock;
+      warn.mockImplementationOnce(() => {});
+      if (loggerThrows) {
+        warn.mockImplementationOnce(() => {
+          throw new Error("log transport failed");
+        });
+      }
+
+      const thrown = await child
+        .run(workerPayload, taskOptions)
+        .catch((error: unknown) => error);
+
+      const sdkError = await (
+        generateText as jest.Mock
+      ).mock.results[1].value.catch((error: unknown) => error);
+      expect(RetryError.isInstance(sdkError)).toBe(true);
+      expect(thrown).toBe(sdkError);
+      expect(warn.mock.calls).toEqual([
+        [
+          "User research retrying on Amazon Bedrock",
+          { operation: "profile", contentFilter: true },
+        ],
+        [
+          "[user-research] Bedrock fallback failed",
+          {
+            diagnostic_version: 1,
+            operation: "profile",
+            // The SDK reports exhaustion even when the last error is final.
+            retry_reason: "maxRetriesExceeded",
+            attempts: [
+              {
+                api_call_error: true,
+                http_status: 429,
+                retryable: true,
+                provider_error_code: 429,
+                upstream_is_bedrock: true,
+              },
+              {
+                api_call_error: true,
+                http_status: 403,
+                retryable: false,
+                provider_error_code: 403,
+              },
+            ],
+          },
+        ],
+      ]);
+      expect(JSON.stringify(warn.mock.calls)).not.toContain(canary);
+      expect(generateText).toHaveBeenCalledTimes(2);
+      expect(xaiModel.doGenerateCalls).toHaveLength(1);
+      expect(bedrockModel.doGenerateCalls).toHaveLength(2);
+      expect(mockMutation).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ["refusal text", "I can't help with that."],
