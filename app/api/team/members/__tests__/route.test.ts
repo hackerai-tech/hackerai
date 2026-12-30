@@ -12,6 +12,10 @@ const mockGetInvitation = jest.fn();
 const mockRevokeInvitation = jest.fn();
 const mockListSubscriptions = jest.fn();
 const mockRetrievePrice = jest.fn();
+const mockGetTeamMemberUsage = jest.fn();
+const mockAddOrgRemovedUsage = jest.fn();
+const mockAcquireTeamLock = jest.fn();
+const mockReleaseTeamLock = jest.fn();
 
 // Jest maps @workos-inc/node to an app mock; use the installed SDK paginator so
 // fixtures follow its real page traversal (and its `limit` short-circuit).
@@ -88,9 +92,17 @@ jest.mock("../../../stripe", () => ({
 }));
 
 jest.mock("@/lib/rate-limit", () => ({
-  getTeamMemberConsumed: jest.fn(),
-  addOrgRemovedUsage: jest.fn(),
+  getTeamMemberUsage: mockGetTeamMemberUsage,
+  addOrgRemovedUsage: mockAddOrgRemovedUsage,
 }));
+
+jest.mock("@/lib/billing/team-invitation-lock", () => {
+  class TeamInvitationLockUnavailableError extends Error {}
+  return {
+    acquireTeamInvitationLock: mockAcquireTeamLock,
+    TeamInvitationLockUnavailableError,
+  };
+});
 
 function makeRequest(id = "membership_or_invitation_id") {
   return { url: `https://hackerai.example/api/team/members?id=${id}` } as any;
@@ -195,6 +207,11 @@ describe("GET /api/team/members", () => {
 describe("DELETE /api/team/members", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockAcquireTeamLock.mockResolvedValue({
+      release: mockReleaseTeamLock,
+    } as never);
+    mockReleaseTeamLock.mockResolvedValue(undefined as never);
+    mockAddOrgRemovedUsage.mockResolvedValue(undefined as never);
     mockRequireTeamOrg.mockResolvedValue({
       ok: true,
       userId: "user_admin",
@@ -347,6 +364,74 @@ describe("DELETE /api/team/members", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  describe("used-seat recording", () => {
+    const usage = { consumedPoints: 350_000 };
+    let steps: string[];
+
+    beforeEach(() => {
+      steps = [];
+      const record = (step: string, result?: unknown) => async () => {
+        steps.push(step);
+        return result;
+      };
+      mockGetOrganizationMembership.mockResolvedValue(
+        membership("user_a", "member") as never,
+      );
+      mockListOrganizationMemberships.mockImplementation(
+        workosList([
+          [membership("user_admin", "admin"), membership("user_a", "member")],
+        ]) as never,
+      );
+      mockGetTeamMemberUsage.mockImplementation(record("snapshot", usage));
+      mockDeleteOrganizationMembership.mockImplementation(record("remove"));
+      mockAddOrgRemovedUsage.mockImplementation(record("record"));
+      mockReleaseTeamLock.mockImplementation(record("release"));
+    });
+
+    afterEach(() => {
+      mockDeleteOrganizationMembership.mockReset();
+    });
+
+    it("records the departed member's usage before a seat change can run", async () => {
+      const { DELETE } = await import("../route");
+      const response = await DELETE(makeRequest("membership_user_a"));
+
+      expect(response.status).toBe(200);
+      expect(mockGetTeamMemberUsage).toHaveBeenCalledWith("user_a");
+      expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith(
+        "org_team",
+        "user_a",
+        usage,
+      );
+      expect(steps).toEqual(["snapshot", "remove", "record", "release"]);
+    });
+
+    it("keeps the member while another team change is in progress", async () => {
+      mockAcquireTeamLock.mockResolvedValue(null as never);
+
+      const { DELETE } = await import("../route");
+      const response = await DELETE(makeRequest("membership_user_a"));
+
+      expect(response.status).toBe(409);
+      expect(steps).toEqual([]);
+    });
+
+    it("still removes access when the lock service is down", async () => {
+      const { TeamInvitationLockUnavailableError } = jest.requireMock(
+        "@/lib/billing/team-invitation-lock",
+      ) as { TeamInvitationLockUnavailableError: new () => Error };
+      mockAcquireTeamLock.mockRejectedValue(
+        new TeamInvitationLockUnavailableError() as never,
+      );
+
+      const { DELETE } = await import("../route");
+      const response = await DELETE(makeRequest("membership_user_a"));
+
+      expect(response.status).toBe(200);
+      expect(steps).toEqual(["snapshot", "remove", "record"]);
+    });
   });
 
   describe("last-admin protection", () => {

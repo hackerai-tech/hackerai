@@ -2884,6 +2884,12 @@ const TEAM_CREDITS = MONTHLY_CREDITS["team"] ?? 0;
 /** Redis key for accumulated removed-member usage per org. */
 const orgRemovedUsageKey = (orgId: string) => `team:removed_usage:${orgId}`;
 
+/**
+ * Redis hash with what each member used themselves, by user, to price the seat
+ * they left. The counter above is the total the next new member inherits.
+ */
+const orgRemovedSeatsKey = (orgId: string) => `team:removed_seats:${orgId}`;
+
 /** Redis key recording the latest paid renewal that cleared org seat debt. */
 const orgRemovedUsageResetKey = (orgId: string) =>
   `team:removed_usage_reset:${orgId}`;
@@ -2892,30 +2898,38 @@ const orgRemovedUsageResetKey = (orgId: string) =>
 const debtAppliedKey = (orgId: string, userId: string) =>
   `team:debt_applied:${orgId}:${userId}`;
 
+export type TeamMemberUsage = {
+  consumedPoints: number;
+  /** When a timer refreshes this usage. Absent if a paid renewal does. */
+  refreshesAtMs?: number;
+  /** End of the paid period this usage belongs to, when the bucket has one. */
+  periodEndMs?: number;
+};
+
 /**
  * Get how many points a team member has consumed from their current cycle
  * bucket without mutating Redis. Respects expired annual timer refills so
  * usage from a finished cycle is never carried onto a replacement seat.
- * Returns 0 if no bucket exists.
+ * Returns 0 points if no bucket exists.
  */
-export const getTeamMemberConsumed = async (
+export const getTeamMemberUsage = async (
   userId: string,
   nowMs: number = Date.now(),
-): Promise<number> => {
+): Promise<TeamMemberUsage> => {
   const redis = createRedisClient();
-  if (!redis) return 0;
+  if (!redis) return { consumedPoints: 0 };
 
   try {
     const bucket = await redis.hgetall<Record<string, unknown>>(
       getMonthlyBucketKey(userId, "team"),
     );
     if (!bucket || bucket.tokens === undefined || bucket.tokens === null) {
-      return 0;
+      return { consumedPoints: 0 };
     }
 
     const rawTokens = Number(bucket.tokens);
     if (!Number.isFinite(rawTokens)) {
-      return 0;
+      return { consumedPoints: 0 };
     }
 
     const held = bucket.billingTransitionType === "payment_failed";
@@ -2932,54 +2946,269 @@ export const getTeamMemberConsumed = async (
     const periodEnd = Number(bucket.billingPeriodEndMs);
     const hasPeriodEnd = Number.isFinite(periodEnd) && periodEnd > 0;
     const refilledAt = Number(bucket.refilledAt);
-
     // Annual and timer-based buckets refill after 30 days without a webhook.
-    if (
-      !held &&
-      !hasPeriodEnd &&
-      Number.isFinite(refilledAt) &&
-      nowMs >= refilledAt + THIRTY_DAYS_MS
-    ) {
-      return 0;
+    const refreshesAtMs =
+      !hasPeriodEnd && Number.isFinite(refilledAt)
+        ? refilledAt + THIRTY_DAYS_MS
+        : undefined;
+    if (!held && refreshesAtMs !== undefined && nowMs >= refreshesAtMs) {
+      return { consumedPoints: 0 };
     }
 
-    return Math.max(0, allocation - tokens);
+    return {
+      consumedPoints: Math.max(0, allocation - tokens),
+      ...(refreshesAtMs !== undefined && { refreshesAtMs }),
+      ...(hasPeriodEnd && { periodEndMs: periodEnd }),
+    };
   } catch (error) {
-    console.error(`[getTeamMemberConsumed] Failed for user ${userId}:`, error);
-    return 0;
+    console.error(`[getTeamMemberUsage] Failed for user ${userId}:`, error);
+    return { consumedPoints: 0 };
   }
 };
 
+/** How a member's record is stored in `orgRemovedSeatsKey`. */
+type RemovedSeatRecord = {
+  /** Usage in their bucket that the counter already includes. */
+  points: number;
+  /**
+   * Usage in their bucket that no seat credit may be reduced for: they
+   * inherited it, or a new member or a seat reduction already took it over.
+   */
+  cleared: number;
+  /** 0 when only a paid renewal refreshes it. */
+  refreshesAtMs: number;
+  /** When they left, or when the paid period they used it in ended. */
+  usedUntilMs: number;
+  /** Set while their seat is given up: usage put back into their bucket. */
+  returned?: number;
+};
+
+// The bucket survives removal, so a member who returns and leaves again in the
+// same cycle reports the earlier usage too. Count only what they added since.
+const ADD_ORG_REMOVED_USAGE_SCRIPT = `
+local debtKey = KEYS[1]
+local seatsKey = KEYS[2]
+local userId = ARGV[1]
+local points = tonumber(ARGV[2])
+local refreshesAtMs = tonumber(ARGV[3])
+local usedUntilMs = tonumber(ARGV[4])
+local ttl = tonumber(ARGV[5])
+local recordId = ARGV[6]
+
+local raw = redis.call("HGET", seatsKey, userId)
+local prior = raw and cjson.decode(raw)
+local counted, cleared = 0, 0
+if prior and prior.refreshesAtMs == refreshesAtMs then
+  counted = math.min(points, prior.points)
+  cleared = math.min(points, prior.cleared)
+end
+if recordId ~= userId then redis.call("HDEL", seatsKey, userId) end
+redis.call("HSET", seatsKey, recordId, cjson.encode({
+  points = points,
+  cleared = cleared,
+  refreshesAtMs = refreshesAtMs,
+  usedUntilMs = usedUntilMs
+}))
+redis.call("EXPIRE", seatsKey, ttl)
+
+local debt = redis.call("INCRBY", debtKey, points - counted)
+if redis.call("TTL", debtKey) < 0 then
+  redis.call("EXPIRE", debtKey, ttl)
+end
+return debt
+`;
+
 /**
- * Add a removed member's consumed credits to the org-level counter.
- * Called when a team member is removed so the next new member inherits the debt.
+ * Record what a removed member used, so the next new member inherits it and a
+ * seat reduction does not credit it. A deleted account's record moves to an
+ * anonymous `recordId`, which must be unique.
  */
 export const addOrgRemovedUsage = async (
   orgId: string,
-  points: number,
+  userId: string,
+  { consumedPoints, refreshesAtMs, periodEndMs }: TeamMemberUsage,
+  recordId: string = userId,
 ): Promise<void> => {
-  if (points <= 0) return;
+  if (consumedPoints <= 0) return;
 
   const redis = createRedisClient();
   if (!redis) return;
 
-  const key = orgRemovedUsageKey(orgId);
-
   try {
-    await redis.incrby(key, points);
-    // Ensure TTL is set (idempotent — only sets if no TTL exists)
-    const ttl = await redis.ttl(key);
-    if (ttl < 0) {
-      await redis.expire(key, THIRTY_DAYS_SECONDS);
-    }
+    await redis.eval(
+      ADD_ORG_REMOVED_USAGE_SCRIPT,
+      [orgRemovedUsageKey(orgId), orgRemovedSeatsKey(orgId)],
+      [
+        userId,
+        consumedPoints,
+        refreshesAtMs ?? 0,
+        Math.min(Date.now(), periodEndMs ?? Infinity),
+        THIRTY_DAYS_SECONDS,
+        recordId,
+      ],
+    );
   } catch (error) {
     console.error(`[addOrgRemovedUsage] Failed for org ${orgId}:`, error);
   }
 };
 
+/** What a departed member used themselves on a seat that is still paid for. */
+export type RemovedSeatUsage = {
+  userId: string;
+  usedPoints: number;
+  usedUntilMs: number;
+  refreshesAtMs?: number;
+};
+
+/**
+ * Usage departed members left on seats that no reduction has given up yet.
+ * Throws when Redis cannot answer, so used seats are never priced as unused.
+ */
+export const getOrgRemovedSeats = async (
+  orgId: string,
+): Promise<RemovedSeatUsage[]> => {
+  const redis = createRedisClient();
+  if (!redis) return [];
+
+  const records = await redis.hgetall<Record<string, RemovedSeatRecord>>(
+    orgRemovedSeatsKey(orgId),
+  );
+  return Object.entries(records ?? {})
+    .filter(([, { points, cleared }]) => points > cleared)
+    .map(([userId, { points, cleared, usedUntilMs, refreshesAtMs }]) => ({
+      userId,
+      usedPoints: points - cleared,
+      usedUntilMs,
+      ...(refreshesAtMs > 0 && { refreshesAtMs }),
+    }));
+};
+
+/** A departed member's seat being given up, and the usage its price covers. */
+export type RemovedSeatClaim = {
+  userId: string;
+  /** Must still match the record, or the reduction was priced on old usage. */
+  usedPoints: number;
+  /** Usage paid for by reducing the credit, beyond the time already elapsed. */
+  settledPoints: number;
+};
+
+// Giving up a seat settles its usage: the time already elapsed and the reduced
+// credit paid for it, so no new member inherits it. The part the credit paid
+// for returns to the departed member's own allowance. Without that, buying a
+// seat back for them would charge for an allowance they cannot use.
+const CLAIM_REMOVED_SEATS_SCRIPT = `
+local debtKey = KEYS[1]
+local seatsKey = KEYS[2]
+local claims = cjson.decode(ARGV[1])
+local tierMax = tonumber(ARGV[2])
+local seats = {}
+local used = 0
+for i, claim in ipairs(claims) do
+  local raw = redis.call("HGET", seatsKey, claim.userId)
+  local seat = raw and cjson.decode(raw)
+  if not seat or seat.points - seat.cleared ~= claim.usedPoints then
+    return 0
+  end
+  seats[i] = seat
+  used = used + claim.usedPoints
+end
+for i, claim in ipairs(claims) do
+  local seat = seats[i]
+  local bucketKey = KEYS[2 + i]
+  local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation")) or tierMax
+  local tokens = tonumber(redis.call("HGET", bucketKey, "tokens")) or allocation
+  seat.returned = math.max(0, math.min(allocation - tokens, claim.settledPoints))
+  if seat.returned > 0 then
+    redis.call("HSET", bucketKey, "tokens", tokens + seat.returned)
+  end
+  seat.points = seat.points - seat.returned
+  seat.cleared = seat.points
+  redis.call("HSET", seatsKey, claim.userId, cjson.encode(seat))
+end
+local debt = math.max(0, tonumber(redis.call("GET", debtKey)) or 0)
+if debt > 0 then
+  redis.call("DECRBY", debtKey, math.min(debt, used))
+end
+return 1
+`;
+
+const removedSeatClaimKeys = (orgId: string, claims: RemovedSeatClaim[]) => [
+  orgRemovedUsageKey(orgId),
+  orgRemovedSeatsKey(orgId),
+  ...claims.map(({ userId }) => getMonthlyBucketKey(userId, "team")),
+];
+
+/**
+ * Give up departed members' seats before Stripe reduces the quantity, so an
+ * unknown Stripe outcome can never deduct the same usage twice. Returns false,
+ * changing nothing, when a record changed after the reduction was priced.
+ */
+export const claimOrgRemovedSeats = async (
+  orgId: string,
+  claims: RemovedSeatClaim[],
+): Promise<boolean> => {
+  if (claims.length === 0) return true;
+
+  const redis = createRedisClient();
+  if (!redis) return true;
+
+  const claimed = await redis.eval<[string, number], number>(
+    CLAIM_REMOVED_SEATS_SCRIPT,
+    removedSeatClaimKeys(orgId, claims),
+    [JSON.stringify(claims), TEAM_CREDITS],
+  );
+  return claimed === 1;
+};
+
+const RELEASE_REMOVED_SEATS_SCRIPT = `
+local debtKey = KEYS[1]
+local seatsKey = KEYS[2]
+local restored = 0
+for i, claim in ipairs(cjson.decode(ARGV[1])) do
+  local raw = redis.call("HGET", seatsKey, claim.userId)
+  local seat = raw and cjson.decode(raw)
+  if seat and seat.returned then
+    if seat.returned > 0 then
+      local tokens = tonumber(redis.call("HGET", KEYS[2 + i], "tokens")) or 0
+      redis.call("HSET", KEYS[2 + i], "tokens", math.max(0, tokens - seat.returned))
+    end
+    seat.points = seat.points + seat.returned
+    seat.cleared = seat.points - claim.usedPoints
+    seat.returned = nil
+    redis.call("HSET", seatsKey, claim.userId, cjson.encode(seat))
+    restored = restored + claim.usedPoints
+  end
+end
+if restored > 0 then
+  redis.call("INCRBY", debtKey, restored)
+  if redis.call("TTL", debtKey) < 0 then
+    redis.call("EXPIRE", debtKey, tonumber(ARGV[2]))
+  end
+end
+return restored
+`;
+
+/** Undo a claim once Stripe has definitely rejected the seat reduction. */
+export const releaseOrgRemovedSeats = async (
+  orgId: string,
+  claims: RemovedSeatClaim[],
+): Promise<void> => {
+  if (claims.length === 0) return;
+
+  const redis = createRedisClient();
+  if (!redis) return;
+
+  await redis.eval(
+    RELEASE_REMOVED_SEATS_SCRIPT,
+    removedSeatClaimKeys(orgId, claims),
+    [JSON.stringify(claims), THIRTY_DAYS_SECONDS],
+  );
+};
+
 const CLEAR_ORG_REMOVED_USAGE_SCRIPT = `
 local debtKey = KEYS[1]
 local stateKey = KEYS[2]
+local seatsKey = KEYS[3]
 local transitionAtMs = tonumber(ARGV[1])
 local subscriptionId = ARGV[2]
 local invoiceId = ARGV[3]
@@ -2996,7 +3225,7 @@ if existingTransitionAtMs and existingTransitionAtMs >= transitionAtMs then
   return 0
 end
 
-redis.call("DEL", debtKey)
+redis.call("DEL", debtKey, seatsKey)
 redis.call(
   "HSET",
   stateKey,
@@ -3030,7 +3259,11 @@ export const clearOrgRemovedUsage = async (
 
   const outcomeCode = await redis.eval<[number, string, string], number>(
     CLEAR_ORG_REMOVED_USAGE_SCRIPT,
-    [orgRemovedUsageKey(orgId), orgRemovedUsageResetKey(orgId)],
+    [
+      orgRemovedUsageKey(orgId),
+      orgRemovedUsageResetKey(orgId),
+      orgRemovedSeatsKey(orgId),
+    ],
     [transitionAtMs, transition.subscriptionId, transition.invoiceId],
   );
 
@@ -3045,9 +3278,12 @@ const APPLY_TEAM_SEAT_DEBT_SCRIPT = `
 local bucketKey = KEYS[1]
 local debtKey = KEYS[2]
 local flagKey = KEYS[3]
+local seatsKey = KEYS[4]
 local tierMax = tonumber(ARGV[1])
 local now = tonumber(ARGV[2])
 local ttl = tonumber(ARGV[3])
+local userId = ARGV[4]
+local interval = tonumber(ARGV[5])
 if redis.call("EXISTS", flagKey) == 1 then return 0 end
 
 local allocation = tonumber(redis.call("HGET", bucketKey, "cycleAllocation")) or tierMax
@@ -3060,6 +3296,41 @@ if debit > 0 then
   redis.call("HSET", bucketKey, "tokens", tokens - debit)
   redis.call("HSETNX", bucketKey, "refilledAt", now)
   redis.call("DECRBY", debtKey, debit)
+end
+
+-- The new member fills one vacant seat: take it to be the most used one. What
+-- they inherit beyond that came from the next ones, so it is not priced again.
+local open = {}
+local entries = redis.call("HGETALL", seatsKey)
+for i = 1, #entries, 2 do
+  local seat = cjson.decode(entries[i + 1])
+  local used = seat.points - seat.cleared
+  if used > 0 then
+    open[#open + 1] = { userId = entries[i], seat = seat, used = used }
+  end
+end
+table.sort(open, function(a, b) return a.used > b.used end)
+local inherited = debit
+for i, entry in ipairs(open) do
+  if i > 1 and inherited <= 0 then break end
+  local taken = i == 1 and entry.used or math.min(inherited, entry.used)
+  entry.seat.cleared = entry.seat.cleared + taken
+  inherited = inherited - taken
+  redis.call("HSET", seatsKey, entry.userId, cjson.encode(entry.seat))
+end
+-- If they leave, their seat is priced without what they inherited here.
+if debit > 0 then
+  local refreshesAtMs = 0
+  if not redis.call("HGET", bucketKey, "billingPeriodEndMs") then
+    refreshesAtMs = tonumber(redis.call("HGET", bucketKey, "refilledAt")) + interval
+  end
+  redis.call("HSET", seatsKey, userId, cjson.encode({
+    points = 0,
+    cleared = debit,
+    refreshesAtMs = refreshesAtMs,
+    usedUntilMs = 0
+  }))
+  redis.call("EXPIRE", seatsKey, ttl)
 end
 redis.call("SET", flagKey, "1", "EX", ttl)
 return debit
@@ -3083,8 +3354,9 @@ export const applyTeamSeatDebt = async (
       getMonthlyBucketKey(userId, "team"),
       orgRemovedUsageKey(orgId),
       debtAppliedKey(orgId, userId),
+      orgRemovedSeatsKey(orgId),
     ],
-    [TEAM_CREDITS, Date.now(), THIRTY_DAYS_SECONDS],
+    [TEAM_CREDITS, Date.now(), THIRTY_DAYS_SECONDS, userId, THIRTY_DAYS_MS],
   );
 };
 

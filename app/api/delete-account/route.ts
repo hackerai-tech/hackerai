@@ -5,7 +5,7 @@ import { getUserIDWithFreshLoginContext } from "@/lib/auth/get-user-id";
 import {
   addOrgRemovedUsage,
   deleteUserRateLimitKeys,
-  getTeamMemberConsumed,
+  getTeamMemberUsage,
 } from "@/lib/rate-limit/token-bucket";
 import { ChatSDKError } from "@/lib/errors";
 import { getConvexClient } from "@/lib/db/convex-client";
@@ -551,11 +551,15 @@ export const POST = async (req: NextRequest) => {
           const orgId = membership.organizationId;
 
           if (!deleteOrganization) {
-            const consumed = await getTeamMemberConsumed(userId);
+            const usage = await getTeamMemberUsage(userId);
             await removeMembership(membership);
-            if (consumed > 0) {
-              await addOrgRemovedUsage(orgId, consumed);
-            }
+            // The seat outlives the account, so do not keep the user's ID.
+            await addOrgRemovedUsage(
+              orgId,
+              userId,
+              usage,
+              `deleted:${crypto.randomUUID()}`,
+            );
             return;
           }
 

@@ -5,7 +5,7 @@ import { getUserIDWithFreshLoginContext } from "@/lib/auth/get-user-id";
 import {
   addOrgRemovedUsage,
   deleteUserRateLimitKeys,
-  getTeamMemberConsumed,
+  getTeamMemberUsage,
 } from "@/lib/rate-limit/token-bucket";
 import { stripe } from "../../stripe";
 import { workos } from "../../workos";
@@ -45,7 +45,7 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 jest.mock("@/lib/rate-limit/token-bucket", () => ({
   addOrgRemovedUsage: jest.fn(),
   deleteUserRateLimitKeys: jest.fn(),
-  getTeamMemberConsumed: jest.fn(),
+  getTeamMemberUsage: jest.fn(),
 }));
 
 jest.mock("@/lib/db/convex-client", () => ({
@@ -158,8 +158,8 @@ const mockDeleteUserRateLimitKeys =
   deleteUserRateLimitKeys as jest.MockedFunction<
     typeof deleteUserRateLimitKeys
   >;
-const mockGetTeamMemberConsumed = getTeamMemberConsumed as jest.MockedFunction<
-  typeof getTeamMemberConsumed
+const mockGetTeamMemberUsage = getTeamMemberUsage as jest.MockedFunction<
+  typeof getTeamMemberUsage
 >;
 const mockListOrganizationMemberships = workos.userManagement
   .listOrganizationMemberships as jest.MockedFunction<
@@ -235,7 +235,7 @@ describe("POST /api/delete-account", () => {
     });
     mockAddOrgRemovedUsage.mockResolvedValue(undefined);
     mockDeleteUserRateLimitKeys.mockResolvedValue(undefined);
-    mockGetTeamMemberConsumed.mockResolvedValue(0);
+    mockGetTeamMemberUsage.mockResolvedValue({ consumedPoints: 0 });
     mockListInvitations.mockResolvedValue({ data: [] } as never);
     mockMembershipLockAssertOwned.mockResolvedValue(undefined);
     mockMembershipLockRelease.mockResolvedValue(undefined);
@@ -1312,9 +1312,9 @@ describe("POST /api/delete-account", () => {
           memberMembership,
         ],
       } as never);
-    mockGetTeamMemberConsumed.mockImplementation(async () => {
-      callOrder.push("getTeamMemberConsumed");
-      return 350_000;
+    mockGetTeamMemberUsage.mockImplementation(async () => {
+      callOrder.push("getTeamMemberUsage");
+      return { consumedPoints: 350_000 };
     });
     mockDeleteOrganizationMembership.mockImplementation(async () => {
       callOrder.push("deleteOrganizationMembership");
@@ -1330,10 +1330,16 @@ describe("POST /api/delete-account", () => {
     const response = await POST(request() as any);
 
     expect(response.status).toBe(200);
-    expect(mockGetTeamMemberConsumed).toHaveBeenCalledWith("user_123");
-    expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith("org_team", 350_000);
+    expect(mockGetTeamMemberUsage).toHaveBeenCalledWith("user_123");
+    // The org keeps the usage, not the deleted user's ID.
+    expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith(
+      "org_team",
+      "user_123",
+      { consumedPoints: 350_000 },
+      expect.stringMatching(/^deleted:(?!.*user_123)/),
+    );
     expect(callOrder).toEqual([
-      "getTeamMemberConsumed",
+      "getTeamMemberUsage",
       "deleteOrganizationMembership",
       "addOrgRemovedUsage",
       "deleteUserRateLimitKeys",
@@ -1360,7 +1366,9 @@ describe("POST /api/delete-account", () => {
           memberMembership,
         ],
       } as never);
-    mockGetTeamMemberConsumed.mockResolvedValueOnce(400_000);
+    mockGetTeamMemberUsage.mockResolvedValueOnce({
+      consumedPoints: 400_000,
+    });
     mockDeleteOrganizationMembership.mockRejectedValueOnce(
       new Error("workos membership delete failed"),
     );
@@ -1377,7 +1385,7 @@ describe("POST /api/delete-account", () => {
     });
     mockAddOrgRemovedUsage.mockResolvedValue(undefined);
     mockDeleteUserRateLimitKeys.mockResolvedValue(1);
-    mockGetTeamMemberConsumed.mockResolvedValue(400_000);
+    mockGetTeamMemberUsage.mockResolvedValue({ consumedPoints: 400_000 });
     mockListInvitations.mockResolvedValue({ data: [] } as never);
     mockMembershipLockAssertOwned.mockResolvedValue(undefined);
     mockMembershipLockRelease.mockResolvedValue(undefined);

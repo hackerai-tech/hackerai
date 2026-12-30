@@ -1,6 +1,7 @@
 import type Stripe from "stripe";
 import type { ConvexHttpClient } from "convex/browser";
 import { api } from "@/convex/_generated/api";
+import { isSeatUsageAdjustmentLine } from "@/lib/billing/seat-reduction-credit";
 import { anniversary } from "./policy";
 
 const objectId = (value: string | { id: string } | null | undefined) =>
@@ -17,9 +18,11 @@ async function bounded<T>(items: AsyncIterable<T>, limit = 1000): Promise<T[]> {
 }
 
 async function invoiceInterval(stripe: Stripe, invoice: Stripe.Invoice) {
-  const lines = invoice.lines.has_more
+  const allLines = invoice.lines.has_more
     ? await bounded(stripe.invoices.listLineItems(invoice.id, { limit: 100 }))
     : invoice.lines.data;
+  // A reduced Team seat credit adds a one-off line beside the plan's own.
+  const lines = allLines.filter((line) => !isSeatUsageAdjustmentLine(line));
   const intervals = new Set<string>();
   if (!lines.length) return "unsupported";
   for (const line of lines) {

@@ -2805,8 +2805,15 @@ describe("token-bucket async functions", () => {
           "usage:monthly:user-123:team",
           "team:removed_usage:org-123",
           "team:debt_applied:org-123:user-123",
+          "team:removed_seats:org-123",
         ],
-        [400_000, expect.any(Number), 30 * 24 * 60 * 60],
+        [
+          400_000,
+          expect.any(Number),
+          30 * 24 * 60 * 60,
+          "user-123",
+          30 * 24 * 60 * 60 * 1000,
+        ],
       );
     });
 
@@ -2901,24 +2908,28 @@ describe("token-bucket async functions", () => {
     });
   });
 
-  describe("getTeamMemberConsumed", () => {
+  describe("getTeamMemberUsage", () => {
     const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 
     it("returns 0 when no bucket exists or tokens are unset", async () => {
-      const { getTeamMemberConsumed } = getIsolatedModule();
+      const { getTeamMemberUsage } = getIsolatedModule();
 
       mockHgetallFn.mockResolvedValueOnce(null);
-      await expect(getTeamMemberConsumed("user-missing")).resolves.toBe(0);
+      await expect(getTeamMemberUsage("user-missing")).resolves.toEqual({
+        consumedPoints: 0,
+      });
 
       mockHgetallFn.mockResolvedValueOnce({
         billingTransitionType: "paid",
         billingTransitionAtMs: 1_000,
       });
-      await expect(getTeamMemberConsumed("user-marker")).resolves.toBe(0);
+      await expect(getTeamMemberUsage("user-marker")).resolves.toEqual({
+        consumedPoints: 0,
+      });
     });
 
     it("returns consumed points within an active annual or monthly cycle", async () => {
-      const { getTeamMemberConsumed } = getIsolatedModule();
+      const { getTeamMemberUsage } = getIsolatedModule();
       const refilledAt = 1_700_000_000_000;
 
       mockHgetallFn.mockResolvedValueOnce({
@@ -2927,8 +2938,11 @@ describe("token-bucket async functions", () => {
         refilledAt,
       });
       await expect(
-        getTeamMemberConsumed("user-annual-active", refilledAt + 1_000),
-      ).resolves.toBe(150_000);
+        getTeamMemberUsage("user-annual-active", refilledAt + 1_000),
+      ).resolves.toEqual({
+        consumedPoints: 150_000,
+        refreshesAtMs: refilledAt + THIRTY_DAYS_MS,
+      });
 
       mockHgetallFn.mockResolvedValueOnce({
         tokens: 100_000,
@@ -2937,11 +2951,14 @@ describe("token-bucket async functions", () => {
         billingPeriodEndMs: refilledAt + THIRTY_DAYS_MS + 10_000,
       });
       await expect(
-        getTeamMemberConsumed(
+        getTeamMemberUsage(
           "user-monthly-active",
           refilledAt + THIRTY_DAYS_MS + 5_000,
         ),
-      ).resolves.toBe(300_000);
+      ).resolves.toEqual({
+        consumedPoints: 300_000,
+        periodEndMs: refilledAt + THIRTY_DAYS_MS + 10_000,
+      });
 
       mockHgetallFn.mockResolvedValueOnce({
         tokens: 50_000,
@@ -2949,12 +2966,12 @@ describe("token-bucket async functions", () => {
         refilledAt,
       });
       await expect(
-        getTeamMemberConsumed("user-reduced-allocation", refilledAt + 1_000),
-      ).resolves.toBe(50_000);
+        getTeamMemberUsage("user-reduced-allocation", refilledAt + 1_000),
+      ).resolves.toMatchObject({ consumedPoints: 50_000 });
     });
 
     it("returns 0 across an expired annual refill boundary without transferring prior-cycle usage", async () => {
-      const { getTeamMemberConsumed } = getIsolatedModule();
+      const { getTeamMemberUsage } = getIsolatedModule();
       const refilledAt = 1_700_000_000_000;
 
       mockHgetallFn.mockResolvedValueOnce({
@@ -2963,15 +2980,12 @@ describe("token-bucket async functions", () => {
         refilledAt,
       });
       await expect(
-        getTeamMemberConsumed(
-          "user-annual-expired",
-          refilledAt + THIRTY_DAYS_MS,
-        ),
-      ).resolves.toBe(0);
+        getTeamMemberUsage("user-annual-expired", refilledAt + THIRTY_DAYS_MS),
+      ).resolves.toEqual({ consumedPoints: 0 });
     });
 
     it("preserves consumed points during a payment_failed hold using preHoldAllocation", async () => {
-      const { getTeamMemberConsumed } = getIsolatedModule();
+      const { getTeamMemberUsage } = getIsolatedModule();
       const refilledAt = 1_700_000_000_000;
 
       mockHgetallFn.mockResolvedValueOnce({
@@ -2982,11 +2996,67 @@ describe("token-bucket async functions", () => {
         billingTransitionType: "payment_failed",
       });
       await expect(
-        getTeamMemberConsumed(
-          "user-held",
-          refilledAt + THIRTY_DAYS_MS + 60_000,
-        ),
-      ).resolves.toBe(150_000);
+        getTeamMemberUsage("user-held", refilledAt + THIRTY_DAYS_MS + 60_000),
+      ).resolves.toMatchObject({ consumedPoints: 150_000 });
+    });
+  });
+
+  describe("addOrgRemovedUsage", () => {
+    it("dates usage by the paid period it belongs to when that already ended", async () => {
+      const { addOrgRemovedUsage } = getIsolatedModule();
+      const ended = Date.now() - 60_000;
+
+      await addOrgRemovedUsage("org_1", "user_1", {
+        consumedPoints: 400_000,
+        periodEndMs: ended,
+      });
+
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.stringContaining("usedUntilMs"),
+        ["team:removed_usage:org_1", "team:removed_seats:org_1"],
+        ["user_1", 400_000, 0, ended, 30 * 24 * 60 * 60, "user_1"],
+      );
+    });
+  });
+
+  describe("getOrgRemovedSeats", () => {
+    it("lists only vacant seats with usage nobody has accounted for", async () => {
+      const { getOrgRemovedSeats } = getIsolatedModule();
+      const record = {
+        points: 250_000,
+        cleared: 0,
+        refreshesAtMs: 0,
+        usedUntilMs: 1_790_000_000_000,
+      };
+      mockHgetallFn.mockResolvedValueOnce({
+        monthly: { ...record, cleared: 100_000 },
+        yearly: { ...record, refreshesAtMs: 1_800_000_000_000 },
+        taken_over: { ...record, cleared: 250_000 },
+        new_member: { ...record, points: 0, cleared: 250_000 },
+      });
+
+      await expect(getOrgRemovedSeats("org_1")).resolves.toEqual([
+        {
+          userId: "monthly",
+          usedPoints: 150_000,
+          usedUntilMs: 1_790_000_000_000,
+        },
+        {
+          userId: "yearly",
+          usedPoints: 250_000,
+          usedUntilMs: 1_790_000_000_000,
+          refreshesAtMs: 1_800_000_000_000,
+        },
+      ]);
+    });
+
+    it("rejects instead of reporting no usage when Redis is unavailable", async () => {
+      const { getOrgRemovedSeats } = getIsolatedModule();
+      mockHgetallFn.mockRejectedValueOnce(new Error("Redis unavailable"));
+
+      await expect(getOrgRemovedSeats("org_1")).rejects.toThrow(
+        "Redis unavailable",
+      );
     });
   });
 
@@ -3005,7 +3075,11 @@ describe("token-bucket async functions", () => {
       );
       expect(mockEvalFn).toHaveBeenCalledWith(
         expect.stringContaining("billingTransitionAtMs"),
-        ["team:removed_usage:org_1", "team:removed_usage_reset:org_1"],
+        [
+          "team:removed_usage:org_1",
+          "team:removed_usage_reset:org_1",
+          "team:removed_seats:org_1",
+        ],
         [1_790_000_000_000, "sub_team", "in_jan"],
       );
 

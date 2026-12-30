@@ -1406,6 +1406,83 @@ describe("POST /api/subscription/webhook", () => {
     );
   });
 
+  it("attributes a renewal refund to the plan when used seat allowance was charged on it", async () => {
+    mockConstructEvent.mockReturnValue({
+      id: "evt_refund_team",
+      type: "refund.created",
+      data: {
+        object: {
+          id: "re_team",
+          status: "succeeded",
+          amount: 9000,
+          currency: "usd",
+          created: 1_788_000_000,
+          charge: "ch_team",
+        },
+      },
+    });
+    mockRetrieveCharge.mockResolvedValue({
+      id: "ch_team",
+      customer: "cus_team",
+      invoice: "in_team",
+    } as never);
+    mockRetrieveInvoice.mockResolvedValue({
+      id: "in_team",
+      customer: "cus_team",
+      parent: { subscription_details: { subscription: "sub_team" } },
+      lines: {
+        data: [
+          {
+            ...subscriptionInvoiceLine("sub_team", "price_one_off", 1000, 1),
+            metadata: { type: "seat_usage_adjustment" },
+          },
+          subscriptionInvoiceLine("sub_team", "price_team", 8000, 2),
+        ],
+      },
+    } as never);
+    mockRetrieveCustomer.mockResolvedValue({
+      id: "cus_team",
+      deleted: false,
+      metadata: { workOSOrganizationId: "org_team" },
+    } as never);
+    mockListMemberships.mockResolvedValue({
+      autoPagination: jest.fn().mockResolvedValue([{ userId: "user_team" }]),
+    } as never);
+    mockRetrieveSubscription.mockResolvedValue({
+      id: "sub_team",
+      metadata: {},
+      items: {
+        data: [
+          {
+            quantity: 2,
+            price: {
+              id: "price_team",
+              lookup_key: "team-monthly-plan",
+              product: { id: "prod_team", name: "HackerAI Team", metadata: {} },
+            },
+          },
+        ],
+      },
+    } as never);
+    mockRetrievePrice.mockResolvedValue({
+      id: "price_team",
+      lookup_key: "team-monthly-plan",
+      recurring: { interval: "month", interval_count: 1 },
+      product: "prod_team",
+    } as never);
+
+    const { POST } = await import("../route");
+    expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "unitEconomics.recordRevenueEvent",
+      expect.objectContaining({
+        netRevenueDollars: -90,
+        stripePriceId: "price_team",
+      }),
+    );
+  });
+
   it("skips a partial refund on a mixed subscription and add-on invoice", async () => {
     mockConstructEvent.mockReturnValue({
       id: "evt_refund_mixed_invoice",
@@ -2314,95 +2391,153 @@ describe("POST /api/subscription/webhook", () => {
       );
     });
 
-    it("refreshes Team members when prior-period seat-reduction proration credits cover the renewal", async () => {
-      const priorProrationStart = periodStart - 20 * 24 * 60 * 60;
-      mockCreditCoveredRenewal({
-        team: true,
-        members: ["user_team_1", "user_team_2"],
-        metadata: { workOSOrganizationId: "org_credit" },
-        invoice: {
-          total: -3000,
-          amount_paid: 0,
-          amount_due: 0,
-          amount_remaining: 0,
-          starting_balance: 0,
-          ending_balance: -3000,
-          lines: {
+    it.each([
+      {
+        name: "seat-reduction proration credits cover the renewal",
+        amounts: { total: -3000, amount_paid: 0, ending_balance: -3000 },
+      },
+      {
+        name: "a seat credit reduced for used allowance covers the renewal",
+        usedAllowance: 1000,
+        amounts: { total: -2000, amount_paid: 0, ending_balance: -2000 },
+      },
+      {
+        name: "a seat credit reduced for used allowance leaves a balance to pay",
+        usedAllowance: 4000,
+        amounts: { total: 1000, amount_paid: 1000, ending_balance: 0 },
+      },
+    ])(
+      "refreshes Team members when $name",
+      async ({ usedAllowance, amounts }) => {
+        const priorProrationStart = periodStart - 20 * 24 * 60 * 60;
+        mockCreditCoveredRenewal({
+          team: true,
+          members: ["user_team_1", "user_team_2"],
+          metadata: { workOSOrganizationId: "org_credit" },
+          invoice: {
+            amount_due: amounts.amount_paid,
+            amount_remaining: 0,
+            starting_balance: 0,
+            ...amounts,
+            lines: {
+              data: [
+                // Stripe lists pending items ahead of the renewal, and gives this
+                // one its own one-off Price.
+                ...(usedAllowance
+                  ? [
+                      {
+                        amount: usedAllowance,
+                        quantity: 1,
+                        metadata: { type: "seat_usage_adjustment" },
+                        parent: {
+                          type: "invoice_item_details",
+                          invoice_item_details: {
+                            subscription: "sub_credit",
+                            proration: false,
+                          },
+                        },
+                        pricing: { price_details: { price: "price_one_off" } },
+                        period: {
+                          start: priorProrationStart,
+                          end: periodStart,
+                        },
+                      },
+                    ]
+                  : []),
+                {
+                  ...subscriptionInvoiceLine(
+                    "sub_credit",
+                    "price_pro",
+                    5000,
+                    2,
+                  ),
+                  period: { start: periodStart, end: periodEnd },
+                },
+                {
+                  ...subscriptionInvoiceLine(
+                    "sub_credit",
+                    "price_pro",
+                    -10000,
+                    5,
+                  ),
+                  parent: {
+                    type: "subscription_item_details",
+                    subscription_item_details: {
+                      subscription: "sub_credit",
+                      proration: true,
+                    },
+                  },
+                  period: { start: priorProrationStart, end: periodStart },
+                },
+                {
+                  ...subscriptionInvoiceLine(
+                    "sub_credit",
+                    "price_pro",
+                    2000,
+                    2,
+                  ),
+                  parent: {
+                    type: "subscription_item_details",
+                    subscription_item_details: {
+                      subscription: "sub_credit",
+                      proration: true,
+                    },
+                  },
+                  period: { start: priorProrationStart, end: periodStart },
+                },
+              ],
+              has_more: false,
+            },
+          },
+        });
+        mockRetrieveSubscription.mockResolvedValue({
+          id: "sub_credit",
+          customer: "cus_credit",
+          status: "active",
+          latest_invoice: "in_credit",
+          metadata: { workOSOrganizationId: "org_credit" },
+          items: {
             data: [
               {
-                ...subscriptionInvoiceLine("sub_credit", "price_pro", 5000, 2),
-                period: { start: periodStart, end: periodEnd },
-              },
-              {
-                ...subscriptionInvoiceLine(
-                  "sub_credit",
-                  "price_pro",
-                  -10000,
-                  5,
-                ),
-                parent: {
-                  type: "subscription_item_details",
-                  subscription_item_details: {
-                    subscription: "sub_credit",
-                    proration: true,
+                quantity: 2,
+                current_period_start: periodStart,
+                current_period_end: periodEnd,
+                price: {
+                  id: "price_pro",
+                  lookup_key: "team-monthly-plan",
+                  unit_amount: 2500,
+                  recurring: { interval: "month", interval_count: 1 },
+                  product: {
+                    id: "prod_team",
+                    name: "HackerAI Team",
+                    metadata: {},
                   },
                 },
-                period: { start: priorProrationStart, end: periodStart },
-              },
-              {
-                ...subscriptionInvoiceLine("sub_credit", "price_pro", 2000, 2),
-                parent: {
-                  type: "subscription_item_details",
-                  subscription_item_details: {
-                    subscription: "sub_credit",
-                    proration: true,
-                  },
-                },
-                period: { start: priorProrationStart, end: periodStart },
               },
             ],
-            has_more: false,
           },
-        },
-      });
-      mockRetrieveSubscription.mockResolvedValue({
-        id: "sub_credit",
-        customer: "cus_credit",
-        status: "active",
-        latest_invoice: "in_credit",
-        metadata: { workOSOrganizationId: "org_credit" },
-        items: {
-          data: [
-            {
-              quantity: 2,
-              current_period_start: periodStart,
-              current_period_end: periodEnd,
-              price: {
-                id: "price_pro",
-                lookup_key: "team-monthly-plan",
-                unit_amount: 2500,
-                recurring: { interval: "month", interval_count: 1 },
-                product: {
-                  id: "prod_team",
-                  name: "HackerAI Team",
-                  metadata: {},
-                },
-              },
-            },
-          ],
-        },
-      } as never);
+        } as never);
 
-      const { POST } = await import("../route");
-      expect((await POST(makeWebhookRequest())).status).toBe(200);
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
 
-      expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(2);
-      expect(mockClearOrgRemovedUsage).toHaveBeenCalledWith("org_credit", {
-        subscriptionId: "sub_credit",
-        invoiceId: "in_credit",
-        occurredAtMs: paidAt * 1000,
-      });
-    });
+        expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledTimes(2);
+        for (const userId of ["user_team_1", "user_team_2"]) {
+          expect(mockResetRateLimitBucketAfterPayment).toHaveBeenCalledWith(
+            userId,
+            "team",
+            expect.objectContaining({ invoiceId: "in_credit" }),
+            periodEnd,
+            undefined,
+          );
+        }
+        expect(mockClearOrgRemovedUsage).toHaveBeenCalledWith("org_credit", {
+          subscriptionId: "sub_credit",
+          invoiceId: "in_credit",
+          occurredAtMs: paidAt * 1000,
+        });
+      },
+    );
 
     it("skips a credit-covered Team renewal when subscription org metadata does not match", async () => {
       mockCreditCoveredRenewal({

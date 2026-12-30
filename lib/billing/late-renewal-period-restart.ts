@@ -208,7 +208,7 @@ const errorReason = (error: unknown): string =>
   error instanceof Error ? error.message : String(error);
 
 /** Only a definitive Stripe rejection proves the request did not apply. */
-const isDefinitiveRejection = (error: unknown): boolean => {
+export const isDefinitiveStripeRejection = (error: unknown): boolean => {
   const status = (error as { statusCode?: number } | null)?.statusCode;
   return (
     typeof status === "number" &&
@@ -416,7 +416,7 @@ export async function restartPeriodAfterLateRenewal(
       return await skipWithoutCredit("credit_not_applied");
     }
   } catch (error) {
-    if (isDefinitiveRejection(error)) {
+    if (isDefinitiveStripeRejection(error)) {
       // A missing key permission or a refused credit: redelivery cannot help.
       const removal = await removeCredit();
       return fail(
@@ -462,7 +462,7 @@ export async function restartPeriodAfterLateRenewal(
     } catch {
       return fail(`update: ${errorReason(error)}`, true, true);
     }
-    if (!isDefinitiveRejection(error)) {
+    if (!isDefinitiveStripeRejection(error)) {
       return fail(`update: ${errorReason(error)}`, true, true);
     }
     // Every delivery shares the update's idempotency key, so none of them can
