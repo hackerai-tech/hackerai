@@ -1,10 +1,11 @@
 import { z } from "zod";
+import {
+  DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+  DEEPSEEK_1214_SLUG,
+} from "@/lib/experiments/paid-deepseek-1017";
 
-// Research evidence is intentionally text-only, so use Grok 4.6 for structured
-// profiling and synthesis with the endpoint's minimum reasoning level. If this workflow ever
-// accepts images, route that separate vision path to Grok 4.6 Pro with
-// reasoning enabled.
-export const USER_RESEARCH_MODEL_KEY = "model-grok-4.6" as const;
+export const USER_RESEARCH_MODEL_KEY = DEEPSEEK_FLASH_LATEST_MODEL_KEY;
+export const USER_RESEARCH_MODEL_SLUG = DEEPSEEK_1214_SLUG;
 export const USER_RESEARCH_PROMPT_VERSION = "user-research-v4";
 export const USER_RESEARCH_MAX_CONTEXT_CHARS = 120_000;
 export const USER_RESEARCH_MAX_COHORT_CONTEXT_CHARS = 240_000;
