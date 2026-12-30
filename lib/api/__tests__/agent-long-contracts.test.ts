@@ -359,9 +359,19 @@ describe("agent tool schemas — Head Start bundle boundary", () => {
       path.resolve(__dirname, "../../findings/evidence-status.ts"),
       "utf8",
     );
-    expect(evidenceStatusSource.match(/^import.*$/gm)).toEqual([
-      'import { z } from "zod";',
+    const evidenceStatusImportSources = Array.from(
+      evidenceStatusSource.matchAll(/^import\s+[\s\S]*?\s+from\s+"([^"]+)";/gm),
+    ).map((match) => match[1]);
+    expect(evidenceStatusSource.match(/^import\b/gm)).toHaveLength(2);
+    expect(evidenceStatusImportSources).toEqual([
+      "zod",
+      "./evidence-status-constants",
     ]);
+    const evidenceStatusConstantsSource = fs.readFileSync(
+      path.resolve(__dirname, "../../findings/evidence-status-constants.ts"),
+      "utf8",
+    );
+    expect(evidenceStatusConstantsSource.match(/^import\b/gm)).toBeNull();
     expect(toolSchemasSrc).not.toMatch(/from\s+"@\/[^"]+"/);
     const qualitySource = fs.readFileSync(
       path.resolve(__dirname, "../../findings/quality.ts"),

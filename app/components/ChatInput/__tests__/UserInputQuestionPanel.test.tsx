@@ -25,6 +25,16 @@ beforeEach(() => {
 });
 afterEach(() => jest.useRealTimers());
 
+it("keeps the question text visible before the lazy markdown chunk resolves", async () => {
+  render(<UserInputQuestionPanel {...props} />);
+  expect(screen.getByText("Choose a scope")).toBeVisible();
+  expect(screen.getByText("Choose a scope")).toHaveAttribute("dir", "auto");
+  await act(async () => {
+    await import("../../MemoizedMarkdown");
+  });
+  expect(screen.getByText("Choose a scope")).toBeVisible();
+});
+
 it("distinguishes stopping the agent from choosing a Stop answer", () => {
   const onStop = jest.fn();
   render(
