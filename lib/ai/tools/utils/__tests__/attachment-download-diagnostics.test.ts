@@ -2487,6 +2487,122 @@ describe("attachment command terminal source", () => {
   });
 });
 
+describe("remote curl exit 23 wording", () => {
+  const openWarning =
+    "Warning: Failed to open the file /PRIVATE/report.pdf: Permission denied";
+  const writeFailure = "curl: (23) Failure writing output to destination";
+  const clientError = "curl: (23) client returned ERROR on write of 331 bytes";
+  const remote = {
+    ...input,
+    platform: "posix" as const,
+    exitCode: 23,
+    remoteCommandWait: "under_half" as const,
+  };
+  const contextFor = (candidate: object) =>
+    getAttachmentDownloadFailureContext(
+      recordAttachmentDownloadFailure(
+        new Error("PRIVATE original"),
+        candidate as typeof remote,
+      ),
+    );
+
+  it.each([
+    [openWarning, "open_failure_warning"],
+    // The generic failure that follows an open warning never hides it.
+    [`${openWarning}\r\n${writeFailure}\r\n`, "open_failure_warning"],
+    // curl wraps long warnings at whitespace, or inside an unbroken path.
+    [
+      `Warning: Failed to open the file \nWarning: /PRIVATE/${"p".repeat(60)}\nWarning: pp.pdf: Is a \nWarning: directory\n${writeFailure}`,
+      "open_failure_warning",
+    ],
+    [`Warning: PRIVATE other\n${openWarning}`, "open_failure_warning"],
+    [`${openWarning}\n${clientError}`, "open_failure_warning"],
+    // Measured with macOS curl 8.14.1 -fsSL writing to a directory.
+    [`${clientError}\n`, "client_write_error"],
+    // Measured with Linux curl 7.88.1 -fsSL for a directory and for /dev/full.
+    [`${writeFailure}\n`, "generic_write_failure"],
+    [
+      `${writeFailure}, passed 1369 returned 4294967295`,
+      "generic_write_failure",
+    ],
+    [`${writeFailure}, passed 1369 returned -1`, "generic_write_failure"],
+    ["curl: (23) Failed writing body", "generic_write_failure"],
+    ["curl: (23) Failed writing body (0 != 1369)\n", "generic_write_failure"],
+    [
+      "curl: (23) Failed writing received data to disk/application",
+      "generic_write_failure",
+    ],
+    // A partial warning adds nothing to a complete generic failure.
+    [
+      `Warning: Failed to open the file \n${writeFailure}`,
+      "generic_write_failure",
+    ],
+    // Conflicting write wordings stay ambiguous.
+    [`${clientError}\n${writeFailure}`, "unclassified"],
+    // Partial, embedded, reworded or other-exit text is never guessed.
+    ["", "unclassified"],
+    ["Warning: Failed to open the file", "unclassified"],
+    ["Warning: Failed to open the file /PRIVATE/report.pdf", "unclassified"],
+    [`PRIVATE ${openWarning}`, "unclassified"],
+    [`PRIVATE ${writeFailure}`, "unclassified"],
+    [`${writeFailure} PRIVATE`, "unclassified"],
+    [`${clientError} PRIVATE`, "unclassified"],
+    [clientError.replace("331", "PRIVATE"), "unclassified"],
+    [clientError.replace("331", "3".repeat(21)), "unclassified"],
+    ["curl: (23) PRIVATE detail", "unclassified"],
+    [writeFailure.replace("(23)", "(56)"), "unclassified"],
+  ])("keeps only the closed wording family: %j", (stderr, hint) => {
+    const context = contextFor({ ...remote, stderr });
+    expect(context).toMatchObject({
+      attachment_download_exit_code: 23,
+      attachment_download_curl23_hint: hint,
+    });
+    expect(JSON.stringify(context)).not.toMatch(
+      /PRIVATE|report\.pdf|directory|Warning|writing|ERROR|bytes|33|1369|4294967295/,
+    );
+  });
+
+  it.each([
+    // The budget can end exactly after the wording while the line continues.
+    [
+      `${"x".repeat(8192 - writeFailure.length - 1)}\n${writeFailure} PRIVATE`,
+      "unclassified",
+    ],
+    [`${"x".repeat(8192)}\n${openWarning}`, "unclassified"],
+    [`${openWarning}\n${"x".repeat(8192)}`, "open_failure_warning"],
+  ])("reads only lines completed before truncation (%#)", (stderr, hint) => {
+    expect(contextFor({ ...remote, stderr })).toMatchObject({
+      attachment_download_stderr_truncated: true,
+      attachment_download_curl23_hint: hint,
+    });
+  });
+
+  it("stays absent outside the remote POSIX Bash curl exit 23 scope", () => {
+    const getter = jest.fn(() => "under_half");
+    const { remoteCommandWait: _optIn, ...withoutOptIn } = remote;
+    for (const candidate of [
+      withoutOptIn,
+      { ...remote, remoteCommandWait: "PRIVATE" },
+      Object.defineProperty({ ...withoutOptIn }, "remoteCommandWait", {
+        get: getter,
+      }),
+      { ...remote, platform: "windows" },
+      { ...remote, platform: "unknown" },
+      { ...remote, shell: "cmd" },
+      { ...remote, httpClient: "wget" },
+      { ...remote, exitCode: 22 },
+      { ...remote, exitCode: 124 },
+    ]) {
+      const context = contextFor(
+        Object.defineProperty(candidate, "stderr", { value: openWarning }),
+      );
+      expect(context).toHaveProperty("attachment_download_exit_code");
+      expect(context).not.toHaveProperty("attachment_download_curl23_hint");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+});
+
 describe("remote exit 124 wait", () => {
   it.each([
     [0, "under_half"],
