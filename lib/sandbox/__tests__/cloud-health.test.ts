@@ -665,7 +665,7 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       outcome: "completed",
     });
 
-    // Disk and temp_storage warnings do not link to Data controls deletion UI.
+    // Disk and temp_storage warnings must exist and must not link to Data controls deletion UI.
     const { warnings } = evaluateCloudHealthMetricsAndWarnings({
       state: "running",
       samples: [makeSample(startMs, { diskUsedBytes: 18 * GIB })],
@@ -674,7 +674,51 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
     });
     const diskWarn = warnings.find((w) => w.resource === "disk");
     const tempWarn = warnings.find((w) => w.resource === "temp_storage");
+    expect(diskWarn).toBeDefined();
+    expect(tempWarn).toBeDefined();
     expect(diskWarn?.action).toBeUndefined();
     expect(tempWarn?.action).toBeUndefined();
+
+    // Command substitution syntax must never leak words into process displayName.
+    expect(
+      sanitizeProcessDisplayName(
+        "PASSWORD=$(printf 'secretphrase') python3 task.py",
+      ),
+    ).toBe("process");
+
+    // Older companion temp_storage snapshot must not falsely clear newer live pressure.
+    const freshTracker = createCloudHealthExperimentTracker({
+      userId: "user-shm-fresh-1",
+      taskId: "run_shm_fresh",
+      flagDecision: true,
+      subscription: "pro",
+    });
+    const livePressure = hydrateTempStorageSnapshot(
+      {
+        observedAtMs: startMs + 20_000,
+        tmp: { fstype: "tmpfs", sizeKb: 2_000_000, usedKb: 10_000 },
+        shm: { fstype: "tmpfs", sizeKb: 2_000_000, usedKb: 1_900_000 }, // 95%
+      },
+      startMs + 20_000,
+    );
+    const olderHealthy = hydrateTempStorageSnapshot(
+      {
+        observedAtMs: startMs,
+        tmp: { fstype: "tmpfs", sizeKb: 2_000_000, usedKb: 10_000 },
+        shm: { fstype: "tmpfs", sizeKb: 2_000_000, usedKb: 20_000 }, // 1%
+      },
+      startMs + 20_000,
+    );
+    freshTracker.observeTempStorage(livePressure, startMs + 20_000);
+    freshTracker.observeSamples([makeSample(startMs + 20_000)], {
+      nowMs: startMs + 20_000,
+      tempStorage: olderHealthy,
+    });
+    const falseRecoveries = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) =>
+        c[0] === "cloud_sandbox_health_pressure_recovered" &&
+        c[1]?.userId === "user-shm-fresh-1",
+    );
+    expect(falseRecoveries).toHaveLength(0);
   });
 });

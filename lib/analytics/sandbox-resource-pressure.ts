@@ -2,6 +2,7 @@ import { phLogger } from "@/lib/posthog/server";
 import {
   CLOUD_HEALTH_EVENT_VERSION,
   CLOUD_HEALTH_RECOVERY_WINDOW_MS,
+  CLOUD_HEALTH_TEMP_STORAGE_STALE_MS,
   CLOUD_SANDBOX_HEALTH_FLAG,
   createUnavailableTempStorageSnapshot,
   evaluateCloudHealthMetricsAndWarnings,
@@ -334,6 +335,38 @@ export function createCloudHealthExperimentTracker(args: {
 
   phLogger.event("cloud_sandbox_health_task_eligible", baseProps);
 
+  const selectNewestTempStorage = (
+    incoming: TempStorageSnapshot,
+    nowMs: number,
+  ): TempStorageSnapshot => {
+    const incomingObs =
+      incoming.status !== "unavailable" ? incoming.observedAtMs : null;
+    const latestObs =
+      latestTempStorage && latestTempStorage.status !== "unavailable"
+        ? latestTempStorage.observedAtMs
+        : null;
+    let chosen: TempStorageSnapshot;
+    if (incomingObs !== null && latestObs !== null) {
+      chosen = incomingObs >= latestObs ? incoming : latestTempStorage!;
+    } else if (incomingObs !== null) {
+      chosen = incoming;
+    } else if (latestObs !== null) {
+      chosen = latestTempStorage!;
+    } else {
+      return incoming;
+    }
+    if (chosen.status === "unavailable" || chosen.observedAtMs === null) {
+      return chosen;
+    }
+    const ageMs = Math.max(0, nowMs - chosen.observedAtMs);
+    return {
+      ...chosen,
+      ageMs,
+      status:
+        ageMs > CLOUD_HEALTH_TEMP_STORAGE_STALE_MS ? "stale" : "available",
+    };
+  };
+
   const evaluateAndRecord = (
     samples: readonly CloudHealthSample[],
     tempStorage: TempStorageSnapshot,
@@ -343,13 +376,20 @@ export function createCloudHealthExperimentTracker(args: {
     if (samples.length > 0) {
       latestSamples = samples.slice();
     }
-    if (tempStorage.status !== "unavailable") {
-      latestTempStorage = tempStorage;
+    const effectiveTempStorage = selectNewestTempStorage(tempStorage, nowMs);
+    if (
+      effectiveTempStorage.status !== "unavailable" &&
+      effectiveTempStorage.observedAtMs !== null &&
+      (latestTempStorage?.observedAtMs === null ||
+        latestTempStorage?.observedAtMs === undefined ||
+        effectiveTempStorage.observedAtMs >= latestTempStorage.observedAtMs)
+    ) {
+      latestTempStorage = effectiveTempStorage;
     }
     const { metrics, warnings } = evaluateCloudHealthMetricsAndWarnings({
       state: "running",
       samples,
-      tempStorage,
+      tempStorage: effectiveTempStorage,
       nowMs,
     });
 
@@ -390,9 +430,14 @@ export function createCloudHealthExperimentTracker(args: {
       const recovered =
         resource === "temp_storage" && active.affectedMounts.size > 0
           ? Array.from(active.affectedMounts).every((mount) =>
-              hasResourceRecovered(resource, metrics, tempStorage, mount),
+              hasResourceRecovered(
+                resource,
+                metrics,
+                effectiveTempStorage,
+                mount,
+              ),
             )
-          : hasResourceRecovered(resource, metrics, tempStorage);
+          : hasResourceRecovered(resource, metrics, effectiveTempStorage);
       if (recovered) {
         activePressuredSince.delete(resource);
         phLogger.event("cloud_sandbox_health_pressure_recovered", {
@@ -441,11 +486,7 @@ export function createCloudHealthExperimentTracker(args: {
         observationChain = observationChain.then(async () => {
           try {
             const companionTemp = await companionRead;
-            const tempStorage =
-              companionTemp.status !== "unavailable"
-                ? companionTemp
-                : (latestTempStorage ?? companionTemp);
-            evaluateAndRecord(snapshotSamples, tempStorage, nowMs);
+            evaluateAndRecord(snapshotSamples, companionTemp, nowMs);
           } finally {
             pendingAsyncCount -= 1;
           }

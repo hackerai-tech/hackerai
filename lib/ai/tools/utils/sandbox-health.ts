@@ -141,10 +141,13 @@ export async function withConnectedSandboxHealthMonitoring<T>(
   } finally {
     clearInterval(timer);
     if (!options.signal?.aborted) {
-      // Refresh immediately after command exit so finished processes do not
-      // linger in the panel and final temp-storage state is observed promptly.
+      // Refresh immediately after command exit (queuing after any in-flight
+      // periodic probe settles) so finished processes do not linger and final
+      // temp-storage state is observed promptly.
       void observeConnectedSandboxHealthSnapshot(sandbox, {
         force: true,
+        afterSettled: true,
+        signal: options.signal,
         onObserved,
       });
       if (options.onResourceMetrics && Date.now() - startedAtMs >= 5_000) {

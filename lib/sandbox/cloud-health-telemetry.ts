@@ -148,7 +148,17 @@ export type WorkspaceHealthCompanionState = {
 };
 
 const lastGuestProbeAt = new WeakMap<object, number>();
-const guestProbeInFlight = new WeakMap<object, Promise<void>>();
+type GuestProbeObserver = (observed: {
+  tempStorage: TempStorageSnapshot;
+  observedAtMs: number;
+}) => void;
+const guestProbeInFlight = new WeakMap<
+  object,
+  {
+    promise: Promise<void>;
+    observers: Set<GuestProbeObserver>;
+  }
+>();
 
 /** Opaque SHA-256 correlation ID for PostHog analytics (never raw IDs). */
 export function opaqueCloudHealthId(
@@ -499,10 +509,9 @@ export function observeConnectedSandboxHealthSnapshot(
   sandbox: Pick<Sandbox, "sandboxId" | "commands">,
   options?: {
     force?: boolean;
-    onObserved?: (observed: {
-      tempStorage: TempStorageSnapshot;
-      observedAtMs: number;
-    }) => void;
+    afterSettled?: boolean;
+    signal?: AbortSignal;
+    onObserved?: GuestProbeObserver;
   },
 ): Promise<void> {
   if (process.env.CLOUD_SANDBOX_HEALTH_PROBE_DISABLED === "true") {
@@ -511,16 +520,44 @@ export function observeConnectedSandboxHealthSnapshot(
   if (!sandbox?.sandboxId || typeof sandbox.commands?.run !== "function") {
     return Promise.resolve();
   }
+  if (options?.signal?.aborted) {
+    return Promise.resolve();
+  }
   const now = Date.now();
+  const existing = guestProbeInFlight.get(sandbox);
+  if (existing) {
+    if (options?.afterSettled) {
+      return existing.promise.then(() => {
+        if (options.signal?.aborted) return;
+        return observeConnectedSandboxHealthSnapshot(sandbox, {
+          force: true,
+          signal: options.signal,
+          onObserved: options.onObserved,
+        });
+      });
+    }
+    if (options?.onObserved) {
+      existing.observers.add(options.onObserved);
+    }
+    return existing.promise;
+  }
   if (
     !options?.force &&
     now - (lastGuestProbeAt.get(sandbox) ?? -Infinity) < GUEST_PROBE_THROTTLE_MS
   ) {
     return Promise.resolve();
   }
-  const existing = guestProbeInFlight.get(sandbox);
-  if (existing) return existing;
   lastGuestProbeAt.set(sandbox, now);
+
+  const observers = new Set<GuestProbeObserver>();
+  if (options?.onObserved) {
+    observers.add(options.onObserved);
+  }
+
+  let entry!: {
+    promise: Promise<void>;
+    observers: Set<GuestProbeObserver>;
+  };
 
   const task = (async () => {
     const result = await sandbox.commands.run(
@@ -539,9 +576,9 @@ export function observeConnectedSandboxHealthSnapshot(
       parsed.tempStorage,
       observedAtMs,
     );
-    if (options?.onObserved) {
+    for (const observer of observers) {
       try {
-        options.onObserved({
+        observer({
           tempStorage: hydratedTempStorage,
           observedAtMs,
         });
@@ -568,12 +605,13 @@ export function observeConnectedSandboxHealthSnapshot(
       // Guest telemetry is strictly best-effort and must never disrupt Agent work.
     })
     .finally(() => {
-      if (guestProbeInFlight.get(sandbox) === task) {
+      if (guestProbeInFlight.get(sandbox) === entry) {
         guestProbeInFlight.delete(sandbox);
       }
     });
 
-  guestProbeInFlight.set(sandbox, task);
+  entry = { promise: task, observers };
+  guestProbeInFlight.set(sandbox, entry);
   return task;
 }
 

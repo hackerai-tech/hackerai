@@ -1256,7 +1256,7 @@ export function CloudSandboxHealthPanel({
                           <span className="shrink-0 font-mono text-foreground">
                             /tmp
                           </span>
-                          <span className="whitespace-nowrap">
+                          <span className="min-w-0 text-right">
                             {snapshot.tempStorage.tmp.fstype === "disk"
                               ? "on root disk"
                               : snapshot.tempStorage.tmp.fstype === "tmpfs" &&
@@ -1269,7 +1269,7 @@ export function CloudSandboxHealthPanel({
                           <span className="shrink-0 font-mono text-foreground">
                             /dev/shm
                           </span>
-                          <span className="whitespace-nowrap">
+                          <span className="min-w-0 text-right">
                             {snapshot.tempStorage.shm.fstype === "tmpfs" &&
                             snapshot.tempStorage.shm.usedPct !== null
                               ? `${Math.round(snapshot.tempStorage.shm.usedPct)}% used (${formatBytesBinary(snapshot.tempStorage.shm.availableBytes)} free)`

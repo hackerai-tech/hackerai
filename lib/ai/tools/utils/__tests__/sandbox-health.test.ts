@@ -29,6 +29,7 @@ import { phLogger } from "@/lib/posthog/server";
 import {
   createE2BResourcePressureObserver,
   registerCloudHealthTempStorageObserver,
+  registerCloudHealthWindowObserver,
 } from "@/lib/analytics/sandbox-resource-pressure";
 import {
   SANDBOX_METRICS_SAMPLE_INTERVAL_MS,
@@ -421,6 +422,17 @@ describe("sandbox health resource observations", () => {
     const sandbox = makeE2BSandbox();
     (sandbox as unknown as { sandboxId: string }).sandboxId = "sbx-long-cmd";
     let shmUsedKb = 1_761_608; // ~84% of 2 GiB
+    (sandbox.getMetrics as jest.Mock).mockImplementation(async () => [
+      {
+        timestamp: new Date(Date.now() - 2_000),
+        cpuUsedPct: 92,
+        cpuCount: 4,
+        memUsed: 768,
+        memTotal: 1024,
+        diskUsed: 250,
+        diskTotal: 1000,
+      },
+    ]);
     (sandbox.commands.run as jest.Mock).mockImplementation(async () => ({
       stdout: [
         "MOUNT\t/tmp\ttmpfs\t2097152\t1024",
@@ -432,9 +444,13 @@ describe("sandbox health resource observations", () => {
     }));
 
     const observedTempSnapshots: Array<{ shmPct: number | null }> = [];
+    const observedWindowBatches: number[] = [];
     const onResourceMetrics = jest.fn();
     registerCloudHealthTempStorageObserver(onResourceMetrics, (tempStorage) => {
       observedTempSnapshots.push({ shmPct: tempStorage.shm.usedPct });
+    });
+    registerCloudHealthWindowObserver(onResourceMetrics, (samples) => {
+      observedWindowBatches.push(samples.length);
     });
 
     jest.useFakeTimers();
@@ -456,17 +472,22 @@ describe("sandbox health resource observations", () => {
       await jest.advanceTimersByTimeAsync(65_000);
       expect(observedTempSnapshots.length).toBeGreaterThanOrEqual(3);
       expect(observedTempSnapshots[0].shmPct).toBeGreaterThanOrEqual(80);
+      expect(observedWindowBatches.length).toBeGreaterThanOrEqual(3);
+      const midCommandBatches = observedWindowBatches.length;
 
-      // Clear /dev/shm and exit the command: post-command probe captures recovery.
+      // Clear /dev/shm and exit the command: post-command probe captures recovery
+      // and post-command metrics deliver an additional window batch.
       shmUsedKb = 1024;
       finishCommand();
       const result = await commandPromise;
       expect(result).toBe("done");
       await Promise.resolve();
       await Promise.resolve();
+      await Promise.resolve();
       expect(
         observedTempSnapshots[observedTempSnapshots.length - 1].shmPct,
       ).toBeLessThan(5);
+      expect(observedWindowBatches.length).toBeGreaterThan(midCommandBatches);
     } finally {
       jest.useRealTimers();
     }

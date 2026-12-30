@@ -321,6 +321,8 @@ export function sanitizeProcessDisplayName(raw: string): string {
   if (typeof raw !== "string") return "process";
   const trimmed = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
   if (!trimmed) return "process";
+  // Substitutions embed command text that the word splitter cannot separate safely.
+  if (/[`]|\$\(|<\(|>\(/.test(trimmed)) return "process";
 
   const tokens = tokenizeShellWordsSafely(trimmed);
   if (!tokens) return "process";
