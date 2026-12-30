@@ -16,10 +16,12 @@ your real home. That is a guard against accidents, not a security boundary.
 ```sh
 cd evals/agent-tooling
 node snapshot.mjs baseline                 # copy the live configuration once
-node run.mjs --list                        # cases and their suites
-node run.mjs --cases failing -n 4          # score the baseline
+node run.mjs --list                        # development cases
+node run.mjs                               # baseline, four trials per case
 node snapshot.mjs my-idea --from baseline  # then edit the files it prints
-node run.mjs -c my-idea --cases failing,guard,held-out -n 4 -j 8
+node run.mjs -c my-idea                    # same development cases
+node run.mjs --cases held-out              # final baseline check
+node run.mjs -c my-idea --cases held-out   # final candidate check
 node show.mjs <result>/<case>.<trial>      # read one transcript
 node apply.mjs my-idea                     # diff against the live files
 node apply.mjs my-idea --write             # install, keeping a backup
@@ -43,6 +45,12 @@ Candidates and results hold private instructions, so they live in
 | `mcp/*.json`                  | Tool names, descriptions and schemas          |
 
 ## Suites
+
+The default run, `--cases all` and `--list` cover development cases only.
+Select `held-out` explicitly after freezing the candidate. A case ID prefix
+cannot reveal held-out tasks. Use the same trial count for both variants.
+Each case runs four times by default. Use `-n` for a higher count and `-j`
+for the number of parallel workers (default eight).
 
 - `failing`: failed in real sessions and fails again with the baseline.
 - `guard`: failed in real sessions but current models now pass. Must not regress.
