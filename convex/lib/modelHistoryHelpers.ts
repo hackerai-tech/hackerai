@@ -1,6 +1,6 @@
 import type { MutationCtx } from "./serviceFunctions";
 
-/** Tombstone revisions fence in-flight writes after edits/regeneration. */
+/** Clears leftover pilot content (see `model_history` in the schema) after an edit. */
 export async function invalidateModelHistory(ctx: MutationCtx, chatId: string) {
   const row = await ctx.db
     .query("model_history")

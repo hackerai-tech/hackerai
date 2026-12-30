@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, jest } from "@jest/globals";
 import { convertToModelMessages, type UIMessage } from "ai";
 import type { Id } from "../_generated/dataModel";
-import { sourceMessageDigests } from "../../lib/chat/model-history";
+import { sourceMessageDigests } from "../../lib/chat/message-digests";
 import { stripBackendUiOnlyParts } from "../../lib/chat/backend-message-part-sanitizer";
 
 jest.mock("../lib/serviceFunctions", () => ({
@@ -301,7 +301,7 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
     expect(result.continueCursor).toBe("next-cursor");
   });
 
-  it("strips UI-only fields & data-* parts while preserving *ProviderMetadata, data-agent-steer, and exact model-history digests", async () => {
+  it("strips UI-only fields & data-* parts while preserving *ProviderMetadata, data-agent-steer, and exact message digests", async () => {
     const providerMetadata = {
       anthropic: { signature: "sig_preserved_123" },
       google: { thoughtSignature: "gem_sig_456" },
@@ -428,7 +428,7 @@ describe("getMessagesPageForBackend — stopAtMessageId cutoff & UI stripping", 
       },
     });
 
-    // Verify 100% IDENTICAL model-history canonicalSourceJson digests between
+    // Verify 100% IDENTICAL canonicalSourceJson message digests between
     // raw-through-chat-processor vs pre-stripped-in-Convex!
     const terminalFormatter = {
       toModelOutput: ({ output }: { output: any }) => {

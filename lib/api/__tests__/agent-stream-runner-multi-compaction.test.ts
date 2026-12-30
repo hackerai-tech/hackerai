@@ -2,10 +2,7 @@ import { LocalConnectionLostError } from "@/lib/chat/local-connection-stop";
 import { createAgentSteerInbox } from "@/lib/chat/agent-steer";
 import type { ModelMessage, UIMessage } from "ai";
 import { deserialize, serialize } from "node:v8";
-import { historyDigest, sourceMessageDigests } from "@/lib/chat/model-history";
-import { sampleCacheHistoryStart } from "@/lib/analytics/cache-history";
 import { phLogger } from "@/lib/posthog/server";
-import { ModelHistoryTimeoutError } from "@/lib/db/model-history";
 import { createAgentStopSignal } from "@/lib/chat/agent-stop-signal";
 import { createProviderContentBlockedFinishReasonError } from "@/lib/utils/error-utils";
 import { createAgentRuntimeCheckpoint } from "@/lib/chat/agent-runtime-checkpoint";
@@ -68,38 +65,16 @@ const mockRunSummarizationStep = jest.fn();
 const mockCompactModelMessagesInRun = jest.fn();
 const mockGetProviderPromptPressure = jest.fn();
 const mockBuildProviderOptions = jest.fn(() => ({}));
-const mockHistoryFlag = jest.fn(async () => false);
+const mockFlagDecision = jest.fn(async () => false);
 const mockAppendAssistantDelta = jest.fn();
 const mockPruneToolOutputs = jest.fn((messages: UIMessage[]) => ({
   messages,
   prunedCount: 0,
 }));
 const mockPruneModelMessages = jest.fn();
-const mockLoadHistory = jest.fn();
-const mockSaveHistory = jest.fn();
-const mockNotesUpdate = jest.fn();
-const actualModelHistory = jest.requireActual<
-  typeof import("@/lib/chat/model-history")
->("@/lib/chat/model-history");
-const mockSourceMessageDigests = jest.fn(
-  actualModelHistory.sourceMessageDigests,
-);
-jest.mock("@/lib/chat/model-history", () => ({
-  ...jest.requireActual("@/lib/chat/model-history"),
-  sourceMessageDigests: (...args: unknown[]) =>
-    mockSourceMessageDigests(
-      ...(args as Parameters<typeof actualModelHistory.sourceMessageDigests>),
-    ),
-}));
-jest.mock("@/lib/db/model-history", () => ({
-  ModelHistoryTimeoutError: jest.requireActual("@/lib/db/model-history")
-    .ModelHistoryTimeoutError,
-  loadModelHistory: (...args: unknown[]) => mockLoadHistory(...args),
-  saveModelHistory: (...args: unknown[]) => mockSaveHistory(...args),
-}));
 jest.mock("@/lib/posthog/server", () => ({
   getPostHogBooleanFlagDecisionForUser: (...args: unknown[]) =>
-    mockHistoryFlag(...args),
+    mockFlagDecision(...args),
   phLogger: { event: jest.fn(), warn: jest.fn(), info: jest.fn() },
 }));
 const mockDescribeImage = jest.fn(async () => ({
@@ -132,7 +107,6 @@ jest.mock("ai", () => ({
   wrapLanguageModel: jest.fn(({ model }) => model),
 }));
 jest.mock("@/lib/api/chat-stream-helpers", () => ({
-  getAppendedNotesUpdate: (...args: unknown[]) => mockNotesUpdate(...args),
   applyPrepareStepReminders: async (messages: ModelMessage[]) => messages,
   buildProviderOptions: mockBuildProviderOptions,
   buildSystemPrompt: (prompt: string) => prompt,
@@ -1088,12 +1062,7 @@ describe("createAgentStream repeated compaction", () => {
       .mockReset()
       .mockImplementation((messages) => ({ messages, prunedCount: 0 }));
     mockAppendAssistantDelta.mockReset().mockReturnValue({ detected: false });
-    mockHistoryFlag.mockResolvedValue(false);
-    mockLoadHistory
-      .mockReset()
-      .mockResolvedValue({ revision: 0, payload: null });
-    mockSaveHistory.mockReset().mockResolvedValue("saved");
-    mockNotesUpdate.mockReset();
+    mockFlagDecision.mockResolvedValue(false);
     mockDescribeImage
       .mockReset()
       .mockResolvedValue({ description: "Visible image text" });
@@ -1452,8 +1421,7 @@ describe("createAgentStream repeated compaction", () => {
     );
   });
 
-  it("keeps the one-shot runtime checkpoint out of historyReplay projections and saved replay snapshots", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
+  it("does not repeat the one-shot runtime checkpoint on the next step", async () => {
     let elapsed = 910;
     const onExposed = jest.fn();
     const model = "deepseek/deepseek-v4.1-flash-1017";
@@ -1523,7 +1491,6 @@ describe("createAgentStream repeated compaction", () => {
       response: { modelId: model, messages: step1Messages.slice(1) },
     });
 
-    // Next step in the same run must not retain the one-shot checkpoint via historyReplay.project().
     const secondPrepared = await stream.prepareStep({
       stepNumber: 1,
       steps: [{ toolResults: [] }],
@@ -1532,37 +1499,16 @@ describe("createAgentStream repeated compaction", () => {
     expect(JSON.stringify(secondPrepared.messages)).not.toContain(
       "<agent_runtime_checkpoint>",
     );
-
-    const finalResponse = {
-      modelId: model,
-      messages: [
-        ...step1Messages.slice(1),
-        { role: "assistant", content: "Done" },
-      ],
-    };
-    await stream.onStepFinish({ response: finalResponse });
-    await stream.onFinish({
-      finishReason: "stop",
-      usage: {},
-      response: finalResponse,
-    });
-    expect(mockSaveHistory).toHaveBeenCalledTimes(1);
-    const savedSnapshot = mockSaveHistory.mock.calls[0][4];
-    expect(JSON.stringify(savedSnapshot)).not.toContain(
-      "<agent_runtime_checkpoint>",
-    );
   });
 
   it.each([
-    ["deepseek/deepseek-v4.1-flash-1214", true, true, false],
-    ["deepseek/deepseek-v4.1-flash-20261214", true, true, false],
-    ["deepseek/deepseek-v4.1-flash-20261017", true, true, true],
-    ["deepseek/deepseek-v4.1-flash-20261017", true, false, false],
-    ["z-ai/glm-5.3-flash", false, false, undefined],
+    ["deepseek/deepseek-v4.1-flash-1214", true, false],
+    ["deepseek/deepseek-v4.1-flash-20261214", true, false],
+    ["deepseek/deepseek-v4.1-flash-20261017", true, true],
+    ["deepseek/deepseek-v4.1-flash-20261017", false, false],
   ] as const)(
-    "attributes %s to Flash history=%s, requested 1214=%s and fallback=%s",
-    async (servedModelId, keepsHistory, treatment, recovered) => {
-      mockHistoryFlag.mockResolvedValue(true);
+    "attributes %s with requested 1214=%s as fallback=%s",
+    async (servedModelId, treatment, recovered) => {
       const route = "deepseek/deepseek-v4.1-flash-1017";
       const state = initAgentStreamState([uiMessage("initial", "Request")], {
         usedTokens: 100,
@@ -1596,11 +1542,7 @@ describe("createAgentStream repeated compaction", () => {
       await stream.onStepFinish({ response });
       await stream.onFinish({ finishReason: "stop", usage: {}, response });
 
-      expect(state.cacheHistoryTelemetry?.fallback).toBe(
-        keepsHistory ? undefined : "response_model",
-      );
-      expect(mockSaveHistory).toHaveBeenCalledTimes(keepsHistory ? 1 : 0);
-      if (keepsHistory) expect(state.fallbackServed).toBe(recovered);
+      expect(state.fallbackServed).toBe(recovered);
     },
   );
 
@@ -2784,59 +2726,6 @@ describe("createAgentStream repeated compaction", () => {
     );
   });
 
-  it("keeps cache_stable_history_v1 eligible on Cloud Agent when cloudNetworkPrompt is present and E2B attaches at step 1", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    let sandboxVersion: string | undefined;
-    const modelId = "deepseek/deepseek-v4.1-flash-1017";
-    const state = initAgentStreamState([uiMessage("initial", "Scan target")], {
-      usedTokens: 100,
-      maxTokens: 128_000,
-    });
-    const stream = (await createAgentStream(
-      "model",
-      createTestStreamContext({
-        trackedProvider: { languageModel: () => ({ modelId }) },
-        cloudNetworkPrompt: async () =>
-          "\n\n<cloud_network_settings>\nSaved access: Internet access.\n</cloud_network_settings>",
-        sandboxManager: {
-          getSandboxType: () => "cloud",
-          getSandboxInfo: () => ({
-            type: "cloud",
-            provider: "e2b",
-            sandboxVersion,
-          }),
-          supportsInteractivePty: async () => true,
-        },
-        usageTracker: {},
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-      }) as any,
-      state,
-    )) as any;
-
-    expect(state.cacheHistoryTelemetry).toMatchObject({
-      eligible: true,
-      assignment: "treatment",
-    });
-    const step0System = stream.system;
-    expect(step0System).toContain("Saved access: Internet access.");
-    expect(step0System).not.toContain("<agent_browser_runtime>");
-
-    // Simulate E2B booting v13 after step 0: system stays identical and
-    // history replay appends browser guidance without falling back.
-    sandboxVersion = "v13";
-    const step1 = await stream.prepareStep({
-      steps: [],
-      stepNumber: 1,
-      messages: [
-        ...stream.messages,
-        { role: "assistant", content: [{ type: "text", text: "booted" }] },
-      ],
-    });
-    expect(step1.system).toBe(step0System);
-    expect(JSON.stringify(step1.messages)).toContain("agent-browser 0.39.3");
-    expect(state.cacheHistoryTelemetry?.fallback).toBeUndefined();
-  });
-
   it.each([
     ["ask", "cloud", "e2b", "v13"],
     ["agent", "desktop", undefined, "v13"],
@@ -3699,151 +3588,6 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
-  it("compacts an oversized restored prefix before the first provider step when UI usage is small", async () => {
-    mockGetProviderPromptPressure.mockReturnValue(null);
-    mockHistoryFlag.mockResolvedValue(true);
-    // Paid Auto stays route-aware; a new, unverified DeepSeek ID (history is
-    // DeepSeek-only) keeps the baseline budget. A restored prefix over 480K
-    // would exceed the history byte cap.
-    const model = "deepseek/deepseek-v4-unverified";
-    const source: ModelMessage[] = [
-      { role: "user", content: "Original request" },
-    ];
-    const retained = " a".repeat(MAX_TOKENS_PAID + 10_000);
-    const identity = historyDigest({
-      version: 1,
-      model,
-      mode: "agent",
-      subscription: "pro",
-      authorization: false,
-      notesEnabled: false,
-      system: "system",
-      tools: [],
-    });
-    mockLoadHistory.mockResolvedValue({
-      revision: 2,
-      payload: JSON.stringify({
-        version: 1,
-        identity,
-        source: sourceMessageDigests(source),
-        system: "system",
-        messages: [...source, { role: "user", content: retained }],
-      }),
-    });
-    mockRunSummarizationStep.mockImplementation(async (options) =>
-      options.preparedInputTokens >
-      getSummarizationThresholdTokens(options.ctxMaxTokens)
-        ? {
-            summarizationAttempted: true,
-            needsSummarization: true,
-            summarizedMessages: [
-              uiMessage(
-                "checkpoint",
-                "<context_summary>Verified checkpoint</context_summary>",
-              ),
-            ],
-            summarizationUsage: {},
-          }
-        : { summarizationAttempted: false, needsSummarization: false },
-    );
-    const state = initAgentStreamState(
-      [uiMessage("old", "Original request"), uiMessage("new", "Next question")],
-      { usedTokens: 100, maxTokens: MAX_TOKENS_PAID },
-    );
-    const stream = (await createAgentStream(
-      "model-deepseek-v4-flash-0731",
-      createTestStreamContext({
-        trackedProvider: { languageModel: () => ({ modelId: model }) },
-        usageTracker: {},
-        summarizationTracker: {
-          hasSummarized: false,
-          summarizationCount: 0,
-          recordSummarization: jest.fn(),
-        },
-      }) as any,
-      state,
-    )) as any;
-    expect(JSON.stringify(stream.messages).includes(retained)).toBe(true);
-
-    const prepared = await stream.prepareStep({
-      steps: [],
-      stepNumber: 0,
-      messages: stream.messages,
-    });
-
-    expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
-    expect(
-      JSON.stringify(
-        mockRunSummarizationStep.mock.calls[0][0].modelMessages,
-      ).includes(retained),
-    ).toBe(true);
-    expect(JSON.stringify(prepared.messages)).toContain("Verified checkpoint");
-    expect(JSON.stringify(prepared.messages).includes(retained)).toBe(false);
-    expect(prepared.system).toBe("system");
-    expect(mockRunSummarizationStep.mock.calls[0][0].ctxMaxTokens).toBe(
-      MAX_TOKENS_PAID,
-    );
-    expect(state.ctxUsage.maxTokens).toBe(MAX_TOKENS_PAID);
-  });
-
-  it("keeps the exact unpruned startup estimate for history replay", async () => {
-    mockGetProviderPromptPressure.mockReturnValue(null);
-    mockHistoryFlag.mockResolvedValue(true);
-    const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
-    const large = " ordinary".repeat(threshold + 10_000);
-    mockRunSummarizationStep.mockResolvedValue({
-      summarizationAttempted: true,
-      needsSummarization: true,
-      summarizedMessages: [
-        uiMessage(
-          "checkpoint",
-          "<context_summary>Verified checkpoint</context_summary>",
-        ),
-      ],
-      summarizationUsage: {},
-    });
-    const state = initAgentStreamState(
-      [uiMessage("old", large), uiMessage("new", "Next question")],
-      { usedTokens: 100, maxTokens: MAX_TOKENS_PAID },
-    );
-    const stream = (await createAgentStream(
-      "model-deepseek-v4-flash-0731",
-      createTestStreamContext({
-        trackedProvider: {
-          languageModel: () => ({ modelId: "deepseek/deepseek-v4-unverified" }),
-        },
-        usageTracker: {},
-        summarizationTracker: {
-          hasSummarized: false,
-          summarizationCount: 0,
-          recordSummarization: jest.fn(),
-        },
-      }) as any,
-      state,
-    )) as any;
-
-    const prepared = await stream.prepareStep({
-      steps: [],
-      stepNumber: 0,
-      messages: stream.messages,
-    });
-
-    const options = mockRunSummarizationStep.mock.calls[0][0];
-    expect(options.preparedInputTokensAuthoritative).toBe(false);
-    const [, event] = jest
-      .mocked(phLogger.event)
-      .mock.calls.find(([name]) => name === "agent_startup_summary_gate")!;
-    expect(event).toMatchObject({
-      history_replay: true,
-      projection_authoritative: false,
-      pruned_tool_output_count: 0,
-      gate_would_skip: false,
-      initial_input_tokens: options.preparedInputTokens,
-    });
-    expect(options.preparedInputTokens).toBeGreaterThan(threshold);
-    expect(JSON.stringify(prepared.messages)).toContain("Verified checkpoint");
-  });
-
   it.each(["hackerai-max", "hackerai-pro"] as const)(
     "compacts a new oversized tool result after small input for %s",
     async (selection) => {
@@ -4330,7 +4074,6 @@ describe("createAgentStream repeated compaction", () => {
           projected_reason_band: "within",
           startup_guard_input_tokens: expect.any(Number),
           pruned_tool_output_count: 3,
-          history_replay: false,
           provider_pressure: false,
           projection_authoritative: true,
           gate_would_skip: true,
@@ -4993,8 +4736,6 @@ describe("createAgentStream repeated compaction", () => {
   );
 
   it("waits for the rolling threshold, then compacts once on demand and keeps the recent tool pair", async () => {
-    // A non-eligible route must continue to summarize only on demand.
-    mockHistoryFlag.mockResolvedValue(true);
     mockGetProviderPromptPressure.mockReturnValue(null);
     const threshold = getSummarizationThresholdTokens(MAX_TOKENS_PAID);
     const prefix: ModelMessage[] = [
@@ -5465,7 +5206,7 @@ describe("createAgentStream repeated compaction", () => {
   it.each(["ask", "agent"] as const)(
     "passes the original moderation signal into %s compaction instead of continuation eligibility",
     async (mode) => {
-      mockHistoryFlag.mockResolvedValue(true);
+      mockFlagDecision.mockResolvedValue(true);
       {
         for (const platformAuthorized of [false, true]) {
           const state = initAgentStreamState(
@@ -6149,41 +5890,6 @@ describe("createAgentStream repeated compaction", () => {
     expect(later.system).not.toContain("Saved access: No internet");
   });
 
-  it("replaces the frozen history prompt when network settings change", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    const cloudNetworkPrompt = jest
-      .fn()
-      .mockResolvedValueOnce("\nSaved access: Internet access")
-      .mockResolvedValue("\nSaved access: No internet");
-    const state = initAgentStreamState([uiMessage("initial", "Continue")], {
-      usedTokens: 1000,
-      maxTokens: 128000,
-    });
-    const stream = (await createAgentStream(
-      "test-model",
-      createTestStreamContext({
-        cloudNetworkPrompt,
-        trackedProvider: {
-          languageModel: () => ({
-            modelId: "deepseek/deepseek-v4.1-flash-1017",
-          }),
-        },
-        usageTracker: {},
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-      }) as any,
-      state,
-    )) as any;
-    expect(state.cacheHistoryTelemetry?.assignment).toBe("treatment");
-    expect(stream.system).toContain("Saved access: Internet access");
-    const next = await stream.prepareStep({
-      steps: [],
-      stepNumber: 0,
-      messages: stream.messages,
-    });
-    expect(next.system).toContain("Saved access: No internet");
-    expect(next.system).not.toContain("Saved access: Internet access");
-  });
-
   it("rechecks shared capacity before each generation and fails closed after another run exhausts it", async () => {
     const checkBudgetBeforeStep = jest.fn().mockResolvedValueOnce(undefined);
     const state = initAgentStreamState([uiMessage("initial", "Continue")], {
@@ -6575,193 +6281,28 @@ describe("createAgentStream repeated compaction", () => {
     },
   );
 
-  it.each([true, false, null])(
-    "samples one start across retries and keeps initial assignment %s",
-    async (decision) => {
-      const id = Array.from({ length: 100 }, (_, i) => `run-${i}`).find(
-        sampleCacheHistoryStart,
-      )!;
-      mockHistoryFlag.mockResolvedValue(decision as any);
-      const modelId = "deepseek/deepseek-v4.1-flash-1017";
-      const state = initAgentStreamState(
-        [uiMessage("initial", "private prompt")],
-        { usedTokens: 1, maxTokens: 128_000 },
-      );
-      const ctx = createTestStreamContext({
-        triggerRunId: "trigger-id",
-        trackedProvider: { languageModel: () => ({ modelId }) },
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-        usageTracker: { usageSettlementId: id },
-      });
-      const first = (await createAgentStream(
-        "model",
-        ctx as any,
-        state,
-      )) as any;
-      first.experimental_onStepStart({ model: { modelId } });
-      first.experimental_onStepStart({ model: { modelId } });
-      mockHistoryFlag.mockResolvedValue(false);
-      await createAgentStream("model", ctx as any, state);
-      const calls = jest.mocked(phLogger.event).mock.calls;
-      expect(
-        calls.filter(([name]) => name === "cache_history_run_started"),
-      ).toHaveLength(1);
-      expect(
-        calls.filter(([name]) => name === "cache_stable_history_exposed"),
-      ).toHaveLength(decision === true ? 1 : 0);
-      expect(state.cacheHistoryTelemetry).toMatchObject({
-        assignment:
-          decision === null
-            ? "unavailable"
-            : decision
-              ? "treatment"
-              : "control",
-        attempts: 2,
-      });
-      expect(calls[0][1]).toMatchObject({
-        trigger_run_id: "trigger-id",
-        cache_history_run_id: id,
-      });
-      expect(JSON.stringify(calls)).not.toContain("private prompt");
-    },
-  );
-
-  it("records a storage timeout without exposing or failing the model stream", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    mockLoadHistory.mockRejectedValue(new ModelHistoryTimeoutError());
-    const state = initAgentStreamState([uiMessage("initial", "request")], {
+  it("keeps one compaction run ID across provider retries", async () => {
+    const state = initAgentStreamState([uiMessage("initial", "Continue")], {
       usedTokens: 1,
       maxTokens: 128_000,
     });
-    const stream = (await createAgentStream(
-      "model",
-      createTestStreamContext({
-        trackedProvider: {
-          languageModel: () => ({
-            modelId: "deepseek/deepseek-v4.1-flash-1017",
-          }),
-        },
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-        usageTracker: {},
-      }) as any,
-      state,
-    )) as any;
-    stream.experimental_onStepStart({
-      model: { modelId: "deepseek/deepseek-v4.1-flash-1017" },
-    });
-    expect(state.cacheHistoryTelemetry).toMatchObject({
-      assignment: "treatment",
-      load: "timeout",
-      fallback: "initialization",
-      exposures: 0,
-    });
-  });
-
-  it.each(["ask", "agent"])(
-    "retains appended notes on later %s requests without rewriting the original user message",
-    async (mode) => {
-      mockHistoryFlag.mockResolvedValue(true);
-      mockNotesUpdate
-        .mockResolvedValueOnce(undefined)
-        .mockResolvedValueOnce("Current notes: changed")
-        .mockResolvedValue(undefined);
-      const raw: ModelMessage[] = [
-        { role: "user", content: "Original request" },
-      ];
-      const state = initAgentStreamState(
-        [uiMessage("initial", "Original request")],
-        { usedTokens: 100, maxTokens: 128_000 },
-      );
-      const stream = (await createAgentStream(
-        "model-deepseek-v4-flash-0731",
+    const start = (usageSettlementId?: string) =>
+      createAgentStream(
+        "test-model",
         createTestStreamContext({
-          mode,
-          trackedProvider: {
-            languageModel: () => ({
-              modelId: "deepseek/deepseek-v4.1-flash-1017",
-            }),
-          },
           summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-          usageTracker: {},
+          usageTracker: { usageSettlementId },
         }) as any,
         state,
-      )) as any;
-      await stream.prepareStep({ stepNumber: 0, steps: [], messages: raw });
-      const second = await stream.prepareStep({
-        stepNumber: 1,
-        steps: [{ toolResults: [{ toolName: "update_note" }] }],
-        messages: [...raw, { role: "assistant", content: "Updated notes" }],
-      });
-      expect(second.messages[0]).toEqual(raw[0]);
-      expect(second.messages.at(-1).content).toBe("Current notes: changed");
-      const third = await stream.prepareStep({
-        stepNumber: 2,
-        steps: [{}, {}],
-        messages: [
-          ...raw,
-          { role: "assistant", content: "Updated notes" },
-          { role: "assistant", content: "Continue" },
-        ],
-      });
-      expect(third.messages.slice(0, second.messages.length)).toEqual(
-        second.messages,
       );
-      expect(third.messages.at(-1).content).toBe("Continue");
-    },
-  );
-
-  it("restores private model history and the frozen prompt on the next turn", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    const model = "deepseek/deepseek-v4.1-flash-1017";
-    const source: ModelMessage[] = [
-      { role: "user", content: "Original request" },
-    ];
-    const identity = historyDigest({
-      version: 1,
-      model,
-      mode: "agent",
-      subscription: "pro",
-      authorization: false,
-      notesEnabled: false,
-      system: "system",
-      tools: [],
-    });
-    mockLoadHistory.mockResolvedValue({
-      revision: 2,
-      payload: JSON.stringify({
-        version: 1,
-        identity,
-        source: sourceMessageDigests(source),
-        system: "system",
-        messages: [
-          ...source,
-          { role: "user", content: "Previously injected context" },
-        ],
-      }),
-    });
-    const state = initAgentStreamState(
-      [uiMessage("old", "Original request"), uiMessage("new", "Next question")],
-      { usedTokens: 100, maxTokens: 128_000 },
-    );
-    const stream = (await createAgentStream(
-      "model-deepseek-v4-flash-0731",
-      createTestStreamContext({
-        trackedProvider: { languageModel: () => ({ modelId: model }) },
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-        usageTracker: {},
-      }) as any,
-      state,
-    )) as any;
-    expect(stream.messages.map((m: ModelMessage) => m.content)).toEqual([
-      "Original request",
-      "Previously injected context",
-      "Next question",
-    ]);
-    expect(stream.system).toBe("system");
+    await start();
+    const runId = state.compactionRunId;
+    expect(runId).toEqual(expect.any(String));
+    await start("late-settlement");
+    expect(state.compactionRunId).toBe(runId);
   });
 
-  it("neutralizes tool result markup on the next model step and on chat resume without changing signed reasoning", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
+  it("neutralizes tool result markup on the next model step without changing signed reasoning", async () => {
     const model = "deepseek/deepseek-v4.1-flash-1017";
     const user: ModelMessage = { role: "user", content: "Read the fixture" };
     const assistant: ModelMessage = {
@@ -6802,383 +6343,25 @@ describe("createAgentStream repeated compaction", () => {
         },
       ],
     };
-    const modelKey = "model-deepseek-v4-flash-0731";
-    const createStream = async (
-      state: ReturnType<typeof initAgentStreamState>,
-    ) =>
-      (await createAgentStream(
-        modelKey,
-        createTestStreamContext({
-          trackedProvider: { languageModel: () => ({ modelId: model }) },
-          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-          usageTracker: {},
-        }) as any,
-        state,
-      )) as any;
-    const firstMessage = uiMessage("initial", "Read the fixture");
-    const usage = { usedTokens: 100, maxTokens: 128_000 };
-    const initial = await createStream(
-      initAgentStreamState([firstMessage], usage),
-    );
-    await initial.prepareStep({ stepNumber: 0, steps: [], messages: [user] });
-    const roundTrip = [user, assistant, tool];
-    const nextStep = await initial.prepareStep({
-      stepNumber: 1,
-      steps: [{}],
-      messages: roundTrip,
-    });
-    expect(nextStep.messages).toEqual([user, assistant, expectedTool]);
-
-    // A snapshot saved before tool sanitization still contains the raw result.
-    mockLoadHistory.mockResolvedValue({
-      revision: 1,
-      payload: JSON.stringify({
-        version: 1,
-        identity: historyDigest({
-          version: 1,
-          model,
-          mode: "agent",
-          subscription: "pro",
-          authorization: false,
-          notesEnabled: false,
-          system: "system",
-          tools: [],
-        }),
-        source: sourceMessageDigests(roundTrip),
-        messages: roundTrip,
-        system: "system",
-      }),
-    });
-    const followUp: ModelMessage = { role: "user", content: "Continue" };
-    const convert = jest.requireMock("ai").convertToModelMessages;
-    convert.mockResolvedValueOnce([...roundTrip, followUp]);
-    convert.mockResolvedValueOnce([...roundTrip, followUp]);
-    const resumedState = initAgentStreamState(
-      [firstMessage, uiMessage("next", "Continue")],
-      usage,
-    );
-    const resumed = await createStream(resumedState);
-    expect(resumedState.cacheHistoryTelemetry?.load).toBe("restored");
-    expect(resumed.messages).toEqual([user, assistant, expectedTool, followUp]);
-  });
-
-  it("fails back to control when replay storage is unavailable", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    mockLoadHistory.mockRejectedValue(new Error("unavailable"));
-    const state = initAgentStreamState(
-      [uiMessage("initial", "Original request")],
-      { usedTokens: 100, maxTokens: 128_000 },
-    );
     const stream = (await createAgentStream(
       "model-deepseek-v4-flash-0731",
       createTestStreamContext({
-        trackedProvider: {
-          languageModel: () => ({
-            modelId: "deepseek/deepseek-v4.1-flash-1017",
-          }),
-        },
+        trackedProvider: { languageModel: () => ({ modelId: model }) },
         summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
         usageTracker: {},
       }) as any,
-      state,
+      initAgentStreamState([uiMessage("initial", "Read the fixture")], {
+        usedTokens: 100,
+        maxTokens: 128_000,
+      }),
     )) as any;
-    expect(stream.messages).toEqual([
-      { role: "user", content: "Original request" },
-    ]);
-    expect(mockNotesUpdate).not.toHaveBeenCalled();
-  });
-
-  it.each([
-    { aborted: false, background: false },
-    { aborted: true, background: false },
-    { aborted: false, background: true },
-  ])(
-    "saves only completed replay after accounting (%j)",
-    async ({ aborted, background }) => {
-      mockHistoryFlag.mockResolvedValue(true);
-      const register = jest.fn();
-      let finishSave: (() => void) | undefined;
-      if (background)
-        mockSaveHistory.mockReturnValue(
-          new Promise<string>((resolve) => {
-            finishSave = () => resolve("saved");
-          }),
-        );
-      const model = "deepseek/deepseek-v4.1-flash-1017";
-      const controller = new AbortController();
-      const state = initAgentStreamState(
-        [uiMessage("initial", "Original request")],
-        { usedTokens: 100, maxTokens: 128_000 },
-      );
-      const stream = (await createAgentStream(
-        "model-deepseek-v4-flash-0731",
-        createTestStreamContext({
-          abortController: controller,
-          ...(background && { registerBackgroundWork: register }),
-          trackedProvider: { languageModel: () => ({ modelId: model }) },
-          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-          usageTracker: {
-            setAuthoritativeModelCostForStep: jest.fn(),
-            computeCostDollars: () => 0,
-          },
-        }) as any,
-        state,
-      )) as any;
-      const prepared = await stream.prepareStep({
-        stepNumber: 0,
-        steps: [],
-        messages: stream.messages,
-      });
-      const response = {
-        modelId: model,
-        messages: [{ role: "assistant", content: "Done" }],
-      };
-      await stream.onStepFinish({ response });
-      if (aborted) controller.abort();
-      await stream.onFinish({ finishReason: "stop", usage: {}, response });
-      if (background) {
-        expect(state.streamFinishReason).toBe("stop");
-        expect(register).toHaveBeenCalledTimes(1);
-        finishSave!();
-        await register.mock.calls[0][0];
-      }
-      if (aborted) expect(mockSaveHistory).not.toHaveBeenCalled();
-      expect(state.cacheHistoryTelemetry?.save).toBe(
-        aborted ? "not_attempted" : "saved",
-      );
-      if (!aborted)
-        expect(mockSaveHistory).toHaveBeenCalledWith(
-          "chat",
-          "user",
-          0,
-          expect.any(Number),
-          expect.objectContaining({
-            messages: [...prepared.messages, ...response.messages],
-          }),
-        );
-    },
-  );
-
-  it.each([
-    {
-      modelName: "model-ergo-1.0",
-      requestedModelId: "amazon/ergo-1.0",
-      responseModelId: "amazon/ergo-1.0-20261201",
-    },
-    {
-      modelName: "model-grok-4.6",
-      requestedModelId: "x-ai/grok-4.6",
-      responseModelId: "x-ai/grok-4.6-20260810",
-    },
-    {
-      modelName: GROK_4_6_BEDROCK_MODEL_KEY,
-      requestedModelId: "x-ai/grok-4.6",
-      responseModelId: "x-ai/grok-4.6-20260810",
-    },
-  ])(
-    "enables cache_stable_history_v1 for $modelName and accepts canonical dated response modelId $responseModelId",
-    async ({ modelName, requestedModelId, responseModelId }) => {
-      mockHistoryFlag.mockResolvedValue(true);
-      mockSaveHistory.mockClear();
-      const state = initAgentStreamState(
-        [uiMessage("initial", "Audit endpoint")],
-        { usedTokens: 100, maxTokens: 128_000 },
-      );
-      const stream = (await createAgentStream(
-        modelName,
-        createTestStreamContext({
-          trackedProvider: {
-            languageModel: () => ({ modelId: requestedModelId }),
-          },
-          summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-          usageTracker: {
-            setAuthoritativeModelCostForStep: jest.fn(),
-            computeCostDollars: () => 0,
-          },
-        }) as any,
-        state,
-      )) as any;
-
-      expect(state.cacheHistoryTelemetry).toMatchObject({
-        eligible: true,
-        assignment: "treatment",
-      });
-
-      await stream.prepareStep({
-        stepNumber: 0,
-        steps: [],
-        messages: stream.messages,
-      });
-      const response = {
-        modelId: responseModelId,
-        messages: [{ role: "assistant", content: "Done" }],
-      };
-      await stream.onStepFinish({ response });
-      expect(state.cacheHistoryTelemetry?.fallback).toBeUndefined();
-
-      await stream.onFinish({ finishReason: "stop", usage: {}, response });
-      expect(state.cacheHistoryTelemetry?.save).toBe("saved");
-      expect(mockSaveHistory).toHaveBeenCalledTimes(1);
-
-      const savedSnapshot = mockSaveHistory.mock.calls[0][4];
-      const expectedIdentity = historyDigest({
-        version: 1,
-        model: requestedModelId,
-        ...(modelName === GROK_4_6_BEDROCK_MODEL_KEY && {
-          explicitCache: true,
-        }),
-        mode: "agent",
-        subscription: "pro",
-        authorization: false,
-        notesEnabled: false,
-        system: "system",
-        tools: [],
-      });
-      expect(savedSnapshot.identity).toBe(expectedIdentity);
-    },
-  );
-
-  it("defers sourceMessageDigests until onFinish and avoids duplicate per-step structuredClone calls", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    mockSaveHistory.mockClear();
-    mockSourceMessageDigests.mockClear();
-    const state = initAgentStreamState(
-      [uiMessage("initial", "Audit endpoint")],
-      { usedTokens: 100, maxTokens: 128_000 },
-    );
-    const stream = (await createAgentStream(
-      GROK_4_6_BEDROCK_MODEL_KEY,
-      createTestStreamContext({
-        trackedProvider: {
-          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
-        },
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-        usageTracker: {
-          setAuthoritativeModelCostForStep: jest.fn(),
-          computeCostDollars: () => 0,
-        },
-      }) as any,
-      state,
-    )) as any;
-
-    mockSourceMessageDigests.mockClear();
-    const cloneSpy = jest.spyOn(globalThis, "structuredClone");
-    try {
-      const step0Messages = [...stream.messages];
-      const prep0 = await stream.prepareStep({
-        stepNumber: 0,
-        steps: [],
-        messages: step0Messages,
-      });
-      // Mutating the SDK-returned array after prepareStep must not corrupt replay state.
-      (prep0.messages as ModelMessage[])[0] = {
-        role: "user",
-        content: "mutated-by-sdk",
-      };
-      const step0Response: ModelMessage[] = [
-        { role: "assistant", content: "Step 0 tool call" },
-        { role: "user", content: "Step 0 result" },
-      ];
-      await stream.onStepFinish({
-        response: { modelId: "x-ai/grok-4.6", messages: step0Response },
-      });
-
-      const step1Messages = [...step0Messages, ...step0Response];
-      await stream.prepareStep({
-        stepNumber: 1,
-        steps: [{}],
-        messages: step1Messages,
-      });
-      const step1Response: ModelMessage[] = [
-        ...step0Response,
-        { role: "assistant", content: "Step 1 tool call" },
-        { role: "user", content: "Step 1 result" },
-      ];
-      await stream.onStepFinish({
-        response: { modelId: "x-ai/grok-4.6", messages: step1Response },
-      });
-
-      const step2Messages = [...step0Messages, ...step1Response];
-      const prep2 = await stream.prepareStep({
-        stepNumber: 2,
-        steps: [{}, {}],
-        messages: step2Messages,
-      });
-      const finalResponse: ModelMessage[] = [
-        ...step1Response,
-        { role: "assistant", content: "Final answer" },
-      ];
-      await stream.onStepFinish({
-        response: { modelId: "x-ai/grok-4.6", messages: finalResponse },
-      });
-
-      // No full-history digest hashing during intermediate steps.
-      expect(mockSourceMessageDigests).not.toHaveBeenCalled();
-      // One snapshot clone per prepareStep (3 total), not 3 per step (9 total).
-      expect(cloneSpy).toHaveBeenCalledTimes(3);
-
-      await stream.onFinish({
-        finishReason: "stop",
-        usage: {},
-        response: { modelId: "x-ai/grok-4.6", messages: finalResponse },
-      });
-
-      expect(mockSourceMessageDigests).toHaveBeenCalledTimes(1);
-      expect(mockSaveHistory).toHaveBeenCalledTimes(1);
-      const savedSnapshot = mockSaveHistory.mock.calls[0][4];
-      expect(savedSnapshot.source).toEqual(
-        actualModelHistory.sourceMessageDigests([
-          ...step0Messages,
-          ...finalResponse,
-        ]),
-      );
-      expect(savedSnapshot.messages).toEqual([
-        ...(prep2.messages as ModelMessage[]),
-        { role: "assistant", content: "Final answer" },
-      ]);
-    } finally {
-      cloneSpy.mockRestore();
-    }
-  });
-
-  it("skips sourceMessageDigests completely when a multi-step run does not finish with stop", async () => {
-    mockHistoryFlag.mockResolvedValue(true);
-    mockSaveHistory.mockClear();
-    mockSourceMessageDigests.mockClear();
-    const state = initAgentStreamState(
-      [uiMessage("initial", "Audit endpoint")],
-      { usedTokens: 100, maxTokens: 128_000 },
-    );
-    const stream = (await createAgentStream(
-      GROK_4_6_BEDROCK_MODEL_KEY,
-      createTestStreamContext({
-        trackedProvider: {
-          languageModel: () => ({ modelId: "x-ai/grok-4.6" }),
-        },
-        summarizationTracker: { hasSummarized: false, summarizationCount: 0 },
-        usageTracker: {
-          setAuthoritativeModelCostForStep: jest.fn(),
-          computeCostDollars: () => 0,
-        },
-      }) as any,
-      state,
-    )) as any;
-
-    mockSourceMessageDigests.mockClear();
-    await stream.prepareStep({
-      stepNumber: 0,
-      steps: [],
-      messages: stream.messages,
+    await stream.prepareStep({ stepNumber: 0, steps: [], messages: [user] });
+    const nextStep = await stream.prepareStep({
+      stepNumber: 1,
+      steps: [{}],
+      messages: [user, assistant, tool],
     });
-    const response = {
-      modelId: "x-ai/grok-4.6",
-      messages: [{ role: "assistant", content: "Truncated" }],
-    };
-    await stream.onStepFinish({ response });
-    await stream.onFinish({ finishReason: "length", usage: {}, response });
-
-    expect(mockSourceMessageDigests).not.toHaveBeenCalled();
-    expect(mockSaveHistory).not.toHaveBeenCalled();
+    expect(nextStep.messages).toEqual([user, assistant, expectedTool]);
   });
 
   it("repairs legacy oversized Inference batches in initial and later requests and records counts", async () => {
@@ -12271,7 +11454,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
       totalImageCount: 0,
       elidedImageCount: 0,
     }));
-    mockHistoryFlag.mockResolvedValue(false);
+    mockFlagDecision.mockResolvedValue(false);
     mockAppendAssistantDelta.mockReturnValue({ detected: false });
     mockStreamText.mockImplementation((options) => options);
     mockGetProviderPromptPressure.mockReturnValue(null);
@@ -12491,7 +11674,7 @@ describe("prepared rolling compaction", () => {
     jest.clearAllMocks();
     mockStreamText.mockImplementation((options) => options);
     mockGetProviderPromptPressure.mockReturnValue(null);
-    mockHistoryFlag.mockResolvedValue(false);
+    mockFlagDecision.mockResolvedValue(false);
     mockBuildProviderOptions.mockReturnValue({
       openrouter: { user: "user", session_id: "sess" },
     });

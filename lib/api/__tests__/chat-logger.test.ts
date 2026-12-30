@@ -1226,19 +1226,6 @@ describe("captureAgentCompletionAnalytics", () => {
       mode: "agent",
       subscription: "pro",
       triggerRunId: "run_synthetic",
-      cacheHistoryTelemetry: {
-        runId: "settlement-synthetic",
-        eligible: true,
-        assignment: "treatment",
-        model: "deepseek/deepseek-v4-flash",
-        startedAt: 1,
-        sampled: false,
-        attempts: 2,
-        exposures: 2,
-        restores: 1,
-        load: "restored",
-        save: "timeout",
-      },
       usageMeasurement: {
         usage_measurement_version: 1,
         usage_observed_model_cost_dollars: 0.03,
@@ -1247,6 +1234,7 @@ describe("captureAgentCompletionAnalytics", () => {
     };
     captureAgentCompletionAnalytics({
       ...shared,
+      compactionRunId: "settlement-synthetic",
       outcome: "success",
       hasResponseContent: true,
       selectedModel: "auto",
@@ -1271,14 +1259,14 @@ describe("captureAgentCompletionAnalytics", () => {
     for (const event of enriched) {
       expect(event.properties).toMatchObject({
         trigger_run_id: "run_synthetic",
-        cache_history_run_id: "settlement-synthetic",
-        cache_history_assignment: "treatment",
-        cache_history_save_result: "timeout",
-        cache_history_attempts: 2,
         usage_observed_model_cost_dollars: 0.03,
         usage_discarded_retry_cost_dollars: 0.01,
       });
     }
+    // Joins the run to its agent_prepared_compaction_* events.
+    expect(enriched[0].properties.compaction_run_id).toBe(
+      "settlement-synthetic",
+    );
   });
 
   it.each(["success", "aborted"] as const)(

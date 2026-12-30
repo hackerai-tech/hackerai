@@ -51,7 +51,6 @@ const covered: ModelMessage[] = [
 const boundary = (projection: ModelMessage[], overrides = {}) => ({
   route: "model-deepseek-v4.1-flash-1017-pro",
   checkpoint,
-  historyEnabled: false,
   projection,
   ...overrides,
 });
@@ -181,9 +180,6 @@ describe("PreparedRollingCompaction", () => {
     );
     expect(
       opportunity.matches(boundary(current, { checkpoint: { id: "x" } })),
-    ).toBe(false);
-    expect(
-      opportunity.matches(boundary(current, { historyEnabled: true })),
     ).toBe(false);
     expect(opportunity.matches(boundary(covered.slice(1)))).toBe(false);
   });

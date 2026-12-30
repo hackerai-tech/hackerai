@@ -1,7 +1,7 @@
 import { deserialize, serialize } from "node:v8";
 import { convertToModelMessages, type ModelMessage, type UIMessage } from "ai";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
-import { sourceMessageDigests } from "../model-history";
+import { sourceMessageDigests } from "../message-digests";
 import { omitImageViewToolResultsForProviderRetry } from "../multimodal-tool-result-recovery";
 import {
   providerRecoverySourceDigests,
