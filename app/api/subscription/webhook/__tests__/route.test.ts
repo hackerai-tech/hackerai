@@ -2425,6 +2425,75 @@ describe("POST /api/subscription/webhook", () => {
       );
     });
 
+    it("clears org seat debt before resetting Team member buckets so a failed clear never leaves a split retry window", async () => {
+      mockCreditCoveredRenewal({
+        team: true,
+        members: ["user_team_1", "user_team_2"],
+        metadata: { workOSOrganizationId: "org_credit" },
+        invoice: {
+          total: 5000,
+          starting_balance: -8000,
+          ending_balance: -3000,
+        },
+        line: {
+          quantity: 2,
+          amount: 5000,
+        },
+      });
+      mockRetrieveSubscription.mockResolvedValue({
+        id: "sub_credit",
+        customer: "cus_credit",
+        status: "active",
+        latest_invoice: "in_credit",
+        metadata: { workOSOrganizationId: "org_credit" },
+        items: {
+          data: [
+            {
+              quantity: 2,
+              current_period_start: periodStart,
+              current_period_end: periodEnd,
+              price: {
+                id: "price_pro",
+                lookup_key: "team-monthly-plan",
+                unit_amount: 2500,
+                recurring: { interval: "month", interval_count: 1 },
+                product: {
+                  id: "prod_team",
+                  name: "HackerAI Team",
+                  metadata: {},
+                },
+              },
+            },
+          ],
+        },
+      } as never);
+
+      const callOrder: string[] = [];
+      mockClearOrgRemovedUsage.mockImplementationOnce(async () => {
+        callOrder.push("clearOrgRemovedUsage");
+        return "applied";
+      });
+      mockResetRateLimitBucketAfterPayment.mockImplementation(async (uid) => {
+        callOrder.push(`reset:${uid}`);
+        return { outcome: "applied", recoveredFromPaymentFailure: false };
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(callOrder[0]).toBe("clearOrgRemovedUsage");
+      expect(callOrder.slice(1)).toEqual([
+        "reset:user_team_1",
+        "reset:user_team_2",
+      ]);
+
+      mockClearOrgRemovedUsage.mockClear();
+      mockResetRateLimitBucketAfterPayment.mockClear();
+      mockClearOrgRemovedUsage.mockRejectedValueOnce(new Error("redis down"));
+
+      await expect(POST(makeWebhookRequest())).rejects.toThrow("redis down");
+      expect(mockResetRateLimitBucketAfterPayment).not.toHaveBeenCalled();
+    });
+
     it("refreshes the allowance for the current period", async () => {
       mockCreditCoveredRenewal();
 

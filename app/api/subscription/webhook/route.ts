@@ -1841,6 +1841,17 @@ async function handleInvoicePaid(
   const paidTransitionAtMs = invoice.status_transitions?.paid_at
     ? invoice.status_transitions.paid_at * 1000
     : eventOccurredAtMs;
+  // Clear prior-cycle team seat debt atomically before resetting member
+  // buckets. If this step fails and Stripe retries, no member has received
+  // new-cycle credits yet; once it commits, the persisted invoice marker
+  // ensures retries or concurrent deliveries never clear new-cycle debt.
+  if (tier === "team" && orgId) {
+    await clearOrgRemovedUsage(orgId, {
+      subscriptionId,
+      invoiceId: invoice.id,
+      occurredAtMs: paidTransitionAtMs,
+    });
+  }
   const resetResults = await Promise.all(
     userIds.map((uid) =>
       resetRateLimitBucketAfterPayment(
@@ -2139,15 +2150,6 @@ async function handleInvoicePaid(
       invoiceId: invoice.id,
       checkoutSessionId,
       checkoutAttemptId,
-    });
-  }
-
-  // Clear team seat rotation debt atomically once per paid invoice (fresh cycle)
-  if (tier === "team" && orgId) {
-    await clearOrgRemovedUsage(orgId, {
-      subscriptionId,
-      invoiceId: invoice.id,
-      occurredAtMs: paidTransitionAtMs,
     });
   }
 }
