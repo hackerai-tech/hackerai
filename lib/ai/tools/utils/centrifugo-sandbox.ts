@@ -398,7 +398,27 @@ interface FileProbeSenderState {
   startedAt?: number;
   responseWaitStart?: "lt_1s" | "lt_2s" | "gte_2s";
   responseWaitTransport?: "operation_channel" | "shared_connection";
+  /** Set only by the deadline's own abort, just before cleanup unsubscribes. */
+  responseWaitSubscription?: ReplySubscriptionState;
   frozen: boolean;
+}
+
+type ReplySubscriptionState = "subscribed" | "subscribing" | "unsubscribed";
+
+/** This server's local view only; it says nothing about the Desktop receiver. */
+function replySubscriptionState(
+  subscription: Subscription | undefined,
+): ReplySubscriptionState | undefined {
+  try {
+    const state: unknown = subscription?.state;
+    return state === "subscribed" ||
+      state === "subscribing" ||
+      state === "unsubscribed"
+      ? state
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function fileProbeTime(): number | undefined {
@@ -1251,6 +1271,10 @@ export class CentrifugoSandbox extends EventEmitter {
                     ...(sender.responseWaitStart && {
                       sender_response_wait_start_v1: sender.responseWaitStart,
                     }),
+                    ...(sender.responseWaitSubscription && {
+                      sender_response_wait_subscription_v1:
+                        sender.responseWaitSubscription,
+                    }),
                   }),
                 // The sender did not see readiness. The request UUID digest
                 // lets operators join this to an exact receiver receipt.
@@ -1473,10 +1497,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       let trafficMetricRecorded = false;
       const reassembler = new CentrifugoMessageReassembler();
 
-      const onAbort = () =>
+      const onAbort = () => {
+        // The probe froze in this same tick; fail() unsubscribes next.
+        if (probe && isolated && !settled && probe.phase === "response_wait")
+          probe.responseWaitSubscription = replySubscriptionState(subscription);
         fail(
           new LocalFileRequestError("aborted", "Desktop file request aborted"),
         );
+      };
       const cleanup = () => {
         if (!trafficMetricRecorded) {
           trafficMetricRecorded = true;
