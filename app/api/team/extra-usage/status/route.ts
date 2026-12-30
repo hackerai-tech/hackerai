@@ -3,18 +3,9 @@ import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
 import { requireTeamOrg } from "../../team-auth";
 import { stringifyRedactedError } from "@/lib/utils/error-redaction";
+import type { TeamExtraUsageStatusResponse } from "@/lib/billing/team-extra-usage-status";
 
-export type TeamExtraUsageStatusResponse = {
-  enabled: boolean;
-  balanceDollars: number;
-  autoReloadEnabled: boolean;
-  monthlyCapDollars: number | null;
-  monthlySpentDollars: number;
-  memberDisabled: boolean;
-  memberMonthlyLimitDollars: number | null;
-  memberMonthlySpentDollars: number;
-  isAdmin: boolean;
-};
+export type { TeamExtraUsageStatusResponse };
 
 /**
  * GET /api/team/extra-usage/status
@@ -45,6 +36,7 @@ export const GET = async (req: NextRequest) => {
       memberDisabled: state.memberDisabled,
       memberMonthlyLimitDollars: state.memberMonthlyLimitDollars ?? null,
       memberMonthlySpentDollars: state.memberMonthlySpentDollars,
+      monthlyRemainingDollars: state.monthlyRemainingDollars ?? null,
       isAdmin: guard.membership.role?.slug === "admin",
     };
 

@@ -1,23 +1,69 @@
 import "@testing-library/jest-dom";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import type { ReactElement } from "react";
+import {
+  fireEvent,
+  render as rtlRender,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import { SWRConfig } from "swr";
 import type { SubscriptionTier } from "@/types/chat";
+import type { TeamExtraUsageStatusResponse } from "@/lib/billing/team-extra-usage-status";
 
 let mockSubscription: SubscriptionTier;
 let mockMaxEntitlement: unknown;
 let mockIsMobile: boolean;
+let mockAuthState: {
+  user: { id: string } | null;
+  organizationId: string | null;
+  loading: boolean;
+};
 const noExtraUsage = {
   extraUsageAvailable: false,
   reason: "disabled",
   hasBalance: false,
   autoReloadEnabled: false,
 };
+const teamFundedExtraUsage: TeamExtraUsageStatusResponse = {
+  enabled: true,
+  balanceDollars: 42.5,
+  autoReloadEnabled: false,
+  monthlyCapDollars: 200,
+  monthlySpentDollars: 35,
+  memberDisabled: false,
+  memberMonthlyLimitDollars: 50,
+  memberMonthlySpentDollars: 10,
+  monthlyRemainingDollars: 40,
+  isAdmin: true,
+};
+const teamUnfundedExtraUsage: TeamExtraUsageStatusResponse = {
+  enabled: false,
+  balanceDollars: 0,
+  autoReloadEnabled: false,
+  monthlyCapDollars: null,
+  monthlySpentDollars: 0,
+  memberDisabled: false,
+  memberMonthlyLimitDollars: null,
+  memberMonthlySpentDollars: 0,
+  monthlyRemainingDollars: null,
+  isAdmin: true,
+};
 const mockUseQuery = jest.fn((_query: unknown, args: unknown) =>
   args === "skip" ? undefined : mockMaxEntitlement,
 );
 const mockRedirectToPricing = jest.fn();
 const mockOpenSettingsDialog = jest.fn();
+const mockFetch = jest.fn<typeof fetch>();
+
+const render = (ui: ReactElement) =>
+  rtlRender(
+    <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+      {ui}
+    </SWRConfig>,
+  );
 
 Object.defineProperty(globalThis, "ResizeObserver", {
   configurable: true,
@@ -54,6 +100,10 @@ jest.mock("@/lib/utils/settings-dialog", () => ({
   openSettingsDialog: (...args: unknown[]) => mockOpenSettingsDialog(...args),
 }));
 
+jest.mock("@workos-inc/authkit-nextjs/components", () => ({
+  useAuth: () => mockAuthState,
+}));
+
 jest.mock("convex/react", () => ({
   useQuery: (...args: unknown[]) => mockUseQuery(...args),
 }));
@@ -67,9 +117,16 @@ describe("ModelSelector", () => {
     mockSubscription = "pro";
     mockMaxEntitlement = undefined;
     mockIsMobile = false;
+    mockAuthState = {
+      user: { id: "user_1" },
+      organizationId: "org_1",
+      loading: false,
+    };
     mockUseQuery.mockClear();
     mockRedirectToPricing.mockClear();
     mockOpenSettingsDialog.mockClear();
+    mockFetch.mockReset();
+    global.fetch = mockFetch as unknown as typeof fetch;
   });
 
   it("skips the Max entitlement query until a Pro user opens the selector", () => {
@@ -328,17 +385,195 @@ describe("ModelSelector", () => {
     expect(onChange).toHaveBeenCalledWith("hackerai-max");
   });
 
-  it("locks HackerAI Max for team users", () => {
-    mockSubscription = "team";
-    const onChange = jest.fn();
-    render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+  describe("Team Extra Usage Max entitlement", () => {
+    const mockTeamStatus = (status: TeamExtraUsageStatusResponse) => {
+      mockFetch.mockResolvedValue({
+        ok: true,
+        json: async () => status,
+      } as Response);
+    };
 
-    fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
-    fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
+    beforeEach(() => {
+      mockSubscription = "team";
+    });
 
-    expect(onChange).not.toHaveBeenCalled();
-    expect(mockOpenSettingsDialog).toHaveBeenCalledWith("Extra Usage");
-    expect(mockRedirectToPricing).not.toHaveBeenCalled();
+    it("skips the team status fetch until a Team user opens the selector", async () => {
+      mockTeamStatus(teamFundedExtraUsage);
+      render(<ModelSelector value="auto" onChange={jest.fn()} mode="agent" />);
+
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(mockUseQuery).toHaveBeenLastCalledWith(expect.anything(), "skip");
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith("/api/team/extra-usage/status", {
+          cache: "no-store",
+        }),
+      );
+      expect(mockUseQuery).toHaveBeenLastCalledWith(expect.anything(), "skip");
+    });
+
+    it("shows a checking state while team extra usage is loading", () => {
+      mockFetch.mockReturnValue(new Promise(() => {}));
+      const onChange = jest.fn();
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+
+      const maxButton = screen.getByRole("button", { name: /HackerAI Max/i });
+      expect(maxButton).toHaveAccessibleName(
+        "HackerAI Max. Checking Extra Usage for Max mode.",
+      );
+      expect(maxButton).toBeDisabled();
+
+      fireEvent.click(maxButton);
+      expect(onChange).not.toHaveBeenCalled();
+      expect(mockOpenSettingsDialog).not.toHaveBeenCalled();
+    });
+
+    it.each([false, true])(
+      "unlocks and selects HackerAI Max when team extra usage is funded (mobile: %s)",
+      async (mobile) => {
+        mockIsMobile = mobile;
+        mockTeamStatus(teamFundedExtraUsage);
+        const onChange = jest.fn();
+        render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+        fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+
+        await waitFor(() => {
+          const maxButton = screen.getByRole("button", {
+            name: /HackerAI Max/i,
+          });
+          expect(maxButton).toBeEnabled();
+          expect(maxButton).not.toHaveAccessibleName(/Extra Usage/i);
+        });
+
+        fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
+
+        expect(onChange).toHaveBeenCalledWith("hackerai-max");
+        expect(mockOpenSettingsDialog).not.toHaveBeenCalled();
+        expect(mockRedirectToPricing).not.toHaveBeenCalled();
+      },
+    );
+
+    it("unlocks HackerAI Max on Team when balance is zero but auto-reload is enabled", async () => {
+      mockTeamStatus({
+        ...teamFundedExtraUsage,
+        balanceDollars: 0,
+        autoReloadEnabled: true,
+      });
+      const onChange = jest.fn();
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: /HackerAI Max/i }),
+        ).toBeEnabled(),
+      );
+      fireEvent.click(screen.getByRole("button", { name: /HackerAI Max/i }));
+
+      expect(onChange).toHaveBeenCalledWith("hackerai-max");
+    });
+
+    it("keeps a saved HackerAI Max selection for Team users with funded extra usage", async () => {
+      mockTeamStatus(teamFundedExtraUsage);
+      render(
+        <ModelSelector
+          value="hackerai-max"
+          onChange={jest.fn()}
+          mode="agent"
+        />,
+      );
+
+      await waitFor(() =>
+        expect(
+          screen.getByRole("button", { name: /^HackerAI Max$/i }),
+        ).toBeVisible(),
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /^HackerAI Max$/i }));
+      const maxButton = screen
+        .getAllByRole("button", { name: /HackerAI Max/i })
+        .find((button) => button.hasAttribute("aria-pressed"));
+      expect(maxButton).toHaveAttribute("aria-pressed", "true");
+    });
+
+    it("locks HackerAI Max for Team admins when team extra usage is disabled and opens Extra Usage settings", async () => {
+      mockTeamStatus(teamUnfundedExtraUsage);
+      const onChange = jest.fn();
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+
+      const maxButton = await screen.findByRole("button", {
+        name: "HackerAI Max. Set up Extra Usage for Max mode.",
+      });
+      expect(maxButton).toBeEnabled();
+
+      fireEvent.click(maxButton);
+
+      expect(onChange).not.toHaveBeenCalled();
+      expect(mockOpenSettingsDialog).toHaveBeenCalledWith("Extra Usage");
+      expect(mockRedirectToPricing).not.toHaveBeenCalled();
+    });
+
+    it("routes locked non-admin Team members to Usage settings instead of Extra Usage", async () => {
+      mockTeamStatus({
+        ...teamFundedExtraUsage,
+        memberDisabled: true,
+        isAdmin: false,
+      });
+      const onChange = jest.fn();
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+
+      const maxButton = await screen.findByRole("button", {
+        name: "HackerAI Max. View Team Extra Usage for Max mode.",
+      });
+      fireEvent.click(maxButton);
+
+      expect(onChange).not.toHaveBeenCalled();
+      expect(mockOpenSettingsDialog).toHaveBeenCalledWith("Usage");
+      expect(mockRedirectToPricing).not.toHaveBeenCalled();
+    });
+
+    it("keeps HackerAI Max locked when the monthly cap is exhausted or status lookup fails", async () => {
+      mockTeamStatus({
+        ...teamFundedExtraUsage,
+        monthlyRemainingDollars: 0,
+      });
+      const onChange = jest.fn();
+      const { unmount } = render(
+        <ModelSelector value="auto" onChange={onChange} mode="agent" />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+      const cappedMaxButton = await screen.findByRole("button", {
+        name: "HackerAI Max. Set up Extra Usage for Max mode.",
+      });
+      fireEvent.click(cappedMaxButton);
+      expect(onChange).not.toHaveBeenCalled();
+      unmount();
+
+      mockFetch.mockResolvedValue({
+        ok: false,
+        status: 500,
+      } as Response);
+      render(<ModelSelector value="auto" onChange={onChange} mode="agent" />);
+      fireEvent.click(screen.getByRole("button", { name: /^Auto$/i }));
+      const errorFallbackButton = await screen.findByRole("button", {
+        name: "HackerAI Max. Set up Extra Usage for Max mode.",
+      });
+      expect(errorFallbackButton).toBeEnabled();
+      fireEvent.click(errorFallbackButton);
+      expect(onChange).not.toHaveBeenCalled();
+      expect(mockOpenSettingsDialog).toHaveBeenCalledWith("Extra Usage");
+    });
   });
 
   it("does not display a stale paid model as selected for free users", () => {
