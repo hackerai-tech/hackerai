@@ -2,7 +2,11 @@ import { after, NextRequest, NextResponse } from "next/server";
 import { stripe } from "../stripe";
 import { workos } from "../workos";
 import { getUserIDWithFreshLoginContext } from "@/lib/auth/get-user-id";
-import { deleteUserRateLimitKeys } from "@/lib/rate-limit/token-bucket";
+import {
+  addOrgRemovedUsage,
+  deleteUserRateLimitKeys,
+  getTeamMemberConsumed,
+} from "@/lib/rate-limit/token-bucket";
 import { ChatSDKError } from "@/lib/errors";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
@@ -547,7 +551,11 @@ export const POST = async (req: NextRequest) => {
           const orgId = membership.organizationId;
 
           if (!deleteOrganization) {
+            const consumed = await getTeamMemberConsumed(userId);
             await removeMembership(membership);
+            if (consumed > 0) {
+              await addOrgRemovedUsage(orgId, consumed);
+            }
             return;
           }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it, jest } from "@jest/globals";
-import { limitPaidBucket } from "../paid-bucket";
+import { limitPaidBucket, PAID_BUCKET_LIMIT_SCRIPT } from "../paid-bucket";
 import type { Redis } from "@upstash/redis";
 
 describe("paid bucket adapter", () => {
@@ -89,5 +89,14 @@ describe("paid bucket adapter", () => {
       ["usage:monthly:user_29:pro"],
       [250000, 30 * 24 * 60 * 60 * 1000, 1790700000000, 0, 0, "", 290000],
     );
+  });
+
+  it("short-circuits zero-debit reads on missing buckets before any HSET", () => {
+    const readOnlyGuard = PAID_BUCKET_LIMIT_SCRIPT.indexOf(
+      'if debit == 0 and redis.call("EXISTS", key) == 0 then',
+    );
+    const firstWrite = PAID_BUCKET_LIMIT_SCRIPT.indexOf('redis.call("HSET"');
+    expect(readOnlyGuard).toBeGreaterThan(-1);
+    expect(firstWrite).toBeGreaterThan(readOnlyGuard);
   });
 });

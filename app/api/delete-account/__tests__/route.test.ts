@@ -2,7 +2,11 @@ import { after } from "next/server";
 import { phLogger } from "@/lib/posthog/server";
 import { POST } from "../route";
 import { getUserIDWithFreshLoginContext } from "@/lib/auth/get-user-id";
-import { deleteUserRateLimitKeys } from "@/lib/rate-limit/token-bucket";
+import {
+  addOrgRemovedUsage,
+  deleteUserRateLimitKeys,
+  getTeamMemberConsumed,
+} from "@/lib/rate-limit/token-bucket";
 import { stripe } from "../../stripe";
 import { workos } from "../../workos";
 import { fenceAndGetActiveAgentResourcesForUser } from "@/lib/db/actions";
@@ -39,7 +43,9 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 }));
 
 jest.mock("@/lib/rate-limit/token-bucket", () => ({
+  addOrgRemovedUsage: jest.fn(),
   deleteUserRateLimitKeys: jest.fn(),
+  getTeamMemberConsumed: jest.fn(),
 }));
 
 jest.mock("@/lib/db/convex-client", () => ({
@@ -145,10 +151,16 @@ const mockGetUserIDWithFreshLoginContext =
   getUserIDWithFreshLoginContext as jest.MockedFunction<
     typeof getUserIDWithFreshLoginContext
   >;
+const mockAddOrgRemovedUsage = addOrgRemovedUsage as jest.MockedFunction<
+  typeof addOrgRemovedUsage
+>;
 const mockDeleteUserRateLimitKeys =
   deleteUserRateLimitKeys as jest.MockedFunction<
     typeof deleteUserRateLimitKeys
   >;
+const mockGetTeamMemberConsumed = getTeamMemberConsumed as jest.MockedFunction<
+  typeof getTeamMemberConsumed
+>;
 const mockListOrganizationMemberships = workos.userManagement
   .listOrganizationMemberships as jest.MockedFunction<
   typeof workos.userManagement.listOrganizationMemberships
@@ -221,7 +233,9 @@ describe("POST /api/delete-account", () => {
       userId: "user_123",
       freeQuotaSubject: "free_quota:v1:identity_hash",
     });
+    mockAddOrgRemovedUsage.mockResolvedValue(undefined);
     mockDeleteUserRateLimitKeys.mockResolvedValue(undefined);
+    mockGetTeamMemberConsumed.mockResolvedValue(0);
     mockListInvitations.mockResolvedValue({ data: [] } as never);
     mockMembershipLockAssertOwned.mockResolvedValue(undefined);
     mockMembershipLockRelease.mockResolvedValue(undefined);
@@ -1274,5 +1288,144 @@ describe("POST /api/delete-account", () => {
     expect(mockDeleteOrganization).not.toHaveBeenCalled();
     expect(mockConvexMutation).not.toHaveBeenCalled();
     expect(mockDeleteUser).not.toHaveBeenCalled();
+  });
+
+  it("records consumed org usage before clearing rate-limit keys when a non-sole member deletes their account", async () => {
+    const callOrder: string[] = [];
+    const memberMembership = {
+      id: "membership_member",
+      organizationId: "org_team",
+      userId: "user_123",
+      role: { slug: "member" },
+    };
+
+    mockListOrganizationMemberships
+      .mockResolvedValueOnce({ data: [memberMembership] } as never)
+      .mockResolvedValueOnce({
+        data: [
+          {
+            id: "membership_admin",
+            organizationId: "org_team",
+            userId: "user_admin",
+            role: { slug: "admin" },
+          },
+          memberMembership,
+        ],
+      } as never);
+    mockGetTeamMemberConsumed.mockImplementation(async () => {
+      callOrder.push("getTeamMemberConsumed");
+      return 350_000;
+    });
+    mockDeleteOrganizationMembership.mockImplementation(async () => {
+      callOrder.push("deleteOrganizationMembership");
+    });
+    mockAddOrgRemovedUsage.mockImplementation(async () => {
+      callOrder.push("addOrgRemovedUsage");
+    });
+    mockDeleteUserRateLimitKeys.mockImplementation(async () => {
+      callOrder.push("deleteUserRateLimitKeys");
+      return 1;
+    });
+
+    const response = await POST(request() as any);
+
+    expect(response.status).toBe(200);
+    expect(mockGetTeamMemberConsumed).toHaveBeenCalledWith("user_123");
+    expect(mockAddOrgRemovedUsage).toHaveBeenCalledWith("org_team", 350_000);
+    expect(callOrder).toEqual([
+      "getTeamMemberConsumed",
+      "deleteOrganizationMembership",
+      "addOrgRemovedUsage",
+      "deleteUserRateLimitKeys",
+    ]);
+  });
+
+  it("does not record org usage when membership removal fails or when deleting a sole-admin organization", async () => {
+    const memberMembership = {
+      id: "membership_member",
+      organizationId: "org_team",
+      userId: "user_123",
+      role: { slug: "member" },
+    };
+    mockListOrganizationMemberships
+      .mockResolvedValueOnce({ data: [memberMembership] } as never)
+      .mockResolvedValueOnce({
+        data: [
+          {
+            id: "membership_admin",
+            organizationId: "org_team",
+            userId: "user_admin",
+            role: { slug: "admin" },
+          },
+          memberMembership,
+        ],
+      } as never);
+    mockGetTeamMemberConsumed.mockResolvedValueOnce(400_000);
+    mockDeleteOrganizationMembership.mockRejectedValueOnce(
+      new Error("workos membership delete failed"),
+    );
+
+    const failedResponse = await POST(request() as any);
+    expect(failedResponse.status).toBe(500);
+    expect(mockAddOrgRemovedUsage).not.toHaveBeenCalled();
+
+    // Sole admin deleting the whole organization does not transfer usage.
+    jest.clearAllMocks();
+    mockGetUserIDWithFreshLoginContext.mockResolvedValue({
+      userId: "user_123",
+      freeQuotaSubject: "free_quota:v1:identity_hash",
+    });
+    mockAddOrgRemovedUsage.mockResolvedValue(undefined);
+    mockDeleteUserRateLimitKeys.mockResolvedValue(1);
+    mockGetTeamMemberConsumed.mockResolvedValue(400_000);
+    mockListInvitations.mockResolvedValue({ data: [] } as never);
+    mockMembershipLockAssertOwned.mockResolvedValue(undefined);
+    mockMembershipLockRelease.mockResolvedValue(undefined);
+    mockAcquireTeamInvitationLock.mockResolvedValue({
+      assertOwned: mockMembershipLockAssertOwned,
+      release: mockMembershipLockRelease,
+    });
+    mockFenceAndGetActiveAgentResourcesForUser.mockResolvedValue({
+      resources: [],
+      hasMore: false,
+    } as never);
+    mockCloseAndCancelAgentResources.mockResolvedValue({
+      canceledTriggerRuns: 0,
+      closedApprovalSessions: 0,
+    } as never);
+    mockCancelSubagentsForUserDeletion.mockResolvedValue({
+      triggerRunIds: [],
+      hasMore: false,
+    } as never);
+    mockTerminateCloudSandboxesForUser.mockResolvedValue({
+      total: 0,
+      stopped: 0,
+      failed: 0,
+    } as never);
+    mockConvexMutation.mockResolvedValue({
+      hasMore: false,
+      deleted: {},
+      anonymized: {},
+      s3ObjectsQueued: 0,
+    });
+    mockConvexQuery.mockResolvedValue("complete");
+    const soleAdminMembership = {
+      id: "membership_sole_admin",
+      organizationId: "org_solo",
+      userId: "user_123",
+      role: { slug: "admin" },
+    };
+    mockListOrganizationMemberships
+      .mockResolvedValueOnce({ data: [soleAdminMembership] } as never)
+      .mockResolvedValueOnce({ data: [soleAdminMembership] } as never);
+    mockGetOrganization.mockResolvedValueOnce({
+      id: "org_solo",
+      stripeCustomerId: null,
+    } as never);
+
+    const soleResponse = await POST(request() as any);
+    expect(soleResponse.status).toBe(200);
+    expect(mockDeleteOrganization).toHaveBeenCalledWith("org_solo");
+    expect(mockAddOrgRemovedUsage).not.toHaveBeenCalled();
   });
 });
