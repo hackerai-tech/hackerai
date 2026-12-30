@@ -851,6 +851,103 @@ describe("runAutomaticWorkspaceBackup", () => {
       nowMs: nowMs + 86_400_000,
     });
     expect(blocked.outcome).toBe("skipped_recovery_or_cleanup");
+
+    // Executing consent with a matching verified_ready result permits backup,
+    // while mismatched token, sandboxId, or region each blocks backup.
+    const validConsent = {
+      status: "executing",
+      token: "tok-exec-1",
+      target: { sandboxId, region },
+    };
+    const validResult = {
+      token: "tok-exec-1",
+      status: "verified_ready",
+      sandboxId,
+      region,
+    };
+    for (const badResult of [
+      { ...validResult, token: "tok-wrong" },
+      { ...validResult, sandboxId: "sbx-wrong" },
+      { ...validResult, region: "eu-central-1" },
+    ]) {
+      redis.kv.set(
+        cloudRecoveryConsentKey(userId),
+        JSON.stringify(validConsent),
+      );
+      redis.kv.set(recoveryResultKeyFor(userId), JSON.stringify(badResult));
+      redis.kv.delete(cloudResumeFailureKey(userId));
+      const mismatch = await runAutomaticWorkspaceBackup({
+        userId,
+        sandboxId,
+        region,
+        utcDay: nextDay,
+        nowMs: nowMs + 86_400_000,
+      });
+      expect(mismatch.outcome).toBe("skipped_recovery_or_cleanup");
+    }
+
+    redis.kv.set(cloudRecoveryConsentKey(userId), JSON.stringify(validConsent));
+    redis.kv.set(recoveryResultKeyFor(userId), JSON.stringify(validResult));
+    const snapName2 = buildBackupSnapshotName(userId, sandboxId, nextDay);
+    const snapId2 = `team/${snapName2}:default`;
+    (Sandbox.createSnapshot as jest.Mock).mockResolvedValueOnce({
+      snapshotId: snapId2,
+      names: [snapId2],
+    });
+    mockListSnapshots([{ snapshotId: snapId2, names: [snapId2] }]);
+    const execMatched = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay: nextDay,
+      nowMs: nowMs + 86_400_000,
+    });
+    expect(execMatched.outcome).toBe("verified");
+  });
+
+  test("marks ambiguous provider errors uncertain and allows dispatch after stale in_progress attempts", async () => {
+    const snapName = buildBackupSnapshotName(userId, sandboxId, utcDay);
+    (Sandbox.createSnapshot as jest.Mock).mockRejectedValueOnce(
+      new Error("502 bad gateway"),
+    );
+    const failed = await runAutomaticWorkspaceBackup({
+      userId,
+      sandboxId,
+      region,
+      utcDay,
+      nowMs,
+    });
+    expect(failed.outcome).toBe("failed_provider_error");
+    const dayRaw = redis.kv.get(
+      cloudWorkspaceBackupDayKey(userId, sandboxId, utcDay),
+    );
+    expect(JSON.parse(dayRaw!).status).toBe("uncertain");
+
+    // Fresh in_progress blocks dispatch; stale in_progress (>10m) allows dispatch.
+    redis.kv.set(
+      cloudWorkspaceBackupDayKey(userId, sandboxId, utcDay),
+      JSON.stringify({
+        attemptId: "22222222-2222-4222-8222-222222222222",
+        status: "in_progress",
+        snapshotName: snapName,
+        startedAtMs: nowMs,
+        updatedAtMs: nowMs,
+      }),
+    );
+    expect(
+      await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+        userId,
+        region,
+        nowMs: nowMs + 2 * 60_000,
+      }),
+    ).toBe(false);
+    expect(
+      await scheduleAutomaticCloudWorkspaceBackupIfEligible({
+        userId,
+        region,
+        nowMs: nowMs + 11 * 60_000,
+      }),
+    ).toBe(true);
   });
 
   test("durably registers uncertain timeout and verification-failed attempts for cleanup and clears pending on verification", async () => {

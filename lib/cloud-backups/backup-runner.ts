@@ -775,10 +775,7 @@ export async function runAutomaticWorkspaceBackup(
       }
       await writeBackupDayAttempt(args.userId, args.sandboxId, utcDay, {
         attemptId,
-        status:
-          failureOutcome === "failed_uncertain_timeout"
-            ? "uncertain"
-            : "failed",
+        status: definitelyNotCreated ? "failed" : "uncertain",
         snapshotName,
         startedAtMs,
         updatedAtMs: failedAtMs,

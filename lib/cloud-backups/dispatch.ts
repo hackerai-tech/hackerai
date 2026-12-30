@@ -11,6 +11,9 @@ import {
 } from "./store";
 
 const DISPATCH_COALESCE_WINDOW_MS = 5 * 60_000;
+// Match the 10-minute workspace lock TTL so a killed backup worker cannot
+// strand `in_progress` and suppress backups for the rest of the UTC day.
+const IN_PROGRESS_ATTEMPT_STALE_MS = 10 * 60_000;
 
 /**
  * Fast-path check at Cloud run-end that enqueues a delayed
@@ -55,7 +58,10 @@ export async function scheduleAutomaticCloudWorkspaceBackupIfEligible(args: {
       binding.destinationId,
       utcDay,
     );
-    if (attempt?.status === "verified" || attempt?.status === "in_progress") {
+    const hasFreshInProgressAttempt =
+      attempt?.status === "in_progress" &&
+      nowMs - attempt.updatedAtMs < IN_PROGRESS_ATTEMPT_STALE_MS;
+    if (attempt?.status === "verified" || hasFreshInProgressAttempt) {
       return false;
     }
 
