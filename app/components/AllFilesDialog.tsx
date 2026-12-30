@@ -114,7 +114,7 @@ const FileItem = ({
           disabled={downloading}
           variant="ghost"
           size="icon"
-          className="h-6 w-6 p-0 opacity-0 group-hover:opacity-100 transition-opacity"
+          className="h-6 w-6 p-0 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100 touch-device:!opacity-100"
           type="button"
           aria-label="Download file"
         >

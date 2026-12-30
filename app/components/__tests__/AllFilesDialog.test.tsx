@@ -137,6 +137,14 @@ describe("AllFilesDialog", () => {
       click.mockRestore();
     });
 
+    it("shows each file's download button without hover on touch screens and keyboard focus", async () => {
+      // jsdom applies no stylesheet, so check the classes that reveal it.
+      renderWithCache([files[0]]);
+      expect(
+        await screen.findByRole("button", { name: "Download file" }),
+      ).toHaveClass("focus-visible:opacity-100", "touch-device:!opacity-100");
+    });
+
     it("renews an expired cached URL instead of using the URL stored on the message", async () => {
       (fetch as jest.Mock).mockResolvedValue(response("fresh artifact"));
       renderWithCache([
