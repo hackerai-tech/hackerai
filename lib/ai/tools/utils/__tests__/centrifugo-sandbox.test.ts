@@ -3921,11 +3921,13 @@ describe("CentrifugoSandbox", () => {
           operationChannels = true,
           stall,
           readyAt,
+          replyState,
         }: {
           generatedId?: string;
           operationChannels?: boolean;
           stall?: () => () => void;
           readyAt?: number;
+          replyState?: () => unknown;
         }) => {
           crypto.randomUUID = jest.fn(() => generatedId) as any;
           const release = stall?.();
@@ -3933,6 +3935,16 @@ describe("CentrifugoSandbox", () => {
           const pending = sandbox.confirmNativeFileRelay().catch((e) => e);
           await jest.advanceTimersByTimeAsync(0);
           const reply = mockSubscriptions[0];
+          if (replyState) {
+            // Like Centrifuge, cleanup's unsubscribe() overwrites the state.
+            let ended = false;
+            reply.unsubscribe.mockImplementation(() => {
+              ended = true;
+            });
+            Object.defineProperty(reply, "state", {
+              get: () => (ended ? "unsubscribed" : replyState()),
+            });
+          }
           reply.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
           if (readyAt !== undefined) {
@@ -4073,6 +4085,74 @@ describe("CentrifugoSandbox", () => {
             const exported = JSON.stringify(emitLog.mock.calls);
             expect(exported).not.toContain(requestId);
             expect(exported).not.toContain(requestSha256);
+          },
+        );
+
+        const throwingState = () => {
+          throw new Error("PRIVATE_STATE_FAILURE");
+        };
+        it.each<[string, () => unknown, string | undefined]>([
+          ["subscribed", () => "subscribed", "subscribed"],
+          ["subscribing", () => "subscribing", "subscribing"],
+          ["unsubscribed", () => "unsubscribed", "unsubscribed"],
+          ["an unknown state", () => "PRIVATE_STATE", undefined],
+          ["a non-string state", () => ({ state: "subscribed" }), undefined],
+          ["a throwing read", throwingState, undefined],
+        ])(
+          "records the reply subscription at the isolated deadline for %s",
+          async (_name, replyState, recorded) => {
+            const { sandbox } = await expireProbe({ readyAt: 0, replyState });
+
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...timeoutAttributes,
+                sender_phase: "response_wait",
+                sender_publication_started: true,
+                sender_response_wait_transport: "operation_channel",
+                sender_response_wait_start_v1: "lt_1s",
+                ...(recorded && {
+                  sender_response_wait_subscription_v1: recorded,
+                }),
+              },
+            ]);
+            // The read never changes the abort, cleanup or console receipt.
+            expect(fileStatPublishes()).toBe(1);
+            expect(mockSubscriptions[0].unsubscribe).toHaveBeenCalledTimes(1);
+            expect(mockClients).toHaveLength(1);
+            expect(mockClients[0].disconnect).toHaveBeenCalled();
+            expect(sandbox.supportsNativeFileRelay()).toBe(false);
+            const logs = JSON.stringify([
+              receiverLog.mock.calls,
+              emitLog.mock.calls,
+            ]);
+            expect(logs).not.toContain("PRIVATE");
+            expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(
+              "sender_response_wait_subscription_v1",
+            );
+          },
+        );
+
+        it.each([
+          {
+            name: "a shared response wait",
+            options: { operationChannels: false },
+            phase: "response_wait",
+          },
+          {
+            name: "an isolated readiness wait",
+            options: {},
+            phase: "operation_ready",
+          },
+        ])(
+          "omits the reply subscription for $name",
+          async ({ options, phase }) => {
+            await expireProbe({ ...options, replyState: () => "subscribed" });
+
+            const [entry] = mirrored();
+            expect(entry.attributes).toMatchObject({ sender_phase: phase });
+            expect(entry.attributes).not.toHaveProperty(
+              "sender_response_wait_subscription_v1",
+            );
           },
         );
 
