@@ -1,5 +1,5 @@
 import React from "react";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   CloudSandboxHealthPanel,
@@ -34,7 +34,7 @@ const MIB = 1024 * 1024;
 function makeSnapshot(
   overrides: Partial<CloudHealthSnapshot> = {},
 ): CloudHealthSnapshot {
-  const nowMs = Date.parse("2026-12-30T15:30:00.000Z");
+  const nowMs = Date.now();
   return {
     enabled: true,
     workspaceKey: "fp-ws-alpha",
@@ -265,14 +265,193 @@ describe("CloudSandboxHealth UI (HAC-362)", () => {
     expect(screen.queryByText("python3")).not.toBeInTheDocument();
   });
 
-  test("stops polling when panel is closed or tab is visually hidden", async () => {
-    fetchMock.mockResolvedValue({
+  test("preserves last non-null workspace key across recovering/null snapshots so switching A -> recovering -> B resets dismissals", async () => {
+    const user = userEvent.setup();
+    const cpuWarning = {
+      dedupeId: "cpu:warning",
+      resource: "cpu" as const,
+      severity: "warning" as const,
+      title: "High CPU usage",
+      detail: "93% sustained.",
+      nextStep: "Stop noisy background tasks.",
+      usagePct: 93,
+      usageBucket: "90_94" as const,
+    };
+
+    let current = makeSnapshot({
+      workspaceKey: "fp-ws-A",
+      warnings: [cpuWarning],
+    });
+    fetchMock.mockImplementation(async () => ({
       ok: true,
       status: 200,
-      json: async () => makeSnapshot(),
-    });
-    (useIsVisuallyActive as jest.Mock).mockReturnValue(false);
+      json: async () => current,
+    }));
+
     render(<Harness open />);
-    expect(fetchMock).not.toHaveBeenCalled();
+    const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
+    await user.click(trigger);
+
+    expect(await screen.findByText(/High CPU usage/i)).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /Dismiss High CPU usage warning/i }),
+    );
+    expect(screen.queryByText(/High CPU usage/i)).not.toBeInTheDocument();
+
+    // Intermediate recovering snapshot has workspaceKey: null.
+    current = makeSnapshot({
+      workspaceKey: null,
+      state: "recovering",
+      warnings: [],
+    });
+    await user.click(
+      screen.getByRole("button", { name: /Refresh sandbox health/i }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("cloud-sandbox-health-state"),
+      ).toHaveTextContent("Recovering");
+    });
+
+    // Switching to workspace B must clear A's dismissed warning.
+    current = makeSnapshot({
+      workspaceKey: "fp-ws-B",
+      state: "running",
+      warnings: [cpuWarning],
+    });
+    await user.click(
+      screen.getByRole("button", { name: /Refresh sandbox health/i }),
+    );
+    expect(await screen.findByText(/High CPU usage/i)).toBeInTheDocument();
+  });
+
+  test("expires retained warnings and marks stale readings unavailable after 90s without a new fetch", async () => {
+    jest.useFakeTimers();
+    const baseMs = Date.parse("2026-12-30T15:30:00.000Z");
+    jest.setSystemTime(baseMs);
+    try {
+      const warnedSnapshot = makeSnapshot({
+        observedAtMs: baseMs,
+        metrics: {
+          ...makeSnapshot().metrics,
+          sampledAtMs: baseMs - 4_000,
+          sampleAgeMs: 4_000,
+          cpuUsedPct: 95,
+        },
+        warnings: [
+          {
+            dedupeId: "cpu:critical",
+            resource: "cpu",
+            severity: "critical",
+            title: "CPU saturated",
+            detail: "95% sustained.",
+            nextStep: "Stop busy processes.",
+            usagePct: 95,
+            usageBucket: "95_plus",
+          },
+        ],
+      });
+
+      // First fetch succeeds; subsequent polls fail so retained snapshot ages.
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: true,
+          status: 200,
+          json: async () => warnedSnapshot,
+        })
+        .mockResolvedValue({
+          ok: false,
+          status: 503,
+          json: async () => ({ enabled: true, error: "unavailable" }),
+        });
+
+      render(<Harness open />);
+      const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
+      await act(async () => {
+        trigger.click();
+      });
+
+      expect(await screen.findByText(/CPU saturated/i)).toBeInTheDocument();
+      expect(screen.getByTestId("cloud-health-cpu-value")).toHaveTextContent(
+        "95%",
+      );
+
+      // Advance 100s (>90s freshness threshold) without a new successful reading.
+      await act(async () => {
+        jest.advanceTimersByTime(100_000);
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText(/CPU saturated/i)).not.toBeInTheDocument();
+      });
+      expect(
+        screen.getByTestId("cloud-sandbox-health-freshness"),
+      ).toHaveTextContent(/Stale reading/i);
+      expect(screen.getByTestId("cloud-health-cpu-value")).toHaveTextContent(
+        "Unavailable",
+      );
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test("stops active polling and aborts pending fetches when hidden or unmounted", async () => {
+    jest.useFakeTimers();
+    try {
+      const capturedSignals: AbortSignal[] = [];
+      let resolveSecondFetch!: (value: unknown) => void;
+      let callIndex = 0;
+
+      fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+        callIndex += 1;
+        if (init?.signal) capturedSignals.push(init.signal);
+        if (callIndex === 1) {
+          return Promise.resolve({
+            ok: true,
+            status: 200,
+            json: async () => makeSnapshot(),
+          });
+        }
+        return new Promise((resolve) => {
+          resolveSecondFetch = resolve;
+        });
+      });
+
+      const { rerender, unmount } = render(<Harness open />);
+
+      // Initial visible fetch settles and starts polling interval.
+      await screen.findByTestId("cloud-sandbox-health-trigger");
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // Advance past collapsed polling interval (30s) so a second fetch is in flight.
+      await act(async () => {
+        jest.advanceTimersByTime(30_000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(capturedSignals[1]?.aborted).toBe(false);
+
+      // Hide the panel: pending request must abort and interval must stop.
+      rerender(<Harness open={false} />);
+      expect(capturedSignals[1]?.aborted).toBe(true);
+
+      await act(async () => {
+        jest.advanceTimersByTime(120_000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Unmounting also keeps polling stopped.
+      resolveSecondFetch?.({
+        ok: true,
+        status: 200,
+        json: async () => makeSnapshot(),
+      });
+      unmount();
+      await act(async () => {
+        jest.advanceTimersByTime(120_000);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 });

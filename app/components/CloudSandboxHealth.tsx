@@ -25,6 +25,7 @@ import { openSettingsDialog } from "@/lib/utils/settings-dialog";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import {
   CLOUD_HEALTH_EVENT_VERSION,
+  CLOUD_HEALTH_STALE_SAMPLE_MS,
   CLOUD_SANDBOX_HEALTH_FLAG,
   formatBytesBinary,
   formatDurationShort,
@@ -61,13 +62,40 @@ export type CloudSandboxHealthController = {
   recoveredNotice: { resource: CloudHealthResource; label: string } | null;
   clearRecoveredNotice: () => void;
   refresh: (bypassCache?: boolean) => void;
+  freshnessNowMs: number;
+  isMetricsStale: boolean;
+  isTempStorageStale: boolean;
 };
 
 type TrackedWarningEpisode = {
   resource: CloudHealthResource;
   shownAtMs: number;
   episodeId: string;
+  affectedMount?: "/tmp" | "/dev/shm";
 };
+
+function isWarningReadingFresh(
+  warning: CloudHealthWarning,
+  snapshot: CloudHealthSnapshot,
+  nowMs: number,
+): boolean {
+  if (snapshot.state !== "running") return false;
+  const limitMs =
+    snapshot.thresholds?.staleSampleMs ?? CLOUD_HEALTH_STALE_SAMPLE_MS;
+  if (warning.resource === "temp_storage") {
+    if (
+      snapshot.tempStorage.status !== "available" ||
+      snapshot.tempStorage.observedAtMs === null
+    ) {
+      return false;
+    }
+    return nowMs - snapshot.tempStorage.observedAtMs <= limitMs;
+  }
+  if (snapshot.metrics.stale || snapshot.metrics.sampledAtMs === null) {
+    return false;
+  }
+  return nowMs - snapshot.metrics.sampledAtMs <= limitMs;
+}
 
 function resourceDisplayLabel(resource: CloudHealthResource): string {
   switch (resource) {
@@ -134,6 +162,7 @@ export function useCloudSandboxHealth({
     resource: CloudHealthResource;
     label: string;
   } | null>(null);
+  const [freshnessNowMs, setFreshnessNowMs] = useState<number>(0);
 
   const abortRef = useRef<AbortController | null>(null);
   const inFlightRef = useRef(false);
@@ -300,8 +329,9 @@ export function useCloudSandboxHealth({
         setError(null);
         setRetryAfterSeconds(null);
 
-        // Workspace switch detection: clear previous readings, dismissals, and
-        // warning episode state immediately so stale data never leaks across workspaces.
+        // Workspace switch detection: preserve the last non-null workspace key
+        // across null-key intermediate states (`recovering`, `provisioning`) so
+        // `A -> recovering(null) -> B` still clears A's dismissals and episodes.
         const previousKey = activeWorkspaceKeyRef.current;
         const nextKey = payload.workspaceKey;
         if (
@@ -314,13 +344,16 @@ export function useCloudSandboxHealth({
           setRecoveredNotice(null);
           sessionViewNonceRef.current += 1;
         }
-        activeWorkspaceKeyRef.current = nextKey;
+        if (nextKey !== null) {
+          activeWorkspaceKeyRef.current = nextKey;
+        }
 
         // Track warning shown & recovery transitions deduplicated per episode.
         const activeResources = new Set(
           payload.warnings.map((warning) => warning.resource),
         );
         const nowMs = Date.now();
+        setFreshnessNowMs(nowMs);
 
         for (const warning of payload.warnings) {
           const existing = shownEpisodesRef.current.get(warning.resource);
@@ -330,6 +363,7 @@ export function useCloudSandboxHealth({
               resource: warning.resource,
               shownAtMs: nowMs,
               episodeId,
+              affectedMount: warning.affectedMount,
             });
             captureQueuedAuthenticatedEvent({
               event: "cloud_sandbox_health_warning_shown",
@@ -351,7 +385,12 @@ export function useCloudSandboxHealth({
           if (activeResources.has(resource)) continue;
           if (
             payload.state === "running" &&
-            hasResourceRecovered(resource, payload.metrics, payload.tempStorage)
+            hasResourceRecovered(
+              resource,
+              payload.metrics,
+              payload.tempStorage,
+              episode.affectedMount,
+            )
           ) {
             const timeToRecoveryMs = Math.max(0, nowMs - episode.shownAtMs);
             shownEpisodesRef.current.delete(resource);
@@ -410,8 +449,27 @@ export function useCloudSandboxHealth({
     fetchHealthRef.current = fetchHealth;
   }, [fetchHealth]);
 
-  // Initial fetch + bounded visibility-gated polling. Stops completely when
-  // hidden, closed, disabled, or non-Cloud.
+  // Initial fetch whenever the panel opens, becomes visible, or switches chat.
+  // Track `isFlagDisabled` (boolean) rather than `flagState` so resolving the
+  // initial snapshot (`unknown -> enabled`) does not trigger a duplicate fetch.
+  const isFlagDisabled = flagState === "disabled";
+  useEffect(() => {
+    if (!isCloudWorkspace || !open || !visuallyActive || isFlagDisabled) {
+      abortRef.current?.abort();
+      inFlightRef.current = false;
+      return;
+    }
+
+    void fetchHealthRef.current(false);
+
+    return () => {
+      abortRef.current?.abort();
+      inFlightRef.current = false;
+    };
+  }, [isCloudWorkspace, open, visuallyActive, isFlagDisabled, chatId]);
+
+  // Bounded visibility-gated polling interval and reconnect refresh. Stops
+  // completely when hidden, closed, disabled, or non-Cloud.
   useEffect(() => {
     if (
       !isCloudWorkspace ||
@@ -419,12 +477,8 @@ export function useCloudSandboxHealth({
       !visuallyActive ||
       flagState === "disabled"
     ) {
-      abortRef.current?.abort();
-      inFlightRef.current = false;
       return;
     }
-
-    void fetchHealthRef.current(false);
 
     const intervalMs =
       snapshot?.state === "running"
@@ -445,8 +499,6 @@ export function useCloudSandboxHealth({
     return () => {
       clearInterval(timer);
       window.removeEventListener("online", handleOnline);
-      abortRef.current?.abort();
-      inFlightRef.current = false;
     };
     // Re-evaluate cadence when state/open/visibility/chat changes.
   }, [
@@ -471,12 +523,44 @@ export function useCloudSandboxHealth({
     setRecoveredNotice(null);
   }, []);
 
-  const activeWarnings = useMemo(
-    () =>
-      (snapshot?.warnings ?? []).filter(
-        (warning) => !dismissedWarningIds.has(warning.dedupeId),
-      ),
-    [snapshot?.warnings, dismissedWarningIds],
+  // Keep freshness timestamps advancing while visible so retained warnings
+  // expire cleanly after 90s even if polling fails or pauses.
+  useEffect(() => {
+    if (!isCloudWorkspace || !open || !visuallyActive || !snapshot) return;
+    setFreshnessNowMs(Date.now());
+    const id = setInterval(() => {
+      setFreshnessNowMs(Date.now());
+    }, 5_000);
+    return () => clearInterval(id);
+  }, [isCloudWorkspace, open, visuallyActive, snapshot]);
+
+  const activeWarnings = useMemo(() => {
+    if (!snapshot) return [];
+    const evalNow = freshnessNowMs > 0 ? freshnessNowMs : snapshot.observedAtMs;
+    return snapshot.warnings.filter(
+      (warning) =>
+        !dismissedWarningIds.has(warning.dedupeId) &&
+        isWarningReadingFresh(warning, snapshot, evalNow),
+    );
+  }, [snapshot, dismissedWarningIds, freshnessNowMs]);
+
+  const effectiveFreshnessNowMs =
+    freshnessNowMs > 0 ? freshnessNowMs : (snapshot?.observedAtMs ?? 0);
+  const staleLimitMs =
+    snapshot?.thresholds?.staleSampleMs ?? CLOUD_HEALTH_STALE_SAMPLE_MS;
+  const isMetricsStale = Boolean(
+    snapshot &&
+    (snapshot.metrics.stale ||
+      (snapshot.metrics.sampledAtMs !== null &&
+        effectiveFreshnessNowMs - snapshot.metrics.sampledAtMs > staleLimitMs)),
+  );
+  const isTempStorageStale = Boolean(
+    snapshot &&
+    (snapshot.tempStorage.status === "stale" ||
+      (snapshot.tempStorage.status === "available" &&
+        snapshot.tempStorage.observedAtMs !== null &&
+        effectiveFreshnessNowMs - snapshot.tempStorage.observedAtMs >
+          staleLimitMs)),
   );
 
   const available = isCloudWorkspace && flagState === "enabled";
@@ -498,12 +582,17 @@ export function useCloudSandboxHealth({
     refresh: (bypassCache = true) => {
       void fetchHealth(bypassCache);
     },
+    freshnessNowMs: effectiveFreshnessNowMs,
+    isMetricsStale,
+    isTempStorageStale,
   };
 }
 
 function pillTone(
   snapshot: CloudHealthSnapshot | null,
   error: CloudHealthFetchErrorKind | null,
+  activeWarnings: CloudHealthWarning[],
+  isMetricsStale: boolean,
 ): {
   dotClass: string;
   textClass: string;
@@ -526,7 +615,7 @@ function pillTone(
       ariaStatus: "Loading Cloud sandbox health",
     };
   }
-  const topWarning = snapshot.warnings[0];
+  const topWarning = activeWarnings[0];
   if (topWarning) {
     if (topWarning.severity === "critical") {
       return {
@@ -552,7 +641,7 @@ function pillTone(
     };
   }
   if (snapshot.state === "running") {
-    if (snapshot.metrics.stale) {
+    if (isMetricsStale) {
       return {
         dotClass: "bg-amber-500/80",
         textClass: "text-muted-foreground",
@@ -597,7 +686,12 @@ export function CloudSandboxHealthTrigger({
 }) {
   if (!controller.available) return null;
 
-  const tone = pillTone(controller.snapshot, controller.error);
+  const tone = pillTone(
+    controller.snapshot,
+    controller.error,
+    controller.activeWarnings,
+    controller.isMetricsStale,
+  );
 
   return (
     <button
@@ -721,10 +815,14 @@ export function CloudSandboxHealthPanel({
     activeWarnings,
     recoveredNotice,
   } = controller;
-  const nowMs = tickNow > 0 ? tickNow : (snapshot?.observedAtMs ?? 0);
+  const nowMs = Math.max(
+    tickNow,
+    controller.freshnessNowMs,
+    snapshot?.observedAtMs ?? 0,
+  );
 
   const warningByResource = new Map<CloudHealthResource, CloudHealthWarning>();
-  for (const warning of snapshot?.warnings ?? []) {
+  for (const warning of activeWarnings) {
     warningByResource.set(warning.resource, warning);
   }
 
@@ -745,6 +843,23 @@ export function CloudSandboxHealthPanel({
     snapshot?.metrics.sampledAtMs !== undefined
       ? Math.max(0, nowMs - snapshot.metrics.sampledAtMs)
       : (snapshot?.metrics.sampleAgeMs ?? null);
+
+  const staleLimitMs =
+    snapshot?.thresholds?.staleSampleMs ?? CLOUD_HEALTH_STALE_SAMPLE_MS;
+  const isMetricsStale = Boolean(
+    controller.isMetricsStale ||
+    snapshot?.metrics.stale ||
+    (sampleAgeMs !== null && sampleAgeMs > staleLimitMs),
+  );
+  const isTempStorageStale = Boolean(
+    controller.isTempStorageStale ||
+    snapshot?.tempStorage.status === "stale" ||
+    (snapshot?.tempStorage.status === "available" &&
+      snapshot.tempStorage.observedAtMs !== null &&
+      nowMs - snapshot.tempStorage.observedAtMs > staleLimitMs),
+  );
+  const hideExpiredRunningMetrics =
+    snapshot?.state === "running" && isMetricsStale;
 
   return (
     <>
@@ -877,7 +992,7 @@ export function CloudSandboxHealthPanel({
                     ? sampleAgeMs !== null
                       ? `Last reading ${formatRelativeAge(sampleAgeMs)} (paused)`
                       : "Paused; opening health does not wake workspace"
-                    : snapshot.metrics.stale
+                    : isMetricsStale
                       ? sampleAgeMs !== null
                         ? `Stale reading (${formatRelativeAge(sampleAgeMs)})`
                         : "Reading unavailable"
@@ -967,13 +1082,18 @@ export function CloudSandboxHealthPanel({
                       data-testid="cloud-health-cpu-value"
                       className="mt-1 font-mono text-sm font-medium text-foreground"
                     >
-                      {typeof snapshot.metrics.cpuUsedPct === "number" &&
+                      {!hideExpiredRunningMetrics &&
+                      typeof snapshot.metrics.cpuUsedPct === "number" &&
                       Number.isFinite(snapshot.metrics.cpuUsedPct)
                         ? `${Math.round(snapshot.metrics.cpuUsedPct)}%`
                         : "Unavailable"}
                     </p>
                     <MeterBar
-                      pct={snapshot.metrics.cpuUsedPct}
+                      pct={
+                        hideExpiredRunningMetrics
+                          ? null
+                          : snapshot.metrics.cpuUsedPct
+                      }
                       severity={warningByResource.get("cpu")?.severity}
                     />
                   </div>
@@ -985,7 +1105,8 @@ export function CloudSandboxHealthPanel({
                         <MemoryStick size={12} aria-hidden />
                         Memory
                       </span>
-                      {typeof snapshot.metrics.memoryUsedPct === "number" &&
+                      {!hideExpiredRunningMetrics &&
+                        typeof snapshot.metrics.memoryUsedPct === "number" &&
                         Number.isFinite(snapshot.metrics.memoryUsedPct) && (
                           <span className="text-[11px]">
                             {Math.round(snapshot.metrics.memoryUsedPct)}%
@@ -996,7 +1117,8 @@ export function CloudSandboxHealthPanel({
                       data-testid="cloud-health-memory-value"
                       className="mt-1 font-mono text-sm font-medium text-foreground"
                     >
-                      {typeof snapshot.metrics.memoryUsedBytes === "number" &&
+                      {!hideExpiredRunningMetrics &&
+                      typeof snapshot.metrics.memoryUsedBytes === "number" &&
                       Number.isFinite(snapshot.metrics.memoryUsedBytes) &&
                       typeof snapshot.metrics.memoryTotalBytes === "number" &&
                       Number.isFinite(snapshot.metrics.memoryTotalBytes)
@@ -1004,7 +1126,11 @@ export function CloudSandboxHealthPanel({
                         : "Unavailable"}
                     </p>
                     <MeterBar
-                      pct={snapshot.metrics.memoryUsedPct}
+                      pct={
+                        hideExpiredRunningMetrics
+                          ? null
+                          : snapshot.metrics.memoryUsedPct
+                      }
                       severity={warningByResource.get("memory")?.severity}
                     />
                     {typeof snapshot.metrics.oomKills === "number" &&
@@ -1024,7 +1150,8 @@ export function CloudSandboxHealthPanel({
                         <HardDrive size={12} aria-hidden />
                         Disk
                       </span>
-                      {typeof snapshot.metrics.diskUsedPct === "number" &&
+                      {!hideExpiredRunningMetrics &&
+                        typeof snapshot.metrics.diskUsedPct === "number" &&
                         Number.isFinite(snapshot.metrics.diskUsedPct) && (
                           <span className="text-[11px]">
                             {Math.round(snapshot.metrics.diskUsedPct)}% used
@@ -1035,21 +1162,27 @@ export function CloudSandboxHealthPanel({
                       data-testid="cloud-health-disk-value"
                       className="mt-1 font-mono text-sm font-medium text-foreground"
                     >
-                      {typeof snapshot.metrics.diskAvailableBytes ===
-                        "number" &&
+                      {!hideExpiredRunningMetrics &&
+                      typeof snapshot.metrics.diskAvailableBytes === "number" &&
                       Number.isFinite(snapshot.metrics.diskAvailableBytes)
                         ? `${formatBytesBinary(snapshot.metrics.diskAvailableBytes)} free`
                         : "Unavailable"}
                     </p>
                     <MeterBar
-                      pct={snapshot.metrics.diskUsedPct}
+                      pct={
+                        hideExpiredRunningMetrics
+                          ? null
+                          : snapshot.metrics.diskUsedPct
+                      }
                       severity={warningByResource.get("disk")?.severity}
                     />
-                    {snapshot.metrics.diskTotalBytes !== null && (
-                      <p className="mt-1 text-[11px] text-muted-foreground">
-                        of {formatBytesBinary(snapshot.metrics.diskTotalBytes)}
-                      </p>
-                    )}
+                    {!hideExpiredRunningMetrics &&
+                      snapshot.metrics.diskTotalBytes !== null && (
+                        <p className="mt-1 text-[11px] text-muted-foreground">
+                          of{" "}
+                          {formatBytesBinary(snapshot.metrics.diskTotalBytes)}
+                        </p>
+                      )}
                   </div>
                 </div>
               )}
@@ -1066,15 +1199,18 @@ export function CloudSandboxHealthPanel({
                       <span className="font-medium text-foreground">
                         Temp storage (/tmp, /dev/shm)
                       </span>
-                      {snapshot.tempStorage.status === "stale" && (
+                      {isTempStorageStale && (
                         <span className="text-[11px] text-amber-600 dark:text-amber-400">
                           Stale
                         </span>
                       )}
                     </div>
-                    {snapshot.tempStorage.status === "unavailable" ? (
+                    {snapshot.tempStorage.status === "unavailable" ||
+                    (snapshot.state === "running" && isTempStorageStale) ? (
                       <p className="mt-1 text-muted-foreground">
-                        Unavailable (not inferred from root disk)
+                        {isTempStorageStale
+                          ? "Unavailable (stale reading)"
+                          : "Unavailable (not inferred from root disk)"}
                       </p>
                     ) : (
                       <div className="mt-1 space-y-0.5 text-muted-foreground">

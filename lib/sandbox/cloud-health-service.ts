@@ -92,6 +92,68 @@ function isNotFoundError(error: unknown): boolean {
   return statusCode === 404;
 }
 
+function parseObjectRecord(raw: unknown): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : null;
+    } catch {
+      return null;
+    }
+  }
+  return typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null;
+}
+
+/**
+ * Match `cloud-workspace-guard.ts` admission semantics so retained completed
+ * recovery results (`verified_ready`) and non-blocking consent states
+ * (`offered`, `declined`, `failed`) never stick health in `recovering`.
+ */
+function isActiveRecoveryState(
+  recoveryConsent: unknown,
+  recoveryResult: unknown,
+  resumeFailures: unknown,
+): boolean {
+  if (resumeFailures !== null && resumeFailures !== undefined) {
+    return true;
+  }
+  if (recoveryConsent === null || recoveryConsent === undefined) {
+    return false;
+  }
+  const consent = parseObjectRecord(recoveryConsent);
+  if (!consent) return true;
+  const status = consent.status;
+  if (status === "confirmed") return true;
+  if (status === "executing") {
+    const result = parseObjectRecord(recoveryResult);
+    const target = parseObjectRecord(consent.target);
+    const validCompletedResult =
+      result !== null &&
+      target !== null &&
+      typeof consent.token === "string" &&
+      consent.token.length > 0 &&
+      typeof target.sandboxId === "string" &&
+      target.sandboxId.length > 0 &&
+      (target.region === "us-east-1" ||
+        target.region === "us-west-2" ||
+        target.region === "eu-central-1") &&
+      result.token === consent.token &&
+      result.status === "verified_ready" &&
+      result.sandboxId === target.sandboxId &&
+      result.region === target.region;
+    return !validCompletedResult;
+  }
+  if (status === "offered" || status === "declined" || status === "failed") {
+    return false;
+  }
+  return true;
+}
+
 function defaultThresholdsMeta() {
   return {
     cpuWarningPct: CLOUD_HEALTH_THRESHOLDS.cpu.warningPct,
@@ -275,11 +337,7 @@ async function fetchCloudSandboxHealthUncoalesced(
     };
   }
 
-  if (
-    recoveryConsent !== null ||
-    recoveryResult !== null ||
-    resumeFailures !== null
-  ) {
+  if (isActiveRecoveryState(recoveryConsent, recoveryResult, resumeFailures)) {
     return {
       ok: true,
       snapshot: buildNonRunningSnapshot({
@@ -309,7 +367,29 @@ async function fetchCloudSandboxHealthUncoalesced(
     };
   }
 
-  const binding = await readCloudWorkspaceState(userId);
+  let binding: Awaited<ReturnType<typeof readCloudWorkspaceState>>;
+  try {
+    binding = await readCloudWorkspaceState(userId);
+  } catch (error) {
+    if (isTimeoutOrAbort(error, options.signal)) {
+      return {
+        ok: false,
+        error: "timeout",
+        cacheHit: false,
+        e2bApiCalls: 0,
+        acquisitionFailureReason: options.signal?.aborted
+          ? "aborted"
+          : "provider_timeout",
+      };
+    }
+    return {
+      ok: false,
+      error: "unavailable",
+      cacheHit: false,
+      e2bApiCalls: 0,
+      acquisitionFailureReason: "redis_unavailable",
+    };
+  }
   if (!binding) {
     return {
       ok: true,

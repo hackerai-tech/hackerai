@@ -291,12 +291,13 @@ export async function recordBackgroundProcessesSnapshot(
     cpuPct?: number;
   }>,
   nowMs: number = Date.now(),
+  options: { merge?: boolean } = {},
 ): Promise<void> {
   if (!sandboxId) return;
   try {
     const redis = createRedisClient();
     if (!redis) return;
-    const items: SafeProcessEntry[] = processes
+    const incoming: SafeProcessEntry[] = processes
       .slice(0, MAX_STORED_PROCESSES)
       .map((proc) => ({
         id: `bg:${proc.pid}`,
@@ -316,11 +317,36 @@ export async function recordBackgroundProcessesSnapshot(
           : {}),
       }));
 
+    let mergedItems = incoming;
+    let totalCount = processes.length;
+    if (options.merge) {
+      const existingRaw = await redis
+        .get<unknown>(cloudWorkspaceProcessSnapshotKey(sandboxId))
+        .catch(() => null);
+      const existing = parseSafeJson<StoredProcessSnapshot>(existingRaw);
+      if (
+        existing &&
+        existing.scope === "background_tasks" &&
+        Array.isArray(existing.items) &&
+        nowMs - existing.observedAtMs <= CLOUD_HEALTH_PROCESS_STALE_MS
+      ) {
+        const byId = new Map<string, SafeProcessEntry>();
+        for (const item of existing.items) {
+          if (item && typeof item.id === "string") byId.set(item.id, item);
+        }
+        for (const item of incoming) {
+          byId.set(item.id, item);
+        }
+        mergedItems = Array.from(byId.values()).slice(0, MAX_STORED_PROCESSES);
+        totalCount = Math.max(byId.size, existing.totalCount);
+      }
+    }
+
     const payload: StoredProcessSnapshot = {
       observedAtMs: nowMs,
       scope: "background_tasks",
-      items,
-      totalCount: processes.length,
+      items: mergedItems,
+      totalCount,
     };
 
     await redis.set(

@@ -217,7 +217,7 @@ export type CloudHealthExperimentTracker = {
     },
   ) => void;
   recordResourceInterruption: (reason: string) => void;
-  complete: (outcome: CloudHealthTaskOutcome, nowMs?: number) => void;
+  complete: (outcome: CloudHealthTaskOutcome, nowMs?: number) => Promise<void>;
 };
 
 type CloudHealthWindowListener = (
@@ -285,7 +285,13 @@ export function createCloudHealthExperimentTracker(args: {
   let primaryPressureBucket: CloudHealthUsageBucket | null = null;
   let hadResourceInterruption = false;
   let completed = false;
-  const activePressuredSince = new Map<CloudHealthResource, number>();
+  let acceptingObservations = true;
+  let pendingAsyncCount = 0;
+  let observationChain: Promise<void> = Promise.resolve();
+  const activePressuredSince = new Map<
+    CloudHealthResource,
+    { startedAtMs: number; affectedMount?: "/tmp" | "/dev/shm" }
+  >();
 
   phLogger.event("cloud_sandbox_health_task_eligible", baseProps);
 
@@ -306,7 +312,10 @@ export function createCloudHealthExperimentTracker(args: {
     for (const warning of warnings) {
       activeResources.add(warning.resource);
       if (!activePressuredSince.has(warning.resource)) {
-        activePressuredSince.set(warning.resource, nowMs);
+        activePressuredSince.set(warning.resource, {
+          startedAtMs: nowMs,
+          affectedMount: warning.affectedMount,
+        });
       }
     }
 
@@ -326,14 +335,21 @@ export function createCloudHealthExperimentTracker(args: {
       });
     }
 
-    for (const [resource, startedAtMs] of activePressuredSince.entries()) {
+    for (const [resource, active] of activePressuredSince.entries()) {
       if (activeResources.has(resource)) continue;
-      if (hasResourceRecovered(resource, metrics, tempStorage)) {
+      if (
+        hasResourceRecovered(
+          resource,
+          metrics,
+          tempStorage,
+          active.affectedMount,
+        )
+      ) {
         activePressuredSince.delete(resource);
         phLogger.event("cloud_sandbox_health_pressure_recovered", {
           ...baseProps,
           resource,
-          time_to_recovery_ms: Math.max(0, nowMs - startedAtMs),
+          time_to_recovery_ms: Math.max(0, nowMs - active.startedAtMs),
         });
       }
     }
@@ -343,32 +359,86 @@ export function createCloudHealthExperimentTracker(args: {
     arm,
     taskCorrelationId,
     observeSamples: (samples, options) => {
-      if (completed) return;
+      if (!acceptingObservations || completed) return;
       const nowMs = options?.nowMs ?? Date.now();
+      const snapshotSamples = samples.slice();
       if (options?.tempStorage) {
-        evaluateAndRecord(samples, options.tempStorage, nowMs);
+        const providedTemp = options.tempStorage;
+        if (pendingAsyncCount === 0) {
+          evaluateAndRecord(snapshotSamples, providedTemp, nowMs);
+          return;
+        }
+        // Preserve strict submission order behind any pending companion read.
+        pendingAsyncCount += 1;
+        observationChain = observationChain.then(() => {
+          try {
+            evaluateAndRecord(snapshotSamples, providedTemp, nowMs);
+          } finally {
+            pendingAsyncCount -= 1;
+          }
+        });
         return;
       }
       if (options?.sandboxId) {
-        void readWorkspaceHealthCompanionState(options.sandboxId, nowMs)
-          .then((companion) => {
-            evaluateAndRecord(samples, companion.tempStorage, nowMs);
-          })
-          .catch(() => {
-            evaluateAndRecord(
-              samples,
-              createUnavailableTempStorageSnapshot(),
-              nowMs,
-            );
-          });
+        // Start the companion read immediately (non-blocking), then serialize
+        // evaluation in strict submission order through `observationChain`.
+        pendingAsyncCount += 1;
+        const companionRead = readWorkspaceHealthCompanionState(
+          options.sandboxId,
+          nowMs,
+        )
+          .then((companion) => companion.tempStorage)
+          .catch(() => createUnavailableTempStorageSnapshot());
+        observationChain = observationChain.then(async () => {
+          try {
+            const tempStorage = await companionRead;
+            evaluateAndRecord(snapshotSamples, tempStorage, nowMs);
+          } finally {
+            pendingAsyncCount -= 1;
+          }
+        });
         return;
       }
-      evaluateAndRecord(samples, createUnavailableTempStorageSnapshot(), nowMs);
+      if (pendingAsyncCount === 0) {
+        evaluateAndRecord(
+          snapshotSamples,
+          createUnavailableTempStorageSnapshot(),
+          nowMs,
+        );
+        return;
+      }
+      pendingAsyncCount += 1;
+      observationChain = observationChain.then(() => {
+        try {
+          evaluateAndRecord(
+            snapshotSamples,
+            createUnavailableTempStorageSnapshot(),
+            nowMs,
+          );
+        } finally {
+          pendingAsyncCount -= 1;
+        }
+      });
     },
     recordResourceInterruption: () => {
       hadResourceInterruption = true;
     },
-    complete: (outcome, nowMs = Date.now()) => {
+    complete: async (outcome, nowMs = Date.now()) => {
+      if (!acceptingObservations || completed) return;
+      acceptingObservations = false;
+      // Drain already-accepted observations with a bounded wait so deferred
+      // companion reads finish before emitting the final task outcome.
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          observationChain.catch(() => undefined),
+          new Promise<void>((resolve) => {
+            drainTimer = setTimeout(resolve, 500);
+          }),
+        ]);
+      } finally {
+        if (drainTimer) clearTimeout(drainTimer);
+      }
       if (completed) return;
       completed = true;
       const hadPressureEpisode = firstEpisodeAtMs !== null;

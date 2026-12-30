@@ -1,6 +1,7 @@
 import {
   CLOUD_HEALTH_RECOVERY_WINDOW_MS,
   CLOUD_HEALTH_STALE_SAMPLE_MS,
+  CLOUD_HEALTH_TEMP_STORAGE_STALE_MS,
   CLOUD_HEALTH_THRESHOLDS,
   createUnavailableTempStorageSnapshot,
   evaluateCloudHealthMetricsAndWarnings,
@@ -12,12 +13,22 @@ import {
   type CloudHealthSample,
   type TempStorageSnapshot,
 } from "../cloud-health";
-import { parseSandboxHealthGuestProbe } from "../cloud-health-telemetry";
+import {
+  cloudWorkspaceTempStorageStateKey,
+  parseSandboxHealthGuestProbe,
+  readWorkspaceHealthCompanionState,
+  recordBackgroundProcessesSnapshot,
+} from "../cloud-health-telemetry";
+import { createRedisClient } from "@/lib/rate-limit/redis";
 import { createCloudHealthExperimentTracker } from "@/lib/analytics/sandbox-resource-pressure";
 import { phLogger } from "@/lib/posthog/server";
 
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn(async () => {}) },
+}));
+
+jest.mock("@/lib/rate-limit/redis", () => ({
+  createRedisClient: jest.fn(),
 }));
 
 const GIB = 1024 * 1024 * 1024;
@@ -171,8 +182,82 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       },
     };
     expect(
-      hasResourceRecovered("temp_storage", result.metrics, clearedTemp),
+      hasResourceRecovered(
+        "temp_storage",
+        result.metrics,
+        clearedTemp,
+        "/dev/shm",
+      ),
     ).toBe(true);
+
+    // Unknown /dev/shm mount while /tmp is disk-backed must NOT report recovery.
+    const unknownShmTemp: TempStorageSnapshot = {
+      ...tempStorage,
+      shm: {
+        mount: "/dev/shm",
+        fstype: "unknown",
+        sizeBytes: null,
+        usedBytes: null,
+        availableBytes: null,
+        usedPct: null,
+      },
+    };
+    expect(
+      hasResourceRecovered(
+        "temp_storage",
+        result.metrics,
+        unknownShmTemp,
+        "/dev/shm",
+      ),
+    ).toBe(false);
+    expect(
+      hasResourceRecovered("temp_storage", result.metrics, unknownShmTemp),
+    ).toBe(false);
+  });
+
+  test("enforces 90-second freshness limit on hydrated temp-storage readings", async () => {
+    expect(CLOUD_HEALTH_TEMP_STORAGE_STALE_MS).toBe(90_000);
+    const kv = new Map<string, string>();
+    (createRedisClient as jest.Mock).mockReturnValue({
+      get: jest.fn(async (key: string) => {
+        const raw = kv.get(key);
+        return raw ? JSON.parse(raw) : null;
+      }),
+      hgetall: jest.fn(async () => null),
+    });
+
+    const observedAtMs = Date.parse("2026-12-30T15:00:00.000Z");
+    kv.set(
+      cloudWorkspaceTempStorageStateKey("sbx-stale-mount"),
+      JSON.stringify({
+        observedAtMs,
+        tmp: {
+          fstype: "disk",
+          sizeKb: 20 * 1024 * 1024,
+          usedKb: 2 * 1024 * 1024,
+        },
+        shm: {
+          fstype: "tmpfs",
+          sizeKb: 256 * 1024,
+          usedKb: 240 * 1024,
+        },
+      }),
+    );
+
+    const nowMs = observedAtMs + 120_000;
+    const companion = await readWorkspaceHealthCompanionState(
+      "sbx-stale-mount",
+      nowMs,
+    );
+    expect(companion.tempStorage.status).toBe("stale");
+
+    const evaluated = evaluateCloudHealthMetricsAndWarnings({
+      state: "running",
+      samples: [makeSample(nowMs - 5_000)],
+      tempStorage: companion.tempStorage,
+      nowMs,
+    });
+    expect(evaluated.warnings).toHaveLength(0);
   });
 
   test("marks old samples as stale and omits warnings for stale or paused workspaces", () => {
@@ -211,6 +296,17 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
     expect(
       sanitizeProcessDisplayName("node /home/user/app.js API_KEY=xyz"),
     ).toBe("node");
+    expect(
+      sanitizeProcessDisplayName("PASSWORD='secret phrase' python3 task.py"),
+    ).toBe("python3");
+    expect(
+      sanitizeProcessDisplayName(
+        'API_KEY="quoted value with spaces" /usr/bin/node worker.js',
+      ),
+    ).toBe("node");
+    expect(
+      sanitizeProcessDisplayName("PASSWORD='unclosed secret python3 task.py"),
+    ).toBe("process");
     expect(sanitizeProcessDisplayName("   ")).toBe("process");
 
     const parsed = parseSandboxHealthGuestProbe(
@@ -245,7 +341,60 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
     expect(toUsageBucket(96)).toBe("95_plus");
   });
 
-  test("tracks one qualifying pressure episode symmetrically across treatment and control arms with 30m outcome window", () => {
+  test("merges newly started background processes without discarding existing running tasks", async () => {
+    const kv = new Map<string, string>();
+    const fakeRedis = {
+      get: jest.fn(async (key: string) => {
+        const raw = kv.get(key);
+        return raw ? JSON.parse(raw) : null;
+      }),
+      hgetall: jest.fn(async () => null),
+      set: jest.fn(async (key: string, value: string) => {
+        kv.set(key, typeof value === "string" ? value : JSON.stringify(value));
+        return "OK";
+      }),
+    };
+    (createRedisClient as jest.Mock).mockReturnValue(fakeRedis);
+
+    const t0 = Date.parse("2026-12-30T15:00:00.000Z");
+    await recordBackgroundProcessesSnapshot(
+      "sbx-bg-merge",
+      [
+        { id: "bg-1", pid: 101, startedAt: t0, label: "python3 server.py" },
+        { id: "bg-2", pid: 102, startedAt: t0, label: "node worker.js" },
+      ],
+      t0,
+    );
+    await recordBackgroundProcessesSnapshot(
+      "sbx-bg-merge",
+      [
+        {
+          id: "bg-3",
+          pid: 103,
+          startedAt: t0 + 5_000,
+          label: "PASSWORD='top secret' nmap -sV 10.0.0.1",
+        },
+      ],
+      t0 + 5_000,
+      { merge: true },
+    );
+
+    const state = await readWorkspaceHealthCompanionState(
+      "sbx-bg-merge",
+      t0 + 10_000,
+    );
+    expect(state.processSnapshot?.totalCount).toBe(3);
+    expect(state.processSnapshot?.items.map((p) => p.pid)).toEqual([
+      101, 102, 103,
+    ]);
+    expect(state.processSnapshot?.items.map((p) => p.displayName)).toEqual([
+      "python3",
+      "node",
+      "nmap",
+    ]);
+  });
+
+  test("tracks one qualifying pressure episode symmetrically across treatment and control arms with 30m outcome window", async () => {
     const startMs = Date.parse("2026-12-30T15:00:00.000Z");
     const tracker = createCloudHealthExperimentTracker({
       userId: "user-control-1",
@@ -302,7 +451,7 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
     expect(recoveryCalls).toHaveLength(1);
 
     // Completing within 30 minutes sets completed_within_30m_of_pressure = true.
-    tracker.complete("completed", startMs + 5 * 60_000);
+    await tracker.complete("completed", startMs + 5 * 60_000);
     const outcomeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
       (c) => c[0] === "cloud_sandbox_health_task_completed",
     );
@@ -325,7 +474,7 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       nowMs: startMs,
       tempStorage: createUnavailableTempStorageSnapshot(),
     });
-    lateTracker.complete(
+    await lateTracker.complete(
       "completed",
       startMs + CLOUD_HEALTH_RECOVERY_WINDOW_MS + 60_000,
     );
@@ -336,6 +485,85 @@ describe("Cloud sandbox health thresholds, warnings, recovery, and sanitization 
       experiment_arm: "treatment",
       had_pressure_episode: true,
       completed_within_30m_of_pressure: false,
+    });
+  });
+
+  test("preserves observation order across out-of-order companion reads and drains before complete()", async () => {
+    const startMs = Date.parse("2026-12-30T15:00:00.000Z");
+    const resolvers: Array<() => void> = [];
+    (createRedisClient as jest.Mock).mockReturnValue({
+      get: jest.fn(async () => null),
+      hgetall: jest.fn(
+        () =>
+          new Promise<null>((resolve) => {
+            resolvers.push(() => resolve(null));
+          }),
+      ),
+    });
+
+    const tracker = createCloudHealthExperimentTracker({
+      userId: "user-order-1",
+      taskId: "run_order_1",
+      flagDecision: true,
+      subscription: "pro",
+    });
+
+    const highMem = CLOUD_HEALTH_THRESHOLDS.memory.warningPct + 6;
+    const healthySamples = [
+      makeSample(startMs - 15_000, { memUsedBytes: 1 * GIB }),
+      makeSample(startMs - 10_000, { memUsedBytes: 1 * GIB }),
+      makeSample(startMs - 5_000, { memUsedBytes: 1 * GIB }),
+    ];
+    const pressuredSamples = [
+      makeSample(startMs - 10_000, {
+        memUsedBytes: Math.round((highMem / 100) * 4 * GIB),
+      }),
+      makeSample(startMs - 5_000, {
+        memUsedBytes: Math.round((highMem / 100) * 4 * GIB),
+      }),
+      makeSample(startMs, {
+        memUsedBytes: Math.round((highMem / 100) * 4 * GIB),
+      }),
+    ];
+
+    // Submit older healthy window first, then newer pressured window.
+    tracker.observeSamples(healthySamples, {
+      nowMs: startMs - 5_000,
+      sandboxId: "sbx-order-1",
+    });
+    tracker.observeSamples(pressuredSamples, {
+      nowMs: startMs,
+      sandboxId: "sbx-order-1",
+    });
+
+    // Start completion while both deferred companion reads are still pending.
+    const completePromise = tracker.complete("completed", startMs + 5_000);
+
+    // Resolve the NEWER pressured read BEFORE the OLDER healthy read.
+    expect(resolvers).toHaveLength(2);
+    resolvers[1]();
+    await Promise.resolve();
+    resolvers[0]();
+
+    await completePromise;
+
+    const episodeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_pressure_episode_started",
+    );
+    const recoveryCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_pressure_recovered",
+    );
+    const outcomeCalls = (phLogger.event as jest.Mock).mock.calls.filter(
+      (c) => c[0] === "cloud_sandbox_health_task_completed",
+    );
+
+    expect(episodeCalls).toHaveLength(1);
+    // Older healthy window must NOT clear newer pressure as a false recovery.
+    expect(recoveryCalls).toHaveLength(0);
+    expect(outcomeCalls).toHaveLength(1);
+    expect(outcomeCalls[0][1]).toMatchObject({
+      had_pressure_episode: true,
+      outcome: "completed",
     });
   });
 });

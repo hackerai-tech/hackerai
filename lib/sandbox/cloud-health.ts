@@ -21,8 +21,8 @@ export const CLOUD_HEALTH_SUSTAINED_MIN_SAMPLES = 3;
 /** Samples older than 90s on a running sandbox are marked stale, never current. */
 export const CLOUD_HEALTH_STALE_SAMPLE_MS = 90_000;
 
-/** Cached mount telemetry older than 30 minutes is marked stale. */
-export const CLOUD_HEALTH_TEMP_STORAGE_STALE_MS = 30 * 60_000;
+/** Cached mount telemetry older than 90s is marked stale (matches sample freshness limit). */
+export const CLOUD_HEALTH_TEMP_STORAGE_STALE_MS = 90_000;
 
 /** Cached process snapshots older than 5 minutes are marked stale. */
 export const CLOUD_HEALTH_PROCESS_STALE_MS = 5 * 60_000;
@@ -253,18 +253,78 @@ const SHELL_WRAPPER_NAMES = new Set([
 ]);
 
 /**
+ * Quote-aware shell word splitter so quoted environment assignments such as
+ * `PASSWORD='secret phrase' python3 task.py` stay a single token and never
+ * leak quoted fragments into `displayName`. Returns `null` on unclosed quotes.
+ */
+function tokenizeShellWordsSafely(input: string): string[] | null {
+  const words: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  let escaping = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaping) {
+      current += ch;
+      escaping = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === "\\") {
+        escaping = true;
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === "\\") {
+      escaping = true;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (current.length > 0) {
+        words.push(current);
+        current = "";
+      }
+      continue;
+    }
+    current += ch;
+  }
+
+  if (quote !== null || escaping) return null;
+  if (current.length > 0) words.push(current);
+  return words;
+}
+
+/**
  * Extract a strictly bounded, privacy-safe executable display name.
- * Strips env var assignments, command arguments, flags, URLs, and directory
- * prefixes so secrets and command parameters never reach the UI or telemetry.
+ * Strips env var assignments (including quoted values), command arguments,
+ * flags, URLs, and directory prefixes so secrets and command parameters never
+ * reach the UI or telemetry.
  */
 export function sanitizeProcessDisplayName(raw: string): string {
   if (typeof raw !== "string") return "process";
   const trimmed = raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
   if (!trimmed) return "process";
 
-  // Split only to discard arguments/flags and skip leading KEY=VALUE env pairs
-  // or wrapper binaries like `nohup` or `setsid`.
-  const tokens = trimmed.split(/\s+/);
+  const tokens = tokenizeShellWordsSafely(trimmed);
+  if (!tokens) return "process";
+
   let candidate = "";
   for (const token of tokens) {
     if (!token) continue;
@@ -653,8 +713,9 @@ export function hasResourceRecovered(
   resource: CloudHealthResource,
   metrics: CloudHealthMetricsView,
   tempStorage: TempStorageSnapshot,
+  affectedMount?: "/tmp" | "/dev/shm",
 ): boolean {
-  if (metrics.stale) return false;
+  if (resource !== "temp_storage" && metrics.stale) return false;
   switch (resource) {
     case "cpu":
       return (
@@ -676,7 +737,10 @@ export function hasResourceRecovered(
       );
     case "temp_storage": {
       if (tempStorage.status !== "available") return false;
-      const tmpfsMounts = [tempStorage.tmp, tempStorage.shm].filter(
+      const candidateMounts = affectedMount
+        ? [affectedMount === "/dev/shm" ? tempStorage.shm : tempStorage.tmp]
+        : [tempStorage.tmp, tempStorage.shm];
+      const tmpfsMounts = candidateMounts.filter(
         (m) =>
           m.fstype === "tmpfs" &&
           m.sizeBytes !== null &&
@@ -684,7 +748,8 @@ export function hasResourceRecovered(
           m.usedPct !== null &&
           m.availableBytes !== null,
       );
-      if (tmpfsMounts.length === 0) return true;
+      // Never treat an unknown or missing mount reading as recovered.
+      if (tmpfsMounts.length === 0) return false;
       return tmpfsMounts.every(
         (m) =>
           m.usedPct! < CLOUD_HEALTH_THRESHOLDS.tempStorage.recoveryPct &&

@@ -25,6 +25,7 @@ jest.mock("@/lib/sandbox/cloud-health-service", () => ({
 
 import { NextRequest } from "next/server";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { ChatSDKError } from "@/lib/errors";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import {
   getPostHogBooleanFlagDecisionForUser,
@@ -66,12 +67,26 @@ describe("GET /api/sandbox/health (HAC-362)", () => {
     expect(free.status).toBe(403);
 
     (assertUserCanAccessChatHistory as jest.Mock).mockRejectedValueOnce(
-      new Error("suspended"),
+      new ChatSDKError("forbidden:api", "Account suspended"),
     );
     const suspended = await GET(
       new NextRequest("https://app.hackerai.co/api/sandbox/health"),
     );
     expect(suspended.status).toBe(403);
+    expect(suspended.headers.get("Cache-Control")).toBe("private, no-store");
+  });
+
+  test("returns retryable 503 with private headers when suspension read fails transiently", async () => {
+    (assertUserCanAccessChatHistory as jest.Mock).mockRejectedValueOnce(
+      new Error("Convex read timeout"),
+    );
+    const res = await GET(
+      new NextRequest("https://app.hackerai.co/api/sandbox/health"),
+    );
+    expect(res.status).toBe(503);
+    expect(res.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await res.json()).toEqual({ enabled: true, error: "unavailable" });
+    expect(getCloudSandboxHealth).not.toHaveBeenCalled();
   });
 
   test("fails closed with { enabled: false } when feature flag is off or errors", async () => {
@@ -218,5 +233,27 @@ describe("GET /api/sandbox/health (HAC-362)", () => {
       new NextRequest("https://app.hackerai.co/api/sandbox/health"),
     );
     expect(unavailRes.status).toBe(503);
+
+    // Service rejection (e.g. Redis read failure) normalizes into private 503 + telemetry.
+    (phLogger.event as jest.Mock).mockClear();
+    (getCloudSandboxHealth as jest.Mock).mockRejectedValueOnce(
+      new Error("redis connection reset"),
+    );
+    const rejectedRes = await GET(
+      new NextRequest("https://app.hackerai.co/api/sandbox/health"),
+    );
+    expect(rejectedRes.status).toBe(503);
+    expect(rejectedRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await rejectedRes.json()).toEqual({
+      enabled: true,
+      error: "unavailable",
+    });
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "cloud_sandbox_health_api_served",
+      expect.objectContaining({
+        status_category: "unavailable",
+        acquisition_failure_reason: "redis_unavailable",
+      }),
+    );
   });
 });

@@ -3759,7 +3759,7 @@ export const agentLongTask = task({
                 cloudSandboxSelectionReason: cloudSandboxSelection.reason,
                 triggerRegion,
                 environment: ctx.environment.type,
-                ...((sandboxPreference === "e2b" ||
+                ...(((sandboxPreference ?? "e2b") === "e2b" ||
                   sandboxPreference === "cloud") &&
                   subscription !== "free" && {
                     cloudHealthExperiment: (cloudHealthExperiment =
@@ -7756,7 +7756,9 @@ export const agentLongTask = task({
                   Boolean(getTerminalProviderStreamError(terminalAgentState))
                 ? "failed"
                 : "completed";
-        cloudHealthExperiment.complete(taskOutcome);
+        await cloudHealthExperiment
+          .complete(taskOutcome)
+          .catch(() => undefined);
       }
       endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);

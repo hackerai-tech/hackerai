@@ -1,5 +1,6 @@
 import { after, NextRequest, NextResponse } from "next/server";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
+import { ChatSDKError } from "@/lib/errors";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import {
   getPostHogBooleanFlagDecisionForUser,
@@ -113,8 +114,11 @@ export async function GET(request: NextRequest) {
 
   try {
     await assertUserCanAccessChatHistory(userId);
-  } catch {
-    return json({ error: "denied" }, 403);
+  } catch (error) {
+    if (error instanceof ChatSDKError && error.type === "forbidden") {
+      return json({ error: "denied" }, 403);
+    }
+    return json({ enabled: true, error: "unavailable" }, 503);
   }
 
   const enabled = await evaluateHealthFlag(userId);
@@ -141,10 +145,21 @@ export async function GET(request: NextRequest) {
     AbortSignal.timeout(REQUEST_TIMEOUT_MS),
   ]);
 
-  const outcome = await getCloudSandboxHealth(userId, {
-    bypassCache,
-    signal,
-  });
+  let outcome: Awaited<ReturnType<typeof getCloudSandboxHealth>>;
+  try {
+    outcome = await getCloudSandboxHealth(userId, {
+      bypassCache,
+      signal,
+    });
+  } catch {
+    outcome = {
+      ok: false,
+      error: "unavailable",
+      cacheHit: false,
+      e2bApiCalls: 0,
+      acquisitionFailureReason: "redis_unavailable",
+    };
+  }
   const latencyMs = Math.max(0, Date.now() - startedAtMs);
 
   if (!outcome.ok) {

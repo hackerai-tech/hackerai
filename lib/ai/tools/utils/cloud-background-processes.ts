@@ -238,8 +238,14 @@ export async function startCloudBackgroundProcess(
     label: cloudBackgroundLabel(args.label),
     logPath: cloudBackgroundLogPath(id),
   };
-  // Update companion health snapshot immediately (sanitized display name only).
-  void recordBackgroundProcessesSnapshot(sandbox.sandboxId, [startedProcess]);
+  // Merge newly started task into companion health snapshot (sanitized display
+  // name only) without discarding already-running background tasks.
+  void recordBackgroundProcessesSnapshot(
+    sandbox.sandboxId,
+    [startedProcess],
+    Date.now(),
+    { merge: true },
+  );
   return {
     kind: "started",
     process: startedProcess,
