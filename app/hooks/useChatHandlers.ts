@@ -2405,6 +2405,17 @@ export const useChatHandlers = ({
     return error;
   };
 
+  const answersToReplace = (questionId: string) => {
+    const { questionId: rerunQuestionId, ids } =
+      answersBeingReplacedRef.current;
+    return [
+      ...new Set([
+        ...getAutoContinueChainAssistantIds(messages),
+        ...(rerunQuestionId === questionId ? ids : []),
+      ]),
+    ];
+  };
+
   const checkSendDisabledForEdit = () => {
     const disabledReason = sendDisabledReasonRef.current;
     if (disabledReason) {
@@ -2448,9 +2459,7 @@ export const useChatHandlers = ({
     if (deferEdit) {
       if (!regenerateAdmitted)
         throw new Error("Free Ask edits need admission-aware delivery.");
-      if (
-        refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages))
-      )
+      if (refuseUnboundedFreeAskRerun(answersToReplace(messageId)))
         throw editNotAdmitted();
     }
     let stoppedGoalRun = false;
@@ -2516,7 +2525,6 @@ export const useChatHandlers = ({
         .map((message) => message.id);
       const cleanTodos = (current: typeof todos) =>
         removeTodosBySourceMessages(current, discardedIds);
-      const beingReplaced = answersBeingReplacedRef.current;
       const outcome = await regenerateWithDeferredDeletion(
         {
           mode: action.mode,
@@ -2531,14 +2539,7 @@ export const useChatHandlers = ({
             messageId,
             newContent,
             fileIds: remainingFileIds ?? [],
-            expectedAssistantIds: [
-              ...new Set([
-                ...getAutoContinueChainAssistantIds(messages),
-                ...(beingReplaced.questionId === messageId
-                  ? beingReplaced.ids
-                  : []),
-              ]),
-            ],
+            expectedAssistantIds: answersToReplace(messageId),
           },
         },
         {
