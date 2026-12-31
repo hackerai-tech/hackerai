@@ -3346,6 +3346,41 @@ describe("createChatLogger ChatSDKError metadata", () => {
     }
   });
 
+  it("logs a deferred Ask edit rejection only for its own error and only from the closed set", () => {
+    const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
+
+    try {
+      const chatLogger = createChatLogger({
+        chatId: "chat_edit",
+        endpoint: "/api/chat",
+      });
+      const tagged = new ChatSDKError("bad_request:chat", "changed", {
+        mode: "ask",
+      });
+      chatLogger.emitChatError(tagged, "question_id_mismatch");
+      chatLogger.emitChatError(
+        new ChatSDKError("bad_request:chat", "changed"),
+        "PRIVATE_REASON_CANARY",
+      );
+      chatLogger.emitChatError(new ChatSDKError("bad_request:chat", "other"));
+
+      const events = logSpy.mock.calls.map(([line]) =>
+        JSON.parse(String(line)),
+      );
+      expect(events[0].error.metadata).toEqual({
+        mode: "ask",
+        deferred_ask_edit_rejection: "question_id_mismatch",
+      });
+      // The client-visible metadata is not changed.
+      expect(tagged.metadata).toEqual({ mode: "ask" });
+      expect(events[1].error.metadata).toBeUndefined();
+      expect(events[2].error.metadata).toBeUndefined();
+      expect(JSON.stringify(logSpy.mock.calls)).not.toContain("CANARY");
+    } finally {
+      logSpy.mockRestore();
+    }
+  });
+
   it("keeps local sandbox fallback metadata queryable", () => {
     const logSpy = jest.spyOn(console, "log").mockImplementation(() => {});
 
