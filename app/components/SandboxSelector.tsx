@@ -437,7 +437,7 @@ export function SandboxSelector({
                 </div>
               </div>
               {isFreeUser ? (
-                <span className="text-[10px] font-semibold bg-primary/10 text-primary px-1.5 py-0.5 rounded">
+                <span className="text-[10px] font-semibold bg-foreground/10 text-foreground px-1.5 py-0.5 rounded">
                   Pro
                 </span>
               ) : (
