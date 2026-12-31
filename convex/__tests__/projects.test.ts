@@ -54,6 +54,7 @@ jest.mock("../lib/sidebarChatAttention", () => ({
 const {
   createProject,
   deleteProject,
+  detachProjectTasksBatch,
   getProjectThreads,
   listProjects,
   pinProject,
@@ -305,11 +306,15 @@ describe("projects", () => {
       project_id: "project-1",
     }));
     const noteEq = jest.fn<any>().mockReturnThis();
+    const takeNotes = jest
+      .fn<any>()
+      .mockResolvedValueOnce(noteBatch)
+      .mockResolvedValueOnce([noteBatch[50]]);
     const notesWithIndex = jest.fn<any>((indexName, applyIndex) => {
       expect(indexName).toBe("by_user_and_project_and_target_and_updated");
       applyIndex({ eq: noteEq });
       return {
-        take: jest.fn<any>().mockResolvedValue(noteBatch),
+        take: takeNotes,
       };
     });
     const patch = jest.fn<any>().mockResolvedValue(undefined);
@@ -321,6 +326,7 @@ describe("projects", () => {
         get: jest
           .fn<any>()
           .mockResolvedValueOnce(project)
+          .mockResolvedValueOnce({ ...project, deletion_started_at: 10 })
           .mockResolvedValueOnce({ ...project, deletion_started_at: 10 }),
         patch,
         delete: deleteDocument,
@@ -354,6 +360,17 @@ describe("projects", () => {
       userId: "user-1",
     });
     expect(deleteDocument).not.toHaveBeenCalled();
+
+    // Running the scheduled continuation pass detaches the remaining note and
+    // deletes the project document without scheduling another pass.
+    runAfter.mockClear();
+    await detachProjectTasksBatch.handler(ctx as any, {
+      projectId: "project-1" as any,
+      userId: "user-1",
+    });
+    expect(patch).toHaveBeenCalledWith("note-50", { project_id: undefined });
+    expect(runAfter).not.toHaveBeenCalled();
+    expect(deleteDocument).toHaveBeenCalledWith("project-1");
   });
 
   it("paginates project tasks with strict sidebar projection without exposing private or bulky chat state", async () => {

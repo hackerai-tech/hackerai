@@ -98,6 +98,12 @@ describe("createNoteForBackend project guard", () => {
     const missingDoc = await runWithProject(null);
     expect(missingDoc.project_id).toBeUndefined();
 
+    const foreignDoc = await runWithProject({
+      _id: "project-1",
+      user_id: "other-user",
+    });
+    expect(foreignDoc.project_id).toBeUndefined();
+
     const liveDoc = await runWithProject({
       _id: "project-1",
       user_id: "user-1",
