@@ -749,6 +749,16 @@ try {
           at,
           points,
         ])[0] === 1,
+      /** Reserve usage for a run and return the cycle its refund needs. */
+      debit: (user, points, at) =>
+        evalLua(limitLua, bucket(user), [
+          seatPoints,
+          30 * day,
+          at,
+          points,
+          0,
+          `${user}-cycle`,
+        ])[5],
       left: (user, at) =>
         evalLua(limitLua, bucket(user), [seatPoints, 30 * day, at, 0])[1],
       leave: (user, at) =>
@@ -941,11 +951,43 @@ try {
     team.take("back-new", start);
     assert.equal(team.left("back-new", start), seatPoints);
 
-    // A run that outlived the removal still counts when they come back.
+    // A run that outlived the removal still counts when they come back, and the
+    // usage page says so before their first request.
     team.leave("back-ann", start);
     team.use("back-ann", 50000, start);
+    assert.equal(team.next("back-ann", start)[1], 250000);
     team.take("back-ann", start);
     assert.equal(team.left("back-ann", start), 250000);
+
+    // So does the usage given back when such a run fails.
+    const cycle = team.debit("back-ann", 40000, start);
+    team.leave("back-ann", start);
+    evalLua(refundLua, team.bucket("back-ann"), [
+      "usage-refund:failed-run",
+      40000,
+      seatPoints,
+      cycle,
+    ]);
+    assert.equal(team.next("back-ann", start)[1], 250000);
+    team.take("back-ann", start);
+    assert.equal(team.left("back-ann", start), 250000);
+  });
+  await check("a retried renewal keeps what a member has already used", () => {
+    const team = teamOf("renewal-retry");
+    team.renew("in_jan", start, january, ["retry-eve"]);
+    team.use("retry-eve", 400000, start);
+    // The Team's renewal is recorded, but Redis fails before Eve's allowance is
+    // reset. She sends a request before Stripe delivers the invoice again.
+    team.renew("in_feb", january, february);
+    const at = january + day;
+    team.take("retry-eve", at);
+    assert.equal(team.use("retry-eve", 100000, at), true);
+    team.renew("in_feb", january, february, ["retry-eve"]);
+    assert.equal(team.left("retry-eve", at), 300000);
+
+    // The next renewal still pays for a full month.
+    team.renew("in_mar", february, february + 31 * day, ["retry-eve"]);
+    assert.equal(team.left("retry-eve", february), seatPoints);
   });
   await check("a member who comes back next month can use their seat", () => {
     const team = teamOf("next-month");
@@ -986,6 +1028,27 @@ try {
     team.use("year-next", 400000, start + 61 * day);
     assert.equal(team.leave("year-next", start + 92 * day), 0);
   });
+  await check(
+    "a refill after leaving adds nothing to the seat taken next",
+    () => {
+      const team = teamOf("refill-away");
+      team.renew("in_year", start, 0, ["refill-eve"]);
+      // One other seat is open, with 50,000 of its 200,000 points left.
+      team.buy("in_late", 1, 200000, start + 365 * day, true);
+      team.take("refill-bob", start);
+      team.use("refill-bob", 150000, start);
+      team.leave("refill-bob", start);
+
+      // Eve's run outlives both her removal and the 30-day refill.
+      team.use("refill-eve", 100000, start);
+      team.leave("refill-eve", start + 29 * day);
+      const at = start + 31 * day;
+      team.use("refill-eve", 10000, at);
+      assert.equal(team.next("refill-eve", at)[1], 40000);
+      team.take("refill-eve", at);
+      assert.equal(team.left("refill-eve", at), 40000);
+    },
+  );
   await check("leaving one Team keeps the seat held in another", () => {
     const first = teamOf("first-team");
     const second = teamOf("second-team");
