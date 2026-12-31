@@ -7,7 +7,9 @@ export function withTerminalScratch(command: string): string {
   const directory = "/tmp/hackerai-" + randomUUID();
   const quoted = "'" + command.replaceAll("'", "'\\''") + "'";
   return [
-    `/bin/mkdir -m 700 -- ${directory} || exit 1`,
+    // Git Bash can reject the chmod that mkdir -m performs after creation.
+    // Limit the mask to mkdir so the child keeps its normal file permissions.
+    `(umask 077 && /bin/mkdir -- ${directory}) || exit 1`,
     `trap '/bin/rm -rf -- ${directory} || echo "Temporary directory cleanup failed" >&2' EXIT`,
     `HACKERAI_SCRATCH=${directory} /bin/bash -c ${quoted}`,
   ].join("; ");
