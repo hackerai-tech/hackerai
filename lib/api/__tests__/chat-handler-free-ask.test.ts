@@ -1,9 +1,8 @@
 /**
  * @jest-environment node
  *
- * Runs the real chat handler admission path with the real activation
- * evaluator. External I/O (auth, Convex, Redis, PostHog) is mocked at its
- * boundary; a sentinel failure stops admitted requests before provider work
+ * Runs the chat handler through preflight with external I/O mocked.
+ * A sentinel failure stops admitted requests before provider work
  * (the first Convex read, or the stream boundary for regeneration tests).
  */
 import { NextRequest } from "next/server";
@@ -47,16 +46,6 @@ jest.mock("@/lib/api/chat-logger", () => ({
   shutdownPostHog: jest.fn(),
 }));
 
-const stored = new Map<string, number>();
-jest.mock("@/lib/rate-limit/redis", () => ({
-  ...jest.requireActual("@/lib/rate-limit/redis"),
-  createRedisClient: () => ({
-    scard: async (key: string) => stored.get(key) ?? 0,
-    // First-assignment telemetry marker.
-    eval: async () => 1_763_197_200_000,
-  }),
-}));
-
 const callOrder: string[] = [];
 const PROVIDER_NOT_STARTED = new Error("stopped at the provider boundary");
 const mockProcessChatMessages = jest.fn();
@@ -86,7 +75,7 @@ jest.mock("@/lib/rate-limit", () => ({
     mockCheckFreeMonthlyCostLimit(...args),
 }));
 
-const ADMITTED = new Error("admitted past activation gate");
+const ADMITTED = new Error("admitted past the run lock");
 const mockGetUserCustomization = jest.fn();
 const mockGetMessagesByChatId = jest.fn();
 const mockHandleInitialChat = jest.fn();
@@ -110,7 +99,6 @@ jest.mock("@/lib/db/actions", () => ({
 }));
 
 const SUBJECT = "free_quota:v2:synthetic";
-const STORAGE_KEY = `free_agent_activation:v1:${SUBJECT}`;
 const DESKTOP_CHROME =
   "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36";
 
@@ -151,11 +139,6 @@ const send = (
     }),
   );
 
-const activationFlagEvaluations = () =>
-  mockGetFeatureFlagResult.mock.calls.filter(
-    ([key]) => key === "free_agent_activation_gate_v1",
-  );
-
 const expectNoQuotaOrModelWork = () => {
   expect(mockGetUserCustomization).not.toHaveBeenCalled();
   expect(mockGetMessagesByChatId).not.toHaveBeenCalled();
@@ -164,22 +147,15 @@ const expectNoQuotaOrModelWork = () => {
   expect(mockCheckRateLimit).not.toHaveBeenCalled();
 };
 
-describe("chat handler free Agent activation admission", () => {
+describe("chat handler free Ask admission", () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    stored.clear();
     jest.spyOn(console, "error").mockImplementation(() => {});
     jest.spyOn(console, "info").mockImplementation(() => {});
     jest.spyOn(console, "log").mockImplementation(() => {});
     mockGetUserIDAndPro.mockResolvedValue(freeIdentity);
     mockEnforceRegional.mockResolvedValue(undefined);
     mockAcquireLock.mockResolvedValue({ release: mockReleaseLock });
-    mockGetFeatureFlagResult.mockResolvedValue({
-      key: "free_agent_activation_gate_v1",
-      enabled: true,
-      variant: "test",
-      payload: { new_users_from: "2026-11-15T00:00:00.000Z" },
-    });
     mockGetUserCustomization.mockRejectedValue(ADMITTED);
     mockGetMessagesByChatId.mockRejectedValue(ADMITTED);
   });
@@ -187,33 +163,26 @@ describe("chat handler free Agent activation admission", () => {
   afterEach(() => {
     jest.restoreAllMocks();
   });
-
-  it("denies a fourth treatment Ask under the run lock before quota or model work", async () => {
-    stored.set(STORAGE_KEY, 3);
-
-    const response = await send();
-
-    expect(response.status).toBe(403);
-    await expect(response.json()).resolves.toMatchObject({
-      code: "forbidden:chat",
-      metadata: { free_agent_activation_required: true },
+  it("admits another Ask after three replies and releases the run lock on preflight failure", async () => {
+    await send("ask", {
+      messages: [
+        ...Array.from({ length: 3 }, (_, i) => [
+          { ...USER_MESSAGE, id: "user-" + i },
+          {
+            id: "assistant-" + i,
+            role: "assistant",
+            parts: [{ type: "text", text: "Answer" }],
+          },
+        ]).flat(),
+        USER_MESSAGE,
+      ],
     });
     expect(mockAcquireLock).toHaveBeenCalledWith(SUBJECT, expect.any(Number));
-    expect(mockReleaseLock).toHaveBeenCalledTimes(1);
-    expectNoQuotaOrModelWork();
-  });
-
-  it("admits the third treatment Ask while fewer than three responses are saved", async () => {
-    stored.set(STORAGE_KEY, 2);
-
-    await send();
-
     expect(mockGetUserCustomization).toHaveBeenCalled();
     expect(mockReleaseLock).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the subscription-first country gate ahead of the activation gate", async () => {
-    stored.set(STORAGE_KEY, 3);
+  it("keeps the subscription-first country gate ahead of the run lock", async () => {
     mockEnforceRegional.mockRejectedValue(
       new ChatSDKError("forbidden:chat", "Choose a subscription", {
         subscription_required: true,
@@ -225,12 +194,11 @@ describe("chat handler free Agent activation admission", () => {
     await expect(response.json()).resolves.toMatchObject({
       metadata: { subscription_required: true },
     });
-    expect(activationFlagEvaluations()).toHaveLength(0);
     expect(mockAcquireLock).not.toHaveBeenCalled();
+    expectNoQuotaOrModelWork();
   });
 
-  it("does not evaluate the experiment when the run lock is already held", async () => {
-    stored.set(STORAGE_KEY, 3);
+  it("refuses a second request when the run lock is already held", async () => {
     mockAcquireLock.mockRejectedValue(
       new ChatSDKError("rate_limit:chat", "free request running", {
         capReason: "free_concurrency",
@@ -242,7 +210,8 @@ describe("chat handler free Agent activation admission", () => {
     await expect(response.json()).resolves.toMatchObject({
       metadata: { capReason: "free_concurrency" },
     });
-    expect(activationFlagEvaluations()).toHaveLength(0);
+    expectNoQuotaOrModelWork();
+    expect(mockReleaseLock).not.toHaveBeenCalled();
   });
 
   it.each([
@@ -261,9 +230,8 @@ describe("chat handler free Agent activation admission", () => {
       "Trigger.dev-backed",
     ],
   ] as const)(
-    "keeps the existing response for %s without evaluating the experiment",
+    "keeps the existing response for %s",
     async (_, identity, mode, status, cause) => {
-      stored.set(STORAGE_KEY, 3);
       mockGetUserIDAndPro.mockResolvedValue(identity);
 
       const response = await send(mode);
@@ -271,25 +239,9 @@ describe("chat handler free Agent activation admission", () => {
       expect(response.status).toBe(status);
       const body = await response.json();
       expect(body.cause).toContain(cause);
-      expect(body.metadata?.free_agent_activation_required).toBeUndefined();
       expect(mockGetFeatureFlagResult).not.toHaveBeenCalled();
     },
   );
-
-  it("admits Ask under the kill switch while stored progress remains", async () => {
-    stored.set(STORAGE_KEY, 3);
-    mockGetFeatureFlagResult.mockResolvedValue({
-      key: "free_agent_activation_gate_v1",
-      enabled: false,
-      variant: undefined,
-      payload: undefined,
-    });
-
-    await send();
-
-    expect(mockGetUserCustomization).toHaveBeenCalled();
-    expect(stored.get(STORAGE_KEY)).toBe(3);
-  });
 });
 
 /**
@@ -298,7 +250,6 @@ describe("chat handler free Agent activation admission", () => {
  */
 function arrangeAdmittedFreeAsk() {
   jest.clearAllMocks();
-  stored.clear();
   callOrder.length = 0;
   jest.spyOn(console, "error").mockImplementation(() => {});
   jest.spyOn(console, "info").mockImplementation(() => {});
@@ -307,17 +258,6 @@ function arrangeAdmittedFreeAsk() {
   mockGetUserIDAndPro.mockResolvedValue(freeIdentity);
   mockEnforceRegional.mockResolvedValue(undefined);
   mockAcquireLock.mockResolvedValue({ release: mockReleaseLock });
-  // Only this experiment is assigned; other server experiments stay off.
-  mockGetFeatureFlagResult.mockImplementation(async (key: string) =>
-    key === "free_agent_activation_gate_v1"
-      ? {
-          key,
-          enabled: true,
-          variant: "test",
-          payload: { new_users_from: "2026-11-15T00:00:00.000Z" },
-        }
-      : undefined,
-  );
   mockGetUserCustomization.mockResolvedValue(null);
   mockGetMessagesByChatId.mockResolvedValue({
     chat: { id: CHAT_ID, user_id: freeIdentity.userId, todos: [] },
@@ -469,8 +409,6 @@ describe("deferred free Ask regeneration", () => {
   });
 
   it("validates the exact chain after every admission and preflight check, and keeps it when stream setup then fails", async () => {
-    stored.set(STORAGE_KEY, 2);
-
     const response = await send("ask", regenerateBody);
 
     expect(mockValidateRegenerateChain).toHaveBeenCalledWith({
@@ -505,7 +443,6 @@ describe("deferred free Ask regeneration", () => {
   });
 
   it.each<[string, () => void]>([
-    ["the activation gate refuses", () => stored.set(STORAGE_KEY, 3)],
     [
       "the subscription-first country gate refuses",
       () =>

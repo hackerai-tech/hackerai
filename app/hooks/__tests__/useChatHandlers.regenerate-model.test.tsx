@@ -303,13 +303,11 @@ describe("useChatHandlers regenerate model", () => {
   it.each(["handleRegenerate", "handleRetry"] as const)(
     "%s keeps the paid client deletion path without the deferred marker",
     async (handler) => {
-      const regenerateAdmitted = jest.fn(async () => "admitted" as const);
       const { result } = renderHook(() =>
         useChatHandlers({
           chatId: "chat-1",
           messages,
           sendMessage: mockSendMessage,
-          regenerateAdmitted,
           stop: jest.fn(),
           regenerate: mockRegenerate,
           setMessages: mockSetMessages,
@@ -325,7 +323,6 @@ describe("useChatHandlers regenerate model", () => {
         await result.current[handler]();
       });
 
-      expect(regenerateAdmitted).not.toHaveBeenCalled();
       expect(mockMutation).toHaveBeenCalledWith(
         expect.objectContaining({ chatId: "chat-1", resetSummary: true }),
       );
