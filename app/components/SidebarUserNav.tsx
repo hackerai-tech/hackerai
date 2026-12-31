@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState, useCallback, useEffect } from "react";
+import React, { useState, useEffect } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useAction, useQuery } from "convex/react";
+import useSWR from "swr";
 import { api } from "@/convex/_generated/api";
 import {
   Activity,
@@ -58,6 +59,10 @@ import {
   openKeyboardShortcuts,
 } from "@/lib/keyboard-shortcuts";
 import { useShortcutPlatform } from "@/hooks/use-shortcut-platform";
+import {
+  TEAM_EXTRA_USAGE_STATUS_SWR_KEY,
+  fetchTeamExtraUsageStatus,
+} from "@/lib/billing/team-extra-usage-status";
 import { ReferralRewardDialog } from "./ReferralRewardDialog";
 
 const NEXT_PUBLIC_HELP_CENTER_URL =
@@ -148,28 +153,33 @@ const UpgradeBanner = ({ isCollapsed }: { isCollapsed: boolean }) => {
 };
 
 const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
-  const { user } = useAuth();
+  const { user, organizationId, loading: authLoading } = useAuth();
   const isMac = useShortcutPlatform();
   const { subscription } = useGlobalStateCoreCompat();
   const billingEnabled = useBillingEnabled();
   const [menuOpen, setMenuOpen] = useState(false);
   const [rateLimitsExpanded, setRateLimitsExpanded] = useState(false);
   const [referralDialogOpen, setReferralDialogOpen] = useState(false);
-  const [tokenUsage, setTokenUsage] = useState<{
-    monthly: {
-      remaining: number;
-      limit: number;
-      used: number;
-      usagePercentage: number;
-      resetTime: string | null;
-    };
-    monthlyBudgetUsd: number;
-  } | null>(null);
-  const [isLoadingUsage, setIsLoadingUsage] = useState(false);
-  const [usageFetchFailed, setUsageFetchFailed] = useState(false);
+  // undefined while loading, null when the load failed.
+  const [tokenUsage, setTokenUsage] = useState<
+    | {
+        monthly: {
+          remaining: number;
+          limit: number;
+          used: number;
+          usagePercentage: number;
+          resetTime: string | null;
+        };
+        monthlyBudgetUsd: number;
+      }
+    | null
+    | undefined
+  >();
   const isMobile = useIsMobile();
   const isStandalone = useIsStandalone();
   const isPaidUser = subscription !== "free";
+  const isTeam = subscription === "team";
+  const usageVisible = isPaidUser && menuOpen && rateLimitsExpanded;
 
   const getAgentRateLimitStatus = useAction(
     api.rateLimitStatus.getAgentRateLimitStatus,
@@ -177,7 +187,9 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
 
   // Only subscribe to extra-usage balance and customization while a paid user
   // has the account menu open so closed sidebars receive zero WS updates.
-  const shouldLoadExtraUsage = Boolean(user) && isPaidUser && menuOpen;
+  // Team chats draw on the shared team pool, never on the personal balance.
+  const shouldLoadExtraUsage =
+    Boolean(user) && isPaidUser && !isTeam && menuOpen;
   const extraUsageSettings = useQuery(
     api.extraUsage.getExtraUsageSettings,
     shouldLoadExtraUsage ? {} : "skip",
@@ -186,51 +198,60 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
     api.userCustomization.getUserCustomization,
     shouldLoadExtraUsage ? {} : "skip",
   );
-  const extraUsageEnabled = userCustomization?.extra_usage_enabled ?? false;
-  const extraUsageBalanceDollars = extraUsageSettings?.balanceDollars ?? 0;
-  const extraUsageMonthlySpentDollars =
-    extraUsageSettings?.monthlySpentDollars ?? 0;
-  const extraUsageMonthlyCapDollars = extraUsageSettings?.monthlyCapDollars;
-  const extraUsageMonthlyLimitLabel =
-    extraUsageMonthlyCapDollars != null
-      ? `$${extraUsageMonthlyCapDollars.toFixed(2)} limit`
-      : "No limit";
+  const { data: teamExtraUsage } = useSWR(
+    isTeam && usageVisible && user && !authLoading
+      ? ([
+          TEAM_EXTRA_USAGE_STATUS_SWR_KEY,
+          user.id,
+          organizationId ?? null,
+          subscription,
+        ] as const)
+      : null,
+    fetchTeamExtraUsageStatus,
+  );
+  const hasMemberLimit = teamExtraUsage?.memberMonthlyLimitDollars != null;
+  const extraUsage = isTeam
+    ? {
+        enabled: teamExtraUsage?.enabled ?? false,
+        paused: teamExtraUsage?.memberDisabled ?? false,
+        balanceLabel: "Team balance",
+        balanceDollars: teamExtraUsage?.balanceDollars ?? 0,
+        spentLabel: hasMemberLimit ? "Your share" : "This month",
+        spentDollars:
+          (hasMemberLimit
+            ? teamExtraUsage?.memberMonthlySpentDollars
+            : teamExtraUsage?.monthlySpentDollars) ?? 0,
+        limitDollars: hasMemberLimit
+          ? teamExtraUsage?.memberMonthlyLimitDollars
+          : teamExtraUsage?.monthlyCapDollars,
+      }
+    : {
+        enabled: userCustomization?.extra_usage_enabled ?? false,
+        paused: false,
+        balanceLabel: "Extra balance",
+        balanceDollars: extraUsageSettings?.balanceDollars ?? 0,
+        spentLabel: "This month",
+        spentDollars: extraUsageSettings?.monthlySpentDollars ?? 0,
+        limitDollars: extraUsageSettings?.monthlyCapDollars,
+      };
 
-  const fetchTokenUsage = useCallback(async () => {
-    if (!isPaidUser) return;
-    setIsLoadingUsage(true);
-    try {
-      const status = await getAgentRateLimitStatus({ subscription });
-      setTokenUsage(status);
-      setUsageFetchFailed(false);
-    } catch {
-      setUsageFetchFailed(true);
-    } finally {
-      setIsLoadingUsage(false);
-    }
-  }, [subscription, isPaidUser, getAgentRateLimitStatus]);
-
-  // Reset error state when subscription changes so it can retry
+  // Usage moves while the menu is closed, so load it on every open.
   useEffect(() => {
-    setUsageFetchFailed(false);
-  }, [subscription]);
-
-  useEffect(() => {
-    if (
-      rateLimitsExpanded &&
-      !tokenUsage &&
-      !isLoadingUsage &&
-      !usageFetchFailed
-    ) {
-      fetchTokenUsage();
-    }
-  }, [
-    rateLimitsExpanded,
-    tokenUsage,
-    isLoadingUsage,
-    usageFetchFailed,
-    fetchTokenUsage,
-  ]);
+    if (!usageVisible) return;
+    let active = true;
+    getAgentRateLimitStatus({ subscription }).then(
+      (status) => {
+        if (active) setTokenUsage(status);
+      },
+      () => {
+        if (active) setTokenUsage(null);
+      },
+    );
+    return () => {
+      active = false;
+      setTokenUsage(undefined);
+    };
+  }, [usageVisible, subscription, getAgentRateLimitStatus]);
 
   if (!user) return null;
 
@@ -456,7 +477,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
               </DropdownMenuItem>
               {rateLimitsExpanded && (
                 <div className="px-3 pb-2 space-y-0.5 animate-in fade-in-0 slide-in-from-top-1 duration-150 motion-reduce:animate-none">
-                  {isLoadingUsage ? (
+                  {tokenUsage === undefined ? (
                     <div className="flex items-center gap-2 py-1.5 text-sm text-muted-foreground">
                       <RefreshCw className="h-3.5 w-3.5 animate-spin" />
                       <span>Loading...</span>
@@ -479,29 +500,38 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
                           )}
                         </div>
                       </div>
-                      {extraUsageEnabled && (
+                      {extraUsage.enabled && extraUsage.paused && (
+                        <div className="flex items-center justify-between py-1.5 text-sm text-muted-foreground">
+                          <span>Team extra usage</span>
+                          <span>Paused</span>
+                        </div>
+                      )}
+                      {extraUsage.enabled && !extraUsage.paused && (
                         <>
                           <div className="flex items-center justify-between py-1.5 text-sm">
                             <span className="text-muted-foreground">
-                              Extra balance
+                              {extraUsage.balanceLabel}
                             </span>
                             <span className="min-w-0 text-right tabular-nums text-muted-foreground">
-                              ${extraUsageBalanceDollars.toFixed(2)} available
+                              ${extraUsage.balanceDollars.toFixed(2)} available
                             </span>
                           </div>
                           <div className="flex items-center justify-between py-1.5 text-sm">
-                            <span className="text-muted-foreground">
-                              This month
+                            <span className="shrink-0 text-muted-foreground">
+                              {extraUsage.spentLabel}
                             </span>
                             <div className="ml-3 flex min-w-0 flex-wrap items-center justify-end gap-x-1.5 gap-y-0.5 text-right tabular-nums text-muted-foreground">
                               <span>
-                                ${extraUsageMonthlySpentDollars.toFixed(2)}{" "}
-                                spent
+                                ${extraUsage.spentDollars.toFixed(2)} spent
                               </span>
                               <span className="text-muted-foreground/60">
                                 /
                               </span>
-                              <span>{extraUsageMonthlyLimitLabel}</span>
+                              <span>
+                                {extraUsage.limitDollars != null
+                                  ? `$${extraUsage.limitDollars.toFixed(2)} limit`
+                                  : "No limit"}
+                              </span>
                             </div>
                           </div>
                         </>
