@@ -298,11 +298,6 @@ export async function resumePausedSubscription(
 
   const claim = await claimResume(pause, { manual, now });
   if (!claim) return { outcome: "not_claimable" };
-  if (!manual) {
-    // Defense-in-depth during deploy skew before Convex checks active
-    // suspensions inside claimResume and authorizeResumeSideEffect.
-    await assertUserCanStartBillingTransaction(pause.userId);
-  }
 
   const context: ClaimedResume = {
     ...claim,
@@ -311,6 +306,17 @@ export async function resumePausedSubscription(
     now,
     analytics: pauseAnalyticsProperties(claim.claimed, options.trigger),
   };
+  if (!manual) {
+    // Defense-in-depth during deploy skew before Convex enforces active
+    // suspensions inside claimResume. Release the uncharged claim on failure
+    // so a transient lookup error does not leave the pause stuck resuming.
+    try {
+      await assertUserCanStartBillingTransaction(pause.userId);
+    } catch (error) {
+      await releaseUnpaidClaim(context);
+      throw error;
+    }
+  }
   return manual
     ? startCustomerConfirmedResume(context)
     : resumeWithSavedCard(context);

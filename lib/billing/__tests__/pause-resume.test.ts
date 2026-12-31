@@ -396,6 +396,31 @@ describe("resumePausedSubscription", () => {
     expect(mockCreateSubscription).not.toHaveBeenCalled();
   });
 
+  it("releases the uncharged claim if post-claim suspension check throws on cron", async () => {
+    mockAssertUserCanStartBillingTransaction.mockRejectedValueOnce(
+      new Error("Convex lookup unavailable"),
+    );
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    await expect(
+      resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      }),
+    ).rejects.toThrow("Convex lookup unavailable");
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "subscriptionPauses.markResumeFailed",
+      expect.objectContaining({
+        pauseId: "pause_1",
+        unchargedClaim: expect.objectContaining({
+          claimedAt: NOW,
+          attemptCount: 1,
+        }),
+      }),
+    );
+    expect(mockCreateSubscription).not.toHaveBeenCalled();
+  });
+
   it.each(["manual", "cron"] as const)(
     "stops a %s resume before contacting Stripe when deletion wins authorization",
     async (trigger) => {

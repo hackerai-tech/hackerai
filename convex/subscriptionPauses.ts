@@ -495,6 +495,20 @@ export const claimResume = mutation({
       !args.manual &&
       (await hasActiveBillingSuspension(ctx.db, row.user_id))
     ) {
+      const replayUntil = resumeReplayUntil(row);
+      if (replayUntil !== undefined && args.now < replayUntil) {
+        // Keep a live saved-card create key recoverable by cron if the
+        // suspension lifts within its replay window, while deferring it out
+        // of the front of the due queue.
+        await ctx.db.patch(row._id, {
+          status: claimOriginStatus(row),
+          resume_at: Math.max(row.resume_at, args.now + 60 * 60 * 1000),
+          ...releasedClaimFields,
+          last_resume_error: "account_suspended",
+          updated_at: args.now,
+        });
+        return null;
+      }
       await ctx.db.patch(row._id, {
         status: "resume_failed",
         ...releasedClaimFields,
@@ -590,15 +604,6 @@ export const authorizeResumeSideEffect = mutation({
         resume_claimed_at: undefined,
         resume_claim_version: undefined,
         resume_side_effect_authorized_at: undefined,
-        updated_at: args.authorizedAt,
-      });
-      return false;
-    }
-    if (await hasActiveBillingSuspension(ctx.db, row.user_id)) {
-      await ctx.db.patch(row._id, {
-        status: "resume_failed",
-        ...releasedClaimFields,
-        last_resume_error: "account_suspended",
         updated_at: args.authorizedAt,
       });
       return false;
