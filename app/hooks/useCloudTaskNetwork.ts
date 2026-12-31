@@ -1,12 +1,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import {
   CLOUD_TASK_NETWORK_FLAG,
-  CLOUD_TASK_NETWORK_LIMITATIONS_COPY,
   DEFAULT_TASK_NETWORK_POLICY,
   type CloudTaskNetworkMode,
   type TaskDestinationKind,
@@ -35,8 +35,6 @@ type TaskNetworkApiResponse =
       };
       allowedModes: CloudTaskNetworkMode[];
       cappedByWorkspace: boolean;
-      cappedByManagedEgress: boolean;
-      limitationsCopy: string;
       taskPolicy: {
         policy: TaskNetworkPolicy;
         locked: boolean;
@@ -44,8 +42,6 @@ type TaskNetworkApiResponse =
         explicitSelection: boolean;
         approvedDestinations: string[];
         deniedDestinations: string[];
-        taskKey: string | null;
-        helpfulnessSampled: boolean;
       };
       pendingApproval: PendingTaskNetworkApprovalView | null;
     };
@@ -54,9 +50,10 @@ export type CloudTaskNetworkController = {
   available: boolean;
   loading: boolean;
   saving: boolean;
-  error: string | null;
   policy: TaskNetworkPolicy;
   locked: boolean;
+  /** The "+" menu can still offer a choice for this task. */
+  canChoose: boolean;
   verified: boolean;
   approvedDestinations: string[];
   deniedDestinations: string[];
@@ -65,22 +62,16 @@ export type CloudTaskNetworkController = {
     allowCount: number;
   };
   allowedModes: CloudTaskNetworkMode[];
-  cappedByWorkspace: boolean;
-  cappedByManagedEgress: boolean;
-  limitationsCopy: string;
-  taskKey: string | null;
   pendingApproval: PendingTaskNetworkApprovalView | null;
   submittingDecision: boolean;
   decisionError: string | null;
-  helpfulnessEligible: boolean;
-  helpfulnessSubmitted: boolean;
   selectPolicy: (next: TaskNetworkPolicy) => Promise<boolean>;
   submitApprovalDecision: (
     requestId: string,
     decision: "approve" | "deny",
   ) => Promise<boolean>;
-  submitHelpfulness: (helpful: "yes" | "no") => Promise<void>;
-  dismissHelpfulness: () => void;
+  /** Call when the "+" menu opens with the internet access row visible. */
+  trackExposure: () => void;
   refresh: () => Promise<void>;
   /** Inject a live approval received over the Agent UI stream. */
   receiveStreamApproval: (approval: PendingTaskNetworkApprovalView) => void;
@@ -88,6 +79,8 @@ export type CloudTaskNetworkController = {
 
 const BASE_POLL_INTERVAL_MS = 4_000;
 const MAX_POLL_BACKOFF_MS = 30_000;
+const SAVE_FAILED_MESSAGE = "Couldn’t change internet access. Try again.";
+const DECISION_FAILED_MESSAGE = "Couldn’t save your answer. Try again.";
 
 function utcDayKey(nowMs = Date.now()): string {
   return new Date(nowMs).toISOString().slice(0, 10);
@@ -97,8 +90,8 @@ function utcDayKey(nowMs = Date.now()): string {
  * Manages per-task network permissions for isolated Cloud Agent tasks (HAC-361):
  * - Fetches effective workspace/account limits and rehydrates locked task policy
  *   + any pending `Ask before connecting` approval on page load or reconnect.
- * - Fires `cloud_task_network_exposed` once per user/day ONLY when the selector
- *   is actually rendered for an eligible paid Cloud Agent user.
+ * - Fires `cloud_task_network_exposed` at most once per user/day, when an
+ *   eligible user opens the "+" menu that offers the choice.
  * - Keeps task network approvals strictly separate from tool approvals.
  */
 export function useCloudTaskNetwork(args: {
@@ -123,7 +116,6 @@ export function useCloudTaskNetwork(args: {
   const [transientLoadError, setTransientLoadError] = useState(false);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [policy, setPolicy] = useState<TaskNetworkPolicy>(
     DEFAULT_TASK_NETWORK_POLICY,
   );
@@ -145,18 +137,10 @@ export function useCloudTaskNetwork(args: {
     "ask_before_connecting",
   ]);
   const [cappedByWorkspace, setCappedByWorkspace] = useState(false);
-  const [cappedByManagedEgress, setCappedByManagedEgress] = useState(false);
-  const [limitationsCopy, setLimitationsCopy] = useState(
-    CLOUD_TASK_NETWORK_LIMITATIONS_COPY,
-  );
-  const [taskKey, setTaskKey] = useState<string | null>(null);
   const [pendingApproval, setPendingApproval] =
     useState<PendingTaskNetworkApprovalView | null>(null);
   const [submittingDecision, setSubmittingDecision] = useState(false);
   const [decisionError, setDecisionError] = useState<string | null>(null);
-  const [helpfulnessSampled, setHelpfulnessSampled] = useState(false);
-  const [helpfulnessSubmitted, setHelpfulnessSubmitted] = useState(false);
-  const [helpfulnessDismissed, setHelpfulnessDismissed] = useState(false);
 
   const exposedDayRef = useRef<string | null>(null);
   const activeChatIdRef = useRef<string | null | undefined>(chatId);
@@ -172,15 +156,10 @@ export function useCloudTaskNetwork(args: {
     setVerified(false);
     setApprovedDestinations([]);
     setDeniedDestinations([]);
-    setTaskKey(null);
     setPendingApproval(null);
-    setError(null);
     setDecisionError(null);
     setSaving(false);
     setSubmittingDecision(false);
-    setHelpfulnessSampled(false);
-    setHelpfulnessSubmitted(false);
-    setHelpfulnessDismissed(false);
     setChatLoaded(false);
     setTransientLoadError(false);
     transientErrorCountRef.current = 0;
@@ -235,16 +214,9 @@ export function useCloudTaskNetwork(args: {
         return;
       }
       setEnabled(true);
-      setError(null);
       setWorkspacePolicy(data.workspacePolicy);
       setAllowedModes(data.allowedModes);
       setCappedByWorkspace(Boolean(data.cappedByWorkspace));
-      setCappedByManagedEgress(Boolean(data.cappedByManagedEgress));
-      setLimitationsCopy(
-        typeof data.limitationsCopy === "string"
-          ? data.limitationsCopy
-          : CLOUD_TASK_NETWORK_LIMITATIONS_COPY,
-      );
       setPolicy(data.taskPolicy.policy);
       setLocked(Boolean(data.taskPolicy.locked));
       setVerified(Boolean(data.taskPolicy.verified));
@@ -258,8 +230,6 @@ export function useCloudTaskNetwork(args: {
           ? data.taskPolicy.deniedDestinations
           : [],
       );
-      setTaskKey(data.taskPolicy.taskKey ?? null);
-      setHelpfulnessSampled(Boolean(data.taskPolicy.helpfulnessSampled));
       setPendingApproval(
         data.pendingApproval && data.pendingApproval.chatId === reqChatId
           ? data.pendingApproval
@@ -346,9 +316,7 @@ export function useCloudTaskNetwork(args: {
     refresh,
   ]);
 
-  // Log visible exposure ONCE per user per UTC day ONLY when actually shown.
-  useEffect(() => {
-    if (!isPaidCloudAgent || !enabled) return;
+  const trackExposure = useCallback(() => {
     const today = utcDayKey();
     if (exposedDayRef.current === today) return;
     exposedDayRef.current = today;
@@ -356,14 +324,14 @@ export function useCloudTaskNetwork(args: {
       event: "cloud_task_network_exposed",
       properties: {
         flag_key: CLOUD_TASK_NETWORK_FLAG,
-        surface: "chat_composer",
+        surface: "composer_plus_menu",
         workspace_mode: workspacePolicy.mode,
         capped_by_workspace: cappedByWorkspace,
-        event_version: 1,
+        event_version: 2,
       },
       dedupeKey: `${CLOUD_TASK_NETWORK_FLAG}:exposed:${today}`,
     });
-  }, [isPaidCloudAgent, enabled, workspacePolicy.mode, cappedByWorkspace]);
+  }, [workspacePolicy.mode, cappedByWorkspace]);
 
   const selectPolicy = useCallback(
     async (next: TaskNetworkPolicy): Promise<boolean> => {
@@ -377,7 +345,6 @@ export function useCloudTaskNetwork(args: {
         selectSeqRef.current !== reqSeq;
 
       setSaving(true);
-      setError(null);
       try {
         if (!reqChatId) {
           setPolicy(next);
@@ -391,22 +358,23 @@ export function useCloudTaskNetwork(args: {
         const data = (await res.json().catch(() => ({}))) as {
           ok?: boolean;
           policy?: TaskNetworkPolicy;
-          taskKey?: string;
-          error?: string;
         };
         if (isStale()) return false;
         if (!res.ok) {
-          setError(data.error ?? "Could not update task network policy.");
+          toast.error(
+            res.status === 409
+              ? "Internet access can’t change after the task starts."
+              : SAVE_FAILED_MESSAGE,
+          );
           return false;
         }
         // Invalidate any older in-flight refresh so it cannot overwrite the saved policy.
         refreshSeqRef.current += 1;
         setPolicy(data.policy ?? next);
-        if (data.taskKey) setTaskKey(data.taskKey);
         return true;
       } catch {
         if (!isStale()) {
-          setError("Could not update task network policy.");
+          toast.error(SAVE_FAILED_MESSAGE);
         }
         return false;
       } finally {
@@ -447,9 +415,7 @@ export function useCloudTaskNetwork(args: {
         };
         if (isStale()) return false;
         if (!res.ok) {
-          setDecisionError(
-            data.error ?? "Could not submit network access decision.",
-          );
+          setDecisionError(data.error ?? DECISION_FAILED_MESSAGE);
           await refresh();
           return false;
         }
@@ -472,7 +438,7 @@ export function useCloudTaskNetwork(args: {
         return true;
       } catch {
         if (!isStale()) {
-          setDecisionError("Could not submit network access decision.");
+          setDecisionError(DECISION_FAILED_MESSAGE);
         }
         return false;
       } finally {
@@ -484,23 +450,6 @@ export function useCloudTaskNetwork(args: {
     [chatId, refresh],
   );
 
-  const submitHelpfulness = useCallback(
-    async (helpful: "yes" | "no") => {
-      if (!taskKey) return;
-      setHelpfulnessSubmitted(true);
-      await fetch("/api/agent/task-network/helpfulness", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ taskKey, mode: policy.mode, helpful }),
-      }).catch(() => undefined);
-    },
-    [taskKey, policy.mode],
-  );
-
-  const dismissHelpfulness = useCallback(() => {
-    setHelpfulnessDismissed(true);
-  }, []);
-
   const receiveStreamApproval = useCallback(
     (approval: PendingTaskNetworkApprovalView) => {
       if (approval.chatId !== activeChatIdRef.current) return;
@@ -510,43 +459,31 @@ export function useCloudTaskNetwork(args: {
     [],
   );
 
-  const helpfulnessEligible = Boolean(
-    isPaidCloudAgent &&
-    enabled &&
-    hasMessages &&
-    !isGenerating &&
-    policy.mode !== "workspace_default" &&
-    taskKey &&
-    helpfulnessSampled &&
-    !helpfulnessSubmitted &&
-    !helpfulnessDismissed,
-  );
-
   return {
     available: isPaidCloudAgent && enabled,
     loading,
     saving,
-    error,
     policy,
     locked: locked || hasMessages,
+    // A workspace that is already offline leaves nothing to choose.
+    canChoose:
+      isPaidCloudAgent &&
+      enabled &&
+      chatLoaded &&
+      !locked &&
+      !hasMessages &&
+      workspacePolicy.mode !== "offline",
     verified,
     approvedDestinations,
     deniedDestinations,
     workspacePolicy,
     allowedModes,
-    cappedByWorkspace,
-    cappedByManagedEgress,
-    limitationsCopy,
-    taskKey,
     pendingApproval,
     submittingDecision,
     decisionError,
-    helpfulnessEligible,
-    helpfulnessSubmitted,
     selectPolicy,
     submitApprovalDecision,
-    submitHelpfulness,
-    dismissHelpfulness,
+    trackExposure,
     refresh,
     receiveStreamApproval,
   };

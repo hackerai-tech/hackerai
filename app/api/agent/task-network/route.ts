@@ -14,12 +14,10 @@ import {
   resolveManagedEgress,
 } from "@/lib/cloud-network/managed-egress";
 import {
-  CLOUD_TASK_NETWORK_LIMITATIONS_COPY,
   computeAllowedTaskModes,
   computeOpaqueTaskKey,
   DEFAULT_TASK_NETWORK_POLICY,
   isIsolatedTaskNetworkMode,
-  isSampledForHelpfulnessCheck,
   normalizeTaskNetworkPolicy,
   type TaskNetworkPolicy,
 } from "@/lib/cloud-network/task-policy";
@@ -194,7 +192,6 @@ export async function GET(request: NextRequest) {
     allowedModes: limits.allowedModes,
     cappedByWorkspace: limits.cappedByWorkspace,
     cappedByManagedEgress: limits.cappedByManagedEgress,
-    limitationsCopy: CLOUD_TASK_NETWORK_LIMITATIONS_COPY,
     taskPolicy: {
       policy: effectivePolicy,
       locked: chatState?.locked ?? false,
@@ -203,9 +200,6 @@ export async function GET(request: NextRequest) {
       approvedDestinations: chatState?.approvedDestinations ?? [],
       deniedDestinations: chatState?.deniedDestinations ?? [],
       taskKey,
-      helpfulnessSampled: taskKey
-        ? isSampledForHelpfulnessCheck(taskKey)
-        : false,
     },
     pendingApproval,
   });

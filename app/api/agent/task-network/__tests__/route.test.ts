@@ -58,7 +58,6 @@ import {
 } from "@/lib/cloud-network/task-store";
 import { GET, POST } from "../route";
 import { POST as decisionPOST } from "../decision/route";
-import { POST as helpfulnessPOST } from "../helpfulness/route";
 
 function createFakeRedis() {
   const kv = new Map<string, string>();
@@ -272,41 +271,6 @@ describe("HAC-361 /api/agent/task-network routes", () => {
     );
     expect(second.status).toBe(409);
     expect(wait.completeToken).toHaveBeenCalledTimes(1);
-  });
-
-  test("POST /helpfulness validates closed enums and deduplicates per taskKey", async () => {
-    const res1 = await helpfulnessPOST(
-      new NextRequest(
-        "https://app.hackerai.co/api/agent/task-network/helpfulness",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            taskKey: "tn_aaaaaaaaaaaaaaaaaaaaaaaa",
-            mode: "offline",
-            helpful: "yes",
-          }),
-        },
-      ),
-    );
-    expect(res1.status).toBe(200);
-    expect(await res1.json()).toEqual({ ok: true, recorded: true });
-
-    const res2 = await helpfulnessPOST(
-      new NextRequest(
-        "https://app.hackerai.co/api/agent/task-network/helpfulness",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            taskKey: "tn_aaaaaaaaaaaaaaaaaaaaaaaa",
-            mode: "offline",
-            helpful: "yes",
-          }),
-        },
-      ),
-    );
-    expect(await res2.json()).toEqual({ ok: true, recorded: false });
   });
 
   test("GET preserves existing isolated chat when flag times out and POST fails closed with 503 when workspace settings fail", async () => {

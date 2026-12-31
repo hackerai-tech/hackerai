@@ -201,19 +201,3 @@ export function trackTaskNetworkTaskCompleted(args: {
     event_version: CLOUD_TASK_NETWORK_EVENT_VERSION,
   });
 }
-
-export function trackTaskNetworkHelpfulness(args: {
-  userId: string;
-  taskKey: string;
-  mode: CloudTaskNetworkMode;
-  helpful: "yes" | "no";
-}): void {
-  phLogger.event("cloud_task_network_helpfulness_responded", {
-    userId: args.userId,
-    flag_key: CLOUD_TASK_NETWORK_FLAG,
-    task_key: args.taskKey,
-    mode: args.mode,
-    helpful: args.helpful,
-    event_version: CLOUD_TASK_NETWORK_EVENT_VERSION,
-  });
-}

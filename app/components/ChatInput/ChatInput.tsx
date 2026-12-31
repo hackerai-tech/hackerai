@@ -73,7 +73,7 @@ import { ChatInputTextarea } from "./ChatInputTextarea";
 import { ChatInputToolbar } from "./ChatInputToolbar";
 import type { ContextMeterData } from "../ChatContextDetails";
 import { AgentApprovalPrompt } from "./AgentApprovalPrompt";
-import { CloudTaskNetworkSelector } from "./CloudTaskNetworkSelector";
+import { CloudTaskNetworkChip } from "./CloudTaskNetworkChip";
 import { CloudTaskNetworkApprovalPrompt } from "./CloudTaskNetworkApprovalPrompt";
 import { useCloudTaskNetwork } from "@/app/hooks/useCloudTaskNetwork";
 import { AgentInputNotificationPrompt } from "../AgentInputNotificationPrompt";
@@ -1085,9 +1085,7 @@ const ChatInputContent = ({
       : undefined;
   const effectiveSendDisabledReason =
     (submissionPending ? "Sending message…" : undefined) ??
-    (taskNetworkController.saving
-      ? "Saving task network policy…"
-      : undefined) ??
+    (taskNetworkController.saving ? "Saving internet access…" : undefined) ??
     (uploadedFiles.some((file) => file.removing)
       ? "Wait for the attachment to finish removing."
       : undefined) ??
@@ -1943,9 +1941,14 @@ const ChatInputContent = ({
                   <SavedLoginPicker chatId={chatId} />
                 ) : undefined
               }
+              taskNetwork={
+                chatId && taskNetworkController.canChoose
+                  ? taskNetworkController
+                  : undefined
+              }
               taskNetworkControl={
                 user && isAgent && chatId && !isWaitingForReply ? (
-                  <CloudTaskNetworkSelector
+                  <CloudTaskNetworkChip
                     controller={taskNetworkController}
                     compact={isMobile === true}
                   />

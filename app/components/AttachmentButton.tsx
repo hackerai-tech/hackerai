@@ -18,6 +18,11 @@ import {
 import { useGlobalStateCoreCompat } from "../contexts/sidebar-selectors";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useEffect, useId, useRef, useState } from "react";
+import type { CloudTaskNetworkController } from "../hooks/useCloudTaskNetwork";
+import {
+  CloudTaskNetworkMenuItem,
+  CloudTaskNetworkMenuPage,
+} from "./ChatInput/CloudTaskNetworkMenu";
 import { redirectToPricing } from "../hooks/usePricingDialog";
 import {
   captureAuthenticatedEvent,
@@ -33,6 +38,8 @@ export interface AttachmentButtonProps {
     onSelect: () => void;
     onFocusComposer: () => void;
   };
+  /** Set while this task's internet access can still be chosen. */
+  taskNetwork?: CloudTaskNetworkController;
   onAttachClick: (source?: "camera" | "files") => void;
   disabled?: boolean;
 }
@@ -40,6 +47,7 @@ export interface AttachmentButtonProps {
 export const AttachmentButton = ({
   onAttachClick,
   goalMenu,
+  taskNetwork,
   disabled = false,
 }: AttachmentButtonProps) => {
   const { subscription, isCheckingProPlan } = useGlobalStateCoreCompat();
@@ -47,7 +55,12 @@ export const AttachmentButton = ({
   const [popoverOpen, setPopoverOpen] = useState(false);
   const capturedImpressionRef = useRef(false);
   const goalExposureRef = useRef(new Set<string>());
-  const selectedMenuItemRef = useRef<"camera" | "files" | "goal" | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuPage, setMenuPage] = useState<"main" | "network">("main");
+  const returningFromNetworkRef = useRef(false);
+  const selectedMenuItemRef = useRef<
+    "camera" | "files" | "goal" | "network" | null
+  >(null);
   const focusComposerOnCloseRef = useRef(false);
   const goalLabelId = useId();
   const goalDescriptionId = useId();
@@ -94,7 +107,7 @@ export const AttachmentButton = ({
       has_draft: goalMenu.hasDraft ?? false,
       has_attachments: goalMenu.hasAttachments ?? false,
     };
-    const selectItem = (item: "camera" | "files" | "goal") => {
+    const selectItem = (item: "camera" | "files" | "goal" | "network") => {
       selectedMenuItemRef.current = item;
       captureAuthenticatedEvent("composer_plus_menu_action", {
         ...analytics,
@@ -109,8 +122,12 @@ export const AttachmentButton = ({
       : "flex size-4 shrink-0 items-center justify-center text-muted-foreground";
     return (
       <DropdownMenu
+        open={menuOpen}
         onOpenChange={(open) => {
+          setMenuOpen(open);
           if (open) {
+            setMenuPage("main");
+            taskNetwork?.trackExposure();
             selectedMenuItemRef.current = null;
             captureAuthenticatedEvent("composer_plus_menu_action", {
               ...analytics,
@@ -154,82 +171,120 @@ export const AttachmentButton = ({
             goalMenu.onFocusComposer();
           }}
         >
-          {mobile && (
-            <DropdownMenuItem
-              className={rowClass}
-              onSelect={() => {
-                selectItem("camera");
-                onAttachClick("camera");
+          {taskNetwork && menuPage === "network" ? (
+            <CloudTaskNetworkMenuPage
+              controller={taskNetwork}
+              mobile={mobile}
+              rowClass={rowClass}
+              onBack={() => {
+                returningFromNetworkRef.current = true;
+                setMenuPage("main");
               }}
-            >
-              <span className={iconClass}>
-                <Camera className="size-5" />
-              </span>
-              Camera
-            </DropdownMenuItem>
-          )}
-          <DropdownMenuItem
-            className={rowClass}
-            onSelect={() => {
-              selectItem("files");
-              focusComposerOnCloseRef.current = !mobile;
-              onAttachClick("files");
-            }}
-          >
-            <span className={iconClass}>
-              <Paperclip className={mobile ? "size-5" : "size-4"} />
-            </span>
-            {mobile ? "Photos & files" : "Add photos & files"}
-          </DropdownMenuItem>
-          {!mobile && <DropdownMenuSeparator />}
-          <DropdownMenuItem
-            className={rowClass}
-            aria-labelledby={mobile ? undefined : goalLabelId}
-            aria-describedby={mobile ? undefined : goalDescriptionId}
-            onSelect={() => {
-              selectItem("goal");
-              focusComposerOnCloseRef.current = true;
-              if (!goalMenu.active) {
-                captureAuthenticatedEvent("agent_goal_selected", analytics);
-                goalMenu.onSelect();
-              }
-              // Preserve the synchronous mobile keyboard focus path.
-              goalMenu.onFocusComposer();
-            }}
-          >
-            <span className={iconClass}>
-              <GoalTargetIcon className={mobile ? "size-5" : "size-4"} />
-            </span>
-            <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-2">
-                <span id={goalLabelId}>
-                  Pursue goal
-                  {goalMenu.active && <span className="sr-only">, on</span>}
-                </span>
-                {!mobile && (
-                  <span
-                    aria-hidden="true"
-                    className="ml-auto text-xs text-muted-foreground"
-                  >
-                    /goal
-                  </span>
-                )}
-              </span>
-              {!mobile && (
-                <span
-                  id={goalDescriptionId}
-                  className="mt-0.5 block text-xs leading-relaxed text-muted-foreground"
+              onDone={() => {
+                focusComposerOnCloseRef.current = !mobile;
+                setMenuOpen(false);
+              }}
+            />
+          ) : (
+            <>
+              {mobile && (
+                <DropdownMenuItem
+                  className={rowClass}
+                  onSelect={() => {
+                    selectItem("camera");
+                    onAttachClick("camera");
+                  }}
                 >
-                  Let Agent keep working toward a result.
-                </span>
+                  <span className={iconClass}>
+                    <Camera className="size-5" />
+                  </span>
+                  Camera
+                </DropdownMenuItem>
               )}
-            </span>
-            {goalMenu.active && (
-              <>
-                <Check className="ml-auto size-4 shrink-0" aria-hidden="true" />
-              </>
-            )}
-          </DropdownMenuItem>
+              <DropdownMenuItem
+                className={rowClass}
+                onSelect={() => {
+                  selectItem("files");
+                  focusComposerOnCloseRef.current = !mobile;
+                  onAttachClick("files");
+                }}
+              >
+                <span className={iconClass}>
+                  <Paperclip className={mobile ? "size-5" : "size-4"} />
+                </span>
+                {mobile ? "Photos & files" : "Add photos & files"}
+              </DropdownMenuItem>
+              {!mobile && <DropdownMenuSeparator />}
+              <DropdownMenuItem
+                className={rowClass}
+                aria-labelledby={mobile ? undefined : goalLabelId}
+                aria-describedby={mobile ? undefined : goalDescriptionId}
+                onSelect={() => {
+                  selectItem("goal");
+                  focusComposerOnCloseRef.current = true;
+                  if (!goalMenu.active) {
+                    captureAuthenticatedEvent("agent_goal_selected", analytics);
+                    goalMenu.onSelect();
+                  }
+                  // Preserve the synchronous mobile keyboard focus path.
+                  goalMenu.onFocusComposer();
+                }}
+              >
+                <span className={iconClass}>
+                  <GoalTargetIcon className={mobile ? "size-5" : "size-4"} />
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-2">
+                    <span id={goalLabelId}>
+                      Pursue goal
+                      {goalMenu.active && <span className="sr-only">, on</span>}
+                    </span>
+                    {!mobile && (
+                      <span
+                        aria-hidden="true"
+                        className="ml-auto text-xs text-muted-foreground"
+                      >
+                        /goal
+                      </span>
+                    )}
+                  </span>
+                  {!mobile && (
+                    <span
+                      id={goalDescriptionId}
+                      className="mt-0.5 block text-xs leading-relaxed text-muted-foreground"
+                    >
+                      Let Agent keep working toward a result.
+                    </span>
+                  )}
+                </span>
+                {goalMenu.active && (
+                  <>
+                    <Check
+                      className="ml-auto size-4 shrink-0"
+                      aria-hidden="true"
+                    />
+                  </>
+                )}
+              </DropdownMenuItem>
+              {taskNetwork && (
+                <CloudTaskNetworkMenuItem
+                  controller={taskNetwork}
+                  mobile={mobile}
+                  rowClass={rowClass}
+                  iconClass={iconClass}
+                  onOpen={() => {
+                    selectItem("network");
+                    setMenuPage("network");
+                  }}
+                  ref={(row) => {
+                    if (!row || !returningFromNetworkRef.current) return;
+                    returningFromNetworkRef.current = false;
+                    row.focus();
+                  }}
+                />
+              )}
+            </>
+          )}
         </DropdownMenuContent>
       </DropdownMenu>
     );

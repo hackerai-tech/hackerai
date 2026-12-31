@@ -31,6 +31,7 @@ export interface ChatInputToolbarProps extends SubmitStopButtonProps {
   savedLoginControl?: React.ReactNode;
   taskNetworkControl?: React.ReactNode;
   goalMenu?: AttachmentButtonProps["goalMenu"];
+  taskNetwork?: AttachmentButtonProps["taskNetwork"];
   onAttachClick: AttachmentButtonProps["onAttachClick"];
   /** The environment is chosen only before a chat's first message. */
   showSandboxSelector?: boolean;
@@ -43,6 +44,7 @@ export function ChatInputToolbar({
   taskNetworkControl,
   replyBack,
   goalMenu,
+  taskNetwork,
   onAttachClick,
   attachmentsDisabled = false,
   showSandboxSelector = false,
@@ -104,6 +106,7 @@ export function ChatInputToolbar({
             <div className="shrink-0">
               <AttachmentButton
                 goalMenu={goalMenu}
+                taskNetwork={taskNetwork}
                 onAttachClick={onAttachClick}
                 disabled={!isOnline || attachmentsDisabled}
               />

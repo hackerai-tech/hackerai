@@ -568,15 +568,6 @@ export function computeOpaqueTaskKey(chatId: string, runId?: string): string {
     .slice(0, 24)}`;
 }
 
-/** Deterministic 10% sampling check for the optional perceived-value prompt. */
-export function isSampledForHelpfulnessCheck(taskKey: string): boolean {
-  const hash = createHash("sha256")
-    .update(`hac-361:helpful:v1:${taskKey}`)
-    .digest();
-  const bucket = hash.readUInt16BE(0) % 100;
-  return bucket < 10;
-}
-
 export function toCountBucket(
   count: number,
 ): "0" | "1" | "2_5" | "6_20" | "21_plus" {
