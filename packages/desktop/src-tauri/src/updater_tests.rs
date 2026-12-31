@@ -245,19 +245,40 @@ async fn download_deadline_preserves_signature_verification() {
     assert!(matches!(error, Error::Minisign(_)), "{error:?}");
 }
 
+/// Like the archive reader's error: it prints the file, not what went wrong.
+#[derive(Debug)]
+struct Unpack(std::io::Error);
+impl std::fmt::Display for Unpack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("failed to unpack `HackerAI.app/Contents/Info.plist`")
+    }
+}
+impl std::error::Error for Unpack {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
 #[test]
 fn a_failed_installation_names_its_reason_after_the_safety_warning() {
-    let error = Error::Io(std::io::Error::other("No space left\n  on device"));
-    let message = install_failed_message(&error.to_string());
+    let failed = |reason: &str| {
+        install_failed_message(&Error::Io(std::io::Error::other(reason.to_string())))
+    };
+    let message = failed("No space left\n  on device");
     let (warning, reason) = message.split_once("\n\n").expect("a reason");
     assert!(warning.contains("cannot confirm what changed"), "{message}");
     assert_eq!(reason, "Reason: No space left on device");
 
     // An installer's own output can be long. Cut it between characters.
-    let long = install_failed_message(&"é".repeat(5_000));
+    let long = failed(&"é".repeat(5_000));
     let (_, reason) = long.split_once("\n\n").expect("a reason");
     assert_eq!(reason, format!("Reason: {}…", "é".repeat(200)));
-    assert_eq!(install_failed_message(" \n"), warning);
+    assert_eq!(failed(" \n"), warning);
+
+    let full_disk = std::io::Error::other("No space left on device");
+    let unpacking = Error::Io(std::io::Error::other(Unpack(full_disk)));
+    assert!(unpacking.to_string().starts_with("failed to unpack"));
+    assert_eq!(install_failed_message(&unpacking), message);
 }
 
 /// Accepts every prompt. The first retry prompt ends the held active work,
