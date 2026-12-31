@@ -508,6 +508,7 @@ describe("proxy", () => {
     "/api/abuse",
     "/api/analytics-consent",
     "/api/extra-usage/webhook",
+    "/api/team/extra-usage/webhook",
     "/api/fraud/webhook",
     "/api/subscription/webhook",
     "/api/influencers/webhook",
