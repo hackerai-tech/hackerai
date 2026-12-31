@@ -7,9 +7,11 @@
  * seat continues from there. A seat bought partway through a billing period
  * joins the list with only the usage its prorated price paid for.
  *
- * A vacant seat with its full allowance is not listed, so a new member who
- * finds the list empty starts with a full allowance. A paid renewal gives every
- * seat a full allowance again and empties the list.
+ * New members take the seat with the most usage left. A vacant seat with its
+ * full allowance is listed when someone is invited, so it goes before a cheaper
+ * or used one. A new member who finds the list empty starts with a full
+ * allowance. A paid renewal gives every seat a full allowance again and empties
+ * the list.
  */
 import { createRedisClient } from "./redis";
 import { getMonthlyBucketKey } from "./token-bucket";
@@ -23,7 +25,7 @@ const SEAT_STATE_TTL_SECONDS = 35 * 24 * 60 * 60;
 /** Included usage one full-price seat receives per usage cycle, in points. */
 export const TEAM_SEAT_POINTS = MONTHLY_CREDITS["team"] ?? 0;
 
-/** Redis hash with the Team's vacant seats that have less than a full allowance. */
+/** Redis hash with the Team's vacant seats. Full ones may be missing. */
 const vacantSeatsKey = (orgId: string) => `team:vacant_seats:${orgId}`;
 
 /** Redis hash with the latest paid renewal and when its billing period ends. */
@@ -55,6 +57,7 @@ local seatPoints = tonumber(ARGV[2])
 local now = tonumber(ARGV[3])
 local interval = tonumber(ARGV[4])
 local take = ARGV[5] == "1"
+local paidSeats = tonumber(ARGV[6])
 
 local periodEnd = tonumber(redis.call("HGET", cycleKey, "billingPeriodEndMs")) or 0
 if periodEnd <= now then periodEnd = 0 end
@@ -67,22 +70,25 @@ local function needsSeat(bucketKey)
   return ownPeriodEnd ~= nil and ownPeriodEnd <= now and periodEnd > 0
 end
 
+local fullSeat = {
+  allocationPoints = seatPoints,
+  remainingPoints = seatPoints,
+  refreshesAtMs = 0,
+  usedUntilMs = now
+}
+
 -- The seat with the most usage left goes first.
 local function bestSeat()
   local best, bestId
   local entries = redis.call("HGETALL", seatsKey)
   for i = 1, #entries, 2 do
     local seat = cjson.decode(entries[i + 1])
-    local refreshed = seat.refreshesAtMs > 0 and now >= seat.refreshesAtMs
-    if not refreshed and (not best or seat.remainingPoints > best.remainingPoints) then
+    if seat.refreshesAtMs > 0 and now >= seat.refreshesAtMs then seat = fullSeat end
+    if not best or seat.remainingPoints > best.remainingPoints then
       best, bestId = seat, entries[i]
     end
   end
-  return best or {
-    allocationPoints = seatPoints,
-    remainingPoints = seatPoints,
-    refreshesAtMs = 0
-  }, bestId
+  return best or fullSeat, bestId
 end
 
 -- A run that was still going when they left kept using their old allowance, and
@@ -172,19 +178,27 @@ for i = 3, #KEYS do
     redis.call("PERSIST", bucketKey)
   end
 end
+
+-- Every member has a seat now. Paid seats beyond theirs that are not on the list
+-- were never used this period, or it would hold them.
+local unlisted = paidSeats - (#KEYS - 2) - redis.call("HLEN", seatsKey)
+for i = 1, unlisted do
+  redis.call("HSET", seatsKey, "full:" .. ARGV[3] .. ":" .. i, cjson.encode(fullSeat))
+end
+if unlisted > 0 then redis.call("EXPIRE", seatsKey, tonumber(ARGV[7])) end
 return false
 `;
 
 const runTakeTeamSeats = async (
   orgId: string,
   userIds: string[],
-  take: boolean,
+  { take, paidSeats = 0 }: { take: boolean; paidSeats?: number },
 ): Promise<[number, number, number] | null> => {
   const redis = createRedisClient();
   if (!redis || userIds.length === 0) return null;
 
   return redis.eval<
-    [string, number, number, number, number],
+    [string, number, number, number, number, number, number],
     [number, number, number] | null
   >(
     TAKE_TEAM_SEATS_SCRIPT,
@@ -193,7 +207,15 @@ const runTakeTeamSeats = async (
       seatCycleKey(orgId),
       ...userIds.map((userId) => getMonthlyBucketKey(userId, "team")),
     ],
-    [orgId, TEAM_SEAT_POINTS, Date.now(), USAGE_CYCLE_MS, take ? 1 : 0],
+    [
+      orgId,
+      TEAM_SEAT_POINTS,
+      Date.now(),
+      USAGE_CYCLE_MS,
+      take ? 1 : 0,
+      paidSeats,
+      SEAT_STATE_TTL_SECONDS,
+    ],
   );
 };
 
@@ -202,7 +224,7 @@ export const nextTeamSeat = async (
   userId: string,
   orgId: string,
 ): Promise<{ limit: number; remaining: number; reset: number } | null> => {
-  const seat = await runTakeTeamSeats(orgId, [userId], false);
+  const seat = await runTakeTeamSeats(orgId, [userId], { take: false });
   return seat && { limit: seat[0], remaining: seat[1], reset: seat[2] };
 };
 
@@ -214,7 +236,20 @@ export const takeTeamSeats = async (
   orgId: string,
   userIds: string[],
 ): Promise<void> => {
-  await runTakeTeamSeats(orgId, userIds, true);
+  await runTakeTeamSeats(orgId, userIds, { take: true });
+};
+
+/**
+ * Before someone is invited, list the paid seats nobody has used, so the new
+ * member gets one of those ahead of a seat that was bought late or used. Call
+ * this under the Team lock with every member and every seat bought so far.
+ */
+export const listFullTeamSeats = async (
+  orgId: string,
+  memberUserIds: string[],
+  paidSeats: number,
+): Promise<void> => {
+  await runTakeTeamSeats(orgId, memberUserIds, { take: true, paidSeats });
 };
 
 // The bucket stays, so a run that is still going can settle. The mark makes the
@@ -346,8 +381,8 @@ export const addTeamSeats = async (
 };
 
 /**
- * Vacant seats with less than a full allowance. Throws when Redis cannot
- * answer, so used seats are never priced as unused.
+ * The listed vacant seats, which include every one that is not full. Throws when
+ * Redis cannot answer, so used seats are never priced as unused.
  */
 export const getVacantSeats = async (orgId: string): Promise<VacantSeat[]> => {
   const redis = createRedisClient();
