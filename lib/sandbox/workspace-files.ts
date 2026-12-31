@@ -153,6 +153,8 @@ type LocalReaderExitDiagnostics = {
   readonly local_reader_delivered_exit_v1: DeliveredExitCategory;
   readonly local_reader_exit_1_stderr_v1?:
     "empty" | "python_traceback" | "xcode_select" | "other";
+  /** Only with the "other" stderr hint; not proof that the reader ran. */
+  readonly local_reader_exit_1_command_frame_v1?: "observed" | "not_observed";
 };
 
 export class WorkspaceFileError extends Error {

@@ -1727,7 +1727,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /isAutomaticContinuation:\s*rawIsAutomaticContinuation/,
     );
     // Continuation is Agent-only; the Ask behavior is covered end to end in
-    // chat-handler-free-agent-activation.test.ts.
+    // chat-handler-free-ask.test.ts.
     expect(chatHandlerSrc).toMatch(
       /const isAutoContinue =\s*isAgentMode\(mode\) && rawIsAutoContinue === true/,
     );

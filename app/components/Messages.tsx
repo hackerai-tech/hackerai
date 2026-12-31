@@ -541,16 +541,18 @@ export const Messages = memo(function Messages({
           await onEditMessage(editingMessageId, newContent, remainingFileIds);
           setEditingMessageId(null);
         } catch (error) {
-          // Local edit guards keep the draft open and supply the next step.
+          // A local edit guard keeps the draft open and supplies the next step.
           if (
             error instanceof Error &&
-            (error.name === "FreeAskEditBlockedError" ||
-              error.name === "EditSessionLoadingError" ||
+            (error.name === "EditSessionLoadingError" ||
               error.name === "SendDisabledEditError")
           ) {
             toast.info(error.message);
             return;
           }
+          // A refused edit already reported why; keep the draft quietly.
+          if (error instanceof Error && error.name === "EditNotAdmittedError")
+            return;
           console.error("Failed to edit message:", error);
           toast.error(
             "Could not save your edit. Your draft is kept; please try again.",

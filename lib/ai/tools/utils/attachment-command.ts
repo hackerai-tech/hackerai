@@ -120,6 +120,7 @@ export async function runAttachmentCommand(
     displayName?: string;
     timeoutMs?: number;
     requestTimeoutMs?: number;
+    stdin?: string | Buffer;
   },
   copyOwnerStage?: AttachmentLocalCopyOwnerStage,
   commandOrigin?: DesktopCommandOrigin,
@@ -136,20 +137,31 @@ export async function runAttachmentCommand(
         : [setupProbe];
   if (!signal) {
     try {
-      if (commandOrigin && isCentrifugoSandbox(sandbox)) {
-        return await sandbox.commands.run(
-          command,
-          options,
-          copyOwnerStage,
-          commandOrigin,
-          ...setupMarker,
-        );
+      if (isCentrifugoSandbox(sandbox)) {
+        if (commandOrigin) {
+          return await sandbox.commands.run(
+            command,
+            options,
+            copyOwnerStage,
+            commandOrigin,
+            ...setupMarker,
+          );
+        }
+        if (copyOwnerStage) {
+          return await sandbox.commands.run(command, options, copyOwnerStage);
+        }
+        return await (options
+          ? sandbox.commands.run(command, options)
+          : sandbox.commands.run(command));
       }
-      if (copyOwnerStage && isCentrifugoSandbox(sandbox)) {
-        return await sandbox.commands.run(command, options, copyOwnerStage);
+      if (options?.stdin !== undefined) {
+        throw new Error("E2B sandbox commands do not support stdin");
       }
-      return await (options
-        ? sandbox.commands.run(command, options)
+      const e2bOptions = options
+        ? (({ stdin: _stdin, ...rest }) => rest)(options)
+        : undefined;
+      return await (e2bOptions
+        ? sandbox.commands.run(command, e2bOptions)
         : sandbox.commands.run(command));
     } catch (error) {
       try {
@@ -188,14 +200,20 @@ export async function runAttachmentCommand(
     }
   }
 
+  if (options?.stdin !== undefined) {
+    throw new Error("E2B sandbox commands do not support stdin");
+  }
   // Keep the start request alive until it yields a PID, even if Stop arrives
   // meanwhile. Aborting that request would lose the handle needed for cleanup.
+  const e2bOptions = options
+    ? (({ stdin: _stdin, ...rest }) => rest)(options)
+    : undefined;
   let handle;
   try {
     handle = await sandbox.commands.run(command, {
-      ...options,
+      ...e2bOptions,
       background: true,
-      requestTimeoutMs: options?.requestTimeoutMs ?? 10_000,
+      requestTimeoutMs: e2bOptions?.requestTimeoutMs ?? 10_000,
     });
   } catch (error) {
     recordCommandFailure(error, "start", false);

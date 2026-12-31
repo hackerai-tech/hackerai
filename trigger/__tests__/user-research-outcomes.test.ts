@@ -12,7 +12,6 @@ jest.mock("ai", () => ({
   Output: { object: jest.fn() },
 }));
 jest.mock("@/lib/ai/providers", () => ({
-  GROK_4_6_SLUG: "test-model",
   myProvider: { languageModel: jest.fn() },
 }));
 jest.mock("@/lib/posthog/server", () => ({
@@ -45,7 +44,7 @@ const parent = pmUserResearch as unknown as {
 // Routes one research call through the installed SDK with an in-memory model
 // whose final step stops without text (for length by default), so
 // result.output throws.
-const useNoOutputModelOnce = (
+const useNoOutputModel = (
   finishReason: "length" | "content-filter" = "length",
   refusalText?: string,
 ) => {
@@ -75,14 +74,6 @@ const useNoOutputModelOnce = (
   (myProvider.languageModel as jest.Mock).mockReturnValueOnce(model);
   return model;
 };
-// The xAI route and its Bedrock fallback both return the same response.
-const useNoOutputModel = (
-  finishReason: "length" | "content-filter" = "length",
-  refusalText?: string,
-) => [
-  useNoOutputModelOnce(finishReason, refusalText),
-  useNoOutputModelOnce(finishReason, refusalText),
-];
 const workerPayload = {
   analysisId: "4e84e3cf-f26b-47f2-a3ba-0e9bb9fdf8a0",
   userId: "user-1",
@@ -218,10 +209,28 @@ it("separates analyzed, skipped, and failed profiles in the persisted report and
       },
     },
   });
+  expect(myProvider.languageModel).toHaveBeenCalledWith(
+    "model-deepseek-v4.1-flash-1214-pro",
+  );
+  expect(generateText).toHaveBeenCalledWith(
+    expect.objectContaining({
+      providerOptions: expect.objectContaining({
+        openrouter: expect.objectContaining({
+          provider: expect.objectContaining({ zdr: true }),
+        }),
+      }),
+    }),
+  );
+  expect(mockMutation.mock.calls[0][1].model).toBe(
+    "deepseek/deepseek-v4.1-flash-1214",
+  );
   expect(pmUserResearchResultSchema.safeParse(result).success).toBe(true);
   expect(mockMutation).toHaveBeenLastCalledWith(
     expect.anything(),
-    expect.objectContaining({ report: result.report }),
+    expect.objectContaining({
+      report: result.report,
+      model: "deepseek/deepseek-v4.1-flash-1214",
+    }),
   );
   const legacy = JSON.parse(JSON.stringify(result));
   delete legacy.skippedProfiles;
@@ -271,22 +280,15 @@ it("reports a profile with no structured output and fails without saving it", as
       messages: [{ role: "user", text: "Synthetic question about a lab" }],
       truncated: false,
     });
-  const [xaiModel, bedrockModel] = useNoOutputModel();
+  const model = useNoOutputModel();
 
   const run = child.run(workerPayload, taskOptions);
 
   await expect(run).rejects.toThrow(NoOutputGeneratedError);
-  expect(xaiModel.doGenerateCalls).toHaveLength(1);
-  expect(bedrockModel.doGenerateCalls).toHaveLength(1);
-  expect(myProvider.languageModel).toHaveBeenNthCalledWith(
-    2,
-    "model-grok-4.6-bedrock",
-  );
+  expect(model.doGenerateCalls).toHaveLength(1);
+  expect(myProvider.languageModel).toHaveBeenCalledTimes(1);
   expect(mockMutation).not.toHaveBeenCalled();
-  expect(phLogger.event).toHaveBeenCalledTimes(2);
-  expect((phLogger.event as jest.Mock).mock.calls[1][1]).toMatchObject({
-    configured_model_key: "model-grok-4.6-bedrock",
-  });
+  expect(phLogger.event).toHaveBeenCalledTimes(1);
   const [name, fields] = (phLogger.event as jest.Mock).mock.calls[0];
   expect(name).toBe("user_research_structured_output_failed");
   expect(fields).toEqual({
@@ -297,14 +299,14 @@ it("reports a profile with no structured output and fails without saving it", as
     output_tokens: 6_000,
     total_tokens: 6_900,
     reasoning_tokens: 6_000,
-    configured_model_key: "model-grok-4.6",
+    configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
     openrouter_generation_id: "gen-1731600000-Synthetic01",
     trigger_run_id: "run_06gt0000000000000000000001",
     trigger_attempt_number: 1,
     trigger_deployment_version: "20261114.1",
   });
   expect(JSON.stringify(fields)).not.toMatch(/user-1|U01|Synthetic question/);
-  expect(phLogger.flush).toHaveBeenCalledTimes(2);
+  expect(phLogger.flush).toHaveBeenCalledTimes(1);
 });
 
 it("reports a synthesis with no structured output and keeps the run failed", async () => {
@@ -323,13 +325,13 @@ it("reports a synthesis with no structured output and keeps the run failed", asy
       },
     },
   ]);
-  const [xaiModel, bedrockModel] = useNoOutputModel();
+  const model = useNoOutputModel();
 
   await expect(parent.run(parentPayload, taskOptions)).rejects.toThrow(
     "User research analysis failed",
   );
-  expect(xaiModel.doGenerateCalls).toHaveLength(1);
-  expect(bedrockModel.doGenerateCalls).toHaveLength(1);
+  expect(model.doGenerateCalls).toHaveLength(1);
+  expect(myProvider.languageModel).toHaveBeenCalledTimes(1);
   expect(phLogger.event).toHaveBeenCalledWith(
     "user_research_structured_output_failed",
     expect.objectContaining({
@@ -496,6 +498,7 @@ describe("model content-filter exclusions", () => {
     await expect(child.run(workerPayload, taskOptions)).rejects.toThrow(
       ResearchContentFilterError,
     );
+    expect(myProvider.languageModel).toHaveBeenCalledTimes(1);
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
@@ -521,9 +524,8 @@ describe("model content-filter exclusions", () => {
     );
   });
 
-  it("saves a profile from Bedrock when xAI's content filter refuses it", async () => {
+  it("saves a DeepSeek profile using zero data retention", async () => {
     mockProfileEvidence();
-    useNoOutputModelOnce("content-filter");
     (generateText as jest.Mock).mockResolvedValueOnce({
       output: {
         ...profile,
@@ -538,26 +540,20 @@ describe("model content-filter exclusions", () => {
       status: "completed",
       pseudonym: "U01",
     });
-    expect(myProvider.languageModel).toHaveBeenNthCalledWith(
-      2,
-      "model-grok-4.6-bedrock",
+    expect(myProvider.languageModel).toHaveBeenCalledWith(
+      "model-deepseek-v4.1-flash-1214-pro",
     );
-    // Bedrock keeps zero data retention and never falls back to another host.
     expect(
-      (generateText as jest.Mock).mock.calls[1][0].providerOptions.openrouter
+      (generateText as jest.Mock).mock.calls[0][0].providerOptions.openrouter
         .provider,
-    ).toEqual({
-      zdr: true,
-      only: ["amazon-bedrock"],
-      allow_fallbacks: false,
-    });
+    ).toMatchObject({ zdr: true });
     expect(mockMutation).toHaveBeenCalledWith(
       expect.anything(),
-      expect.objectContaining({ pseudonym: "U01", profile: expect.anything() }),
-    );
-    expect(triggerLogger.warn).toHaveBeenCalledWith(
-      "User research retrying on Amazon Bedrock",
-      { operation: "profile", contentFilter: true },
+      expect.objectContaining({
+        pseudonym: "U01",
+        profile: expect.anything(),
+        model: "deepseek/deepseek-v4.1-flash-1214",
+      }),
     );
   });
 

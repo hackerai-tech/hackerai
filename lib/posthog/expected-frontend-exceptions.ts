@@ -398,6 +398,8 @@ function isSdkNonErrorUnhandledRejection(properties: Record<string, unknown>) {
   );
 }
 
+const CHAT_DOCUMENT_PATH_PATTERN = /^\/c\/[A-Za-z0-9_-]{1,128}\/?$/;
+
 /** Narrow retained shapes needing native context; this never suppresses an error. */
 function nearbyDispatchGroup(
   properties: Record<string, unknown>,
@@ -454,12 +456,11 @@ function nearbyDispatchGroup(
       frames.length === 3
     ) {
       const current = new URL(properties.$current_url);
-      const chatDocumentPath = /^\/c\/[A-Za-z0-9_-]{1,128}\/?$/;
       if (
         current.protocol === "https:" &&
         !current.username &&
         !current.password &&
-        chatDocumentPath.test(current.pathname) &&
+        CHAT_DOCUMENT_PATH_PATTERN.test(current.pathname) &&
         frames.every(
           /** Interpret filenames transiently; stored source and in_app do not prove authorship. */
           (frame) => {
@@ -473,7 +474,7 @@ function nearbyDispatchGroup(
               source.origin === current.origin &&
               !source.username &&
               !source.password &&
-              chatDocumentPath.test(source.pathname) &&
+              CHAT_DOCUMENT_PATH_PATTERN.test(source.pathname) &&
               source.pathname.replace(/\/$/, "") !==
                 current.pathname.replace(/\/$/, "")
             );
@@ -508,7 +509,7 @@ function nearbyDispatchGroup(
         current.protocol === "https:" &&
         !current.username &&
         !current.password &&
-        chatDocumentPath.test(current.pathname) &&
+        CHAT_DOCUMENT_PATH_PATTERN.test(current.pathname) &&
         // Array.from turns sparse holes into rejected undefined frames.
         Array.from(frames).every(
           /** An origin-root filename does not identify which script threw. */
@@ -566,6 +567,28 @@ function nearbyDispatchGroup(
         })
       )
         return "same_document_stack_overflow";
+    }
+    // Synthetic covers message-only events and Errors without a stack. Frames may
+    // be the SDK's capture stack or an event location, so only bound their count.
+    if (
+      exception.type === "RangeError" &&
+      exception.value === "Maximum call stack size exceeded." &&
+      exception.mechanism.synthetic === true &&
+      exception.mechanism.type === "generic" &&
+      typeof properties.$current_url === "string" &&
+      properties.$current_url.length <= 4096 &&
+      Array.isArray(frames) &&
+      frames.length >= 1 &&
+      frames.length <= 5
+    ) {
+      const current = new URL(properties.$current_url);
+      if (
+        current.protocol === "https:" &&
+        !current.username &&
+        !current.password &&
+        CHAT_DOCUMENT_PATH_PATTERN.test(current.pathname)
+      )
+        return "synthetic_chat_stack_overflow";
     }
     if (
       exception.type === "DOMException" &&
