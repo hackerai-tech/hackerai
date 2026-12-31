@@ -267,7 +267,7 @@ async function scheduleDeleteAllChatsBatch(
       ...(options.subagentWaitAttempt
         ? { subagentWaitAttempt: options.subagentWaitAttempt }
         : {}),
-      ...(options.attachedFileSweepCursor
+      ...(options.attachedFileSweepCursor !== undefined
         ? { attachedFileSweepCursor: options.attachedFileSweepCursor }
         : {}),
     },
@@ -778,7 +778,9 @@ async function deleteChatDocument(
             .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
             .first();
       if (hasRemainingRef || hasRemainingFile) {
-        await scheduleDeleteAllChatsBatch(ctx, chat.user_id);
+        await scheduleDeleteAllChatsBatch(ctx, chat.user_id, {
+          attachedFileSweepCursor: null,
+        });
       }
     }
   }
@@ -790,19 +792,26 @@ async function deleteNextUserChatBatch(
   options: {
     skipChatIds?: string[];
     subagentWaitAttempt?: number;
+    /** Set (null to start) once only the final file sweep is left. */
     attachedFileSweepCursor?: string | null;
   } = {},
 ) {
   const skipChatIds = options.skipChatIds ?? [];
   const skipSet = new Set(skipChatIds);
-  const candidates = await ctx.db
-    .query("chats")
-    .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
-    .take(skipSet.size + 1);
+  // The sweep only runs after every chat is gone, so a chat that exists by then
+  // is one the user started since. Never pick it up here.
+  const candidates =
+    options.attachedFileSweepCursor !== undefined
+      ? []
+      : await ctx.db
+          .query("chats")
+          .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
+          .take(skipSet.size + 1);
   const chat = candidates.find((candidate) => !skipSet.has(candidate.id));
 
   if (!chat) {
-    if (skipChatIds.length > 0) {
+    // A deferred chat is still here. It resumes the sweep when it finishes.
+    if (candidates.length > 0) {
       return false;
     }
     const swept = await sweepOrphanedAttachedFilesAfterDeleteAll(

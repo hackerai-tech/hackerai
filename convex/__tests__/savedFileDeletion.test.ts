@@ -1030,6 +1030,106 @@ it("sweeps orphaned attached files and stale refs after Delete all chats, includ
   expect(deferred.deletedObjects()).toEqual(["deferred-delete-all-orphan"]);
 });
 
+/** Run every Delete all job queued since `processed`, one wave at a time. */
+async function drainDeleteAll(
+  chat: Awaited<ReturnType<typeof savedChat>>,
+  processed: number,
+  waves = 30,
+) {
+  const jobs: Record<string, unknown> = {
+    "chats.deleteChatForBackendBatch": deleteChatForBackendBatch,
+    "chats.deleteAllChatsBatch": deleteAllChatsBatch,
+  };
+  for (let wave = 0; wave < waves; wave += 1) {
+    const calls = chat.ctx.scheduler.runAfter.mock.calls;
+    const pending = calls.slice(processed).filter(([, ref]) => ref in jobs);
+    processed = calls.length;
+    if (pending.length === 0) return;
+    for (const [, ref, args] of pending) await run(jobs[ref], chat.ctx, args);
+  }
+}
+
+it("still sweeps leftover files when the chat that waited on a subagent finishes before the others", async () => {
+  const chat = await savedChat();
+  const leftover = await chat.upload("leftover", undefined, { legacy: true });
+  await chat.ctx.db.patch(leftover, { is_attached: true });
+  await chat.upload("draft");
+  // "original" is picked first and waits on its subagent; "slower" is deleted
+  // after "original" has already finished on its own.
+  const subagent = await chat.ctx.db.insert("subagent_runs", {
+    subagent_id: "sa-1",
+    chat_id: "original",
+    user_id: OWNER,
+    status: "running",
+  });
+  await chat.ctx.db.insert("chats", {
+    id: "slower",
+    title: "Slower",
+    user_id: OWNER,
+    update_time: 2,
+  });
+
+  await run(deleteAllChats, chat.ctx, {});
+  const calls = chat.ctx.scheduler.runAfter.mock.calls;
+  let deferred: any;
+  let resume: any;
+  for (let i = 0; i < calls.length && !(deferred && resume); i += 1) {
+    const [, ref, args] = calls[i];
+    if (ref === "chats.deleteChatForBackendBatch") deferred = args;
+    else if (ref === "chats.deleteAllChatsBatch") {
+      if (args.skipChatIds) resume = args;
+      else await run(deleteAllChatsBatch, chat.ctx, args);
+    }
+  }
+  expect(resume.skipChatIds).toEqual(["original"]);
+
+  await chat.ctx.db.patch(subagent, { status: "completed" });
+  await run(deleteChatForBackendBatch, chat.ctx, deferred);
+  expect(chat.tables.chats.map((c: any) => c.id)).toEqual(["slower"]);
+
+  const processed = calls.length;
+  await run(deleteAllChatsBatch, chat.ctx, resume);
+  await drainDeleteAll(chat, processed);
+
+  expect(chat.tables.chats).toEqual([]);
+  expect(chat.fileNames()).toEqual(["draft"]);
+  expect(chat.deletedObjects()).toEqual(["leftover"]);
+});
+
+it.each([
+  ["resumes after a chat that waited on a subagent", 1],
+  ["continues over more files than one batch reads", 20],
+])(
+  "keeps a chat started while the Delete all file sweep %s",
+  async (_, drafts) => {
+    const chat = await savedChat();
+    for (let i = 0; i < drafts; i += 1) await chat.upload(`draft-${i}`);
+    const startNewChat = () =>
+      chat.ctx.db.insert("chats", {
+        id: "new",
+        title: "New",
+        user_id: OWNER,
+        update_time: Date.now(),
+      });
+    if (drafts === 1) {
+      await run(deleteChatForBackendBatch, chat.ctx, {
+        chatId: "original",
+        userId: OWNER,
+        resumeDeleteAllSweep: true,
+      });
+    } else {
+      await chat.ctx.db.delete(chat.tables.chats[0]._id);
+      await run(deleteAllChatsBatch, chat.ctx, { userId: OWNER });
+    }
+    expect(chat.tables.chats).toEqual([]);
+    await startNewChat();
+
+    await drainDeleteAll(chat, 0);
+    expect(chat.tables.chats.map((c: any) => c.id)).toEqual(["new"]);
+    expect(chat.fileNames()).toHaveLength(drafts);
+  },
+);
+
 it("keeps a legacy file when deleting a branch whose copied-from message was deleted before release", async () => {
   // 1. Pre-release broken chain: original M0 -> [M1 deleted before release] -> M2.
   // Deleting M2 must NOT delete the file because M0 still uses it.
