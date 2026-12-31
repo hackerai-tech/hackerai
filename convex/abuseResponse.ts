@@ -17,7 +17,6 @@ import {
   ABUSE_RESPONSE_MAX_TARGETS,
   ABUSE_RESPONSE_PAGE_SIZE,
   abuseResponseError,
-  assertAbuseOperator,
   assertReviewDates,
   boundedAbuseCiphertext,
   computeResponsePlan,
@@ -27,6 +26,8 @@ import {
   type AbuseResponseScope,
 } from "./lib/abuseResponse";
 import { queueSuspensionNotice } from "./lib/suspensionNotices";
+import { RESPONSE_SERVICE } from "../lib/abuse/service-operator";
+import { responseAccess, checkRecordedResponse } from "./lib/responseAccess";
 
 // Late or completed reports: restrict the verified account, revoke local
 // access, and request cancellation of currently active owned work. This path
@@ -118,9 +119,10 @@ async function leased(
   },
   requireActiveRestriction = true,
 ) {
-  assertAbuseOperator(args.serviceKey, args.actor);
+  const grant = responseAccess(args);
   const row = await findCase(ctx, args.reference);
   const response = await responseFor(ctx, row._id);
+  checkRecordedResponse(grant, response);
   if (
     !response ||
     row.status === "resolved" ||
@@ -201,7 +203,7 @@ export const importCase = mutation({
     intakeReceipt: v.union(v.literal("found"), v.literal("not_found")),
   }),
   handler: async (ctx, args) => {
-    assertAbuseOperator(args.serviceKey, args.actor);
+    responseAccess(args);
     if (
       !/^AB-[a-f0-9-]{36}$/.test(args.reference) ||
       args.digests.length < 1 ||
@@ -267,9 +269,10 @@ export const plan = query({
     activeRootChatsTruncated: v.boolean(),
   }),
   handler: async (ctx, args) => {
-    assertAbuseOperator(args.serviceKey, args.actor);
+    const scope = scopeOf(args);
+    responseAccess(args, scope);
     const row = await findCase(ctx, args.reference);
-    const planned = await computeResponsePlan(ctx, row, scopeOf(args));
+    const planned = await computeResponsePlan(ctx, row, scope);
     const token = await ctx.db
       .query("local_sandbox_tokens")
       .withIndex("by_user_id", (q) => q.eq("user_id", args.userId))
@@ -328,8 +331,13 @@ export const apply = mutation({
   },
   returns: applyResult,
   handler: async (ctx, args) => {
-    assertAbuseOperator(args.serviceKey, args.actor);
-    if (!isAbuseOperatorId(args.reviewer))
+    const scope = scopeOf(args);
+    const grant = responseAccess(args, scope, args.planDigest);
+    if (
+      grant
+        ? args.reviewer !== RESPONSE_SERVICE
+        : !isAbuseOperatorId(args.reviewer)
+    )
       throw abuseResponseError("ABUSE_REVIEW_REQUIRED");
     if (
       !UUID.test(args.requestId) ||
@@ -343,6 +351,7 @@ export const apply = mutation({
     assertReviewDates(args.reviewDate, args.retentionReviewDate, now);
     const row = await findCase(ctx, args.reference);
     const existing = await responseFor(ctx, row._id);
+    checkRecordedResponse(grant, existing);
     if (existing) {
       if (
         existing.requestId !== args.requestId ||
@@ -353,7 +362,6 @@ export const apply = mutation({
     }
     boundedAbuseCiphertext(args.verifiedFacts, true);
     boundedAbuseCiphertext(args.decision, true);
-    const scope = scopeOf(args);
     const planned = await computeResponsePlan(ctx, row, scope);
     if (planned.digest !== args.planDigest)
       throw abuseResponseError("ABUSE_PLAN_CHANGED");
@@ -426,11 +434,12 @@ export const retry = mutation({
   args: leaseArgs,
   returns: applyResult,
   handler: async (ctx, args) => {
-    assertAbuseOperator(args.serviceKey, args.actor);
+    const grant = responseAccess(args);
     if (!UUID.test(args.operationToken))
       throw abuseResponseError("ABUSE_INVALID_INPUT");
     const row = await findCase(ctx, args.reference);
     const response = await responseFor(ctx, row._id);
+    checkRecordedResponse(grant, response);
     if (!response) throw abuseResponseError("ABUSE_CASE_UNAVAILABLE");
     return resume(ctx, row, response, args.actor, args.operationToken);
   },
@@ -608,9 +617,10 @@ export const status = query({
   args: caseArgs,
   returns: v.union(abuseResponseSummary, v.null()),
   handler: async (ctx, args) => {
-    assertAbuseOperator(args.serviceKey, args.actor);
+    const grant = responseAccess(args);
     const row = await findCase(ctx, args.reference);
     const response = await responseFor(ctx, row._id);
+    checkRecordedResponse(grant, response);
     return response ? summarizeResponse(ctx, row, response) : null;
   },
 });

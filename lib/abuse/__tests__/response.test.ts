@@ -25,6 +25,7 @@ import {
   type TriggerRun,
 } from "../response";
 import { startTriggerOperation } from "../trigger-response";
+import { main as operatorCli } from "../../../scripts/abuse-response";
 
 // Synthetic identities only. Convex handlers run against indexed in-memory
 // storage; Trigger is faked at its network boundary.
@@ -162,6 +163,106 @@ const root = (chatId: string, user = "subject") => ({
   status: "EXECUTING",
   taskIdentifier: "agent-long",
   payload: { userId: user, chatId, convexUrl: CONVEX_URL },
+});
+
+test("CLI cloud delegation imports, plans, applies once and records the service identity without a WorkOS operator", async () => {
+  const h = harness();
+  delete process.env.ABUSE_OPERATOR_USER_IDS;
+  const cliEnv = {
+    NEXT_PUBLIC_CONVEX_URL: CONVEX_URL,
+    CONVEX_ABUSE_RESPONSE_KEY: "b0".repeat(32),
+    TRIGGER_SECRET_KEY: "tr_dev_test",
+  };
+  process.env.CONVEX_ABUSE_RESPONSE_KEY = cliEnv.CONVEX_ABUSE_RESPONSE_KEY;
+  const { userId, chatId, runId } = caseFile.subject;
+  const scope = {
+    reference,
+    userId,
+    chatId,
+    runId,
+    expiresAt: new Date(NOW + 60000).toISOString(),
+  };
+  process.env.CONVEX_ABUSE_RESPONSE_SCOPE = JSON.stringify(scope);
+  const subject = { userId, chatId, runId, transport: "cloud" };
+  await h.ctx.db.insert("chats", { id: chatId, user_id: userId });
+  h.runs[runId].payload = {
+    userId,
+    chatId,
+    convexUrl: CONVEX_URL,
+    sandboxPreference: "e2b",
+  };
+  const invoke = async (command: string, input: unknown) => {
+    const outputs: string[] = [];
+    const errors: string[] = [];
+    const exitCode = await operatorCli(
+      [
+        command,
+        "--service-operator",
+        "--expect-convex-url",
+        CONVEX_URL,
+        "--expect-trigger-env",
+        "dev",
+      ],
+      cliEnv,
+      {
+        readInput: async () => input,
+        stdout: (line) => outputs.push(line),
+        stderr: (line) => errors.push(line),
+      },
+      {
+        createConvex: () => h.convex,
+        createTrigger: () => h.trigger,
+        newOperationToken: () => "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+      },
+    );
+    expect(errors).toEqual([]);
+    expect(exitCode).toBe(0);
+    expect(outputs.join("")).not.toContain(cliEnv.CONVEX_ABUSE_RESPONSE_KEY);
+    return JSON.parse(outputs[0]).result;
+  };
+  const { kind, receivedAt, report } = importFile;
+  expect(
+    await invoke("import", { reference, kind, receivedAt, report }),
+  ).toMatchObject({ outcome: "created" });
+  const { planDigest, historicalRun } = await invoke("plan", {
+    reference,
+    subject,
+  });
+  expect(historicalRun.verified).toBe(true);
+  process.env.CONVEX_ABUSE_RESPONSE_SCOPE = JSON.stringify({
+    ...scope,
+    planDigest,
+  });
+  const input = applyInput(planDigest);
+  const { reviewDate, retentionReviewDate, reason, verifiedFacts, evidence } =
+    input.review;
+  const apply = {
+    reference,
+    subject,
+    planDigest,
+    requestId: input.requestId,
+    acknowledge: input.acknowledge,
+    review: {
+      reviewDate,
+      retentionReviewDate,
+      reason,
+      verifiedFacts,
+      evidence,
+    },
+  };
+  await invoke("apply", apply);
+  await invoke("apply", apply);
+  await invoke("retry", { reference });
+  expect(await invoke("status", { reference })).toMatchObject({
+    actor: "service:abuse-response",
+    reviewer: "service:abuse-response",
+    contained: false,
+    restriction: { status: "active" },
+    processStop: "unconfirmed",
+  });
+  expect(h.ctx.tables.abuse_responses).toHaveLength(1);
+  expect(h.ctx.tables.user_suspensions).toHaveLength(1);
+  expect(h.trigger.cancelRun).not.toHaveBeenCalled();
 });
 
 test("partial cancellation failure stays retryable and never reports containment; only verified owned runs are canceled", async () => {
