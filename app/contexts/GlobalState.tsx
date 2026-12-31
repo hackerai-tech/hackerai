@@ -76,12 +76,6 @@ import {
   normalizeAgentFirstSandboxType,
 } from "@/lib/activation/agent-first-default";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
-import type { FreeAgentActivationStatus } from "@/lib/activation/free-agent-activation";
-import {
-  selectFreeAgentGateSandboxPreference,
-  useFreeAgentActivationStatus,
-} from "@/app/hooks/useFreeAgentActivation";
-import { useDetectedPlatform } from "@/app/download/DownloadSection";
 import {
   ComposerStateProvider,
   useComposerActions,
@@ -272,17 +266,6 @@ interface GlobalStateType {
   chatModeAccessResolved: boolean;
   paidAgentOnlyActive: boolean;
   freeDesktopAgentOnlyActive: boolean;
-
-  // Free web Agent activation experiment (HAC-246). The gate makes the
-  // composer Agent-only after the introductory Ask replies are used.
-  freeAgentActivationStatus: FreeAgentActivationStatus | null;
-  freeAgentGateActive: boolean;
-  /**
-   * Free Ask sends must keep their draft until /api/chat admits them: the
-   * user is in the test variant, or eligible with a status not yet known.
-   */
-  freeAskAwaitsAdmission: boolean;
-  refreshFreeAgentActivation: () => void;
 
   // Computer sidebar state (right side)
   sidebarOpen: boolean;
@@ -1175,37 +1158,7 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     !isCheckingProPlan &&
     paidAgentSubscription === "free" &&
     isTauriEnvironment();
-  // Device class comes from the OS, not viewport width: narrow desktop
-  // browser windows stay eligible while phones and tablets are excluded.
-  const detectedPlatform = useDetectedPlatform();
-  const freeAgentActivationEnabled =
-    Boolean(user) &&
-    freeSubscriptionResolved &&
-    !isCheckingProPlan &&
-    paidAgentSubscription === "free" &&
-    // A Free account's organization is created at checkout, not by a team.
-    !isTauriEnvironment() &&
-    detectedPlatform !== null &&
-    detectedPlatform.platform !== "ios" &&
-    detectedPlatform.platform !== "android";
-  const {
-    status: freeAgentActivationStatus,
-    statusKnown: freeAgentActivationStatusKnown,
-    refresh: refreshFreeAgentActivation,
-  } = useFreeAgentActivationStatus({
-    userId: user?.id ?? null,
-    enabled: freeAgentActivationEnabled,
-  });
-  const freeAgentGateActive =
-    freeAgentActivationStatus?.variant === "test" &&
-    freeAgentActivationStatus.requiresAgent;
-  // An unknown status may still be gated server-side; never assume it is not.
-  const freeAskAwaitsAdmission =
-    freeAgentActivationEnabled &&
-    (!freeAgentActivationStatusKnown ||
-      freeAgentActivationStatus?.variant === "test");
-  const agentOnlyActive =
-    paidAgentOnlyActive || freeDesktopAgentOnlyActive || freeAgentGateActive;
+  const agentOnlyActive = paidAgentOnlyActive || freeDesktopAgentOnlyActive;
   const accessibleChatMode: ChatMode = agentOnlyActive ? "agent" : chatMode;
   const freeDesktopSandboxPreference = useMemo(
     () =>
@@ -1248,29 +1201,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     agentOnlyActive,
     freeDesktopSandboxPreference,
     freeDesktopAgentOnlyActive,
-    sandboxPreference,
-    selectedModel,
-    setSandboxPreference,
-  ]);
-
-  // Free Agent runs only on the user's own computer: select a connected
-  // Desktop when nothing is selected. Other runners need an explicit choice.
-  // Never sends anything; the draft stays put.
-  useEffect(() => {
-    if (!freeAgentGateActive) return;
-    const nextPreference = selectFreeAgentGateSandboxPreference(
-      sandboxPreference,
-      localConnections,
-    );
-    if (nextPreference && nextPreference !== sandboxPreference) {
-      setSandboxPreference(nextPreference, { remember: false });
-    }
-    if (selectedModel !== "auto") {
-      setSelectedModelRaw("auto");
-    }
-  }, [
-    freeAgentGateActive,
-    localConnections,
     sandboxPreference,
     selectedModel,
     setSandboxPreference,
@@ -2621,10 +2551,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       chatModeAccessResolved,
       paidAgentOnlyActive,
       freeDesktopAgentOnlyActive,
-      freeAgentActivationStatus,
-      freeAgentGateActive,
-      freeAskAwaitsAdmission,
-      refreshFreeAgentActivation,
       chatSidebarOpen,
       setChatSidebarOpen,
       setOptimisticChatId,
@@ -2712,10 +2638,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       chatModeAccessResolved,
       paidAgentOnlyActive,
       freeDesktopAgentOnlyActive,
-      freeAgentActivationStatus,
-      freeAgentGateActive,
-      freeAskAwaitsAdmission,
-      refreshFreeAgentActivation,
       chatSidebarOpen,
       activeProjectId,
       todos,

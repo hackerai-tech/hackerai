@@ -541,11 +541,10 @@ export const Messages = memo(function Messages({
           await onEditMessage(editingMessageId, newContent, remainingFileIds);
           setEditingMessageId(null);
         } catch (error) {
-          // Local edit guards keep the draft open and supply the next step.
+          // A local edit guard keeps the draft open and supplies the next step.
           if (
             error instanceof Error &&
-            (error.name === "FreeAskEditBlockedError" ||
-              error.name === "EditSessionLoadingError")
+            error.name === "EditSessionLoadingError"
           ) {
             toast.info(error.message);
             return;

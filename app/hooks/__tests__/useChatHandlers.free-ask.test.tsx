@@ -45,8 +45,6 @@ const savedTodos = [
 ];
 let mockInput = "";
 let mockUploadedFiles: unknown[] = [];
-// GlobalState sets this for the test variant and for an unknown status.
-let mockAwaitsAdmission = true;
 let mockSubscription = "free";
 let mockAccountCreatedAt: string | undefined;
 let mockMessageQueue: unknown[] = [];
@@ -79,7 +77,6 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     sidebarContent: null,
     openSidebar: jest.fn(),
     closeSidebar: jest.fn(),
-    freeAskAwaitsAdmission: mockAwaitsAdmission,
   }),
 }));
 
@@ -109,7 +106,6 @@ function renderHandlers(
   ) => Promise<void>,
   chatId = "chat-1",
   hasManuallyStoppedRef = { current: false },
-  onExplicitSend?: () => void,
 ) {
   return renderHook(
     ({ id }) =>
@@ -125,7 +121,6 @@ function renderHandlers(
         status: "ready",
         isSendingNowRef: { current: false },
         hasManuallyStoppedRef,
-        onExplicitSend,
       }),
     { initialProps: { id: chatId } },
   );
@@ -134,12 +129,11 @@ function renderHandlers(
 const submit = (handlers: { handleSubmit: (e: never) => Promise<boolean> }) =>
   handlers.handleSubmit({ preventDefault: jest.fn() } as never);
 
-describe("useChatHandlers free Agent activation admission", () => {
+describe("useChatHandlers free Ask admission", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     mockInput = "Summarize the recon notes";
     mockUploadedFiles = [attachment];
-    mockAwaitsAdmission = true;
     mockSubscription = "free";
     mockAccountCreatedAt = undefined;
     Object.defineProperty(navigator, "onLine", {
@@ -148,10 +142,10 @@ describe("useChatHandlers free Agent activation admission", () => {
     });
   });
 
-  it("keeps the submitted text and attachments when the gate refuses the Ask", async () => {
+  it("keeps the submitted text and attachments when an account gate refuses the Ask", async () => {
     const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
     const sendAdmittedMessage = jest.fn(async () => {
-      throw new Error("Continue with Agent to keep going.");
+      throw new Error("Accept the Terms of Service to continue.");
     });
     const { result } = renderHandlers(sendAdmittedMessage);
 
@@ -175,7 +169,7 @@ describe("useChatHandlers free Agent activation admission", () => {
     expect(mockClearInput).not.toHaveBeenCalled();
     expect(mockClearUploadedFiles).not.toHaveBeenCalled();
     expect(errorToast).toHaveBeenCalledWith(
-      "Continue with Agent to keep going.",
+      "Accept the Terms of Service to continue.",
     );
     errorToast.mockRestore();
   });
@@ -183,7 +177,6 @@ describe("useChatHandlers free Agent activation admission", () => {
   it("keeps a paid account's Ask draft when the Terms gate refuses it", async () => {
     mockSubscription = "pro";
     mockAccountCreatedAt = "2026-12-09T10:00:00.000Z";
-    mockAwaitsAdmission = false;
     const refused = jest.fn(async () => {
       throw new Error("Accept the Terms of Service to continue.");
     });
@@ -222,6 +215,7 @@ describe("useChatHandlers free Agent activation admission", () => {
       admit();
       expect(await submission).toBe(true);
     });
+    expect(mockSendMessage).not.toHaveBeenCalled();
     expect(mockClearInput).toHaveBeenCalledTimes(1);
     expect(mockClearUploadedFiles).toHaveBeenCalledTimes(1);
   });
@@ -253,171 +247,117 @@ describe("useChatHandlers free Agent activation admission", () => {
       expect(mockClearUploadedFiles).not.toHaveBeenCalled();
     },
   );
+});
 
-  // A known control/null snapshot can be stale (the flag may turn on
-  // mid-session), so it never decides whether a free Ask draft is retired.
-  it("keeps a free Ask draft until admission even when the status snapshot says no gate", async () => {
-    mockAwaitsAdmission = false;
-    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
-    const refused = jest.fn(async () => {
-      throw new Error("Continue with Agent to keep going.");
+describe("useChatHandlers Send now for a queued free Ask", () => {
+  const queuedFile = {
+    url: "https://files.test/scope.txt",
+    mediaType: "text/plain",
+    filename: "scope.txt",
+    fileId: "file-1",
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockMessageQueue.splice(0, mockMessageQueue.length, {
+      id: "queued-1",
+      text: "Continue the scan",
+      files: [queuedFile],
+      timestamp: 1,
     });
-    const refusedHandlers = renderHandlers(refused);
+  });
+
+  afterAll(() => {
+    mockMessageQueue.splice(0, mockMessageQueue.length);
+  });
+
+  it("keeps a queued local attachment when Send now cannot access its path", async () => {
+    mockMessageQueue.splice(0, mockMessageQueue.length, {
+      id: "queued-1",
+      text: "Continue the scan",
+      files: [
+        {
+          ...queuedFile,
+          storage: "local-desktop",
+          localAttachmentId: "native-file",
+        },
+      ],
+      timestamp: 1,
+    });
+    const sendAdmittedMessage = jest.fn(async () => {});
+    const { result } = renderHandlers(sendAdmittedMessage);
+
+    await act(async () => result.current.handleSendNow("queued-1"));
+
+    expect(sendAdmittedMessage).not.toHaveBeenCalled();
+    expect(mockSendMessage).not.toHaveBeenCalled();
+    expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+  });
+
+  it("keeps the queued text and files and holds the queue when the Ask is refused", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const sendAdmittedMessage = jest.fn(async () => {
+      throw new Error("Accept the Terms of Service to continue.");
+    });
+    const stopped = { current: false };
+    const { result } = renderHandlers(sendAdmittedMessage, "chat-1", stopped);
 
     await act(async () => {
-      expect(await submit(refusedHandlers.result.current)).toBe(false);
+      await result.current.handleSendNow("queued-1");
     });
-    expect(refused).toHaveBeenCalledWith(
-      expect.objectContaining({ text: "Summarize the recon notes" }),
-      expect.anything(),
+
+    expect(sendAdmittedMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        text: "Continue the scan",
+        files: [queuedFile],
+      }),
+      expect.objectContaining({
+        body: expect.objectContaining({ mode: "ask" }),
+        onAdmitted: expect.any(Function),
+      }),
       "ask",
     );
+    expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
     expect(mockSendMessage).not.toHaveBeenCalled();
-    expect(mockClearInput).not.toHaveBeenCalled();
-    expect(mockClearUploadedFiles).not.toHaveBeenCalled();
+    expect(stopped.current).toBe(true);
+    expect(errorToast).toHaveBeenCalledWith(
+      "Accept the Terms of Service to continue.",
+    );
     errorToast.mockRestore();
+  });
 
-    const admitted = jest.fn(async () => undefined);
-    const { result } = renderHandlers(admitted);
+  it("retires the queued item only when the Ask is admitted", async () => {
+    let admit!: () => void;
+    const sendAdmittedMessage = jest.fn(
+      (_message: unknown, options?: unknown) =>
+        new Promise<void>((resolve) => {
+          admit = () => {
+            (options as { onAdmitted: () => void }).onAdmitted();
+            resolve();
+          };
+        }),
+    );
+    const stopped = { current: false };
+    const { result } = renderHandlers(sendAdmittedMessage, "chat-1", stopped);
+
+    let sending!: Promise<void>;
     await act(async () => {
-      expect(await submit(result.current)).toBe(true);
+      sending = result.current.handleSendNow("queued-1");
     });
-    expect(admitted).toHaveBeenCalledTimes(1);
+    expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
+
+    await act(async () => {
+      admit();
+      await sending;
+    });
+    expect(mockRemoveQueuedMessage).toHaveBeenCalledTimes(1);
+    expect(mockRemoveQueuedMessage).toHaveBeenCalledWith("queued-1");
     expect(mockSendMessage).not.toHaveBeenCalled();
-    expect(mockClearInput).toHaveBeenCalledTimes(1);
+    expect(stopped.current).toBe(false);
   });
 });
 
-describe.each([true, false])(
-  "useChatHandlers Send now for a queued free Ask (snapshot awaits admission: %s)",
-  (awaitsAdmission) => {
-    const queuedFile = {
-      url: "https://files.test/scope.txt",
-      mediaType: "text/plain",
-      filename: "scope.txt",
-      fileId: "file-1",
-    };
-
-    beforeEach(() => {
-      jest.clearAllMocks();
-      mockAwaitsAdmission = awaitsAdmission;
-      mockMessageQueue.splice(0, mockMessageQueue.length, {
-        id: "queued-1",
-        text: "Continue the scan",
-        files: [queuedFile],
-        timestamp: 1,
-      });
-    });
-
-    afterAll(() => {
-      mockMessageQueue.splice(0, mockMessageQueue.length);
-    });
-
-    it("keeps a queued local attachment when Send now cannot access its path", async () => {
-      mockMessageQueue.splice(0, mockMessageQueue.length, {
-        id: "queued-1",
-        text: "Continue the scan",
-        files: [
-          {
-            ...queuedFile,
-            storage: "local-desktop",
-            localAttachmentId: "native-file",
-          },
-        ],
-        timestamp: 1,
-      });
-      const sendAdmittedMessage = jest.fn(async () => {});
-      const { result } = renderHandlers(sendAdmittedMessage);
-
-      await act(async () => result.current.handleSendNow("queued-1"));
-
-      expect(sendAdmittedMessage).not.toHaveBeenCalled();
-      expect(mockSendMessage).not.toHaveBeenCalled();
-      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
-    });
-
-    it("keeps the queued text and files when the gate refuses it", async () => {
-      const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
-      const sendAdmittedMessage = jest.fn(async () => {
-        throw new Error("Continue with Agent to keep going.");
-      });
-      const stopped = { current: false };
-      const { result } = renderHandlers(sendAdmittedMessage, "chat-1", stopped);
-
-      await act(async () => {
-        await result.current.handleSendNow("queued-1");
-      });
-
-      expect(sendAdmittedMessage).toHaveBeenCalledWith(
-        expect.objectContaining({
-          text: "Continue the scan",
-          files: [queuedFile],
-        }),
-        expect.objectContaining({
-          body: expect.objectContaining({ mode: "ask" }),
-          onAdmitted: expect.any(Function),
-        }),
-        "ask",
-      );
-      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
-      expect(mockSendMessage).not.toHaveBeenCalled();
-      expect(stopped.current).toBe(true);
-      expect(errorToast).toHaveBeenCalledWith(
-        "Continue with Agent to keep going.",
-      );
-      errorToast.mockRestore();
-    });
-
-    it("retires the queued item only when the Ask is admitted", async () => {
-      let admit!: () => void;
-      const sendAdmittedMessage = jest.fn(
-        (_message: unknown, options?: unknown) =>
-          new Promise<void>((resolve) => {
-            admit = () => {
-              (options as { onAdmitted: () => void }).onAdmitted();
-              resolve();
-            };
-          }),
-      );
-      const stopped = { current: false };
-      const { result } = renderHandlers(sendAdmittedMessage, "chat-1", stopped);
-
-      let sending!: Promise<void>;
-      await act(async () => {
-        sending = result.current.handleSendNow("queued-1");
-      });
-      expect(mockRemoveQueuedMessage).not.toHaveBeenCalled();
-
-      await act(async () => {
-        admit();
-        await sending;
-      });
-      expect(mockRemoveQueuedMessage).toHaveBeenCalledTimes(1);
-      expect(mockRemoveQueuedMessage).toHaveBeenCalledWith("queued-1");
-      expect(mockSendMessage).not.toHaveBeenCalled();
-      expect(stopped.current).toBe(false);
-    });
-
-    it("releases a pending activation queue fence on Send now", async () => {
-      const onExplicitSend = jest.fn();
-      const stopped = { current: true };
-      const { result } = renderHandlers(
-        jest.fn(async () => undefined),
-        "chat-1",
-        stopped,
-        onExplicitSend,
-      );
-
-      await act(async () => {
-        await result.current.handleSendNow("queued-1");
-      });
-
-      expect(onExplicitSend).toHaveBeenCalledTimes(1);
-    });
-  },
-);
-
-describe("useChatHandlers free Ask regeneration under the activation gate", () => {
+describe("useChatHandlers free Ask regeneration admission", () => {
   const savedTranscript = [
     {
       id: "user-1",
@@ -491,11 +431,11 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockAwaitsAdmission = true;
+    mockSubscription = "free";
   });
 
   it.each(["handleRegenerate", "handleRetry"] as const)(
-    "%s changes nothing before admission and restores the saved answer on a gate refusal",
+    "%s changes nothing before admission and restores the saved answer on a Terms refusal",
     async (handler) => {
       const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
       let setMessagesBeforeRequest = -1;
@@ -504,7 +444,7 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
         setMessagesBeforeRequest = setMessages.mock.calls.length;
         expect(mockSetTodos).not.toHaveBeenCalled();
         sdkRemovesLastAssistant();
-        throw new Error("Continue with Agent to keep going.");
+        throw new Error("Accept the updated Terms to continue.");
       });
       const { result, setMessages, regenerate } =
         renderRegeneration(regenerateAdmitted);
@@ -513,9 +453,9 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
         await result.current[handler]();
       });
 
-      expect(setMessagesBeforeRequest).toBe(0);
       // No client deletion, no ordinary regenerate: nothing destructive ran.
       expect(mockMutation).not.toHaveBeenCalled();
+      expect(setMessagesBeforeRequest).toBe(0);
       expect(regenerate).not.toHaveBeenCalled();
       expect(regenerateAdmitted).toHaveBeenCalledWith({
         body: expect.objectContaining({
@@ -529,7 +469,7 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
       expect(transcript).toEqual(savedTranscript);
       expect(mockSetTodos).not.toHaveBeenCalled();
       expect(errorToast).toHaveBeenCalledWith(
-        "Continue with Agent to keep going.",
+        "Accept the updated Terms to continue.",
       );
       errorToast.mockRestore();
     },
@@ -563,12 +503,12 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
     expect(transcript).toEqual([savedTranscript[0]]);
   });
 
-  it("never overwrites a newer message when the gate refuses", async () => {
+  it("never overwrites a newer message when Terms are refused", async () => {
     const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
     const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
       sdkRemovesLastAssistant();
       transcript = [...transcript, newUserMessage];
-      throw new Error("Continue with Agent to keep going.");
+      throw new Error("Accept the updated Terms to continue.");
     });
     const { result } = renderRegeneration(regenerateAdmitted);
 
@@ -580,7 +520,7 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
     errorToast.mockRestore();
   });
 
-  it("never overwrites a same-ID revision of text or attachments when the gate refuses", async () => {
+  it("never overwrites a same-ID revision of text or attachments when Terms are refused", async () => {
     const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
     const revisedUser = {
       ...savedTranscript[0],
@@ -599,7 +539,7 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
       sdkRemovesLastAssistant();
       // Same IDs as the expected post-removal state, different content.
       transcript = [revisedUser];
-      throw new Error("Continue with Agent to keep going.");
+      throw new Error("Accept the updated Terms to continue.");
     });
     const { result } = renderRegeneration(regenerateAdmitted);
 
@@ -704,28 +644,6 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
     errorToast.mockRestore();
   });
 
-  it("keeps the existing client deletion when the status is known not to gate", async () => {
-    mockAwaitsAdmission = false;
-    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
-      async () => "admitted",
-    );
-    const { result, regenerate } = renderRegeneration(regenerateAdmitted);
-
-    await act(async () => {
-      await result.current.handleRegenerate();
-    });
-
-    expect(regenerateAdmitted).not.toHaveBeenCalled();
-    expect(mockMutation).toHaveBeenCalledWith(
-      expect.objectContaining({ chatId: "chat-1", resetSummary: true }),
-    );
-    expect(regenerate).toHaveBeenCalledWith({
-      body: expect.not.objectContaining({
-        deferredRegenerateAssistantIds: expect.anything(),
-      }),
-    });
-  });
-
   it.each(["handleRegenerate", "handleRetry"] as const)(
     "%s refuses a chain beyond the deferred bound without touching anything",
     async (handler) => {
@@ -766,8 +684,8 @@ describe("useChatHandlers free Ask regeneration under the activation gate", () =
   );
 });
 
-describe("useChatHandlers free Ask history edits under the activation gate", () => {
-  const transcript = [
+describe("useChatHandlers free Ask history changes", () => {
+  const savedTranscript = [
     {
       id: "user-1",
       role: "user",
@@ -780,59 +698,33 @@ describe("useChatHandlers free Ask history edits under the activation gate", () 
     },
   ] as ChatMessage[];
 
-  const renderEdit = () => {
-    const setMessages = jest.fn();
+  const renderReplacement = () => {
     const regenerate = jest.fn(async () => undefined);
-    const stop = jest.fn();
     const hook = renderHook(() =>
       useChatHandlers({
         chatId: "chat-1",
-        messages: transcript,
+        messages: savedTranscript,
         sendMessage: mockSendMessage,
-        stop,
+        stop: jest.fn(),
         regenerate,
-        setMessages,
+        setMessages: jest.fn(),
         isExistingChat: true,
+        isUserMessagePersisted: async () => true,
         status: "ready",
         isSendingNowRef: { current: false },
         hasManuallyStoppedRef: { current: false },
       }),
     );
-    return { ...hook, setMessages, regenerate, stop };
+    return { ...hook, regenerate };
   };
 
   beforeEach(() => {
     jest.clearAllMocks();
-    mockAwaitsAdmission = true;
+    mockSubscription = "free";
   });
 
-  it("refuses the edit before stopping, mutating or streaming anything", async () => {
-    const { result, setMessages, regenerate, stop } = renderEdit();
-
-    await act(async () => {
-      await expect(
-        result.current.handleEditMessage("user-1", "Revised question", [
-          "file-1",
-        ]),
-      ).rejects.toMatchObject({
-        name: "FreeAskEditBlockedError",
-        message:
-          "Send this revision as a new message to keep your saved answer.",
-      });
-    });
-
-    expect(mockMutation).not.toHaveBeenCalled();
-    expect(regenerate).not.toHaveBeenCalled();
-    expect(stop).not.toHaveBeenCalled();
-    expect(setMessages).not.toHaveBeenCalled();
-    expect(mockSetTodos).not.toHaveBeenCalled();
-    // The composer draft is never overwritten with the revision.
-    expect(mockClearInput).not.toHaveBeenCalled();
-  });
-
-  it("keeps the existing edit when the status is known not to gate", async () => {
-    mockAwaitsAdmission = false;
-    const { result, regenerate } = renderEdit();
+  it("edits the latest free Ask message", async () => {
+    const { result, regenerate } = renderReplacement();
 
     await act(async () => {
       await result.current.handleEditMessage("user-1", "Revised question");

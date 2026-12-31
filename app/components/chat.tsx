@@ -65,12 +65,10 @@ import {
   useSidebarVisibilityCompat,
 } from "../contexts/sidebar-selectors";
 import { resolveFreeDesktopSandboxPreference } from "@/lib/activation/free-desktop-sandbox";
-import { isFreeAgentActivationRequiredMetadata } from "@/lib/activation/free-agent-activation";
 import {
   TERMS_ACCEPTANCE_REQUIRED_EVENT,
   isTermsAcceptanceRequiredMetadata,
 } from "@/lib/legal/terms-acceptance";
-import { FREE_AGENT_GATE_SEND_DISABLED_REASON } from "@/app/hooks/useFreeAgentActivation";
 import { useComposerInput } from "../contexts/ComposerState";
 import { RetestReminderSendContext } from "./RetestReminderCard";
 import { useChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
@@ -637,11 +635,8 @@ function ForkAutoSendEffect({
   messageCount,
   onSubmit,
   sendDisabledReason,
-  activationGated = false,
 }: {
   sendDisabledReason?: string;
-  /** The free Agent activation gate is active for this account. */
-  activationGated?: boolean;
   chatId: string;
   status: UseChatHelpers<ChatMessage>["status"];
   isExistingChat: boolean;
@@ -653,19 +648,6 @@ function ForkAutoSendEffect({
 
   useEffect(() => {
     if (autoSendFiredRef.current) return;
-    if (activationGated) {
-      // Connecting a computer must never run a task by itself. Consume this
-      // chat's fork intent for good; the restored draft stays editable.
-      try {
-        if (sessionStorage.getItem("autoSendChatId") === chatId) {
-          sessionStorage.removeItem("autoSendChatId");
-          autoSendFiredRef.current = true;
-        }
-      } catch {
-        // Storage may be disabled; the shared send guard still owns admission.
-      }
-      return;
-    }
     if (sendDisabledReason) return;
     try {
       const pendingChatId = sessionStorage.getItem("autoSendChatId");
@@ -701,7 +683,6 @@ function ForkAutoSendEffect({
     onSubmit,
     status,
     sendDisabledReason,
-    activationGated,
   ]);
 
   return null;
@@ -786,22 +767,12 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     setSelectedModel,
     subscription,
     activeProjectId,
-    freeAgentActivationStatus,
-    freeAgentGateActive,
-    freeAskAwaitsAdmission,
-    refreshFreeAgentActivation,
     agentSteeringEnabled,
   } = useGlobalStateCoreCompat();
   const { sidebarOpen, sidebarExplicitCloseCount, isGoalSidebar } =
     useSidebarVisibilityCompat();
   const { openSidebar, restoreSidebar, closeSidebar } =
     useSidebarActionsCompat();
-  // Stream callbacks outlive renders; read the experiment state when they fire.
-  const freeAgentActivationRef = useCommittedRef({
-    status: freeAgentActivationStatus,
-    awaitsAdmission: freeAskAwaitsAdmission,
-    refresh: refreshFreeAgentActivation,
-  });
   const [hasOpenedComputerSidebar, setHasOpenedComputerSidebar] =
     useState(false);
   useEffect(() => {
@@ -1056,11 +1027,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     isExistingChat && initializedSandboxChatId !== chatId
       ? "Loading the task's computer selection"
       : (usesCloudRecovery && cloudRecoveryAdmission.sendDisabledReason) ||
-        connectionSendDisabledReason ||
-        // Gated free web users need a computer before any send path runs.
-        (freeAgentGateActive && sandboxPreference === "e2b"
-          ? FREE_AGENT_GATE_SEND_DISABLED_REASON
-          : undefined);
+        connectionSendDisabledReason;
   const computerSendDisabledReasonRef = useCommittedRef(
     computerSendDisabledReason,
   );
@@ -1288,8 +1255,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     id: string;
     resolve: () => void;
   } | null>(null);
-  // Goals resolve at durable run admission. Gate-eligible free Ask sends
-  // resolve once /api/chat answers HTTP OK, so a refused Ask keeps its draft.
+  // Goals wait for durable admission. Ask waits for HTTP OK so a Terms
+  // refusal can preserve the draft.
   type MessageAdmission = {
     kind: "goal" | "ask";
     chatId: string;
@@ -1297,7 +1264,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     /** Regenerations add no user message; match their agentRunRequestId. */
     requestId?: string;
     resolve: () => void;
-    accountGateRefused?: boolean;
+    termsGateRefused?: boolean;
     error?: Error;
     aborted?: boolean;
     rejected?: boolean;
@@ -1765,20 +1732,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       performanceTracker.setOutcome(
         isError ? "error" : isAbort ? "aborted" : "completed",
       );
-      // A completed reply may use an introductory Ask reply, and an unknown
-      // status should recover. The count is account-wide, so refresh even if
-      // the user navigated away. A known control/excluded snapshot can be
-      // stale (the flag may change mid-session), so any free Ask refreshes.
-      const activation = freeAgentActivationRef.current;
-      if (
-        !isAbort &&
-        (activation.awaitsAdmission === true ||
-          (subscriptionRef.current === "free" &&
-            chatModeRef.current === "ask")) &&
-        !activation.status?.requiresAgent
-      ) {
-        activation.refresh?.();
-      }
       if (!isChatMountedRef.current || activeChatIdRef.current !== chatId) {
         return;
       }
@@ -1830,14 +1783,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       dispatchStreaming({ type: "RESET_ON_FINISH" });
       const structuredStreamError = deserializeChatSDKErrorFromStream(error);
       const displayError = structuredStreamError ?? error;
-      const freeAgentGateRefused =
-        displayError instanceof ChatSDKError &&
-        isFreeAgentActivationRequiredMetadata(displayError.metadata);
-      if (freeAgentGateRefused) {
-        // A stale tab sent Ask after the gate closed; fresh status shows the
-        // persistent setup notice.
-        freeAgentActivationRef.current.refresh?.();
-      }
       const termsGateRefused =
         displayError instanceof ChatSDKError &&
         isTermsAcceptanceRequiredMetadata(displayError.metadata);
@@ -1846,7 +1791,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         window.dispatchEvent(new Event(TERMS_ACCEPTANCE_REQUIRED_EVENT));
       }
       const pendingAdmission = messageAdmissionRef.current;
-      const accountGateRefused = freeAgentGateRefused || termsGateRefused;
       const admissionPending =
         pendingAdmission?.chatId === chatId && !pendingAdmission.accepted;
       // A definite HTTP refusal proves the request was not admitted.
@@ -1855,9 +1799,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       if (
         admissionPending &&
         // Other Ask failures keep their existing in-thread error handling.
-        (pendingAdmission.kind === "goal" || accountGateRefused)
+        (pendingAdmission.kind === "goal" || termsGateRefused)
       ) {
-        pendingAdmission.accountGateRefused = accountGateRefused;
+        pendingAdmission.termsGateRefused = termsGateRefused;
         // Keep the structured refusal so the composer can offer the selector.
         pendingAdmission.error = isGoalWorkspaceSelectionRefusal(displayError)
           ? displayError
@@ -1997,7 +1941,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         if (!accepted) {
           // Only a gate refusal keeps an Ask draft; other Ask outcomes (stop,
           // limits, provider errors) keep their existing handling.
-          if (kind === "ask" && !pending.accountGateRefused) return;
+          if (kind === "ask" && !pending.termsGateRefused) return;
           if (pending.aborted)
             throw new DOMException("Goal submission stopped", "AbortError");
           throw pending.error ?? new Error(wording.failed);
@@ -2007,7 +1951,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         // exact message was admitted, a consumer error cannot undo that send.
         if (accepted) return;
         // Pre-send Ask failures (such as a disabled computer) report directly.
-        if (kind === "ask" && !pending.accountGateRefused) throw error;
+        if (kind === "ask" && !pending.termsGateRefused) throw error;
         const stopped =
           pending.stopped ||
           (hasManuallyStoppedRef.current && activeChatIdRef.current === chatId);
@@ -2083,11 +2027,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     },
     [regenerateUnchecked, computerSendDisabledReasonRef],
   );
-  // Gate-eligible free Ask regeneration: the server deletes the old answer
-  // only after admission. `onAdmitted` runs synchronously at HTTP OK, before
-  // the SDK reads the response. Resolves "admitted", "refused" (definite HTTP
-  // refusal, nothing deleted) or "settled" (outcome unknown); rejects on a
-  // gate refusal. Other failures keep the existing in-thread handling.
+  // Free Ask keeps the old answer in storage until the replacement saves.
+  // `onAdmitted` runs synchronously at HTTP OK, before the SDK
+  // reads the response. Resolves "admitted", "refused" (definite HTTP refusal,
+  // nothing deleted) or "settled" (outcome unknown); rejects on a Terms
+  // refusal. Other failures keep the existing in-thread handling.
   const regenerateAdmitted = useCallback(
     async ({
       body,
@@ -2128,7 +2072,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
         // Only the serializable body reaches the SDK and the request.
         await Promise.race([regenerate({ body }), admitted]);
         if (pending.accepted) return "admitted";
-        if (!pending.accountGateRefused)
+        if (!pending.termsGateRefused)
           return pending.rejected ? "refused" : "settled";
         if (isChatMountedRef.current && activeChatIdRef.current === chatId)
           clearError?.();
@@ -3271,12 +3215,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     hasLoadedCurrentChat,
     storedAgentApprovalRequest,
   ]);
-  // Gate entry during a durable run defers the queue fence until that run
-  // ends. An explicit submit or Send now cancels it.
-  const activationQueueFencePendingRef = useRef(false);
-  const releaseActivationQueueFence = useCallback(() => {
-    activationQueueFencePendingRef.current = false;
-  }, []);
 
   // Matches ComputerSidebar's decision to render tabbed Computer.
   const computerTabsEnabled = useWorkspaceFilesEnabled(chatId);
@@ -3334,7 +3272,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       dispatchStreaming({ type: "RESET_ON_FINISH" });
     },
     resetAutoContinueCount,
-    onExplicitSend: releaseActivationQueueFence,
     sendDisabledReason: computerSendDisabledReason,
     agentComputerSendDisabledReason: agentConnectionSendDisabledReason,
     pendingUserWait,
@@ -3344,26 +3281,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       isAuthenticated: isConvexAuthenticated,
     },
   });
-
-  // Entering the free Agent activation gate fences automatic queue delivery,
-  // so connecting a computer never releases a queued message as Agent. Set
-  // once per gate entry/chat; explicit submit and Send now clear the fence.
-  // A durable run already in progress keeps running; its fence is applied
-  // once, when that run ends.
-  useLayoutEffect(() => {
-    activationQueueFencePendingRef.current = false;
-    if (!freeAgentGateActive) return;
-    if (cancellationTriggerRunRef.current)
-      activationQueueFencePendingRef.current = true;
-    else hasManuallyStoppedRef.current = true;
-  }, [freeAgentGateActive, chatId, cancellationTriggerRunRef]);
-  // Runs before the queue effect below, so the fence lands in the same commit
-  // in which the run clears.
-  useLayoutEffect(() => {
-    if (!activationQueueFencePendingRef.current || activeDurableRunId) return;
-    activationQueueFencePendingRef.current = false;
-    hasManuallyStoppedRef.current = true;
-  }, [activeDurableRunId]);
 
   // One-click Send for a prepared retest request a schedule posted. The
   // context value stays stable so posted cards do not re-render with the chat.
@@ -3666,10 +3583,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           chatModeRef.current === "ask" &&
           subscriptionRef.current === "free"
         ) {
-          // Status can lag the third reply or a flag change, so the activation
-          // gate may refuse any free Ask. Retire the item only at real
-          // admission; otherwise keep it and hold automatic delivery for an
-          // explicit send.
+          // The server can refuse a free Ask before it is saved. Retire the
+          // item only at real admission; otherwise keep it and hold automatic
+          // delivery for an explicit send.
           let admitted = false;
           void sendAdmittedMessage(
             {
@@ -4172,7 +4088,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       />
       <ForkAutoSendEffect
         sendDisabledReason={computerSendDisabledReason}
-        activationGated={freeAgentGateActive === true}
         key={`fork-auto-send:${chatId}`}
         chatId={chatId}
         status={status}

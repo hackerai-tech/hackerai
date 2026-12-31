@@ -26,13 +26,10 @@ import { ensureTeamSeat } from "@/lib/billing/team-seat-admission";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
 import {
-  enforceFreeAgentActivationAskAdmission,
-  evaluateFreeAgentActivation,
   isFinalAssistantSaveReceipt,
   parseDeferredRegenerateAssistantIds,
-  persistThenRecordFreeAgentAskResponse,
-  type FreeAgentActivationEnrollment,
-} from "@/lib/activation/free-agent-activation.server";
+  persistAskResponse,
+} from "./ask-regeneration";
 import {
   appendProviderEmptyResponseFailure,
   getProviderOutputDiagnostics,
@@ -469,21 +466,12 @@ export const createChatHandler = () => {
           },
         );
       }
-      let freeAgentActivation: FreeAgentActivationEnrollment | undefined;
       if (subscription === "free") {
         const lock = await acquireFreeRunConcurrencyLock(
           freeUsageSubject,
           FREE_RUN_LOCK_TTL_SECONDS,
         );
         releaseFreeRunLock = lock.release;
-        // Under the run lock and before quota or provider work, so parallel
-        // tabs cannot pass the introduction limit. This route is Ask-only.
-        freeAgentActivation = await evaluateFreeAgentActivation({
-          request: req,
-          identity,
-          posthog: (posthog ??= PostHogClient()),
-        });
-        await enforceFreeAgentActivationAskAdmission(freeAgentActivation);
       }
       const userLocation = geolocation(req);
       const { triggerRegion: executionRegion } =
@@ -901,8 +889,8 @@ export const createChatHandler = () => {
 
       chatLogger.getBuilder().setAssistantId(assistantMessageId);
 
-      // A potentially gated free Ask regeneration keeps the old answer saved
-      // through setup, generation, cancellation and persistence failures.
+      // Free Ask keeps the saved answer through setup, generation,
+      // cancellation and persistence failures.
       // Here, after every admission/preflight check, only verify (read-only)
       // that the owned trailing chain is exactly the one being replaced; the
       // old chain is deleted only after the replacement is durably saved.
@@ -1591,9 +1579,6 @@ export const createChatHandler = () => {
                 await reportIncompleteAskUsageCost?.("settlement");
                 throw error;
               }
-              // The free run lock is released by each caller's finally, after
-              // the final assistant save and activation counting, so another
-              // tab cannot pass Ask admission before this response is counted.
             };
 
             const backgroundStreamWork = new Set<Promise<void>>();
@@ -2655,8 +2640,7 @@ export const createChatHandler = () => {
                                   );
 
                                   // Only save NEW assistant messages from retry (skip already-saved user messages)
-                                  await persistThenRecordFreeAgentAskResponse({
-                                    enrollment: freeAgentActivation,
+                                  await persistAskResponse({
                                     mode,
                                     succeeded:
                                       outcome === "success" &&
@@ -3231,8 +3215,7 @@ export const createChatHandler = () => {
 
                       // Save messages (either full save or just append extraFileIds)
                       stepStart = beginStep("save_messages");
-                      await persistThenRecordFreeAgentAskResponse({
-                        enrollment: freeAgentActivation,
+                      await persistAskResponse({
                         mode,
                         succeeded:
                           outcome === "success" &&

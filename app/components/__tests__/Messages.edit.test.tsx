@@ -482,55 +482,45 @@ describe("Messages virtualized row invalidation", () => {
     log.mockRestore();
   });
 
-  it.each([
-    [
-      "FreeAskEditBlockedError",
-      "Send this revision as a new message to keep your saved answer.",
-    ],
-    [
-      "EditSessionLoadingError",
-      "Your session is still loading. Please try again in a moment.",
-    ],
-  ])(
-    "keeps the editor open with the specific instruction for %s",
-    async (name, message) => {
-      const blocked = new Error(message);
-      blocked.name = name;
-      const onEditMessage = jest.fn().mockRejectedValue(blocked);
-      const toastInfo = jest.spyOn(toast, "info");
-      const toastError = jest.spyOn(toast, "error");
-      render(
-        <DataStreamProvider>
-          <Messages
-            chatId="chat-1"
-            messages={messages}
-            setMessages={jest.fn()}
-            onRegenerate={jest.fn()}
-            onRetry={jest.fn()}
-            onEditMessage={onEditMessage}
-            status="ready"
-            error={null}
-            scrollRef={createRef<HTMLElement>()}
-            contentRef={createRef<HTMLElement>()}
-            isMobile
-          />
-        </DataStreamProvider>,
-      );
-      fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
-      await act(async () => {
-        fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
-      });
+  it("keeps the editor open while the session is loading", async () => {
+    const message =
+      "Your session is still loading. Please try again in a moment.";
+    const blocked = new Error(message);
+    blocked.name = "EditSessionLoadingError";
+    const onEditMessage = jest.fn().mockRejectedValue(blocked);
+    const toastInfo = jest.spyOn(toast, "info");
+    const toastError = jest.spyOn(toast, "error");
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={messages}
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={onEditMessage}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+          isMobile
+        />
+      </DataStreamProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+    });
 
-      // The editor (and its buffer) stays mounted; no generic retry message.
-      expect(screen.getByTestId("message-editor")).toHaveTextContent(
-        "Editing user-1",
-      );
-      expect(toastInfo).toHaveBeenCalledWith(message);
-      expect(toastError).not.toHaveBeenCalled();
-      toastInfo.mockRestore();
-      toastError.mockRestore();
-    },
-  );
+    // The editor (and its buffer) stays mounted; no generic retry message.
+    expect(screen.getByTestId("message-editor")).toHaveTextContent(
+      "Editing user-1",
+    );
+    expect(toastInfo).toHaveBeenCalledWith(message);
+    expect(toastError).not.toHaveBeenCalled();
+    toastInfo.mockRestore();
+    toastError.mockRestore();
+  });
 
   it("invalidates the virtualized row when editing starts", () => {
     render(
