@@ -871,6 +871,34 @@ describe("subscription pause lifecycle", () => {
     expect(rows[0].resume_claimed_at).toBeUndefined();
   });
 
+  it("does not retire a future-dated pause for a suspended user before resume_at is due", async () => {
+    const { claimResume } = await import("../subscriptionPauses");
+    const rows = [
+      pauseRow({
+        status: "paused",
+        resume_at: 10_000,
+        resume_claimed_at: undefined,
+      }),
+    ];
+    const db = buildDb(rows);
+    mockHasActiveBillingSuspension.mockResolvedValue(true);
+    try {
+      await expect(
+        (claimResume as any).handler(
+          { db },
+          { serviceKey: "k", pauseId: "pause_1", now: 5_000, maxAttempts: 3 },
+        ),
+      ).resolves.toBeNull();
+      expect(mockHasActiveBillingSuspension).not.toHaveBeenCalled();
+      expect(rows[0]).toMatchObject({
+        status: "paused",
+        resume_at: 10_000,
+      });
+    } finally {
+      mockHasActiveBillingSuspension.mockResolvedValue(false);
+    }
+  });
+
   it("defers a suspended pause with a live saved-card create key instead of retiring it early", async () => {
     const { claimResume } = await import("../subscriptionPauses");
     const rows = [
