@@ -75,3 +75,38 @@ it("locks Save and ignores duplicate submissions while an edit save is in flight
 
   expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
 });
+
+it("lets the user leave a stalled save without allowing a second one", async () => {
+  jest.useFakeTimers();
+  try {
+    // A save waiting on a lost connection never settles.
+    const onSave = jest.fn(() => new Promise<void>(() => {}));
+    const onCancel = jest.fn();
+    render(
+      <MessageEditor
+        initialContent="Original prompt"
+        onSave={onSave}
+        onCancel={onCancel}
+      />,
+    );
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    });
+    const cancel = screen.getByRole("button", { name: "Cancel" });
+    expect(cancel).toBeDisabled();
+
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(10_000);
+    });
+    fireEvent.keyDown(screen.getByRole("textbox"), {
+      key: "Enter",
+      ctrlKey: true,
+    });
+    expect(onSave).toHaveBeenCalledTimes(1);
+    fireEvent.click(cancel);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+  } finally {
+    jest.useRealTimers();
+  }
+});

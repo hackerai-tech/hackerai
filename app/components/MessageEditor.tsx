@@ -16,6 +16,9 @@ export interface EditableFile {
   url?: string;
 }
 
+// A save can wait on a lost connection for as long as it is down.
+const SLOW_SAVE_MS = 10_000;
+
 interface MessageEditorProps {
   initialContent: string;
   initialFiles?: EditableFile[];
@@ -35,6 +38,7 @@ export const MessageEditor = ({
   const [content, setContent] = useState(initialContent);
   const [files, setFiles] = useState<EditableFile[]>(initialFiles);
   const [isSaving, setIsSaving] = useState(false);
+  const [isCancelLocked, setIsCancelLocked] = useState(false);
   const savingRef = useRef(false);
   const mountedRef = useRef(true);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -64,6 +68,12 @@ export const MessageEditor = ({
 
     savingRef.current = true;
     setIsSaving(true);
+    setIsCancelLocked(true);
+    // Never trap the user in a stalled save. Save stays locked until it settles.
+    const unlockCancel = setTimeout(
+      () => setIsCancelLocked(false),
+      SLOW_SAVE_MS,
+    );
     try {
       // Check token limit for edited content based on user plan
       const maxTokens = getMaxTokensForSubscription(subscription);
@@ -84,9 +94,11 @@ export const MessageEditor = ({
       const remainingFileIds = files.map((f) => f.fileId);
       await onSave(trimmedContent, remainingFileIds);
     } finally {
+      clearTimeout(unlockCancel);
       savingRef.current = false;
       if (mountedRef.current) {
         setIsSaving(false);
+        setIsCancelLocked(false);
       }
     }
   };
@@ -105,8 +117,8 @@ export const MessageEditor = ({
     // Keys that confirm or dismiss an IME candidate must not cancel the edit.
     if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Escape") {
-      if (savingRef.current) return;
       e.preventDefault();
+      if (savingRef.current) return;
       onCancel();
     } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
       e.preventDefault();
@@ -168,6 +180,7 @@ export const MessageEditor = ({
                 <Button
                   type="button"
                   onClick={() => handleRemoveFile(file.fileId)}
+                  disabled={isSaving}
                   variant="secondary"
                   size="sm"
                   className="transition-colors flex h-6 w-6 items-center justify-center rounded-full border-[rgba(0,0,0,0.1)] bg-black text-white dark:border-[rgba(255,255,255,0.1)] dark:bg-white dark:text-black p-0"
@@ -187,8 +200,9 @@ export const MessageEditor = ({
         value={content}
         onChange={(e) => setContent(e.target.value)}
         onKeyDown={handleKeyDown}
-        disabled={isSaving}
-        className="w-full p-3 text-foreground rounded-md resize-none focus:outline-none disabled:opacity-60"
+        // Unlike disabled, this keeps keyboard focus when a save is refused.
+        readOnly={isSaving}
+        className="w-full p-3 text-foreground rounded-md resize-none focus:outline-none read-only:opacity-60"
         minRows={2}
         maxRows={10}
         placeholder={
@@ -200,7 +214,7 @@ export const MessageEditor = ({
           variant="outline"
           size="sm"
           onClick={onCancel}
-          disabled={isSaving}
+          disabled={isCancelLocked}
         >
           Cancel
         </Button>
