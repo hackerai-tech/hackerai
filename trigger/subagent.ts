@@ -1501,65 +1501,60 @@ export const subagentTask = task({
                   userId: row.user_id,
                 });
             }
-            const attachSandboxId =
-              validParentRunSandbox?.sandboxId ??
-              chatIsolatedTaskNetwork?.activeSandboxId;
-            const attachTaskKey =
-              validParentRunSandbox?.taskKey ??
-              chatIsolatedTaskNetwork?.taskKey;
-            const attachMode =
-              validParentRunSandbox?.mode ??
-              (chatIsolatedTaskNetwork &&
-              chatIsolatedTaskNetwork.policy.mode !== "workspace_default"
-                ? chatIsolatedTaskNetwork.policy.mode
-                : undefined);
-            const attachRegion =
-              validParentRunSandbox?.region ??
-              chatIsolatedTaskNetwork?.activeSandboxRegion ??
-              triggerRegion;
-
             let subagentIsolatedController:
               IsolatedTaskSandboxManager | undefined;
-            const attachedIsolatedManager =
-              attachSandboxId && attachTaskKey
-                ? new AttachedIsolatedTaskSandboxManager({
-                    sandboxId: attachSandboxId,
-                    userId: row.user_id,
-                    taskKey: attachTaskKey,
-                    mode: attachMode,
-                    region: attachRegion,
-                    signal: activeAbort.signal,
-                  })
-                : chatIsolatedTaskNetwork &&
-                    chatIsolatedTaskNetwork.policy.mode !== "workspace_default"
-                  ? (() => {
-                      subagentIsolatedController =
-                        new IsolatedTaskSandboxManager({
-                          userId: row.user_id,
-                          chatId: row.chat_id,
-                          runId: row.parent_trigger_run_id ?? ctx.run.id,
-                          taskKey: chatIsolatedTaskNetwork.taskKey,
-                          policy: {
-                            mode: chatIsolatedTaskNetwork.policy.mode,
-                            allow: chatIsolatedTaskNetwork.policy.allow,
-                          },
-                          workspacePolicy:
-                            chatIsolatedTaskNetwork.workspacePolicySnapshot,
-                          initialApprovedDestinations:
-                            chatIsolatedTaskNetwork.approvedDestinations,
-                          initialDeniedDestinations:
-                            chatIsolatedTaskNetwork.deniedDestinations,
-                          triggerRegion,
-                          subscription: row.subscription,
-                          signal: activeAbort.signal,
-                        });
-                      releaseSubagentIsolatedTaskSandbox = () =>
-                        subagentIsolatedController!
-                          .releaseIdle()
-                          .catch(() => undefined);
-                      return subagentIsolatedController.sandboxManager;
-                    })()
-                  : undefined;
+            // Attach read-only only when the parent run itself already owns a
+            // verified live sandbox. When the parent has not acquired one yet
+            // (first action is a subagent, or returning after the 7-day paused
+            // retention expired), use IsolatedTaskSandboxManager seeded with
+            // any persisted chat sandbox ID so it reconnects if alive or
+            // provisions and persists a fresh isolated VM if expired.
+            const attachedIsolatedManager = validParentRunSandbox
+              ? new AttachedIsolatedTaskSandboxManager({
+                  sandboxId: validParentRunSandbox.sandboxId,
+                  userId: row.user_id,
+                  taskKey: validParentRunSandbox.taskKey,
+                  mode: validParentRunSandbox.mode,
+                  region: validParentRunSandbox.region ?? triggerRegion,
+                  signal: activeAbort.signal,
+                })
+              : chatIsolatedTaskNetwork &&
+                  chatIsolatedTaskNetwork.policy.mode !== "workspace_default"
+                ? (() => {
+                    subagentIsolatedController = new IsolatedTaskSandboxManager(
+                      {
+                        userId: row.user_id,
+                        chatId: row.chat_id,
+                        runId: ctx.run.id,
+                        taskKey: chatIsolatedTaskNetwork.taskKey,
+                        policy: {
+                          mode: chatIsolatedTaskNetwork.policy.mode,
+                          allow: chatIsolatedTaskNetwork.policy.allow,
+                        },
+                        workspacePolicy:
+                          chatIsolatedTaskNetwork.workspacePolicySnapshot,
+                        initialApprovedDestinations:
+                          chatIsolatedTaskNetwork.approvedDestinations,
+                        initialDeniedDestinations:
+                          chatIsolatedTaskNetwork.deniedDestinations,
+                        initialSandboxId:
+                          chatIsolatedTaskNetwork.activeSandboxId,
+                        initialSandboxCluster:
+                          chatIsolatedTaskNetwork.activeSandboxCluster,
+                        initialSandboxRegion:
+                          chatIsolatedTaskNetwork.activeSandboxRegion,
+                        triggerRegion,
+                        subscription: row.subscription,
+                        signal: activeAbort.signal,
+                      },
+                    );
+                    releaseSubagentIsolatedTaskSandbox = () =>
+                      subagentIsolatedController!
+                        .releaseIdle({ skipIdleLeaseShorten: true })
+                        .catch(() => undefined);
+                    return subagentIsolatedController.sandboxManager;
+                  })()
+                : undefined;
             const disableSubagentWebTools = chatIsolatedTaskNetwork
               ? shouldDisableServerWebToolsForTaskPolicy(
                   chatIsolatedTaskNetwork.policy,

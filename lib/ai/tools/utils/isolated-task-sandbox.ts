@@ -170,7 +170,7 @@ export type IsolatedTaskNetworkController = {
    * files persist across messages in the same chat. Unverified or quarantined
    * sandboxes are still hard-killed.
    */
-  releaseIdle: () => Promise<void>;
+  releaseIdle: (options?: { skipIdleLeaseShorten?: boolean }) => Promise<void>;
   /** Hard-kill the isolated task sandbox and clear its persisted/run mappings. */
   cleanup: () => Promise<void>;
   /** Compute billable runtime/cost of this isolated task VM. */
@@ -618,18 +618,52 @@ export class IsolatedTaskSandboxManager
     return acquisition;
   }
 
+  private async adoptLatestPersistedSandboxFromStore(): Promise<void> {
+    const latestState = await readChatTaskNetworkStateStrict(this.chatId).catch(
+      () => null,
+    );
+    if (
+      latestState &&
+      latestState.userId === this.userId &&
+      latestState.activeSandboxId &&
+      latestState.activeSandboxId !== this.persistedSandboxId
+    ) {
+      this.persistedSandboxId = latestState.activeSandboxId;
+      this.persistedSandboxCluster = latestState.activeSandboxCluster ?? null;
+      this.persistedSandboxRegion = latestState.activeSandboxRegion;
+    }
+  }
+
   private async acquireAndVerifyIsolatedSandbox(): Promise<{
     sandbox: AnySandbox;
   }> {
     let expiredPriorSandbox = false;
+    // Re-read Redis before reconnecting or creating so a parent run (or later
+    // sibling subagent) adopts a sandbox created and persisted by a subagent
+    // earlier in the same turn instead of spinning up a second isolated VM.
+    await this.adoptLatestPersistedSandboxFromStore();
     if (this.persistedSandboxId) {
-      const reconnected = await this.reconnectAndVerifyIsolatedSandbox(
-        this.persistedSandboxId,
-      );
+      const triedSandboxId = this.persistedSandboxId;
+      const reconnected =
+        await this.reconnectAndVerifyIsolatedSandbox(triedSandboxId);
       if (reconnected) {
         return reconnected;
       }
       expiredPriorSandbox = true;
+      // If another concurrent worker replaced the expired sandbox while our
+      // reconnect checked it, adopt and reconnect to the replacement.
+      await this.adoptLatestPersistedSandboxFromStore();
+      if (
+        this.persistedSandboxId &&
+        this.persistedSandboxId !== triedSandboxId
+      ) {
+        const replacement = await this.reconnectAndVerifyIsolatedSandbox(
+          this.persistedSandboxId,
+        );
+        if (replacement) {
+          return replacement;
+        }
+      }
     }
     return this.createAndVerifyIsolatedSandbox(expiredPriorSandbox);
   }
@@ -651,6 +685,7 @@ export class IsolatedTaskSandboxManager
         chatId: this.chatId,
         userId: this.userId,
         sandboxId: null,
+        expectedCurrentSandboxId: sandboxId,
       }).catch(() => undefined);
     };
 
@@ -1550,7 +1585,9 @@ export class IsolatedTaskSandboxManager
     };
   }
 
-  async releaseIdle(): Promise<void> {
+  async releaseIdle(options?: {
+    skipIdleLeaseShorten?: boolean;
+  }): Promise<void> {
     this.closed = true;
     this.stopHeartbeat();
     if (this.pending) {
@@ -1570,9 +1607,11 @@ export class IsolatedTaskSandboxManager
     const killer = this.options.killSandbox ?? defaultKillSandbox;
     if (active && activeCluster) {
       if (wasVerified && this.sandboxPersistedToChatState) {
-        await releaseE2BSandboxIdleLeaseBestEffort(active).catch(
-          () => undefined,
-        );
+        if (!options?.skipIdleLeaseShorten) {
+          await releaseE2BSandboxIdleLeaseBestEffort(active).catch(
+            () => undefined,
+          );
+        }
       } else {
         if (this.persistedSandboxId === active.sandboxId) {
           this.persistedSandboxId = null;
@@ -1585,6 +1624,7 @@ export class IsolatedTaskSandboxManager
           userId: this.userId,
           sandboxId: null,
           verified: false,
+          expectedCurrentSandboxId: active.sandboxId,
         }).catch(() => undefined);
         await killer(active, activeCluster).catch(() => undefined);
       }

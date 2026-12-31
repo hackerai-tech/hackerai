@@ -320,6 +320,8 @@ export async function updateChatTaskNetworkActiveSandbox(args: {
   cluster?: E2BCluster;
   region?: TriggerRunRegion;
   verified?: boolean;
+  /** When clearing a stale ID, only clear if Redis still holds this exact ID. */
+  expectedCurrentSandboxId?: string;
   nowMs?: number;
 }): Promise<StoredChatTaskNetworkState | null> {
   const redis = createRedisClient();
@@ -330,6 +332,9 @@ export async function updateChatTaskNetworkActiveSandbox(args: {
      if not raw then return nil end
      local ok, state = pcall(cjson.decode, raw)
      if not ok or type(state) ~= 'table' or state.userId ~= ARGV[1] then
+       return nil
+     end
+     if ARGV[7] ~= '' and state.activeSandboxId ~= ARGV[7] then
        return nil
      end
      local function encode_array(v)
@@ -377,6 +382,7 @@ export async function updateChatTaskNetworkActiveSandbox(args: {
       args.sandboxId ? (args.region ?? "") : "",
       args.verified === undefined ? "" : String(args.verified),
       String(nowMs),
+      args.expectedCurrentSandboxId ?? "",
     ],
   );
   if (!raw) return null;

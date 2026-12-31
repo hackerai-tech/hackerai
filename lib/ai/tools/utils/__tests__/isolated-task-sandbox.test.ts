@@ -95,6 +95,7 @@ function createFakeRedis() {
         if (!raw) return null;
         const state = JSON.parse(raw);
         if (state.userId !== args[0]) return null;
+        if (args[6] && state.activeSandboxId !== args[6]) return null;
         if (args[1]) {
           state.activeSandboxId = args[1];
           if (args[2]) state.activeSandboxCluster = args[2];
@@ -1275,5 +1276,197 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     expect(fakeRedis.kv.has("cloud_task_network:v1:chat:chat-bulk-2")).toBe(
       false,
     );
+  });
+
+  test("parent adopts sandbox created first by a subagent and recovers when a subagent replaces a 7-day expired sandbox", async () => {
+    const fakeRedis = createFakeRedis();
+    (createRedisClient as jest.Mock).mockReturnValue(fakeRedis);
+
+    // Case 1: Fresh isolated chat where subagent acts first, then parent runs a tool.
+    fakeRedis.kv.set(
+      "cloud_task_network:v1:chat:chat-sub-first",
+      JSON.stringify({
+        userId: "user-sub-first",
+        chatId: "chat-sub-first",
+        taskKey: "tn_subfirstsubfirst11111111",
+        policy: { mode: "offline", allow: [] },
+        workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+        approvedDestinations: [],
+        deniedDestinations: [],
+        explicitSelection: true,
+        locked: true,
+        verified: false,
+        updatedAtMs: Date.now(),
+      }),
+    );
+
+    const subMetadata = {
+      purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+      taskUserID: "user-sub-first",
+      taskId: "tn_subfirstsubfirst11111111",
+      chatId: "chat-sub-first",
+    };
+    const offlineNet = {
+      allowOut: [],
+      denyOut: ["0.0.0.0/0"],
+      rules: {},
+    };
+    const subSetTimeout = jest.fn(async () => {});
+    const subHandle = {
+      sandboxId: "sbx-created-by-subagent",
+      getInfo: jest.fn(async () => ({
+        sandboxId: "sbx-created-by-subagent",
+        state: "running",
+        metadata: subMetadata,
+        network: offlineNet,
+      })),
+      updateNetwork: jest.fn(async () => {}),
+      setTimeout: subSetTimeout,
+      kill: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+
+    // Parent controller is initialized at run start before any sandbox exists.
+    const parentCreate = jest.fn(async () => {
+      throw new Error(
+        "Parent must reconnect to the subagent sandbox instead of creating a second one",
+      );
+    });
+    const parentConnect = jest.fn(async (id: string) => {
+      expect(id).toBe("sbx-created-by-subagent");
+      return subHandle;
+    });
+    const parentGetInfo = jest.fn(async (id: string) => {
+      expect(id).toBe("sbx-created-by-subagent");
+      return {
+        sandboxId: id,
+        state: "running" as const,
+        metadata: subMetadata,
+        network: offlineNet,
+      };
+    });
+
+    const parentMgr = new IsolatedTaskSandboxManager({
+      userId: "user-sub-first",
+      chatId: "chat-sub-first",
+      runId: "run-parent-1",
+      taskKey: "tn_subfirstsubfirst11111111",
+      policy: { mode: "offline", allow: [] },
+      getSandboxInfo: parentGetInfo as any,
+      connectSandbox: parentConnect,
+      createSandbox: parentCreate,
+    });
+
+    // Subagent acts first, creates sbx-created-by-subagent, and detaches without shortening idle timeout.
+    const subagentMgr = new IsolatedTaskSandboxManager({
+      userId: "user-sub-first",
+      chatId: "chat-sub-first",
+      runId: "run-subagent-1",
+      taskKey: "tn_subfirstsubfirst11111111",
+      policy: { mode: "offline", allow: [] },
+      createSandbox: async () => subHandle,
+    });
+    const fromSub = await subagentMgr.getSandbox();
+    expect(fromSub.sandbox.sandboxId).toBe("sbx-created-by-subagent");
+    await subagentMgr.releaseIdle({ skipIdleLeaseShorten: true });
+    expect(subSetTimeout).not.toHaveBeenCalledWith(
+      E2B_SANDBOX_IDLE_RELEASE_TIMEOUT_MS,
+    );
+
+    // Parent now runs a tool -> re-reads Redis and adopts the subagent's sandbox.
+    const fromParent = await parentMgr.getSandbox();
+    expect(fromParent.sandbox.sandboxId).toBe("sbx-created-by-subagent");
+    expect(parentCreate).not.toHaveBeenCalled();
+    expect(parentConnect).toHaveBeenCalledTimes(1);
+    await parentMgr.releaseIdle();
+
+    // Case 2: Returning after 7 days (expired sandbox) when subagent acts first.
+    fakeRedis.kv.set(
+      "cloud_task_network:v1:chat:chat-sub-expired",
+      JSON.stringify({
+        userId: "user-sub-exp",
+        chatId: "chat-sub-expired",
+        taskKey: "tn_subexpsubexpsubexp11111",
+        policy: { mode: "offline", allow: [] },
+        workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+        approvedDestinations: [],
+        deniedDestinations: [],
+        explicitSelection: true,
+        locked: true,
+        verified: true,
+        activeSandboxId: "sbx-expired-7d",
+        activeSandboxCluster: "us",
+        updatedAtMs: Date.now() - 8 * 24 * 60 * 60 * 1000,
+      }),
+    );
+
+    const expMetadata = {
+      purpose: ISOLATED_CLOUD_TASK_SANDBOX_PURPOSE,
+      taskUserID: "user-sub-exp",
+      taskId: "tn_subexpsubexpsubexp11111",
+      chatId: "chat-sub-expired",
+    };
+    const rebornHandle = {
+      sandboxId: "sbx-reborn-by-subagent",
+      getInfo: jest.fn(async () => ({
+        sandboxId: "sbx-reborn-by-subagent",
+        state: "running",
+        metadata: expMetadata,
+        network: offlineNet,
+      })),
+      updateNetwork: jest.fn(async () => {}),
+      setTimeout: jest.fn(async () => {}),
+      kill: jest.fn(async () => {}),
+    } as unknown as Sandbox;
+
+    // Both parent and subagent start seeded with the expired ID.
+    const parentAfter7d = new IsolatedTaskSandboxManager({
+      userId: "user-sub-exp",
+      chatId: "chat-sub-expired",
+      runId: "run-parent-7d",
+      taskKey: "tn_subexpsubexpsubexp11111",
+      policy: { mode: "offline", allow: [] },
+      initialSandboxId: "sbx-expired-7d",
+      initialSandboxCluster: "us",
+      getSandboxInfo: async (id) => {
+        expect(id).toBe("sbx-reborn-by-subagent");
+        return {
+          sandboxId: id,
+          state: "running" as const,
+          metadata: expMetadata,
+          network: offlineNet,
+        } as any;
+      },
+      connectSandbox: async (id) => {
+        expect(id).toBe("sbx-reborn-by-subagent");
+        return rebornHandle;
+      },
+      createSandbox: async () => {
+        throw new Error(
+          "Parent must adopt the replacement sandbox instead of creating another one",
+        );
+      },
+    });
+
+    const subagentAfter7d = new IsolatedTaskSandboxManager({
+      userId: "user-sub-exp",
+      chatId: "chat-sub-expired",
+      runId: "run-subagent-7d",
+      taskKey: "tn_subexpsubexpsubexp11111",
+      policy: { mode: "offline", allow: [] },
+      initialSandboxId: "sbx-expired-7d",
+      initialSandboxCluster: "us",
+      getSandboxInfo: async () => {
+        throw Object.assign(new Error("Sandbox not found"), { status: 404 });
+      },
+      createSandbox: async () => rebornHandle,
+    });
+
+    const subRes = await subagentAfter7d.getSandbox();
+    expect(subRes.sandbox.sandboxId).toBe("sbx-reborn-by-subagent");
+    await subagentAfter7d.releaseIdle({ skipIdleLeaseShorten: true });
+
+    const parentRes = await parentAfter7d.getSandbox();
+    expect(parentRes.sandbox.sandboxId).toBe("sbx-reborn-by-subagent");
+    await parentAfter7d.releaseIdle();
   });
 });

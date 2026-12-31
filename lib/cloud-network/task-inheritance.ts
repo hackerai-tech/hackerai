@@ -24,7 +24,7 @@ import {
   type StoredChatTaskNetworkState,
 } from "./task-store";
 
-const MAX_BRANCH_INHERITANCE_DEPTH = 10;
+const MAX_BRANCH_INHERITANCE_DEPTH = 50;
 
 export type ResolvedServerTaskNetworkPayload = {
   taskKey: string;
@@ -129,11 +129,10 @@ export async function resolveOrInheritChatTaskNetworkState(args: {
     currentId = parentId;
   }
 
-  // Reached maxDepth while an ancestor still remained unresolved; fail closed
-  // rather than assuming default workspace policy.
-  throw new Error(
-    "Task network ancestry depth limit exceeded before resolving root chat",
-  );
+  // Reached maxDepth without finding an isolated ancestor policy. Return null
+  // rather than throwing so deeply-branched non-isolated paid Cloud chats keep
+  // working (including for accounts without per-task network controls).
+  return null;
 }
 
 /**

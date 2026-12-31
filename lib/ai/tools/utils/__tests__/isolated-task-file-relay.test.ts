@@ -19,6 +19,8 @@ jest.mock("@/lib/logger", () => ({
   },
 }));
 
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { generateS3UploadUrl } from "@/convex/s3Utils";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { uploadSandboxFileToConvex } from "../sandbox-file-uploader";
@@ -337,5 +339,237 @@ describe("Worker-side file relay for Offline and Restricted isolated Cloud sandb
     expect(result.failedCount).toBe(0);
     expect(receivedPayload).toBe(bodyStream);
     expect(receivedOpts?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  test("fails fast on a growing file during streaming worker relay and retries from a private snapshot over real HTTP", async () => {
+    const receivedBodies: Buffer[] = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        receivedBodies.push(Buffer.concat(chunks));
+        res.statusCode = 200;
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as AddressInfo).port;
+    const uploadUrl = `http://127.0.0.1:${port}/put-object`;
+
+    const initialPayload = "initial-16-bytes";
+    const finalSnapshotPayload =
+      "initial-16-bytes-plus-more-scan-output-lines\n";
+    let statCalls = 0;
+    let snapshotCleanedUp = false;
+    const snapshotDir = "/tmp/hackerai-upload-snapshot.abcdef1234567890";
+    const snapshotPath = `${snapshotDir}/scan.log`;
+
+    const commandsRun = jest.fn(async (cmd: string) => {
+      if (cmd.includes("stat")) {
+        statCalls += 1;
+        // First stat sees the smaller initial size; subsequent stats see the
+        // grown file and then settle so waitForSettledFileSize finishes quickly.
+        const size =
+          statCalls === 1 ? initialPayload.length : finalSnapshotPayload.length;
+        return { stdout: `${size}\n`, stderr: "", exitCode: 0 };
+      }
+      if (cmd.includes("hackerai-upload-snapshot.")) {
+        if (!cmd.includes("mkdir") && cmd.includes("rm -rf")) {
+          snapshotCleanedUp = true;
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        const dirMatch = cmd.match(/(hackerai-upload-snapshot\.[a-f0-9]+)/);
+        const dirName = dirMatch?.[1] ?? "hackerai-upload-snapshot.abcdef";
+        return {
+          stdout: `__HACKERAI_UPLOAD_SNAPSHOT__:${finalSnapshotPayload.length} /tmp/${dirName}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const filesRead = jest.fn(async (path: string) => {
+      if (path.includes("hackerai-upload-snapshot.")) {
+        return new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(finalSnapshotPayload));
+            controller.close();
+          },
+        });
+      }
+      // First read: file grew past the 16-byte signed Content-Length while streaming.
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("initial-16-b"));
+          controller.enqueue(
+            new TextEncoder().encode("ytes-and-extra-growing-bytes-past-limit"),
+          );
+          controller.close();
+        },
+      });
+    });
+
+    const sandbox = {
+      sandboxId: "sbx-offline-growing",
+      commands: { run: commandsRun },
+      files: { read: filesRead, write: jest.fn() },
+    } as any;
+    markE2BSandboxRequiresWorkerFileRelay(sandbox, true);
+
+    (generateS3UploadUrl as jest.Mock)
+      .mockResolvedValueOnce({
+        uploadUrl,
+        s3Key: "generated/scan-1.log",
+        storageLocation: { region: "us-east-1", bucket: "test-bucket" },
+      })
+      .mockResolvedValueOnce({
+        uploadUrl,
+        s3Key: "generated/scan-2.log",
+        storageLocation: { region: "us-east-1", bucket: "test-bucket" },
+      });
+
+    (getConvexClient as jest.Mock).mockReturnValue({
+      action: jest.fn(async () => ({
+        url: "https://files.example.test/scan.log",
+        fileId: "file_growing_ok",
+        tokens: 5,
+      })),
+    });
+
+    global.fetch = originalFetch;
+    const startedAt = Date.now();
+    try {
+      const uploaded = await uploadSandboxFileToConvex({
+        sandbox,
+        userId: "user-offline-growing",
+        fullPath: "/home/user/scan.log",
+        mediaType: "text/plain",
+      });
+
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(uploaded).toMatchObject({
+        fileId: "file_growing_ok",
+        name: "scan.log",
+        sizeBytes: finalSnapshotPayload.length,
+      });
+      expect(filesRead).toHaveBeenCalledTimes(2);
+      expect(filesRead.mock.calls[1][0]).toContain("hackerai-upload-snapshot.");
+      expect(receivedBodies.at(-1)?.toString("utf8")).toBe(
+        finalSnapshotPayload,
+      );
+      expect(snapshotCleanedUp).toBe(true);
+      expect(snapshotPath).toContain("scan.log");
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("fails fast on a shrinking file during streaming worker relay and retries from a private snapshot over real HTTP", async () => {
+    const receivedBodies: Buffer[] = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (chunk: Buffer) => chunks.push(chunk));
+      req.on("end", () => {
+        receivedBodies.push(Buffer.concat(chunks));
+        res.statusCode = 200;
+        res.end("ok");
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as AddressInfo).port;
+    const uploadUrl = `http://127.0.0.1:${port}/put-shrink`;
+
+    const shrunkPayload = "short-final\n";
+    let statCalls = 0;
+
+    const commandsRun = jest.fn(async (cmd: string) => {
+      if (cmd.includes("stat")) {
+        statCalls += 1;
+        return {
+          stdout: `${statCalls === 1 ? 64 : shrunkPayload.length}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      if (cmd.includes("hackerai-upload-snapshot.")) {
+        if (!cmd.includes("mkdir") && cmd.includes("rm -rf")) {
+          return { stdout: "", stderr: "", exitCode: 0 };
+        }
+        const dirMatch = cmd.match(/(hackerai-upload-snapshot\.[a-f0-9]+)/);
+        const dirName = dirMatch?.[1] ?? "hackerai-upload-snapshot.abcdef";
+        return {
+          stdout: `__HACKERAI_UPLOAD_SNAPSHOT__:${shrunkPayload.length} /tmp/${dirName}\n`,
+          stderr: "",
+          exitCode: 0,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const filesRead = jest.fn(async (path: string) => {
+      const text = path.includes("hackerai-upload-snapshot.")
+        ? shrunkPayload
+        : "short-body";
+      return new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode(text));
+          controller.close();
+        },
+      });
+    });
+
+    const sandbox = {
+      sandboxId: "sbx-offline-shrinking",
+      commands: { run: commandsRun },
+      files: { read: filesRead, write: jest.fn() },
+    } as any;
+    markE2BSandboxRequiresWorkerFileRelay(sandbox, true);
+
+    (generateS3UploadUrl as jest.Mock)
+      .mockResolvedValueOnce({
+        uploadUrl,
+        s3Key: "generated/shrink-1.log",
+        storageLocation: { region: "us-east-1", bucket: "test-bucket" },
+      })
+      .mockResolvedValueOnce({
+        uploadUrl,
+        s3Key: "generated/shrink-2.log",
+        storageLocation: { region: "us-east-1", bucket: "test-bucket" },
+      });
+
+    (getConvexClient as jest.Mock).mockReturnValue({
+      action: jest.fn(async () => ({
+        url: "https://files.example.test/shrink.log",
+        fileId: "file_shrinking_ok",
+        tokens: 2,
+      })),
+    });
+
+    global.fetch = originalFetch;
+    const startedAt = Date.now();
+    try {
+      const uploaded = await uploadSandboxFileToConvex({
+        sandbox,
+        userId: "user-offline-shrinking",
+        fullPath: "/home/user/shrink.log",
+        mediaType: "text/plain",
+      });
+
+      expect(Date.now() - startedAt).toBeLessThan(5_000);
+      expect(uploaded).toMatchObject({
+        fileId: "file_shrinking_ok",
+        sizeBytes: shrunkPayload.length,
+      });
+      expect(receivedBodies.at(-1)?.toString("utf8")).toBe(shrunkPayload);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

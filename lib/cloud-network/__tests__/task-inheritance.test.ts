@@ -222,7 +222,7 @@ describe("Per-task network inheritance across branches and server runs (HAC-361)
     ).rejects.toThrow(/disabled/i);
   });
 
-  test("propagates ancestry lookup failures, fails closed on maxDepth, and never overwrites concurrent child writes", async () => {
+  test("propagates ancestry lookup failures, returns null past maxDepth for non-isolated chats, inherits across 12+ branches, and never overwrites concurrent child writes", async () => {
     const redis = createFakeRedis();
     (createRedisClient as jest.Mock).mockReturnValue(redis);
 
@@ -237,20 +237,78 @@ describe("Per-task network inheritance across branches and server runs (HAC-361)
       }),
     ).rejects.toThrow("convex unavailable");
 
-    // 2. Exceeding maxDepth fails closed instead of returning null.
+    // 2. A 12-level branch chain with no isolated network setting returns null cleanly.
+    const normalChain: Record<
+      string,
+      { user_id: string; branched_from_chat_id?: string }
+    > = {
+      "normal-0": { user_id: "user-1" },
+    };
+    for (let i = 1; i <= 12; i += 1) {
+      normalChain[`normal-${i}`] = {
+        user_id: "user-1",
+        branched_from_chat_id: `normal-${i - 1}`,
+      };
+    }
+    (getChatById as jest.Mock).mockImplementation(
+      async ({ id }: { id: string }) => normalChain[id] ?? null,
+    );
+    expect(
+      await resolveOrInheritChatTaskNetworkState({
+        chatId: "normal-12",
+        userId: "user-1",
+      }),
+    ).toBeNull();
+
+    // 2b. Reaching maxDepth with no isolated ancestor returns null instead of breaking paid Cloud chats.
     (getChatById as jest.Mock).mockImplementation(
       async ({ id }: { id: string }) => ({
         user_id: "user-1",
         branched_from_chat_id: `${id}-parent`,
       }),
     );
-    await expect(
-      resolveOrInheritChatTaskNetworkState({
+    expect(
+      await resolveOrInheritChatTaskNetworkState({
         chatId: "chat-deep",
         userId: "user-1",
         maxDepth: 2,
       }),
-    ).rejects.toThrow(/depth limit exceeded/i);
+    ).toBeNull();
+
+    // 2c. A 12-level branch chain rooted at an Offline chat still inherits Offline.
+    await saveChatTaskNetworkState({
+      userId: "user-1",
+      chatId: "offline-root-0",
+      taskKey: "tn_offlineroot000000000000",
+      policy: { mode: "offline", allow: [] },
+      workspacePolicySnapshot: { mode: "unrestricted", allow: [] },
+      approvedDestinations: [],
+      deniedDestinations: [],
+      explicitSelection: true,
+      locked: true,
+      verified: true,
+      updatedAtMs: 1_000,
+    });
+    const offlineChain: Record<
+      string,
+      { user_id: string; branched_from_chat_id?: string }
+    > = {
+      "offline-root-0": { user_id: "user-1" },
+    };
+    for (let i = 1; i <= 12; i += 1) {
+      offlineChain[`offline-root-${i}`] = {
+        user_id: "user-1",
+        branched_from_chat_id: `offline-root-${i - 1}`,
+      };
+    }
+    (getChatById as jest.Mock).mockImplementation(
+      async ({ id }: { id: string }) => offlineChain[id] ?? null,
+    );
+    const deepInherited = await resolveOrInheritChatTaskNetworkState({
+      chatId: "offline-root-12",
+      userId: "user-1",
+    });
+    expect(deepInherited?.policy).toEqual({ mode: "offline", allow: [] });
 
     // 3. Concurrent write wins via NX so inheritance never erases a live activeSandboxId.
     await saveChatTaskNetworkState({

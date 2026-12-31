@@ -817,6 +817,18 @@ function isReadableByteStream(
   );
 }
 
+class WorkerRelayContentLengthMismatchError extends Error {
+  constructor(
+    readonly expectedBytes: number,
+    readonly observedBytes: number,
+  ) {
+    super(
+      `Worker relay stream length (${observedBytes} bytes) differed from signed Content-Length (${expectedBytes} bytes)`,
+    );
+    this.name = "WorkerRelayContentLengthMismatchError";
+  }
+}
+
 /**
  * Stream a file from an isolated E2B sandbox directly to the presigned S3 PUT
  * URL without buffering the full payload in worker memory (supports files up
@@ -850,6 +862,28 @@ async function uploadGeneratedFileViaWorkerRelay(args: {
     requestTimeoutMs: SANDBOX_UPLOAD_TIMEOUT_MS,
   });
 
+  const reportFailure = (
+    error: unknown,
+    extra?: Partial<GeneratedFileTransferAttemptFailure>,
+  ) => {
+    if (!args.onFailure) return;
+    try {
+      void Promise.resolve(
+        args.onFailure({
+          transfer_attempt_kind: "native",
+          sandbox_type: getSandboxLogFields(sandbox).sandbox_type,
+          transfer_exit_code: null,
+          ...getUploadFailureDiagnostics(uploadUrl, error),
+          ...extra,
+        }),
+      ).catch(() => {});
+    } catch {
+      // Ignore observer errors.
+    }
+  };
+
+  const uploadAbortController = new AbortController();
+  let lengthMismatchError: WorkerRelayContentLengthMismatchError | null = null;
   let body: BodyInit;
   let headers: Record<string, string>;
   let needsDuplex = false;
@@ -865,10 +899,35 @@ async function uploadGeneratedFileViaWorkerRelay(args: {
               assertSandboxFileSizeAllowed(fileName, streamedBytes);
             } catch (limitError) {
               controller.error(limitError);
+              uploadAbortController.abort(limitError);
             }
             return;
           }
+          if (streamedBytes > signedContentLength) {
+            // Fail fast instead of sending more bytes than the signed
+            // Content-Length (which stalls fetch until the 5-minute timeout),
+            // so the caller immediately retries from an immutable snapshot.
+            const mismatch = new WorkerRelayContentLengthMismatchError(
+              signedContentLength,
+              streamedBytes,
+            );
+            lengthMismatchError = mismatch;
+            controller.error(mismatch);
+            uploadAbortController.abort(mismatch);
+            return;
+          }
           controller.enqueue(chunk);
+        },
+        flush(controller) {
+          if (streamedBytes !== signedContentLength) {
+            const mismatch = new WorkerRelayContentLengthMismatchError(
+              signedContentLength,
+              streamedBytes,
+            );
+            lengthMismatchError = mismatch;
+            controller.error(mismatch);
+            uploadAbortController.abort(mismatch);
+          }
         },
       }),
     );
@@ -882,6 +941,18 @@ async function uploadGeneratedFileViaWorkerRelay(args: {
     // Fallback for test doubles returning raw Uint8Array without copying twice.
     const bytes = raw as Uint8Array;
     assertSandboxFileSizeAllowed(fileName, bytes.byteLength);
+    if (bytes.byteLength !== signedContentLength) {
+      const mismatch = new WorkerRelayContentLengthMismatchError(
+        signedContentLength,
+        bytes.byteLength,
+      );
+      reportFailure(mismatch, {
+        upload_reported_http_status: 403,
+        upload_reported_storage_code: "SignatureDoesNotMatch",
+        upload_canonical_length_check: "mismatch",
+      });
+      throw mismatch;
+    }
     body = bytes as unknown as BodyInit;
     headers = {
       "Content-Type": mediaType,
@@ -889,11 +960,17 @@ async function uploadGeneratedFileViaWorkerRelay(args: {
     };
   }
 
+  const timeoutSignal = AbortSignal.timeout(SANDBOX_UPLOAD_TIMEOUT_MS);
+  const signal =
+    typeof AbortSignal.any === "function"
+      ? AbortSignal.any([timeoutSignal, uploadAbortController.signal])
+      : uploadAbortController.signal;
+
   const init: RequestInit & { duplex?: "half" } = {
     method: "PUT",
     headers,
     body,
-    signal: AbortSignal.timeout(SANDBOX_UPLOAD_TIMEOUT_MS),
+    signal,
     ...(needsDuplex ? { duplex: "half" } : {}),
   };
 
@@ -901,21 +978,29 @@ async function uploadGeneratedFileViaWorkerRelay(args: {
   try {
     response = await fetch(uploadUrl, init);
   } catch (error) {
-    if (args.onFailure) {
-      try {
-        void Promise.resolve(
-          args.onFailure({
-            transfer_attempt_kind: "native",
-            sandbox_type: getSandboxLogFields(sandbox).sandbox_type,
-            transfer_exit_code: null,
-            ...getUploadFailureDiagnostics(uploadUrl, error),
-          }),
-        ).catch(() => {});
-      } catch {
-        // Ignore observer errors.
-      }
-    }
-    throw error;
+    const effectiveError = lengthMismatchError ?? error;
+    const isLengthMismatch =
+      effectiveError instanceof WorkerRelayContentLengthMismatchError;
+    reportFailure(
+      effectiveError,
+      isLengthMismatch
+        ? {
+            upload_reported_http_status: 403,
+            upload_reported_storage_code: "SignatureDoesNotMatch",
+            upload_canonical_length_check: "mismatch",
+          }
+        : undefined,
+    );
+    throw effectiveError;
+  }
+
+  if (lengthMismatchError) {
+    reportFailure(lengthMismatchError, {
+      upload_reported_http_status: 403,
+      upload_reported_storage_code: "SignatureDoesNotMatch",
+      upload_canonical_length_check: "mismatch",
+    });
+    throw lengthMismatchError;
   }
 
   if (!response.ok) {
@@ -925,24 +1010,12 @@ async function uploadGeneratedFileViaWorkerRelay(args: {
     const error = new Error(
       `Failed to upload file content: HTTP ${response.status}`,
     );
-    if (args.onFailure) {
-      try {
-        void Promise.resolve(
-          args.onFailure({
-            transfer_attempt_kind: "native",
-            sandbox_type: getSandboxLogFields(sandbox).sandbox_type,
-            transfer_exit_code: null,
-            ...getUploadFailureDiagnostics(uploadUrl, error),
-            upload_reported_http_status: response.status,
-            ...(isSigMismatch
-              ? { upload_reported_storage_code: "SignatureDoesNotMatch" }
-              : {}),
-          }),
-        ).catch(() => {});
-      } catch {
-        // Ignore observer errors.
-      }
-    }
+    reportFailure(error, {
+      upload_reported_http_status: response.status,
+      ...(isSigMismatch
+        ? { upload_reported_storage_code: "SignatureDoesNotMatch" }
+        : {}),
+    });
     throw error;
   }
 }
@@ -1317,14 +1390,28 @@ export async function uploadSandboxFileToConvex(args: {
           const latestSize = await getSandboxFileSize(sandbox, fullPath).catch(
             () => null,
           );
+          const relayMismatch =
+            error instanceof WorkerRelayContentLengthMismatchError
+              ? error
+              : null;
           if (latestSize === null) {
             reportSizeRefresh({ size_refresh_result: "stat_failed" });
-          } else if (latestSize === fileSize) {
+          } else if (latestSize === fileSize && !relayMismatch) {
             reportSizeRefresh({ size_refresh_result: "unchanged" });
           }
-          if (latestSize !== null && latestSize !== fileSize) {
+          if (
+            latestSize !== null &&
+            (latestSize !== fileSize || relayMismatch)
+          ) {
             recordPhase("file_metadata");
-            const direction = latestSize > fileSize ? "grew" : "shrank";
+            const direction =
+              latestSize !== fileSize
+                ? latestSize > fileSize
+                  ? "grew"
+                  : "shrank"
+                : relayMismatch!.observedBytes > relayMismatch!.expectedBytes
+                  ? "grew"
+                  : "shrank";
             rejectOversizedRetry(latestSize, {
               size_refresh_result: direction,
             });

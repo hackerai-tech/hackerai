@@ -59,6 +59,7 @@ function createFakeRedis() {
         if (!raw) return null;
         const state = JSON.parse(raw);
         if (state.userId !== args[0]) return null;
+        if (args[6] && state.activeSandboxId !== args[6]) return null;
         if (args[1]) {
           state.activeSandboxId = args[1];
           if (args[2]) state.activeSandboxCluster = args[2];
