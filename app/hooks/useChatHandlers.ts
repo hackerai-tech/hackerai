@@ -2395,12 +2395,21 @@ export const useChatHandlers = ({
     return error;
   };
 
+  const checkSendDisabledForEdit = () => {
+    const disabledReason = sendDisabledReasonRef.current;
+    if (disabledReason) {
+      const error = new Error(disabledReason);
+      error.name = "SendDisabledEditError";
+      throw error;
+    }
+  };
+
   const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
     remainingFileIds?: string[],
   ) => {
-    if (sendDisabledReasonRef.current) return;
+    checkSendDisabledForEdit();
     const action = captureReplacementAction();
     const lastUserMessageIndex = findLastUserMessageIndex(messages);
     if (
@@ -2444,7 +2453,8 @@ export const useChatHandlers = ({
       )
     ) {
       stoppedGoalRun = (await controlSavedGoal("pause")).stoppedRun;
-      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+      if (!action.ownsChat()) return;
+      checkSendDisabledForEdit();
       checkEditSession();
     }
     setIsAutoResuming(false);
@@ -2454,7 +2464,8 @@ export const useChatHandlers = ({
     if (!stoppedGoalRun && hasActiveRunToReplace()) {
       if (!(await stopActiveRunForReplacement("edit", action.ownsChat))) return;
     }
-    if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+    if (!action.ownsChat()) return;
+    checkSendDisabledForEdit();
     const agentRunRequestId = uuidv4();
 
     // Build updated parts: text + remaining file parts
