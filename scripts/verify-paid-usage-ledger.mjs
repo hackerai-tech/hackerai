@@ -1028,6 +1028,27 @@ try {
     team.use("year-next", 400000, start + 61 * day);
     assert.equal(team.leave("year-next", start + 92 * day), 0);
   });
+  await check(
+    "a refill after leaving adds nothing to the seat taken next",
+    () => {
+      const team = teamOf("refill-away");
+      team.renew("in_year", start, 0, ["refill-eve"]);
+      // One other seat is open, with 50,000 of its 200,000 points left.
+      team.buy("in_late", 1, 200000, start + 365 * day, true);
+      team.take("refill-bob", start);
+      team.use("refill-bob", 150000, start);
+      team.leave("refill-bob", start);
+
+      // Eve's run outlives both her removal and the 30-day refill.
+      team.use("refill-eve", 100000, start);
+      team.leave("refill-eve", start + 29 * day);
+      const at = start + 31 * day;
+      team.use("refill-eve", 10000, at);
+      assert.equal(team.next("refill-eve", at)[1], 40000);
+      team.take("refill-eve", at);
+      assert.equal(team.left("refill-eve", at), 40000);
+    },
+  );
   await check("leaving one Team keeps the seat held in another", () => {
     const first = teamOf("first-team");
     const second = teamOf("second-team");
