@@ -130,6 +130,11 @@ import {
   workspaceOptions,
   chooseWorkspace,
 } from "../../lib/ai/tools/utils/cloud-workspace-options";
+import { deleteRestoredCopy } from "../../lib/cloud-backups/restored-copies";
+import {
+  cloudWorkspaceBackupRestoreAttemptsKey,
+  reserveRestoreAttempt,
+} from "../../lib/cloud-backups/store";
 
 const owner = "synthetic-owner";
 type Item = {
@@ -667,6 +672,45 @@ it("lets an owner select among same-region copies, switch back, and retain all f
   expect(Sandbox.connect).not.toHaveBeenCalled();
   expect(Sandbox.create).not.toHaveBeenCalled();
   expect(Sandbox.kill).not.toHaveBeenCalled();
+});
+
+it("cannot select a restored copy while it is being deleted", async () => {
+  const copy = {
+    ...item("restored-copy", "us"),
+    name: "hac-wsb-0123456789abcdef-20261230",
+  };
+  inventory = [item("original", "us"), copy];
+  await chooseWorkspace(owner, "original", (await options()).token);
+  const { token } = await options();
+  jest.mocked(Sandbox.kill).mockImplementationOnce(async (id) => {
+    await expect(chooseWorkspace(owner, id, token)).rejects.toThrow();
+    inventory = inventory.filter((found) => found.sandboxId !== id);
+    return true;
+  });
+
+  await deleteRestoredCopy(owner, copy.sandboxId);
+
+  expect(inventory.map((found) => found.sandboxId)).toEqual(["original"]);
+  expect(await state()).toMatchObject({ destinationId: "original" });
+  // Switching is available again straight away.
+  expect(await options()).toMatchObject({ currentId: "original" });
+});
+
+it("counts restore attempts in an hour that later attempts do not extend", async () => {
+  const key = cloudWorkspaceBackupRestoreAttemptsKey(owner);
+  const hour = 60 * 60 * 1000;
+  expect(await reserveRestoreAttempt(owner)).toBe(0);
+  expect(mockCommand("PTTL", key)).toBeGreaterThan(hour - 60_000);
+
+  mockCommand("PEXPIRE", key, 30_000);
+  for (let i = 0; i < 5; i++)
+    expect(await reserveRestoreAttempt(owner)).toBe(0);
+  const waitMs = await reserveRestoreAttempt(owner);
+  expect(waitMs).toBeGreaterThan(0);
+  expect(waitMs).toBeLessThanOrEqual(30_000);
+
+  mockCommand("PEXPIRE", key, 0);
+  expect(await reserveRestoreAttempt(owner)).toBe(0);
 });
 
 it("rejects stale choices after another tab saves an exact identity", async () => {

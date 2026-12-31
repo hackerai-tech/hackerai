@@ -1,6 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { Sandbox } from "@e2b/code-interpreter";
-import { readCloudWorkspaceState } from "@/lib/ai/tools/utils/cloud-workspace-guard";
+import {
+  activityKeyFor,
+  readCloudWorkspaceState,
+} from "@/lib/ai/tools/utils/cloud-workspace-guard";
 import { listWorkspaceInventory } from "@/lib/ai/tools/utils/cloud-workspace-identity";
+import { createRedisClient } from "@/lib/rate-limit/redis";
 import { isExpectedMissingResourceCleanupError } from "@/lib/utils/cleanup-errors";
 import {
   isAutomaticBackupSnapshotName,
@@ -10,6 +15,7 @@ import {
 import { forgetRestoredCopy } from "./store";
 
 const COPY_REQUEST_TIMEOUT_MS = 5_000;
+const SWITCH_PAUSE_TTL_SECONDS = 30;
 
 export class RestoredCopyDeleteError extends Error {
   constructor(
@@ -78,6 +84,27 @@ export async function readRestoredCopies(
 }
 
 /**
+ * Refuse workspace switches until the returned function runs. Every switch
+ * already refuses while the activity marker exists, so a marker left by real
+ * activity is kept as it is.
+ */
+async function pauseWorkspaceSwitches(userId: string) {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Workspace store unavailable");
+  const key = activityKeyFor(userId);
+  const marker = `deleting-copy:${randomUUID()}`;
+  await redis.set(key, marker, { nx: true, ex: SWITCH_PAUSE_TTL_SECONDS });
+  return () =>
+    redis
+      .eval(
+        `if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0`,
+        [key],
+        [marker],
+      )
+      .catch(() => {});
+}
+
+/**
  * Permanently delete one of the user's restored copies. Never deletes an
  * original workspace or the workspace the user currently has selected.
  */
@@ -95,17 +122,21 @@ export async function deleteRestoredCopy(
       "That restored copy no longer exists.",
     );
   }
-  // Check last, so no slow provider call sits between this and the deletion.
+  // Pause switching first, so the copy cannot become selected after this check.
+  const resumeSwitches = await pauseWorkspaceSwitches(userId);
   if ((await readSelectionText(userId)).includes(sandboxId)) {
+    await resumeSwitches();
     throw new RestoredCopyDeleteError(
       "copy_in_use",
       409,
       "That restored copy is your current workspace. Switch to another workspace before deleting it.",
     );
   }
+  // If this fails the copy may still be going away, so the pause just expires.
   await Sandbox.kill(sandboxId, {
     ...copy.cluster.connectionOptions,
     requestTimeoutMs: COPY_REQUEST_TIMEOUT_MS,
   });
+  await resumeSwitches();
   await forgetRestoredCopy(userId, sandboxId);
 }

@@ -304,6 +304,10 @@ function createFakeRedis() {
         else kv.set(keys[0], args[0]);
         return 1;
       }
+      // Release a lock or marker only while it still holds this value
+      if (script.includes("== ARGV[1] then return redis.call('DEL'")) {
+        return kv.get(keys[0]) === args[0] && kv.delete(keys[0]) ? 1 : 0;
+      }
       // reserveRestoreAttempt (39.5 minutes left once the window is used up)
       if (script.includes("'INCR'")) {
         const used = Number(kv.get(keys[0]) ?? 0);
@@ -1815,6 +1819,31 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
         "sbx-copy-000002",
         "sbx-copy-000004",
       ]);
+    });
+
+    test("refuses a switch to a copy while it is being deleted, then allows switching again", async () => {
+      const older = await restore();
+      const newest = await restore();
+      const deleteFromE2B = (Sandbox.kill as jest.Mock).getMockImplementation();
+      (Sandbox.kill as jest.Mock).mockImplementationOnce(async (id) => {
+        await expect(
+          switchToRestoredWorkspace({ userId, restoreToken: newest.token }),
+        ).rejects.toMatchObject({ code: "active_tasks" });
+        return deleteFromE2B!(id);
+      });
+
+      await deleteRestoredCopy(userId, newest.restoredSandboxId!);
+      expect(
+        JSON.parse(redis.kv.get(cloudWorkspaceStateKey(userId))!).destinationId,
+      ).toBe(originalSandboxId);
+
+      await redis.set(
+        cloudWorkspaceBackupRestoreKey(userId),
+        JSON.stringify(older),
+      );
+      await expect(
+        switchToRestoredWorkspace({ userId, restoreToken: older.token }),
+      ).resolves.toMatchObject({ workspaceId: older.restoredSandboxId });
     });
 
     test("never deletes the selected copy, a copy under recovery, an original or another user's copy", async () => {
