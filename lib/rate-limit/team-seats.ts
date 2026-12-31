@@ -77,13 +77,17 @@ local fullSeat = {
   usedUntilMs = now
 }
 
+local function isRefreshed(seat)
+  return seat.refreshesAtMs > 0 and now >= seat.refreshesAtMs
+end
+
 -- The seat with the most usage left goes first.
 local function bestSeat()
   local best, bestId
   local entries = redis.call("HGETALL", seatsKey)
   for i = 1, #entries, 2 do
     local seat = cjson.decode(entries[i + 1])
-    if seat.refreshesAtMs > 0 and now >= seat.refreshesAtMs then seat = fullSeat end
+    if isRefreshed(seat) then seat = fullSeat end
     if not best or seat.remainingPoints > best.remainingPoints then
       best, bestId = seat, entries[i]
     end
@@ -92,17 +96,34 @@ local function bestSeat()
 end
 
 -- A run that was still going when they left kept using their old allowance, and
--- got its unused reservation back there if it failed.
+-- got its unused reservation back there if it failed. Also returns what does not
+-- fit on this seat.
 local function remainingFor(bucketKey, seat)
   local left = tonumber(redis.call("HGET", bucketKey, "vacatedPoints"))
   if not left or redis.call("HGET", bucketKey, "seatOrgId") ~= orgId then
-    return seat.remainingPoints
+    return seat.remainingPoints, 0
   end
   local ownPeriodEnd = tonumber(redis.call("HGET", bucketKey, "billingPeriodEndMs"))
   local refilledAt = tonumber(redis.call("HGET", bucketKey, "refilledAt")) or now
-  if now >= (ownPeriodEnd or refilledAt + interval) then return seat.remainingPoints end
+  if now >= (ownPeriodEnd or refilledAt + interval) then return seat.remainingPoints, 0 end
   local changed = (tonumber(redis.call("HGET", bucketKey, "tokens")) or left) - left
-  return math.max(0, math.min(seat.allocationPoints, seat.remainingPoints + changed))
+  local remaining = seat.remainingPoints + changed
+  return math.max(0, math.min(seat.allocationPoints, remaining)),
+    math.max(0, remaining - seat.allocationPoints)
+end
+
+-- Usage given back stays with the Team when the seat just taken has no room.
+local function addToVacantSeats(points)
+  local entries = redis.call("HGETALL", seatsKey)
+  for i = 1, #entries, 2 do
+    local seat = cjson.decode(entries[i + 1])
+    local added = math.min(points, seat.allocationPoints - seat.remainingPoints)
+    if added > 0 and not isRefreshed(seat) then
+      seat.remainingPoints = seat.remainingPoints + added
+      redis.call("HSET", seatsKey, entries[i], cjson.encode(seat))
+      points = points - added
+    end
+  end
 end
 
 -- A retried renewal must not refill a seat already taken in the period it paid
@@ -130,7 +151,8 @@ if not take then
   local reset = periodEnd > 0 and periodEnd
     or seat.refreshesAtMs > 0 and seat.refreshesAtMs
     or now + interval
-  return {seat.allocationPoints, remainingFor(KEYS[3], seat), reset}
+  local remaining = remainingFor(KEYS[3], seat)
+  return {seat.allocationPoints, remaining, reset}
 end
 
 for i = 3, #KEYS do
@@ -140,8 +162,9 @@ for i = 3, #KEYS do
       redis.call("DEL", bucketKey)
     end
     local seat, seatId = bestSeat()
-    local remaining = remainingFor(bucketKey, seat)
+    local remaining, excess = remainingFor(bucketKey, seat)
     if seatId then redis.call("HDEL", seatsKey, seatId) end
+    addToVacantSeats(excess)
     redis.call(
       "HDEL", bucketKey,
       "vacatedAtMs", "vacatedPoints", "debitCycleId", "cycleAllocation",

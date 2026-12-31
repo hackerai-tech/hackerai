@@ -963,6 +963,23 @@ try {
     );
     assert.deepEqual(team.vacant(), []);
   });
+  await check("a refund stays with the Team when it does not fit", () => {
+    const team = teamOf("refund-overflow");
+    team.renew("in_jan", start, january, ["over-admin", "over-ann"]);
+    const cycle = team.debit("over-ann", 190000, start);
+    team.leave("over-ann", start);
+    team.invite(["over-admin"], start, 3);
+    // Her run fails after she leaves. The seat she returns to is already full.
+    evalLua(refundLua, team.bucket("over-ann"), [
+      "usage-refund:overflow",
+      40000,
+      seatPoints,
+      cycle,
+    ]);
+    team.take("over-ann", start);
+    assert.equal(team.left("over-ann", start), seatPoints);
+    assert.deepEqual(team.vacant(), [250000]);
+  });
   await check("a member who comes back takes a seat again", () => {
     const team = teamOf("returning");
     team.renew("in_jan", start, january, ["back-eve"]);
