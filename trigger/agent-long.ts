@@ -11,7 +11,7 @@ import { SavedLoginRun } from "@/lib/saved-logins/runtime";
 import { SAVED_TEST_LOGINS_FLAG } from "@/lib/saved-logins/shared/policy";
 import { hasSavedLoginRuntimeIsolation } from "@/lib/security/saved-login-runtime-isolation";
 import {
-  getLatestUserTaskText,
+  buildRelevantRecallScope,
   NOTES_RELEVANT_RECALL_FLAG,
   preloadRelevantNotesSection,
 } from "@/lib/notes/recall";
@@ -2601,12 +2601,10 @@ export const agentLongTask = task({
       const notesRecallAssignment = earlyRunFlags.then(
         (flags) => flags?.[NOTES_RELEVANT_RECALL_FLAG] === true,
       );
-      const notesRecallScope = {
-        taskText: getLatestUserTaskText(truncatedMessages, {
-          goalObjective: activeGoal?.objective,
-        }),
+      const notesRecallScope = buildRelevantRecallScope(truncatedMessages, {
         projectId: projectContext.projectId,
-      };
+        goalObjective: activeGoal?.objective,
+      });
       // Overlaps message preparation instead of delaying the first model call.
       const preloadedRecall = preloadRelevantNotesSection(
         notesRecallAssignment,

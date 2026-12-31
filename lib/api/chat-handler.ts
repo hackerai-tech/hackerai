@@ -6,7 +6,7 @@ import { optimizeUiStreamForWire } from "@/lib/chat/ui-stream-wire-optimizer";
 import { isFindingRetestsEnabled } from "@/lib/findings/retest-policy";
 import { shouldExposeFindingWorkflowTools } from "@/lib/ai/tools/optional-tool-relevance";
 import {
-  getLatestUserTaskText,
+  buildRelevantRecallScope,
   isNotesRelevantRecallEnabled,
 } from "@/lib/notes/recall";
 import { isFindingHuntsEnabled } from "@/lib/findings/hunt-policy";
@@ -1399,10 +1399,9 @@ export const createChatHandler = () => {
               subscription,
               shouldIncludeNotes,
               relevantRecall: (await notesRecallAssignment)
-                ? {
-                    taskText: getLatestUserTaskText(truncatedMessages),
+                ? buildRelevantRecallScope(truncatedMessages, {
                     projectId: projectContext.projectId,
-                  }
+                  })
                 : undefined,
             };
             finalMessages = await injectNotesIntoMessages(finalMessages, {

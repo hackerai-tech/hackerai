@@ -313,14 +313,25 @@ export const getNotesForBackend = query({
         !args.subscription || args.subscription === "free" ? 5000 : 15000;
       const MAX_NOTES_PER_PROMPT = 100;
       const MAX_SKIPPED_OVERSIZED_NOTES = 20;
+      // Keep cumulative scanned bytes well under Convex's 16 MiB query read cap
+      // even when several ~1 MiB general notes are skipped.
+      const MAX_SCANNED_BYTES = 4 * 1024 * 1024;
       let totalTokens = 0;
       let skippedOversized = 0;
+      let scannedBytes = 0;
       const validNotes = [];
 
       // A prompt needs only a bounded prefix, not every note in the account.
-      // Skip individual notes that exceed the remaining budget (up to a strict
-      // skip cap) so a single large general note cannot hide smaller older ones.
+      // Skip individual notes that exceed the remaining budget (up to strict
+      // skip and byte caps) so one large note cannot hide smaller older ones.
       for await (const note of notes) {
+        const noteBytes =
+          (note.title?.length ?? 0) +
+          (note.content?.length ?? 0) +
+          (note.tags?.reduce((acc, tag) => acc + tag.length, 0) ?? 0) +
+          512;
+        scannedBytes += noteBytes;
+
         const tokensValue = Number(note.tokens);
         const safeTokens =
           Number.isFinite(tokensValue) && tokensValue > 0
@@ -340,13 +351,17 @@ export const getNotesForBackend = query({
           // Also bound legacy/tiny notes whose stored token counts are too low.
           if (
             validNotes.length >= MAX_NOTES_PER_PROMPT ||
-            totalTokens >= tokenLimit
+            totalTokens >= tokenLimit ||
+            scannedBytes >= MAX_SCANNED_BYTES
           ) {
             break;
           }
         } else {
           skippedOversized += 1;
-          if (skippedOversized >= MAX_SKIPPED_OVERSIZED_NOTES) {
+          if (
+            skippedOversized >= MAX_SKIPPED_OVERSIZED_NOTES ||
+            scannedBytes >= MAX_SCANNED_BYTES
+          ) {
             break;
           }
         }

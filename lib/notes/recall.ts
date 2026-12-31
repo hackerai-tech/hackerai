@@ -62,8 +62,10 @@ export async function isNotesRelevantRecallEnabled(
 
 /** Server-derived recall scope for one request; never model-controlled. */
 export type RelevantRecallScope = {
-  /** The latest real user task, captured once at request start. */
+  /** The user task (with bounded inherited context on untargeted follow-ups). */
   taskText: string;
+  /** The latest real user turn alone, used to isolate explicit label switches. */
+  latestTurnText?: string;
   /** Server-validated project of the current chat. */
   projectId?: string;
 };
@@ -90,24 +92,14 @@ const isSyntheticSummaryUserMessage = (text: string): boolean =>
   text.includes("<context_summary>") && text.includes("</context_summary>");
 
 /**
- * The user's own latest request. Automatic continuations and injected
- * reminders are not tasks, and tool output never defines the target. A
- * latest message without text (e.g. attachments only) is an empty task; an
- * earlier request never stands in for it.
- *
- * When the latest request has text but does not name a target host/origin
- * (for example, "continue" or "test /admin next"), inherit bounded context
- * from recent prior real user messages up to and including the most recent
- * target-bearing user turn (never crossing an earlier switched host), and
- * fall back to `goalObjective` when no prior user turn names a target.
+ * Extracts only the latest real user turn's plain text (skipping automatic
+ * continuations and synthetic context summaries). Returns `undefined` when no
+ * real user turn remains in the loaded history, and `""` when the latest real
+ * user turn has no text (e.g. attachment-only).
  */
-export function getLatestUserTaskText(
+function findLatestRealUserTurn(
   messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
-  options?: { goalObjective?: string },
-): string {
-  let latestIndex = -1;
-  let latestText = "";
-
+): { index: number; text: string } | null {
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role !== "user") continue;
@@ -116,25 +108,83 @@ export function getLatestUserTaskText(
         ?.isAutoContinue
     )
       continue;
-    latestIndex = i;
-    latestText = extractPlainUserText(message);
-    break;
+    const text = extractPlainUserText(message);
+    if (text && isSyntheticSummaryUserMessage(text)) continue;
+    return { index: i, text };
   }
+  return null;
+}
 
-  if (latestIndex < 0 || !latestText) return "";
+/**
+ * Appends `addition` to `parts` only when it fits completely inside
+ * `TASK_TEXT_LIMIT` without cutting mid-token (which could truncate an
+ * inherited hostname like `api.example.com` into a different host
+ * `api.example`). When a target-bearing prior turn does not fit whole, falls
+ * back to appending its complete extracted target strings if they fit.
+ */
+function appendBoundedContextPart(
+  parts: string[],
+  currentLength: number,
+  addition: string,
+): number {
+  if (!addition) return currentLength;
+  const separator = parts.length > 0 ? 1 : 0;
+  if (currentLength + separator + addition.length <= TASK_TEXT_LIMIT) {
+    parts.push(addition);
+    return currentLength + separator + addition.length;
+  }
+  const targets = extractTaskTargets(addition);
+  if (targets.length === 0) return currentLength;
+  // Append only complete host tokens that fit within the remaining budget.
+  let nextLength = currentLength;
+  for (const target of targets) {
+    const sep = parts.length > 0 ? 1 : 0;
+    if (nextLength + sep + target.length > TASK_TEXT_LIMIT) break;
+    parts.push(target);
+    nextLength += sep + target.length;
+  }
+  return nextLength;
+}
 
+/**
+ * The user's own latest request. Automatic continuations, synthetic context
+ * summaries, and injected reminders are not tasks, and tool output never
+ * defines the target. A latest real user message without text (e.g.
+ * attachments only) is an empty task; an earlier request never stands in for it.
+ *
+ * When the latest request has text but does not name a target host/origin
+ * (for example, "continue" or "test /admin next"), inherit bounded context
+ * from recent prior real user messages up to and including the most recent
+ * target-bearing user turn (never crossing an earlier switched host), and
+ * fall back to `goalObjective` when no prior user turn names a target (or when
+ * only synthetic summaries remain after compaction).
+ */
+export function getLatestUserTaskText(
+  messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
+  options?: { goalObjective?: string },
+): string {
+  const latest = findLatestRealUserTurn(messages);
+  const goalObjective = options?.goalObjective?.trim() ?? "";
+
+  if (!latest) {
+    return goalObjective.slice(0, TASK_TEXT_LIMIT);
+  }
+  if (!latest.text) return "";
+
+  const latestText = latest.text.slice(0, TASK_TEXT_LIMIT);
   // Explicit target in the latest turn always scopes recall strictly to that
   // turn so switching hosts mid-chat never pulls in an earlier host's notes.
   if (extractTaskTargets(latestText).length > 0) {
-    return latestText.slice(0, TASK_TEXT_LIMIT);
+    return latestText;
   }
 
   const contextParts: string[] = [latestText];
+  let currentLength = latestText.length;
   let priorTurnsIncluded = 0;
   let inheritedTarget = false;
 
   for (
-    let i = latestIndex - 1;
+    let i = latest.index - 1;
     i >= 0 && priorTurnsIncluded < MAX_PRIOR_RECALL_USER_TURNS;
     i--
   ) {
@@ -147,7 +197,11 @@ export function getLatestUserTaskText(
       continue;
     const priorText = extractPlainUserText(message);
     if (!priorText || isSyntheticSummaryUserMessage(priorText)) continue;
-    contextParts.push(priorText);
+    currentLength = appendBoundedContextPart(
+      contextParts,
+      currentLength,
+      priorText,
+    );
     priorTurnsIncluded += 1;
     if (extractTaskTargets(priorText).length > 0) {
       inheritedTarget = true;
@@ -155,12 +209,30 @@ export function getLatestUserTaskText(
     }
   }
 
-  const goalObjective = options?.goalObjective?.trim();
   if (!inheritedTarget && goalObjective) {
-    contextParts.push(goalObjective);
+    appendBoundedContextPart(contextParts, currentLength, goalObjective);
   }
 
-  return contextParts.join("\n").slice(0, TASK_TEXT_LIMIT);
+  return contextParts.join("\n");
+}
+
+/**
+ * Builds the server-derived recall scope for a request, capturing both the
+ * inherited task context and the latest real user turn alone so explicit
+ * engagement-label switches stay isolated from earlier host targets.
+ */
+export function buildRelevantRecallScope(
+  messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
+  options?: { projectId?: string; goalObjective?: string },
+): RelevantRecallScope {
+  const latest = findLatestRealUserTurn(messages);
+  return {
+    taskText: getLatestUserTaskText(messages, {
+      goalObjective: options?.goalObjective,
+    }),
+    latestTurnText: latest?.text.slice(0, TASK_TEXT_LIMIT),
+    projectId: options?.projectId,
+  };
 }
 
 const termsOf = (text: string) =>
@@ -186,9 +258,22 @@ type ScoredCandidate = {
 export function selectRecallCandidates(
   candidates: readonly RecallCandidate[],
   taskText: string,
+  latestTurnText?: string,
 ): ScoredCandidate[] {
-  const taskTargets = new Set(extractTaskTargets(taskText));
-  const taskTerms = [...termsOf(taskText)].slice(0, 64);
+  // If the latest user turn explicitly names a labeled engagement, treat that
+  // turn as a scope boundary so inherited hosts from earlier turns cannot leak.
+  const latestNamesExplicitLabel =
+    typeof latestTurnText === "string" &&
+    latestTurnText.length > 0 &&
+    candidates.some(
+      (candidate) =>
+        candidate.target !== undefined &&
+        isLabelTarget(candidate.target) &&
+        taskMentionsLabel(latestTurnText, candidate.target),
+    );
+  const targetScopeText = latestNamesExplicitLabel ? latestTurnText : taskText;
+  const taskTargets = new Set(extractTaskTargets(targetScopeText));
+  const taskTerms = [...termsOf(targetScopeText)].slice(0, 64);
   const scored: ScoredCandidate[] = [];
   for (const candidate of candidates) {
     const titleTerms = termsOf(
@@ -202,7 +287,7 @@ export function selectRecallCandidates(
     );
     if (candidate.target !== undefined) {
       const matches = isLabelTarget(candidate.target)
-        ? taskMentionsLabel(taskText, candidate.target)
+        ? taskMentionsLabel(targetScopeText, candidate.target)
         : taskTargets.has(candidate.target);
       if (matches) scored.push({ candidate, tier: "target", score });
     } else if (candidate.category === "general") {
@@ -416,7 +501,7 @@ export async function buildRelevantNotesSection({
       }),
     ]);
     result = serializeRecalledNotes(
-      selectRecallCandidates(candidates, scope.taskText),
+      selectRecallCandidates(candidates, scope.taskText, scope.latestTurnText),
       candidates.length,
     );
   } catch (error) {

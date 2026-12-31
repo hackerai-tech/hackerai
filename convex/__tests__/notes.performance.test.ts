@@ -157,4 +157,59 @@ describe("prompt notes read budget", () => {
     ]);
     expect(reads).toBe(3);
   });
+
+  it("stops scanning oversized notes at the cumulative byte budget and preserves already accepted notes", async () => {
+    const oneMiB = "a".repeat(1024 * 1024);
+    const rows = [
+      {
+        note_id: "small-accepted",
+        title: "Keep me",
+        content: "short preference",
+        category: "general",
+        tags: [],
+        updated_at: 20_000,
+        tokens: 200,
+      },
+      ...Array.from({ length: 18 }, (_, i) => ({
+        note_id: `huge-${i}`,
+        title: `Huge ${i}`,
+        content: oneMiB,
+        category: "general",
+        tags: [],
+        updated_at: 19_000 - i,
+        tokens: 20_000,
+      })),
+    ];
+    let reads = 0;
+    let bytesRead = 0;
+    const order = jest.fn(() => ({
+      async *[Symbol.asyncIterator]() {
+        for (const row of rows) {
+          reads++;
+          bytesRead += row.title.length + row.content.length;
+          yield row;
+        }
+      },
+    }));
+    const range = { eq: jest.fn().mockReturnThis() };
+    const withIndex = jest.fn(
+      (_: string, build: (q: typeof range) => unknown) => {
+        build(range);
+        return { order };
+      },
+    );
+    const ctx = { db: { query: jest.fn(() => ({ withIndex })) } };
+
+    const result = await (getNotesForBackend as any).handler(ctx, {
+      serviceKey: "test",
+      userId: "user-1",
+      subscription: "free",
+    });
+
+    expect(result.map((note: { note_id: string }) => note.note_id)).toEqual([
+      "small-accepted",
+    ]);
+    expect(reads).toBeLessThanOrEqual(6);
+    expect(bytesRead).toBeLessThan(6 * 1024 * 1024);
+  });
 });

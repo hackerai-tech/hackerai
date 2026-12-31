@@ -37,7 +37,7 @@ jest.mock("@/lib/logger", () => ({
 
 const { injectNotesIntoMessages } =
   require("@/lib/api/chat-stream-helpers") as typeof import("@/lib/api/chat-stream-helpers");
-const { getLatestUserTaskText } =
+const { buildRelevantRecallScope } =
   require("@/lib/notes/recall") as typeof import("@/lib/notes/recall");
 
 /** Fixed evaluation clock, so recheck states never drift with the calendar. */
@@ -183,7 +183,7 @@ async function recall(
     userId: "eval-user",
     subscription: "pro",
     shouldIncludeNotes: notesEnabled,
-    relevantRecall: { taskText: getLatestUserTaskText(messages) },
+    relevantRecall: buildRelevantRecallScope(messages),
   });
   const latest = injected.at(-1)!.parts[0] as { text: string };
   const block = latest.text.match(/<notes>[\s\S]*<\/notes>/)?.[0] ?? "";
@@ -276,6 +276,15 @@ describe("Notes recall domain evaluation (context selection only)", () => {
         user("Continue the Zulu Bank engagement", "t1"),
         { ...user("Ready."), id: "r1", role: "assistant" as const },
         user("test the login flow next"),
+      ],
+      expected: ["pref-readonly", "zulu-roe"],
+    },
+    {
+      scenario: "switching from a host to a labeled engagement stays isolated",
+      messages: [
+        user("Retest https://shop.acme.example invoices", "t1"),
+        { ...user("Done."), id: "r1", role: "assistant" as const },
+        user("Now switch to the Zulu Bank engagement instead"),
       ],
       expected: ["pref-readonly", "zulu-roe"],
     },

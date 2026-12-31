@@ -608,4 +608,33 @@ it("inherits the active target context on untargeted follow-ups without crossing
       { goalObjective: "Verify auth bypass on gamma.example" },
     ),
   ).toBe("continue\nVerify auth bypass on gamma.example");
+
+  // When only a synthetic summary and assistant tail remain, falls back to goalObjective.
+  expect(
+    recall.getLatestUserTaskText(
+      [
+        {
+          role: "user",
+          parts: [
+            {
+              type: "text",
+              text: "<context_summary>\nEarlier work on alpha.example\n</context_summary>",
+            },
+          ],
+        },
+        { role: "assistant", parts: [{ type: "text", text: "Partial work" }] },
+      ] as never,
+      { goalObjective: "Check gamma.example" },
+    ),
+  ).toBe("Check gamma.example");
+
+  // Never truncates an inherited hostname mid-token into a different host.
+  const longLatest = `Results: ${"x".repeat(7973)}`;
+  const combined = recall.getLatestUserTaskText([
+    { role: "user", parts: [{ type: "text", text: "Check api.example.com" }] },
+    { role: "assistant", parts: [{ type: "text", text: "Done." }] },
+    { role: "user", parts: [{ type: "text", text: longLatest }] },
+  ] as never);
+  const { extractTaskTargets } = require("@/lib/notes/policy");
+  expect(extractTaskTargets(combined)).not.toContain("api.example");
 });

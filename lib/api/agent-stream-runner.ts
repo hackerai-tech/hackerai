@@ -3594,24 +3594,37 @@ export async function createAgentStream(
             (await getToolSchemaInputEstimate());
         }
 
-        const userMessagesContainText = (
+        const NOTES_REMINDER_BLOCK_PATTERN =
+          /<system-reminder>\s*<notes>[\s\S]*?<\/notes>\s*<\/system-reminder>/;
+        const GOAL_REMINDER_BLOCK_PATTERN =
+          /<system-reminder>\s*[\s\S]*?Current user-approved saved goal state[\s\S]*?<\/system-reminder>/;
+
+        const userMessagesContainReminderBlock = (
           candidateMessages: readonly ModelMessage[],
-          needle: string,
+          pattern: RegExp,
         ): boolean =>
           candidateMessages.some((msg) => {
             if (msg.role !== "user") return false;
+            const texts: string[] = [];
             if (typeof msg.content === "string") {
-              return msg.content.includes(needle);
+              texts.push(msg.content);
+            } else if (Array.isArray(msg.content)) {
+              for (const part of msg.content) {
+                if (part.type === "text" && typeof part.text === "string") {
+                  texts.push(part.text);
+                }
+              }
             }
-            if (Array.isArray(msg.content)) {
-              return msg.content.some(
-                (part) =>
-                  part.type === "text" &&
-                  typeof part.text === "string" &&
-                  part.text.includes(needle),
-              );
+            const combined = texts.join("\n");
+            // Never mistake summary prose or quoted text inside a synthetic
+            // context_summary message for an injected reminder block.
+            if (
+              combined.includes("<context_summary>") &&
+              combined.includes("</context_summary>")
+            ) {
+              return false;
             }
-            return false;
+            return pattern.test(combined);
           });
 
         const appendPostCompactionContextReminders = async (
@@ -3621,7 +3634,10 @@ export async function createAgentStream(
           if (
             ctx.noteInjectionOpts.shouldIncludeNotes &&
             typeof buildPostCompactionNotesReminder === "function" &&
-            !userMessagesContainText(baseMessages, "<notes>")
+            !userMessagesContainReminderBlock(
+              baseMessages,
+              NOTES_REMINDER_BLOCK_PATTERN,
+            )
           ) {
             const notesReminder = await buildPostCompactionNotesReminder(
               ctx.noteInjectionOpts,
@@ -3632,9 +3648,9 @@ export async function createAgentStream(
           }
           if (
             ctx.postCompactionGoalReminder &&
-            !userMessagesContainText(
+            !userMessagesContainReminderBlock(
               baseMessages,
-              "Current user-approved saved goal state",
+              GOAL_REMINDER_BLOCK_PATTERN,
             )
           ) {
             additions.push({

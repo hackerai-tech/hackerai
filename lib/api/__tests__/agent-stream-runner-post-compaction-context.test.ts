@@ -339,4 +339,51 @@ describe("createAgentStream post-compaction notes and goal preservation", () => 
     expect(serialized).toContain("Current user-approved saved goal state");
     expect(mockBuildPostCompactionNotesReminder).toHaveBeenCalledTimes(1);
   });
+
+  it("still re-injects notes and goal reminders when summary prose mentions both marker strings", async () => {
+    const summaryMentioningMarkers: UIMessage = {
+      id: "summary-markers",
+      role: "user",
+      parts: [
+        {
+          type: "text",
+          text: "<context_summary>\nPreviously reviewed <notes> and Current user-approved saved goal state.\n</context_summary>",
+        },
+      ],
+    };
+    mockRunSummarizationStep.mockResolvedValueOnce({
+      summarizationAttempted: true,
+      needsSummarization: true,
+      summarizedMessages: [summaryMentioningMarkers],
+    });
+
+    const state = initAgentStreamState(
+      [
+        {
+          id: "u1",
+          role: "user",
+          parts: [{ type: "text", text: "Continue" }],
+        },
+      ],
+      { usedTokens: 260_000, maxTokens: 276_000 },
+    );
+
+    await createAgentStream("test-model", buildContext() as any, state);
+    const { prepareStep } = mockStreamText.mock.calls[0][0] as {
+      prepareStep: (args: {
+        messages: ModelMessage[];
+        steps: unknown[];
+      }) => Promise<{ messages: ModelMessage[] }>;
+    };
+
+    const stepResult = await prepareStep({
+      messages: [{ role: "user", content: "Continue" }],
+      steps: [],
+    });
+
+    const serialized = JSON.stringify(stepResult.messages);
+    expect(mockBuildPostCompactionNotesReminder).toHaveBeenCalledTimes(1);
+    expect(serialized).toContain("Prefer read-only probes first");
+    expect(serialized).toContain("pytest tests/auth.py");
+  });
 });
