@@ -418,10 +418,9 @@ async function fetchCloudSandboxHealthUncoalesced(
     };
   }
 
-  if (
-    binding.phase === "recovery" ||
-    (binding.phase === "e2b" && binding.recoveryPending !== undefined)
-  ) {
+  // An `e2b` binding can also carry `recoveryPending`: files held from a retired
+  // provider. The Agent runs normally on that workspace, so its health counts.
+  if (binding.phase === "recovery") {
     return {
       ok: true,
       snapshot: buildNonRunningSnapshot({

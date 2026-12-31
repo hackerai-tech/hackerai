@@ -289,6 +289,48 @@ describe("getCloudSandboxHealth service invariants (HAC-362)", () => {
     }
   });
 
+  test("reads health for a working workspace that still holds files from an old recovery", async () => {
+    const binding = {
+      version: 1,
+      phase: "e2b",
+      token: "tok-1",
+      sourceId: sandboxId,
+      destinationId: sandboxId,
+      region: "us-east-1",
+      recoveryPending: { phase: "checking", sourceId: "retained-files" },
+    };
+    (readCloudWorkspaceState as jest.Mock).mockResolvedValue(binding);
+    redis.kv.set(
+      `cloud_workspace_migration:v1:${userId}`,
+      JSON.stringify(binding),
+    );
+    (Sandbox.getInfo as jest.Mock).mockResolvedValue({
+      sandboxId,
+      state: "running",
+      cpuCount: 4,
+      memoryMB: 4096,
+      startedAt: new Date(nowMs - 600_000),
+      metadata: { userID: userId, e2bCluster: "us" },
+    });
+    (Sandbox.getMetrics as jest.Mock).mockResolvedValue(
+      [15_000, 10_000, 5_000].map((ageMs) => ({
+        timestamp: new Date(nowMs - ageMs),
+        cpuUsedPct: 24,
+        cpuCount: 4,
+        memUsed: 3_800_000_000,
+        memTotal: 4_000_000_000,
+        diskUsed: 2_000_000_000,
+        diskTotal: 20_000_000_000,
+      })),
+    );
+
+    const outcome = await getCloudSandboxHealth(userId, { nowMs });
+    expect(outcome).toMatchObject({
+      ok: true,
+      snapshot: { state: "running", warnings: [{ resource: "memory" }] },
+    });
+  });
+
   test("normalizes readCloudWorkspaceState Redis failure into unavailable outcome", async () => {
     (readCloudWorkspaceState as jest.Mock).mockRejectedValueOnce(
       new Error("redis connection refused"),
