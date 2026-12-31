@@ -3309,13 +3309,14 @@ export const editFreeAskForBackend = mutation({
     serviceKey: v.string(),
     chatId: v.string(),
     userId: v.string(),
+    requestStartedAt: v.number(),
     messageId: v.string(),
     newContent: v.string(),
     fileIds: v.array(v.string()),
     expectedAssistantIds: v.array(v.string()),
     todos: regenerateTodosValidator,
   },
-  returns: v.null(),
+  returns: v.boolean(),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
     const ownedChat = await assertRegenerateChainAccess(
@@ -3323,6 +3324,13 @@ export const editFreeAskForBackend = mutation({
       args.chatId,
       args.userId,
     );
+    // The subscriber may still be reading the Stop. Check in the same
+    // transaction as the replacement so a concurrent Stop wins on retry.
+    if (
+      ownedChat.canceled_at !== undefined &&
+      ownedChat.canceled_at >= args.requestStartedAt
+    )
+      return false;
     const expected = args.expectedAssistantIds.length
       ? expectedRegenerateIds(args.expectedAssistantIds)
       : new Set<string>();
@@ -3343,7 +3351,7 @@ export const editFreeAskForBackend = mutation({
         )
           break;
         await replaceEditedQuestion(ctx, ownedChat, msg, chain.reverse(), args);
-        return null;
+        return true;
       }
       if (
         chain.length >= MAX_REGENERATE_TAIL_RECORDS ||

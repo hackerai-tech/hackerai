@@ -962,7 +962,11 @@ export const createChatHandler = () => {
 
       // A saved edit needs no initial message write. Delay the stream reset
       // until admission checks pass, too.
-      if (deferredAskEdit) await prepareForNewStream({ chatId });
+      if (deferredAskEdit)
+        await prepareForNewStream({
+          chatId,
+          preserveCancellationSince: requestStartedAt,
+        });
 
       // Start cancellation subscriber (Redis pub/sub with fallback to polling)
       let subscriberStopped = false;
@@ -983,12 +987,15 @@ export const createChatHandler = () => {
             throw new ChatSDKError("bad_request:chat", "Edit canceled.");
           if (todos !== undefined)
             baseTodos = getBaseTodosForRequest(todos, { regenerate });
-          await commitFreeAskEdit({
+          const committed = await commitFreeAskEdit({
+            requestStartedAt,
             chatId,
             userId,
             edit: deferredAskEdit,
             todos,
           });
+          if (!committed)
+            throw new ChatSDKError("bad_request:chat", "Edit canceled.");
         } catch (error) {
           await cancellationSubscriber.stop();
           throw error;

@@ -54,6 +54,7 @@ export const prepareForNewStream = mutation({
   args: {
     serviceKey: v.string(),
     chatId: v.string(),
+    preserveCancellationSince: v.optional(v.number()),
     expectedActiveTriggerRunId: v.optional(v.string()),
   },
   returns: v.null(),
@@ -76,6 +77,15 @@ export const prepareForNewStream = mutation({
     if (
       args.expectedActiveTriggerRunId !== undefined &&
       chat.active_trigger_run_id !== args.expectedActiveTriggerRunId
+    )
+      return null;
+
+    // During an edit, a Stop may already have arrived from another tab.
+    // Leave it visible to both the subscriber and the edit transaction.
+    if (
+      args.preserveCancellationSince !== undefined &&
+      chat.canceled_at !== undefined &&
+      chat.canceled_at >= args.preserveCancellationSince
     )
       return null;
 

@@ -43,6 +43,7 @@ const savedTodos = [
     sourceMessageId: "assistant-1",
   },
 ];
+let mockTodos = savedTodos;
 let mockInput = "";
 let mockUploadedFiles: unknown[] = [];
 let mockSubscription = "free";
@@ -62,7 +63,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     chatMode: "ask",
     clearInput: mockClearInput,
     clearUploadedFiles: mockClearUploadedFiles,
-    todos: savedTodos,
+    todos: mockTodos,
     setTodos: mockSetTodos,
     isUploadingFiles: false,
     subscription: mockSubscription,
@@ -431,6 +432,7 @@ describe("useChatHandlers free Ask replacement admission", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockTodos = savedTodos;
     mockSubscription = "free";
   });
 
@@ -782,6 +784,12 @@ describe("useChatHandlers free Ask replacement admission", () => {
   });
 
   it("applies the revision at admission and keeps the new streamed answer", async () => {
+    const retained = {
+      ...savedTodos[0],
+      id: "earlier",
+      sourceMessageId: "earlier-answer",
+    };
+    mockTodos = [...savedTodos, retained];
     const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
       async ({ onAdmitted }) => {
         sdkRemovesLastAssistant();
@@ -824,7 +832,8 @@ describe("useChatHandlers free Ask replacement admission", () => {
       newAssistant,
     ]);
     expect(mockSetTodos).toHaveBeenCalledTimes(1);
-    expect(mockSetTodos).toHaveBeenCalledWith([]);
+    expect(mockSetTodos).toHaveBeenCalledWith([retained]);
+    expect(regenerateAdmitted.mock.calls[0][0].body.todos).toEqual([retained]);
   });
 
   it("sends an empty expected chain for a question without a saved answer", async () => {

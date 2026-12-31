@@ -1229,22 +1229,28 @@ const regenerateChainError = (error: unknown) =>
 export async function commitFreeAskEdit({
   chatId,
   userId,
+  requestStartedAt,
   edit,
   todos,
 }: {
   chatId: string;
   userId: string;
+  requestStartedAt: number;
   edit: DeferredAskEdit;
   todos?: Todo[];
 }) {
   try {
-    await getConvexClient().mutation(api.messages.editFreeAskForBackend, {
-      ...edit,
-      serviceKey,
-      chatId,
-      userId,
-      todos,
-    });
+    return await getConvexClient().mutation(
+      api.messages.editFreeAskForBackend,
+      {
+        ...edit,
+        requestStartedAt,
+        serviceKey,
+        chatId,
+        userId,
+        todos,
+      },
+    );
   } catch (error) {
     throw (
       regenerateChainError(error) ??
@@ -3024,9 +3030,11 @@ export async function startStream({
 export async function prepareForNewStream(
   {
     chatId,
+    preserveCancellationSince,
     expectedActiveTriggerRunId,
   }: {
     chatId: string;
+    preserveCancellationSince?: number;
     expectedActiveTriggerRunId?: string;
   },
   scope?: ConvexCallScope,
@@ -3037,6 +3045,9 @@ export async function prepareForNewStream(
       {
         serviceKey,
         chatId,
+        ...(preserveCancellationSince !== undefined
+          ? { preserveCancellationSince }
+          : {}),
         ...(expectedActiveTriggerRunId !== undefined
           ? { expectedActiveTriggerRunId }
           : {}),

@@ -381,6 +381,32 @@ describe("prepareForNewStream", () => {
     jest.clearAllMocks();
   });
 
+  it.each([999, 1000, 1001])(
+    "only clears stops older than the edit request (%i)",
+    async (canceled_at) => {
+      const { prepareForNewStream } = await import("../chatStreams");
+      const { ctx, patch } = makeCtx({
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        canceled_at,
+      });
+      await prepareForNewStream.handler(ctx, {
+        serviceKey: "service-key",
+        chatId: "chat-1",
+        preserveCancellationSince: 1000,
+      });
+      if (canceled_at < 1000) {
+        expect(patch).toHaveBeenCalledWith(
+          "chat-doc-1",
+          expect.objectContaining({ canceled_at: undefined }),
+        );
+      } else {
+        expect(patch).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it("records the finish time when terminal cleanup clears a stream", async () => {
     const { prepareForNewStream } = await import("../chatStreams");
     const { ctx, patch } = makeCtx({

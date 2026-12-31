@@ -684,6 +684,7 @@ describe("admitted Free Ask edits", () => {
       serviceKey: "service-key",
       userId: OWNER,
       chatId: CHAT_ID,
+      requestStartedAt: 1000,
       messageId: "u2",
       expectedAssistantIds: OLD_IDS,
       newContent: "Edited question",
@@ -691,9 +692,16 @@ describe("admitted Free Ask edits", () => {
       ...overrides,
     });
   };
+  it("refuses a stop saved after stream preparation even before the subscriber sees it", async () => {
+    const { deleted, patches } = createCtx();
+    chat!.canceled_at = 1001;
+    await expect(edit()).resolves.toBe(false);
+    expect(patches).toEqual([]);
+    expect(deleted).toEqual([]);
+  });
   it("updates the latest question and removes only the matched response chain", async () => {
     const { deleted, patches } = createCtx();
-    await edit();
+    await expect(edit()).resolves.toBe(true);
     expect(patches).toContainEqual([
       "doc-u2",
       expect.objectContaining({
