@@ -26,20 +26,31 @@ const LIMIT_LABEL: Partial<Record<CloudTaskNetworkMode, string>> = {
  */
 export function CloudTaskNetworkChip({
   controller,
-  compact = false,
+  variant = "toolbar",
 }: {
   controller: CloudTaskNetworkController;
-  compact?: boolean;
+  /**
+   * Phones have no room beside the other controls before the first message, so
+   * the reminder is a "pill" above the message box then and "compact" after.
+   */
+  variant?: "toolbar" | "compact" | "pill";
 }) {
   const { available, policy, locked, saving, selectPolicy } = controller;
   const label = LIMIT_LABEL[policy.mode];
   if (!available || !label) return null;
 
+  const compact = variant !== "toolbar";
   const Icon = policy.mode === "offline" ? WifiOff : Globe;
   const content = (
     <>
       <Icon className="size-4 shrink-0" aria-hidden />
-      {label}
+      <span
+        className={cn(
+          variant === "compact" && "@max-[11.5rem]/toolbar-controls:sr-only",
+        )}
+      >
+        {label}
+      </span>
     </>
   );
   const chipClass = cn(
@@ -48,8 +59,17 @@ export function CloudTaskNetworkChip({
   );
 
   return (
-    <div className="flex shrink-0 items-center gap-1.5">
-      <span aria-hidden className="h-5 w-px bg-border max-[359px]:hidden" />
+    <div
+      className={cn(
+        "flex shrink-0 items-center",
+        variant === "pill"
+          ? "h-8 rounded-full border bg-background/95 pl-1 shadow-sm"
+          : "gap-1.5",
+      )}
+    >
+      {variant !== "pill" && (
+        <span aria-hidden className="h-5 w-px bg-border max-[359px]:hidden" />
+      )}
       {locked && policy.mode !== "offline" ? (
         <Popover>
           <PopoverTrigger
@@ -94,7 +114,7 @@ export function CloudTaskNetworkChip({
           onClick={() => void selectPolicy(DEFAULT_TASK_NETWORK_POLICY)}
           className={cn(
             "flex shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50",
-            compact ? "size-9" : "size-7",
+            compact ? "size-8" : "size-7",
           )}
         >
           <X className="size-3.5" aria-hidden />

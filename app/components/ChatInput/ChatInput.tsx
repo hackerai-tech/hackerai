@@ -1641,9 +1641,15 @@ const ChatInputContent = ({
             !showAgentApprovalPrompt &&
             !isWaitingForReply && (
               <div
-                className="relative z-0 mb-1 flex min-w-0 shrink-0 touch-manipulation items-center justify-end px-2 md:hidden"
+                className="relative z-0 mb-1 flex min-w-0 shrink-0 touch-manipulation items-center justify-end gap-2 px-2 md:hidden"
                 data-testid="chat-input-agent-context"
               >
+                {chatId && isMobile === true && (
+                  <CloudTaskNetworkChip
+                    controller={taskNetworkController}
+                    variant="pill"
+                  />
+                )}
                 <div
                   className="min-w-0 max-w-full"
                   data-testid="chat-input-mobile-sandbox"
@@ -1947,10 +1953,16 @@ const ChatInputContent = ({
                   : undefined
               }
               taskNetworkControl={
-                user && isAgent && chatId && !isWaitingForReply ? (
+                user &&
+                isAgent &&
+                chatId &&
+                !isWaitingForReply &&
+                // On phones a new chat shows it above the message box, and the
+                // goal label needs the whole row.
+                !(isMobile && (isEmptyNewChat || goalMode)) ? (
                   <CloudTaskNetworkChip
                     controller={taskNetworkController}
-                    compact={isMobile === true}
+                    variant={isMobile ? "compact" : "toolbar"}
                   />
                 ) : undefined
               }

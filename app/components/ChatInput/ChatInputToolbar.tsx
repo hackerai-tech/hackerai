@@ -87,7 +87,7 @@ export function ChatInputToolbar({
   return (
     <div className="flex min-w-0 shrink-0 items-center gap-1 px-3 min-[360px]:gap-2">
       <div
-        className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden min-[360px]:gap-2 md:flex-wrap"
+        className="@container/toolbar-controls flex min-w-0 flex-1 items-center gap-1 overflow-hidden min-[360px]:gap-2 md:flex-wrap"
         data-testid="chat-input-toolbar-controls"
       >
         {submitStopProps.isReplyingToAgent ? (
