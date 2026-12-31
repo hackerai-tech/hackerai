@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
+import { hasActiveBillingSuspension } from "./lib/billingSuspension";
 import {
   DELETION_COORDINATED_RESUME_CLAIM_VERSION,
   PAUSE_RESUME_MAX_ATTEMPTS,
@@ -490,6 +491,18 @@ export const claimResume = mutation({
       });
       return null;
     }
+    if (
+      !args.manual &&
+      (await hasActiveBillingSuspension(ctx.db, row.user_id))
+    ) {
+      await ctx.db.patch(row._id, {
+        status: "resume_failed",
+        ...releasedClaimFields,
+        last_resume_error: "account_suspended",
+        updated_at: args.now,
+      });
+      return null;
+    }
     const origin = claimOriginStatus(row);
     const chargeAttempts = chargeAttemptCount(row);
     if (!args.manual) {
@@ -577,6 +590,15 @@ export const authorizeResumeSideEffect = mutation({
         resume_claimed_at: undefined,
         resume_claim_version: undefined,
         resume_side_effect_authorized_at: undefined,
+        updated_at: args.authorizedAt,
+      });
+      return false;
+    }
+    if (await hasActiveBillingSuspension(ctx.db, row.user_id)) {
+      await ctx.db.patch(row._id, {
+        status: "resume_failed",
+        ...releasedClaimFields,
+        last_resume_error: "account_suspended",
         updated_at: args.authorizedAt,
       });
       return false;

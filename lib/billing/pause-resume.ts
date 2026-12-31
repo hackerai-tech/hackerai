@@ -290,12 +290,19 @@ export async function resumePausedSubscription(
   pause: SubscriptionPauseRecord,
   options: { trigger: ResumeTrigger; now?: number },
 ): Promise<ResumePausedSubscriptionOutcome> {
-  await assertUserCanStartBillingTransaction(pause.userId);
-  const now = options.now ?? Date.now();
   const manual = options.trigger === "manual";
+  if (manual) {
+    await assertUserCanStartBillingTransaction(pause.userId);
+  }
+  const now = options.now ?? Date.now();
 
   const claim = await claimResume(pause, { manual, now });
   if (!claim) return { outcome: "not_claimable" };
+  if (!manual) {
+    // Defense-in-depth during deploy skew before Convex checks active
+    // suspensions inside claimResume and authorizeResumeSideEffect.
+    await assertUserCanStartBillingTransaction(pause.userId);
+  }
 
   const context: ClaimedResume = {
     ...claim,
