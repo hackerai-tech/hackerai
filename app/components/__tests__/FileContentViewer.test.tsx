@@ -111,6 +111,16 @@ describe("FileContentViewer", () => {
     expect(screen.getByText(file.name)).toHaveAttribute("dir", "auto");
   });
 
+  it("fits the visible screen while a phone shows its address bar", async () => {
+    renderViewer(makeFile("sample", "notes.txt", "text/plain"));
+    expect(await screen.findByText("sample")).toBeVisible();
+    // 100vh ignores the address bar and would push Close off the screen.
+    expect(screen.getByRole("dialog", { name: /notes\.txt/ })).toHaveClass(
+      "h-[calc(100dvh-32px)]",
+      "md:h-[calc(100dvh-80px)]",
+    );
+  });
+
   it("reads a metadata-only Desktop attachment locally and escapes its text", async () => {
     const file = makeFile(
       "Local café <script>alert(1)</script>",

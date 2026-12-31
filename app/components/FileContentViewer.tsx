@@ -368,7 +368,7 @@ export const FileContentViewer = ({
         role="dialog"
         aria-modal="true"
         aria-label={`Preview of ${fileName}`}
-        className="pointer-events-auto flex h-[calc(100vh-32px)] w-[calc(100vw-32px)] max-w-[1200px] flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-[0px_0px_8px_0px_rgba(0,0,0,0.02)] md:h-[calc(100vh-80px)] md:w-[calc(100vw-80px)]"
+        className="pointer-events-auto flex h-[calc(100dvh-32px)] w-[calc(100vw-32px)] max-w-[1200px] flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-[0px_0px_8px_0px_rgba(0,0,0,0.02)] md:h-[calc(100dvh-80px)] md:w-[calc(100vw-80px)]"
       >
         <header className="flex h-14 shrink-0 items-center justify-between gap-4 border-b border-border px-4 py-3">
           <div className="flex min-w-0 flex-1 items-center gap-2 text-muted-foreground">
