@@ -233,21 +233,61 @@ async function getMessageCreationTimeById(
   return message?._creationTime ?? null;
 }
 
-async function scheduleDeleteAllChatsBatch(ctx: MutationCtx, userId: string) {
-  await ctx.scheduler.runAfter(0, internal.chats.deleteAllChatsBatch, {
-    userId,
-  });
+const SUBAGENT_SETTLE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
+const MAX_DEFERRED_DELETE_ALL_CHATS = 50;
+
+function getSubagentSettleDelayMs(waitAttempt: number): number {
+  const index = Math.min(
+    Math.max(0, Math.floor(waitAttempt)),
+    SUBAGENT_SETTLE_BACKOFF_MS.length - 1,
+  );
+  return SUBAGENT_SETTLE_BACKOFF_MS[index];
+}
+
+async function scheduleDeleteAllChatsBatch(
+  ctx: MutationCtx,
+  userId: string,
+  options: {
+    delayMs?: number;
+    skipChatIds?: string[];
+    subagentWaitAttempt?: number;
+  } = {},
+) {
+  await ctx.scheduler.runAfter(
+    options.delayMs ?? 0,
+    internal.chats.deleteAllChatsBatch,
+    {
+      userId,
+      ...(options.skipChatIds && options.skipChatIds.length > 0
+        ? { skipChatIds: options.skipChatIds }
+        : {}),
+      ...(options.subagentWaitAttempt
+        ? { subagentWaitAttempt: options.subagentWaitAttempt }
+        : {}),
+    },
+  );
 }
 
 async function scheduleDeleteChatDocumentBatch(
   ctx: MutationCtx,
   chatId: string,
   userId: string,
+  options: {
+    delayMs?: number;
+    subagentWaitAttempt?: number;
+  } = {},
 ) {
-  await ctx.scheduler.runAfter(0, internal.chats.deleteChatForBackendBatch, {
-    chatId,
-    userId,
-  });
+  await ctx.scheduler.runAfter(
+    options.delayMs ?? 0,
+    internal.chats.deleteChatForBackendBatch,
+    {
+      chatId,
+      userId,
+      ...(options.subagentWaitAttempt
+        ? { subagentWaitAttempt: options.subagentWaitAttempt }
+        : {}),
+    },
+  );
 }
 
 async function publishDeletionCancellation(ctx: MutationCtx, chatId: string) {
@@ -388,14 +428,19 @@ async function syncFindingSourceChatTitle(
   }
 }
 
+type SubagentDeletionResult = "done" | "more_work" | "waiting_on_active";
+
 async function deleteSubagentDataForChat(
   ctx: MutationCtx,
   chatId: string,
-): Promise<boolean> {
+): Promise<SubagentDeletionResult> {
   const children = await ctx.db
     .query("subagent_runs")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chatId))
     .take(DELETE_CHAT_SUBAGENT_BATCH_SIZE + 1);
+
+  let deletedAny = false;
+  let sawActive = false;
 
   for (const child of children.slice(0, DELETE_CHAT_SUBAGENT_BATCH_SIZE)) {
     if (
@@ -403,7 +448,8 @@ async function deleteSubagentDataForChat(
       child.status === "running" ||
       child.status === "finalizing"
     ) {
-      return true;
+      sawActive = true;
+      continue;
     }
     const transcript = await ctx.db
       .query("subagent_messages")
@@ -416,8 +462,9 @@ async function deleteSubagentDataForChat(
       DELETE_CHAT_SUBAGENT_BATCH_SIZE,
     )) {
       await ctx.db.delete(message._id);
+      deletedAny = true;
     }
-    if (transcript.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
+    if (transcript.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
 
     const events = await ctx.db
       .query("subagent_events")
@@ -425,8 +472,9 @@ async function deleteSubagentDataForChat(
       .take(DELETE_CHAT_SUBAGENT_BATCH_SIZE + 1);
     for (const event of events.slice(0, DELETE_CHAT_SUBAGENT_BATCH_SIZE)) {
       await ctx.db.delete(event._id);
+      deletedAny = true;
     }
-    if (events.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
+    if (events.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
 
     const workItems = await ctx.db
       .query("subagent_work_items")
@@ -437,13 +485,21 @@ async function deleteSubagentDataForChat(
       DELETE_CHAT_SUBAGENT_BATCH_SIZE,
     )) {
       await ctx.db.delete(workItem._id);
+      deletedAny = true;
     }
-    if (workItems.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
+    if (workItems.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
 
     await ctx.db.delete(child._id);
+    deletedAny = true;
   }
-  if (children.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
-  return false;
+  if (children.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE && deletedAny) {
+    return "more_work";
+  }
+  if (sawActive) {
+    return deletedAny ? "more_work" : "waiting_on_active";
+  }
+  if (children.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
+  return "done";
 }
 
 /**
@@ -468,7 +524,11 @@ async function deleteChatStateBatch(ctx: MutationCtx, chatId: string) {
   );
 }
 
-async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
+async function deleteChatDocument(
+  ctx: MutationCtx,
+  chat: Doc<"chats">,
+  subagentWaitAttempt = 0,
+) {
   await prepareChatForDeletion(ctx, chat);
   if (await deleteChatStateBatch(ctx, chat.id)) {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
@@ -517,8 +577,16 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     }
   }
 
-  if (await deleteSubagentDataForChat(ctx, chat.id)) {
+  const subagentResult = await deleteSubagentDataForChat(ctx, chat.id);
+  if (subagentResult === "more_work") {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    return;
+  }
+  if (subagentResult === "waiting_on_active") {
+    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id, {
+      delayMs: getSubagentSettleDelayMs(subagentWaitAttempt),
+      subagentWaitAttempt: subagentWaitAttempt + 1,
+    });
     return;
   }
 
@@ -557,19 +625,31 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
   await ctx.db.delete(chat._id);
 }
 
-async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
-  const chat = await ctx.db
+async function deleteNextUserChatBatch(
+  ctx: MutationCtx,
+  userId: string,
+  options: {
+    skipChatIds?: string[];
+    subagentWaitAttempt?: number;
+  } = {},
+) {
+  const skipChatIds = options.skipChatIds ?? [];
+  const skipSet = new Set(skipChatIds);
+  const candidates = await ctx.db
     .query("chats")
     .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
-    .first();
+    .take(skipSet.size + 1);
+  const chat = candidates.find((candidate) => !skipSet.has(candidate.id));
 
   if (!chat) {
     return false;
   }
 
+  const nextOptions = skipChatIds.length > 0 ? { skipChatIds } : undefined;
+
   await prepareChatForDeletion(ctx, chat);
   if (await deleteChatStateBatch(ctx, chat.id)) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
@@ -589,7 +669,7 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
@@ -606,7 +686,7 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
       await deleteMessageForChatDeletion(ctx, message, scanBudget);
     }
 
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
@@ -620,23 +700,45 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
       await ctx.db.delete(summary._id);
     }
 
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
-  if (await deleteSubagentDataForChat(ctx, chat.id)) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+  const subagentResult = await deleteSubagentDataForChat(ctx, chat.id);
+  if (subagentResult === "more_work") {
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
+    return true;
+  }
+  if (subagentResult === "waiting_on_active") {
+    // Hand off the waiting chat to its own backed-off cleanup loop so
+    // deleteAllChats can keep deleting the user's remaining chats.
+    if (skipChatIds.length < MAX_DEFERRED_DELETE_ALL_CHATS) {
+      await scheduleDeleteChatDocumentBatch(ctx, chat.id, userId, {
+        delayMs: getSubagentSettleDelayMs(0),
+        subagentWaitAttempt: 1,
+      });
+      await scheduleDeleteAllChatsBatch(ctx, userId, {
+        skipChatIds: [...skipChatIds, chat.id],
+      });
+      return true;
+    }
+    const waitAttempt = options.subagentWaitAttempt ?? 0;
+    await scheduleDeleteAllChatsBatch(ctx, userId, {
+      delayMs: getSubagentSettleDelayMs(waitAttempt),
+      skipChatIds,
+      subagentWaitAttempt: waitAttempt + 1,
+    });
     return true;
   }
 
   if (await deleteScopeBatch(ctx, chat.id)) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
-  await scheduleDeleteAllChatsBatch(ctx, userId);
+  await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
   return true;
 }
 
@@ -1717,6 +1819,7 @@ export const deleteChatForBackendBatch = internalMutation({
   args: {
     chatId: v.string(),
     userId: v.string(),
+    subagentWaitAttempt: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -1748,7 +1851,7 @@ export const deleteChatForBackendBatch = internalMutation({
       return null;
     }
 
-    await deleteChatDocument(ctx, chat);
+    await deleteChatDocument(ctx, chat, args.subagentWaitAttempt ?? 0);
     return null;
   },
 });
@@ -1955,13 +2058,18 @@ export const deleteAllChats = mutation({
 export const deleteAllChatsBatch = internalMutation({
   args: {
     userId: v.string(),
+    skipChatIds: v.optional(v.array(v.string())),
+    subagentWaitAttempt: v.optional(v.number()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
     // A ban stops a deletion already in progress; the rest is kept.
     if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
     try {
-      await deleteNextUserChatBatch(ctx, args.userId);
+      await deleteNextUserChatBatch(ctx, args.userId, {
+        skipChatIds: args.skipChatIds,
+        subagentWaitAttempt: args.subagentWaitAttempt,
+      });
       return null;
     } catch (error) {
       console.error("Failed to delete all chats batch:", error);

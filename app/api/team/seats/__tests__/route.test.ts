@@ -9,6 +9,7 @@ import {
   TeamInvitationLockUnavailableError,
 } from "@/lib/billing/team-invitation-lock";
 import {
+  addTeamSeats,
   getVacantSeats,
   removeVacantSeats,
   restoreVacantSeats,
@@ -46,7 +47,7 @@ jest.mock("../../../stripe", () => ({
   stripe: {
     subscriptions: { list: jest.fn(), update: jest.fn() },
     prices: { retrieve: jest.fn() },
-    invoices: { createPreview: jest.fn() },
+    invoices: { createPreview: jest.fn(), list: jest.fn() },
     invoiceItems: { list: jest.fn(), update: jest.fn() },
   },
 }));
@@ -59,6 +60,7 @@ jest.mock("@/lib/billing/team-invitation-lock", () => ({
 jest.mock("@/lib/rate-limit", () => ({
   POINTS_PER_DOLLAR: 10_000,
   TEAM_SEAT_POINTS: 400_000,
+  addTeamSeats: jest.fn(),
   getVacantSeats: jest.fn(),
   removeVacantSeats: jest.fn(),
   restoreVacantSeats: jest.fn(),
@@ -128,6 +130,10 @@ const mockUpdateInvoiceItem = stripe.invoiceItems.update as jest.MockedFunction<
 const mockAcquireLock = acquireTeamInvitationLock as jest.MockedFunction<
   typeof acquireTeamInvitationLock
 >;
+const mockListInvoices = stripe.invoices.list as jest.MockedFunction<
+  typeof stripe.invoices.list
+>;
+const mockAddSeats = addTeamSeats as jest.MockedFunction<typeof addTeamSeats>;
 const mockGetVacantSeats = getVacantSeats as jest.MockedFunction<
   typeof getVacantSeats
 >;
@@ -170,6 +176,7 @@ describe("/api/team/seats", () => {
     mockAcquireLock.mockResolvedValue(teamLock);
     teamLock.assertOwned.mockResolvedValue(undefined);
     teamLock.release.mockResolvedValue(undefined);
+    mockListInvoices.mockReturnValue([] as never);
     mockGetVacantSeats.mockResolvedValue([]);
     mockRemoveSeats.mockResolvedValue(true);
     mockRestoreSeats.mockResolvedValue(undefined);
@@ -264,6 +271,54 @@ describe("/api/team/seats", () => {
     expect(mockUpdateSubscription.mock.calls[0][1]).not.toHaveProperty(
       "add_invoice_items",
     );
+  });
+
+  it("PATCH gives up seats that were bought before their webhook arrived", async () => {
+    const line = (amount: number, quantity: number) => ({
+      amount,
+      quantity,
+      pricing: { price_details: { price: "price_team" } },
+      parent: { subscription_item_details: { proration: true } },
+      period: { start: NOW_SECONDS, end: PERIOD_END },
+    });
+    mockListInvoices.mockReturnValue([
+      {
+        id: "in_increase",
+        billing_reason: "subscription_update",
+        lines: { data: [line(-8_000, 3), line(16_000, 6)] },
+      },
+    ] as never);
+    const vacant: Awaited<ReturnType<typeof getVacantSeats>> = [];
+    mockAddSeats.mockImplementation(async (_orgId, invoiceId, added) => {
+      for (let i = 0; i < added.seats; i++) {
+        vacant.push({
+          id: `${invoiceId}_${i}`,
+          allocationPoints: added.allocationPoints,
+          remainingPoints: added.allocationPoints,
+          refreshesAtMs: 0,
+          usedUntilMs: NOW_SECONDS * 1000,
+        });
+      }
+    });
+    mockGetVacantSeats.mockImplementation(async () => vacant);
+
+    const response = await PATCH(request(5));
+
+    expect(response.status).toBe(200);
+    expect(vacant).toHaveLength(3);
+    expect(mockRemoveSeats).toHaveBeenCalledWith("org_team", [vacant[0]]);
+  });
+
+  it("PATCH changes nothing when recent seat purchases are unreadable", async () => {
+    mockListInvoices.mockImplementation(() => {
+      throw new Error("Stripe unavailable");
+    });
+    jest.spyOn(console, "error").mockImplementation(() => {});
+
+    const response = await PATCH(request(5));
+
+    expect(response.status).toBe(500);
+    expect(mockUpdateSubscription).not.toHaveBeenCalled();
   });
 
   describe("when a removed member had already used the vacant seat", () => {

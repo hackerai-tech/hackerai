@@ -48,6 +48,13 @@ import {
 
 type ApprovalUiStreamPart = Parameters<UIMessageStreamWriter["write"]>[0];
 
+/**
+ * The person's response, or why none arrived. Stop, a closed session, an
+ * unreadable response and errors are "cancelled". An approval can still be
+ * withheld afterwards, for example if the sandbox changed.
+ */
+type HostApprovalOutcome = "approved" | "denied" | "expired" | "cancelled";
+
 export type AgentApprovalRequesterSource = {
   runId: string;
   agentId?: string;
@@ -502,7 +509,40 @@ export const buildAgentToolApprovalRequester = ({
         startedAt: autoReviewStartedAt,
       });
     };
+    // Parent and child runs share this boundary. Track the human decision,
+    // independently of whether the subsequent execution is still authorized.
+    let hostApprovalRequestedAt: number | undefined;
+    const observeHostApproval = (outcome?: HostApprovalOutcome) => {
+      if (!request.hostCommandGuard) return;
+      const started = hostApprovalRequestedAt;
+      if (outcome && started === undefined) return;
+      const now = Date.now();
+      hostApprovalRequestedAt = outcome ? undefined : now;
+      try {
+        phLogger.event(
+          outcome
+            ? "agent_host_approval_resolved"
+            : "agent_host_approval_requested",
+          {
+            userId,
+            trigger_run_id: runId,
+            operation: request.operation,
+            run_permission_mode: runPermissionMode,
+            host_risk_category: request.hostRiskCategory ?? "unknown",
+            ...(outcome &&
+              started !== undefined && {
+                outcome,
+                wait_ms: Math.max(0, now - started),
+              }),
+            $process_person_profile: false,
+          },
+        );
+      } catch {
+        // Measurement must never change an approval decision.
+      }
+    };
     const expireApproval = () => {
+      observeHostApproval("expired");
       completeAutoReviewLifecycle("dismissed");
       metadata.set("approvalStatus", "expired");
       triggerLogger.warn("[agent-long] tool approval expired", {
@@ -902,6 +942,7 @@ export const buildAgentToolApprovalRequester = ({
         toolCallId: request.toolCallId,
         approvalId,
       } as ApprovalUiStreamPart);
+      observeHostApproval();
 
       triggerLogger.info("[agent-long] waiting for tool approval", {
         event: "agent_tool_approval_waiting",
@@ -981,6 +1022,9 @@ export const buildAgentToolApprovalRequester = ({
         metadata
           .set("approvalStatus", next.output.decision)
           .set("approvalResolvedAt", Date.now());
+        observeHostApproval(
+          next.output.decision === "approve" ? "approved" : "denied",
+        );
 
         if (next.output.decision === "approve") {
           try {
@@ -1165,6 +1209,8 @@ export const buildAgentToolApprovalRequester = ({
         reason: "The Agent run was stopped before approval was received.",
       };
     } finally {
+      // Stop, session close, an unreadable response or an error.
+      observeHostApproval("cancelled");
       if (waitLeaseSuspended) {
         waitLeaseSuspended = false;
         onWaitResume?.();

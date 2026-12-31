@@ -53,9 +53,38 @@ interface PtyModule {
 // ---------------------------------------------------------------------------
 
 const FLUSH_INTERVAL_MS = 16;
-const FLUSH_THRESHOLD_BYTES = 32 * 1024; // 32 KB
+// Stay comfortably under MAX_DIRECT_MESSAGE_BYTES (32 KiB) so bursts publish
+// as direct unfragmented Centrifugo frames instead of base64 fragments (+33%).
+const FLUSH_THRESHOLD_BYTES = 16 * 1024; // 16 KB
+const MAX_PTY_DATA_JSON_BYTES = 28 * 1024; // Leaves 4 KiB envelope headroom under 32 KiB
 const SIGTERM_GRACE_MS = 5_000;
 const SHUTDOWN_TIMEOUT_MS = SIGTERM_GRACE_MS + 2_000;
+
+/**
+ * Splits a PTY output burst on UTF-16 surrogate boundaries so each emitted
+ * `pty_data` message fits under `MAX_DIRECT_MESSAGE_BYTES` (32 KiB) even with
+ * heavy ANSI escape (`\u001b`) or UTF-8 expansion.
+ */
+export function splitPtyOutput(data: string): string[] {
+  if (
+    data.length * 6 <= MAX_PTY_DATA_JSON_BYTES ||
+    Buffer.byteLength(JSON.stringify(data), "utf8") <= MAX_PTY_DATA_JSON_BYTES
+  ) {
+    return [data];
+  }
+  let middle = data.length >> 1;
+  const code = data.charCodeAt(middle);
+  if (code >= 0xdc00 && code <= 0xdfff) {
+    middle = middle + 1 < data.length ? middle + 1 : middle - 1;
+  }
+  if (middle <= 0 || middle >= data.length) {
+    return [data];
+  }
+  return [
+    ...splitPtyOutput(data.slice(0, middle)),
+    ...splitPtyOutput(data.slice(middle)),
+  ];
+}
 export const NODE_PTY_UNAVAILABLE_MESSAGE =
   "Interactive terminal sessions are unavailable because node-pty could not be loaded. Non-interactive commands still work.";
 
@@ -306,7 +335,9 @@ export class ProcessRunner {
       return;
     }
     this.outputBuffers.set(sessionId, "");
-    this.emit("data", sessionId, buffer);
+    for (const chunk of splitPtyOutput(buffer)) {
+      this.emit("data", sessionId, chunk);
+    }
   }
 
   private flushAll(): void {

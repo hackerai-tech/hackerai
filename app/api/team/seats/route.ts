@@ -5,6 +5,7 @@ import { stripe } from "../../stripe";
 import { requireAdminOrg } from "../team-auth";
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
+import { recordPendingTeamSeats } from "@/lib/billing/added-team-seats";
 import {
   isSeatUsageAdjustmentLine,
   previewedSeatChange,
@@ -214,13 +215,23 @@ const SEAT_CREDIT_UNAVAILABLE =
 
 /** How much of a reduction's time-based credit the removed seats already used. */
 async function getSeatReductionPricing(
-  { organizationId, subscriptionItem, memberUserIds }: SeatOperationSuccess,
+  {
+    organizationId,
+    activeSubscription,
+    subscriptionItem,
+    memberUserIds,
+  }: SeatOperationSuccess,
   period: SeatBillingPeriod,
   newQuantity: number,
   prorationDate: number,
 ) {
   let usedSeats: VacantSeat[];
   try {
+    await recordPendingTeamSeats(
+      activeSubscription,
+      organizationId,
+      memberUserIds,
+    );
     // Seats of members who have not started yet are not vacant.
     await takeTeamSeats(organizationId, memberUserIds);
     usedSeats = await getVacantSeats(organizationId);

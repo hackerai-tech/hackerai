@@ -171,6 +171,81 @@ test("apply requires an allowlisted operator and reviewer and valid review dates
   nothingChanged(ctx);
 });
 
+test("service delegation binds one reviewed cloud plan through every lease check without a personal operator", async () => {
+  const ctx = context();
+  await seed(ctx);
+  delete process.env.ABUSE_OPERATOR_USER_IDS;
+  const key = "b4".repeat(32);
+  const actor = "service:abuse-response";
+  const access = { actor, serviceKey: key, reference };
+  const cloud = { ...subject, transport: "cloud", runId: "run_history" };
+  const scope = {
+    reference,
+    userId: cloud.userId,
+    chatId: cloud.chatId,
+    runId: cloud.runId,
+    expiresAt: new Date(NOW + 60_000).toISOString(),
+  };
+  const grant = (extra = {}) => {
+    process.env.CONVEX_ABUSE_RESPONSE_SCOPE = JSON.stringify({
+      ...scope,
+      ...extra,
+    });
+  };
+  process.env.CONVEX_ABUSE_RESPONSE_KEY = key;
+  delete process.env.CONVEX_ABUSE_RESPONSE_SCOPE;
+  const denied = "access denied";
+  await expect(plan(ctx, cloud, access)).rejects.toThrow(denied);
+  process.env.CONVEX_ABUSE_RESPONSE_SCOPE = "malformed";
+  await expect(plan(ctx, cloud, access)).rejects.toThrow(denied);
+  grant();
+  await expect(
+    plan(ctx, cloud, { ...access, serviceKey: base.serviceKey }),
+  ).rejects.toThrow(denied);
+  await expect(
+    plan(ctx, cloud, { ...access, reference: otherReference }),
+  ).rejects.toThrow(denied);
+  for (const other of [
+    { userId: "other" },
+    { chatId: "other" },
+    { runId: "run_other" },
+    { transport: "local" },
+  ]) {
+    await expect(plan(ctx, { ...cloud, ...other }, access)).rejects.toThrow(
+      denied,
+    );
+  }
+  const { planDigest } = await plan(ctx, cloud, access);
+  const args = applyArgs(planDigest, { ...access, ...cloud, reviewer: actor });
+  await expect(run(response.apply, ctx, args)).rejects.toThrow(denied);
+  grant({ planDigest: "f".repeat(64) });
+  await expect(run(response.apply, ctx, args)).rejects.toThrow(denied);
+  grant({ planDigest });
+  await expect(
+    run(response.apply, ctx, { ...args, reviewer: "person" }),
+  ).rejects.toMatchObject(code("ABUSE_REVIEW_REQUIRED"));
+  nothingChanged(ctx);
+  const result = await run(response.apply, ctx, args);
+  expect(result.response).toMatchObject({
+    actor,
+    reviewer: actor,
+    userId: cloud.userId,
+    processStop: "unconfirmed",
+    restriction: { status: "active" },
+  });
+  const lease = { ...access, operationToken: args.operationToken };
+  grant({ planDigest, userId: "other" });
+  await expect(run(response.checkpoint, ctx, lease)).rejects.toThrow(denied);
+  await expect(run(response.status, ctx, access)).rejects.toThrow(denied);
+  await expect(run(response.retry, ctx, lease)).rejects.toThrow(denied);
+  grant({ planDigest });
+  await expect(run(response.checkpoint, ctx, lease)).resolves.toBeNull();
+  clock.mockReturnValue(Date.parse(scope.expiresAt));
+  await expect(run(response.checkpoint, ctx, lease)).rejects.toThrow(denied);
+  await expect(run(response.status, ctx, access)).rejects.toThrow(denied);
+  expect(ctx.tables.abuse_responses).toHaveLength(1);
+});
+
 test("recorded account, chat and environment ownership are verified, and a changed plan fails closed", async () => {
   const ctx = context();
   await seed(ctx);

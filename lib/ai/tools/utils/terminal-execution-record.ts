@@ -27,6 +27,7 @@ import {
   getSandboxArtifactDirectory,
   isCentrifugoSandbox,
 } from "./sandbox-types";
+import { writeE2BTextFile } from "./e2b-file-transfer";
 import {
   listOwnerOnlyPosixFiles,
   readOwnerOnlyPosixFile,
@@ -451,7 +452,9 @@ export function createTerminalRecordStore(
         } else {
           // Native and cloud file APIs create parents without exposing the
           // record in a shell command. A torn write is rejected by read().
-          await files.write(path, content);
+          // writeE2BTextFile compresses >=1 KiB E2B checkpoint JSON with gzip
+          // and passes through directly for non-E2B sandboxes.
+          await writeE2BTextFile(sandbox, path, content);
         }
         outcome = "success";
         if (lastSaveFailure?.session === record.session)

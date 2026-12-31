@@ -54,6 +54,7 @@ export const prepareForNewStream = mutation({
   args: {
     serviceKey: v.string(),
     chatId: v.string(),
+    preserveCancellationSince: v.optional(v.number()),
     expectedActiveTriggerRunId: v.optional(v.string()),
   },
   returns: v.null(),
@@ -76,6 +77,15 @@ export const prepareForNewStream = mutation({
     if (
       args.expectedActiveTriggerRunId !== undefined &&
       chat.active_trigger_run_id !== args.expectedActiveTriggerRunId
+    )
+      return null;
+
+    // During an edit, a Stop may already have arrived from another tab.
+    // Leave it visible to both the subscriber and the edit transaction.
+    if (
+      args.preserveCancellationSince !== undefined &&
+      chat.canceled_at !== undefined &&
+      chat.canceled_at >= args.preserveCancellationSince
     )
       return null;
 
@@ -151,26 +161,22 @@ export const cancelStreamFromClient = mutation({
     }
 
     const wasRunning = chat.active_stream_id !== undefined;
-    const shouldMarkCanceled = wasRunning || chat.canceled_at === undefined;
-
-    // Persist the client todo snapshot with the cancellation so an immediate
-    // steer cannot reload the older stored list before the interrupted run
-    // finishes its normal todo persistence path.
-    if (shouldMarkCanceled || args.todos !== undefined) {
-      const canceledAt = Date.now();
-      await ctx.db.patch(chat._id, {
-        ...(shouldMarkCanceled
-          ? {
-              active_stream_id: undefined,
-              canceled_at: canceledAt,
-              finish_reason: undefined,
-              update_time: canceledAt,
-              ...(wasRunning ? { last_run_finished_at: canceledAt } : {}),
-            }
-          : {}),
-        ...(args.todos !== undefined ? { todos: args.todos } : {}),
-      });
-    }
+    // A new Ask can be in preflight while the previous Stop is still
+    // stored. Record every Stop, but only finish an active stream once.
+    const canceledAt = Date.now();
+    await ctx.db.patch(chat._id, {
+      canceled_at: canceledAt,
+      ...(wasRunning || chat.canceled_at === undefined
+        ? {
+            active_stream_id: undefined,
+            finish_reason: undefined,
+            update_time: canceledAt,
+            ...(wasRunning ? { last_run_finished_at: canceledAt } : {}),
+          }
+        : {}),
+      // Keep an immediate steer from picking up a stale todo snapshot.
+      ...(args.todos !== undefined ? { todos: args.todos } : {}),
+    });
 
     // Publish cancellation to Redis for instant backend notification
     // This runs async and doesn't block the mutation response

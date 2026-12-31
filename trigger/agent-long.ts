@@ -127,6 +127,8 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
+import { observeCloudTaskCompletedForBackupExperiment } from "@/lib/cloud-backups/cleanup";
+import { scheduleAutomaticCloudWorkspaceBackupIfEligible } from "@/lib/cloud-backups/dispatch";
 import {
   createWaitForUserTool,
   type WaitRevalidationCheck,
@@ -2135,6 +2137,12 @@ export const agentLongTask = task({
     let cleanupBrowserSessions = async () => {};
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
+    let cloudBackupRunErrored = false;
+    let cloudBackupRunComplete = false;
+    let cloudBackupUsedSandboxId: string | null = null;
+    let getUsedCloudSandboxId: (() => string | null) | undefined;
+    let isCloudSandboxUnavailable: (() => boolean) | undefined;
+    let getEffectiveSandboxPreference: (() => string) | undefined;
     let cloudSandboxLifecyclePromise: Promise<void> | undefined;
     let finishE2BIdleLeaseRelease: (() => Promise<void>) | undefined;
     const finishCloudSandboxLifecycle = () => {
@@ -2147,6 +2155,22 @@ export const agentLongTask = task({
         triggerRunId: ctx.run.id,
         approvalSessionId,
         approvalSessionClosed,
+      }).then(async () => {
+        if (!cloudBackupRunComplete || !cloudBackupUsedSandboxId) return;
+        await Promise.all([
+          observeCloudTaskCompletedForBackupExperiment({
+            userId,
+            sandboxId: cloudBackupUsedSandboxId,
+            runStartedAtMs: ctx.run.createdAt.getTime(),
+          }),
+          scheduleAutomaticCloudWorkspaceBackupIfEligible({
+            userId,
+            region: triggerRegion,
+            convexUrl: payload.convexUrl,
+            isTest: ctx.run.isTest,
+          }),
+        ]).catch(() => undefined);
+        await phLogger.flush().catch(() => undefined);
       });
       return cloudSandboxLifecyclePromise;
     };
@@ -3702,6 +3726,7 @@ export const agentLongTask = task({
               sandboxManager,
               getSandboxSessionCost,
               getSandboxSessionUsage,
+              getLastUsedCloudSandboxId,
               releaseE2BSandboxIdleLease,
               stopE2BSandboxRunLeaseHeartbeat,
               suspendE2BSandboxLeaseForWait,
@@ -3900,6 +3925,11 @@ export const agentLongTask = task({
               runReporting.setGeneralDelegationAvailable();
             cleanupBrowserSessions = cleanupToolBrowsers;
             approvalSandboxManager = sandboxManager;
+            getUsedCloudSandboxId = getLastUsedCloudSandboxId;
+            isCloudSandboxUnavailable = () =>
+              sandboxManager.isSandboxUnavailable();
+            getEffectiveSandboxPreference = () =>
+              sandboxManager.getEffectivePreference();
             suspendE2BLeaseForWait = suspendE2BSandboxLeaseForWait;
             resumeE2BLeaseAfterWait = resumeE2BSandboxLeaseAfterWait;
             stopLocalConnectionWatch = sandboxManager.stopOnLocalDisconnect?.(
@@ -7584,12 +7614,14 @@ export const agentLongTask = task({
         await usageRefundTracker.refund().catch(() => {});
       }
       if (error instanceof ChatSDKError) {
+        cloudBackupRunErrored = true;
         const alreadyEmittedFromStream =
           streamPiped && isSandboxUploadError(error);
         if (!alreadyEmittedFromStream) {
           chatLogger?.emitChatError(error);
         }
       } else {
+        cloudBackupRunErrored = true;
         chatLogger?.emitUnexpectedError(error);
       }
       await ptySessionManager
@@ -7705,6 +7737,24 @@ export const agentLongTask = task({
         // A product stop can also leave a canceled call to look up.
         cancellationUsage.drainRecoveryRequests(),
       ]);
+      const usedCloudSandboxId = getUsedCloudSandboxId?.() ?? null;
+      const effectiveSandboxPref = getEffectiveSandboxPreference?.();
+      cloudBackupUsedSandboxId = usedCloudSandboxId;
+      cloudBackupRunComplete =
+        usedCloudSandboxId !== null &&
+        !(isCloudSandboxUnavailable?.() ?? false) &&
+        (effectiveSandboxPref === undefined ||
+          effectiveSandboxPref === "e2b" ||
+          effectiveSandboxPref === "cloud") &&
+        (!sandboxPreference ||
+          sandboxPreference === "e2b" ||
+          sandboxPreference === "cloud") &&
+        subscription !== "free" &&
+        !triggerSignal.aborted &&
+        !cancellationReporting.canceling &&
+        !cloudBackupRunErrored &&
+        !goalFailed &&
+        !getTerminalProviderStreamError(terminalAgentState);
       endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();

@@ -1,4 +1,5 @@
 import "server-only";
+import type { DeferredAskEdit } from "@/lib/api/ask-regeneration";
 import {
   getAgentHistoryBudget,
   type AgentContextPolicy,
@@ -1225,6 +1226,42 @@ const regenerateChainError = (error: unknown) =>
       )
     : undefined;
 
+export async function commitFreeAskEdit({
+  chatId,
+  userId,
+  requestStartedAt,
+  edit,
+  todos,
+}: {
+  chatId: string;
+  userId: string;
+  requestStartedAt: number;
+  edit: DeferredAskEdit;
+  todos?: Todo[];
+}) {
+  try {
+    return await getConvexClient().mutation(
+      api.messages.editFreeAskForBackend,
+      {
+        ...edit,
+        requestStartedAt,
+        serviceKey,
+        chatId,
+        userId,
+        todos,
+      },
+    );
+  } catch (error) {
+    throw (
+      regenerateChainError(error) ??
+      databaseError("messages.editFreeAskForBackend", error, {
+        chat_id: chatId,
+        user_id: userId,
+      })
+    );
+  }
+}
+
 /**
  * Deferred free Ask regeneration, before the provider starts: confirms the
  * owned trailing chain is exactly the one the client is replacing. Read-only;
@@ -2093,6 +2130,7 @@ export async function getMessagesByChatId({
   chatId,
   userId,
   newMessages,
+  deferredAskEdit,
   regenerate,
   subscription,
   mode,
@@ -2105,6 +2143,7 @@ export async function getMessagesByChatId({
   userId: string;
   subscription: SubscriptionTier;
   newMessages: UIMessage[];
+  deferredAskEdit?: DeferredAskEdit;
   regenerate?: boolean;
   mode?: import("@/types").ChatMode;
   useClientMessagesForRegenerate?: boolean;
@@ -2277,6 +2316,31 @@ export async function getMessagesByChatId({
           if (regenerate) {
             while (existingChrono.at(-1)?.role === "assistant")
               existingChrono.pop();
+          }
+          // Budget and moderate the revision without writing it. Only use file
+          // parts that survived the owned-file filter on the saved question.
+          const last = existingChrono.at(-1);
+          if (
+            deferredAskEdit &&
+            last?.role === "user" &&
+            last.id === deferredAskEdit.messageId
+          ) {
+            const { newContent, fileIds } = deferredAskEdit;
+            existingChrono[existingChrono.length - 1] = {
+              ...last,
+              parts: [
+                ...(newContent.trim()
+                  ? [{ type: "text" as const, text: newContent }]
+                  : []),
+                ...last.parts.filter(
+                  (part) =>
+                    part.type === "file" &&
+                    "fileId" in part &&
+                    typeof part.fileId === "string" &&
+                    fileIds.includes(part.fileId),
+                ),
+              ],
+            };
           }
           const candidate = regenerate
             ? mergeRestageableClientMessages(existingChrono)
@@ -2966,9 +3030,11 @@ export async function startStream({
 export async function prepareForNewStream(
   {
     chatId,
+    preserveCancellationSince,
     expectedActiveTriggerRunId,
   }: {
     chatId: string;
+    preserveCancellationSince?: number;
     expectedActiveTriggerRunId?: string;
   },
   scope?: ConvexCallScope,
@@ -2979,6 +3045,9 @@ export async function prepareForNewStream(
       {
         serviceKey,
         chatId,
+        ...(preserveCancellationSince !== undefined
+          ? { preserveCancellationSince }
+          : {}),
         ...(expectedActiveTriggerRunId !== undefined
           ? { expectedActiveTriggerRunId }
           : {}),

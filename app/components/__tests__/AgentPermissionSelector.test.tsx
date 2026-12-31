@@ -152,7 +152,7 @@ describe("AgentPermissionSelector", () => {
     );
     fireEvent.click(
       screen.getByRole("button", {
-        name: /full access run commands and edit files without asking/i,
+        name: /^full access run automatically\./i,
       }),
     );
     expect(captureAuthenticatedEvent).toHaveBeenLastCalledWith(
@@ -223,7 +223,9 @@ describe("AgentPermissionSelector", () => {
       }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("button", { name: /full access run commands/i }),
+      screen.getByRole("button", {
+        name: /^full access run automatically\./i,
+      }),
     ).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(
       screen.getByRole("button", { name: /ask for approval always ask/i }),

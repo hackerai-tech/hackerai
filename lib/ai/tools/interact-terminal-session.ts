@@ -44,6 +44,7 @@ import {
 import { createTerminalRecordStore } from "./utils/terminal-execution-record";
 import { isCentrifugoSandbox } from "./utils/sandbox-types";
 import {
+  type HostCommandRisk,
   applyTerminalInput,
   classifyHostCommand,
   describeHostCommandRisks,
@@ -293,7 +294,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend,
         translatedInput,
         reviewState,
-        hostCommandGuard,
+        hostRisks,
       }: {
         target: string;
         session: PtySession;
@@ -301,8 +302,11 @@ export const createInteractTerminalSession = (context: ToolContext) => {
         inputToSend?: string;
         translatedInput?: string;
         reviewState: ReturnType<typeof captureTerminalReviewState>;
-        hostCommandGuard?: string;
+        hostRisks?: HostCommandRisk[];
       }): Promise<{ denied: ActionResult } | { autoReviewed: boolean }> => {
+        const hostCommandGuard = hostRisks?.length
+          ? describeHostCommandRisks(hostRisks)
+          : undefined;
         const requestApproval = hostCommandGuard
           ? (context.requestHostCommandApproval ?? context.requestToolApproval)
           : context.requestToolApproval;
@@ -340,7 +344,12 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 recentOutput: reviewState.recentOutput,
                 outputComplete: reviewState.outputComplete,
               },
-              ...(hostCommandGuard ? { hostCommandGuard } : {}),
+              ...(hostCommandGuard
+                ? {
+                    hostCommandGuard,
+                    hostRiskCategory: hostRisks?.[0].category,
+                  }
+                : {}),
             }),
           ));
         if (!approval || approval.approved) {
@@ -474,9 +483,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
           inputToSend: input,
           translatedInput,
           reviewState,
-          ...(hostCommandRisks.length > 0
-            ? { hostCommandGuard: describeHostCommandRisks(hostCommandRisks) }
-            : {}),
+          hostRisks: hostCommandRisks,
         });
         if ("denied" in approvalResult) return approvalResult.denied;
 

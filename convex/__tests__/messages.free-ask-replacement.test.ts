@@ -706,3 +706,58 @@ describe("deleteLastAssistantMessage (existing public path, shared deletion)", (
     expect(deleted).toEqual([]);
   });
 });
+
+describe("admitted Free Ask edits", () => {
+  const edit = async (overrides: Record<string, unknown> = {}) => {
+    const { editFreeAskForBackend } = await import("../messages");
+    return (editFreeAskForBackend as any).handler(ctx, {
+      serviceKey: "service-key",
+      userId: OWNER,
+      chatId: CHAT_ID,
+      requestStartedAt: 1000,
+      messageId: "u2",
+      expectedAssistantIds: OLD_IDS,
+      newContent: "Edited question",
+      fileIds: [],
+      ...overrides,
+    });
+  };
+  it.each([1000, 1001])(
+    "leaves the saved turn intact when Stop is recorded at %i before the subscriber sees it",
+    async (canceledAt) => {
+      const { deleted, patches } = createCtx();
+      chat!.canceled_at = canceledAt;
+      await expect(edit()).resolves.toBe(false);
+      expect(patches).toEqual([]);
+      expect(deleted).toEqual([]);
+    },
+  );
+  it("updates the latest question and removes only the matched response chain", async () => {
+    const { deleted, patches } = createCtx();
+    await expect(edit()).resolves.toBe(true);
+    expect(patches).toContainEqual([
+      "doc-u2",
+      expect.objectContaining({
+        parts: [{ type: "text", text: "Edited question" }],
+      }),
+    ]);
+    expect(deleted.filter((id) => id.startsWith("doc-"))).toEqual([
+      "doc-a2",
+      "doc-a2-continued",
+    ]);
+  });
+  it.each([
+    { messageId: "u1" },
+    { expectedAssistantIds: ["a2"] },
+    { fileIds: ["unknown-file"] },
+    { userId: OTHER },
+  ])(
+    "preserves saved history on a stale or unauthorized edit %#",
+    async (overrides) => {
+      const { deleted, patches } = createCtx();
+      await expect(edit(overrides)).rejects.toThrow();
+      expect(patches).toEqual([]);
+      expect(deleted).toEqual([]);
+    },
+  );
+});

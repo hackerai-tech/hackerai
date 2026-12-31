@@ -258,8 +258,9 @@ const DataControlsTab = () => {
             </AlertDialogTitle>
             <AlertDialogDescription>
               This action cannot be undone. This will permanently remove all
-              files and data from your terminal sandbox. Any running processes
-              and active Agent or validation runs will be stopped.
+              files, data, and automatic backups from your terminal sandbox. Any
+              running processes and active Agent or validation runs will be
+              stopped.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
