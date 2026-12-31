@@ -9796,6 +9796,44 @@ describe("CentrifugoSandbox", () => {
       expect(mockSubscriptions).toHaveLength(2);
     });
 
+    it("marks a file change as unconfirmed only once it was sent and never answered", async () => {
+      const sandbox = createDesktopSandbox();
+      const failureOf = (request: Promise<unknown>) =>
+        request.then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+      const neverSent = failureOf(sandbox.files.write("C:\\repo\\a.txt", "a"));
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(await neverSent).toMatchObject({ changeUnconfirmed: false });
+
+      for (const change of ["write", "append", "remove"] as const) {
+        const unanswered = failureOf(
+          change === "remove"
+            ? sandbox.files.remove("C:\\repo\\a.txt")
+            : sandbox.files[change]("C:\\repo\\a.txt", "a"),
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        const subscription = mockSubscriptions.at(-1)!;
+        subscription.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(130_000);
+        expect(subscription.publish).toHaveBeenCalledTimes(1);
+        expect(await unanswered).toMatchObject({ changeUnconfirmed: true });
+      }
+
+      // Reading changes nothing, so it is always safe to repeat.
+      const unansweredRead = failureOf(
+        sandbox.files.readText("C:\\repo\\a.txt"),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      const readSubscription = mockSubscriptions.at(-1)!;
+      readSubscription.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(readSubscription.publish).toHaveBeenCalledTimes(1);
+      expect(await unansweredRead).toMatchObject({ changeUnconfirmed: false });
+    });
+
     it("batches isolated-channel Desktop writes up to 256 KiB as single UTF-8 file_write without inner base64 and keeps frames <= 15", async () => {
       const sandbox = new CentrifugoSandbox(
         "user-1",

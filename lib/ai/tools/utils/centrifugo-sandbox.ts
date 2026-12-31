@@ -932,6 +932,12 @@ export type FileRequestInput = DistributiveOmit<
   "requestId" | "targetConnectionId"
 >;
 
+const FILE_CHANGE_REQUESTS = new Set<FileRequestInput["type"]>([
+  "file_write",
+  "file_append",
+  "file_remove",
+]);
+
 export interface CentrifugoConfig {
   wsUrl: string;
   tokenSecret: string;
@@ -1537,10 +1543,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         }
       };
 
-      const fail = (error: Error) => {
+      const fail = (error: LocalFileRequestError) => {
         if (settled) return;
         settled = true;
         if (probe) probe.frozen = true;
+        error.changeUnconfirmed =
+          requestPublicationStarted && FILE_CHANGE_REQUESTS.has(input.type);
         cleanup();
         reject(error);
       };
@@ -1715,6 +1723,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               while (gate && !gate.isReady()) await gate.waitUntilReady(signal);
               signal?.throwIfAborted();
               if (settled) return;
+              requestPublicationStarted = true;
               noteFileProbe(probe, {
                 phase: "shared_publish",
                 publicationStarted: true,

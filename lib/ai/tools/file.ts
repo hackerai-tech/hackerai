@@ -35,6 +35,7 @@ import {
 import { validateDownloadUrl } from "./utils/path-validation";
 import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
+import { LocalFileRequestError } from "./utils/local-sandbox-errors";
 import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
   getUserFacingE2BErrorMessage,
@@ -3282,6 +3283,11 @@ export const createFile = (
               writeOutcome: error.writeOutcome,
               confirmedChunks: error.confirmedChunks,
               totalChunks: error.totalChunks,
+            };
+          if (error instanceof LocalFileRequestError && error.changeUnconfirmed)
+            return {
+              error: `${resolveToolErrorMessage(error)}. The file may already have been changed. Read it before you try again.`,
+              executionOutcome: "unknown" as const,
             };
           return {
             error: resolveToolErrorMessage(error),
