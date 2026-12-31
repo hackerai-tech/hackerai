@@ -11,7 +11,7 @@ import {
   restoreAnnualAllowanceSchedule,
   stashTierChangeBucketState,
   applyProratedTierChangeBucket,
-  startTeamSeatCycle,
+  renewTeamSeats,
 } from "@/lib/rate-limit";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -1801,36 +1801,31 @@ async function handleInvoicePaid(
   const paidTransitionAtMs = invoice.status_transitions?.paid_at
     ? invoice.status_transitions.paid_at * 1000
     : eventOccurredAtMs;
-  // Forget the seats vacated last cycle before resetting member buckets. If
-  // this step fails and Stripe retries, no member has received new-cycle
-  // credits yet; once it commits, the persisted invoice marker ensures retries
-  // or concurrent deliveries never forget seats vacated in the new cycle.
-  if (tier === "team" && orgId) {
-    await startTeamSeatCycle(
-      orgId,
-      {
-        subscriptionId,
-        invoiceId: invoice.id,
-        occurredAtMs: paidTransitionAtMs,
-      },
-      usagePeriodEnd,
-    );
-  }
-  const resetResults = await Promise.all(
-    userIds.map((uid) =>
-      resetRateLimitBucketAfterPayment(
-        uid,
-        tier,
-        {
-          subscriptionId,
-          invoiceId: invoice.id,
-          occurredAtMs: paidTransitionAtMs,
-        },
-        usagePeriodEnd,
-        includedUsagePoints,
-      ),
-    ),
-  );
+  const paidTransition = {
+    subscriptionId,
+    invoiceId: invoice.id,
+    occurredAtMs: paidTransitionAtMs,
+  };
+  const resetResults =
+    tier === "team" && orgId
+      ? await renewTeamSeats(
+          orgId,
+          userIds,
+          paidTransition,
+          usagePeriodEnd,
+          includedUsagePoints,
+        )
+      : await Promise.all(
+          userIds.map((uid) =>
+            resetRateLimitBucketAfterPayment(
+              uid,
+              tier,
+              paidTransition,
+              usagePeriodEnd,
+              includedUsagePoints,
+            ),
+          ),
+        );
   const staleResetCount = resetResults.filter(
     (result) => result.outcome === "stale",
   ).length;
@@ -1931,11 +1926,7 @@ async function handleInvoicePaid(
       periodStartMs: invoiceBillingDetails.periodStart,
       periodEndMs: invoiceBillingDetails.periodEnd,
       previousUsagePeriodEnd: usagePeriodEnd,
-      creditIdentity: {
-        subscriptionId,
-        invoiceId: invoice.id,
-        occurredAtMs: paidTransitionAtMs,
-      },
+      creditIdentity: paidTransition,
       includedUsagePoints,
     });
   }
