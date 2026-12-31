@@ -131,6 +131,86 @@ async function verifySnapshotStillExists(args: {
 }
 
 /**
+ * An unfinished copy is listed in the workspace switcher, so the user may have
+ * worked in it and then switched away. Every switch archives the previous
+ * selection, so the current selection plus that history shows whether the copy
+ * was ever selected. Unreadable or fenced state counts as selected.
+ */
+async function wasWorkspaceEverSelected(
+  userId: string,
+  sandboxId: string,
+): Promise<boolean> {
+  try {
+    const redis = createRedisClient();
+    if (!redis) return true;
+    // Read the selection first: a switch between the two reads has then already
+    // archived it, so the copy cannot be missed by both.
+    const binding = await readCloudWorkspaceState(userId);
+    if (
+      binding &&
+      (binding.phase !== "e2b" || binding.destinationId === sandboxId)
+    ) {
+      return true;
+    }
+    const history = await redis.hgetall(
+      cloudWorkspaceSelectionHistoryKey(userId),
+    );
+    return JSON.stringify(history ?? {}).includes(sandboxId);
+  } catch {
+    return true;
+  }
+}
+
+/** Delete the copy a stale restore left behind, but only if nobody used it. */
+async function discardUnusedStaleCopy(
+  userId: string,
+  stale: WorkspaceBackupRestoreState,
+  nowMs: number,
+): Promise<void> {
+  const sandboxId = stale.restoredSandboxId;
+  if (!sandboxId) return;
+  let connectionOptions;
+  try {
+    connectionOptions = getE2BClusterRouting(stale.region).createCluster
+      .connectionOptions;
+  } catch {
+    return;
+  }
+  const info = await Sandbox.getInfo(sandboxId, {
+    ...connectionOptions,
+    retries: 0,
+    requestTimeoutMs: 5_000,
+  }).catch(() => null);
+  if (
+    !info ||
+    (info.state !== "running" && info.state !== "paused") ||
+    info.metadata?.userID !== userId ||
+    info.metadata?.workspaceCreationToken !== stale.token
+  ) {
+    return;
+  }
+  // Check last, so no slow provider call sits between this and the deletion.
+  if (await wasWorkspaceEverSelected(userId, sandboxId)) {
+    // The new claim replaced the only record tying this copy to its backup.
+    // Keep that link so a refused backup deletion can still name the copy.
+    await recordRestoredCopyLineage(userId, {
+      restoredSandboxId: sandboxId,
+      restoreToken: stale.token,
+      backupId: stale.backupId,
+      region: stale.region,
+      cluster: stale.cluster,
+      voluntaryRestore: !stale.sourceUnavailableAtRequest,
+      createdAtMs: nowMs,
+    });
+    return;
+  }
+  await Sandbox.kill(sandboxId, {
+    ...connectionOptions,
+    requestTimeoutMs: 5_000,
+  }).catch(() => {});
+}
+
+/**
  * Restore a verified automatic filesystem backup into a separate new Cloud
  * workspace.
  *
@@ -294,53 +374,8 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     );
   }
 
-  // If this claim replaced a stale interrupted restore that left an unverified
-  // copy behind, confirm it is not the active selected workspace and then clean
-  // up owned, token-matching abandoned copies in either running or paused state.
-  if (claim.replacedStale?.restoredSandboxId) {
-    const staleCopyId = claim.replacedStale.restoredSandboxId;
-    // Fail closed: if the active workspace binding cannot be read, treat it as
-    // unknown rather than unselected and skip destructive cleanup.
-    let currentBinding: Awaited<ReturnType<typeof readCloudWorkspaceState>>;
-    let bindingReadable = false;
-    try {
-      currentBinding = await readCloudWorkspaceState(args.userId);
-      bindingReadable = true;
-    } catch {
-      currentBinding = null;
-    }
-    const isSelectedWorkspace =
-      !bindingReadable ||
-      (currentBinding?.phase === "e2b" &&
-        currentBinding.destinationId === staleCopyId);
-    if (!isSelectedWorkspace) {
-      const staleCluster = (() => {
-        try {
-          return getE2BClusterRouting(claim.replacedStale.region).createCluster;
-        } catch {
-          return null;
-        }
-      })();
-      if (staleCluster) {
-        const staleInfo = await Sandbox.getInfo(staleCopyId, {
-          ...staleCluster.connectionOptions,
-          retries: 0,
-          requestTimeoutMs: 5_000,
-        }).catch(() => null);
-        if (
-          staleInfo &&
-          (staleInfo.state === "running" || staleInfo.state === "paused") &&
-          staleInfo.metadata?.userID === args.userId &&
-          staleInfo.metadata?.workspaceCreationToken ===
-            claim.replacedStale.token
-        ) {
-          await Sandbox.kill(staleCopyId, {
-            ...staleCluster.connectionOptions,
-            requestTimeoutMs: 5_000,
-          }).catch(() => {});
-        }
-      }
-    }
+  if (claim.replacedStale) {
+    await discardUnusedStaleCopy(args.userId, claim.replacedStale, startedAtMs);
   }
 
   trackBackupRestoreRequested({

@@ -983,6 +983,134 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
     );
   });
 
+  test.each([
+    [
+      "was selected and then switched away from",
+      () => {
+        redis.hashes.set(
+          cloudWorkspaceSelectionHistoryKey(userId),
+          new Map([
+            [
+              "copy-binding",
+              JSON.stringify({
+                version: 1,
+                phase: "e2b",
+                token: "copy-binding",
+                sourceId: "sbx-unfinished-copy",
+                destinationId: "sbx-unfinished-copy",
+                region,
+                origin: "selected",
+              }),
+            ],
+          ]),
+        );
+      },
+    ],
+    [
+      "is being recovered",
+      () => {
+        redis.kv.set(
+          cloudWorkspaceStateKey(userId),
+          JSON.stringify({
+            version: 1,
+            phase: "recovery",
+            token: "recovery-token",
+            operatorId: "customer",
+            sandboxId: "sbx-unfinished-copy",
+            region,
+            startedAt: new Date(nowMs).toISOString(),
+            previous: null,
+          }),
+        );
+      },
+    ],
+    [
+      "has an unreadable selection history",
+      () => {
+        redis.hgetall.mockImplementationOnce(async () => {
+          throw new Error("redis unavailable");
+        });
+      },
+    ],
+  ])(
+    "a new restore keeps an unfinished copy that %s",
+    async (_case, arrange) => {
+      const staleToken = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+      const metadata = {
+        userID: userId,
+        template: "terminal-agent-sandbox",
+        e2bCluster: "us",
+        sandboxVersion: "v13",
+        secure: "true",
+      };
+      redis.kv.set(
+        cloudWorkspaceBackupRestoreKey(userId),
+        JSON.stringify({
+          token: staleToken,
+          backupId: sampleBackup.backupId,
+          sourceSandboxId: originalSandboxId,
+          region,
+          cluster: "us",
+          status: "restoring",
+          startedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 60_000,
+          updatedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 30_000,
+          restoredSandboxId: "sbx-unfinished-copy",
+          sourceUnavailableAtRequest: false,
+        }),
+      );
+      arrange();
+      (Sandbox.getInfo as jest.Mock).mockResolvedValue({
+        sandboxId: "sbx-unfinished-copy",
+        state: "paused",
+        metadata: { ...metadata, workspaceCreationToken: staleToken },
+      });
+      (Sandbox.create as jest.Mock).mockResolvedValue({
+        sandboxId: restoredSandboxId,
+        getInfo: jest.fn(async () => ({
+          state: "running",
+          metadata,
+          network: {
+            allowOut: ["example.com"],
+            denyOut: ["0.0.0.0/0"],
+            rules: {},
+          },
+        })),
+        updateNetwork: jest.fn(async () => {}),
+        commands: {
+          run: jest.fn(async () => ({ exitCode: 0, stdout: "RESTORE_OK\n" })),
+        },
+        pause: jest.fn(async () => true),
+      });
+
+      const restored = await restoreWorkspaceBackupAsNewCopy({
+        userId,
+        backupId: sampleBackup.backupId,
+        restoreToken: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        nowMs,
+      });
+
+      expect(restored).toMatchObject({ status: "verified", restoredSandboxId });
+      expect(Sandbox.kill).not.toHaveBeenCalled();
+
+      // The kept copy still blocks deleting its backup, so the refusal names it.
+      (Sandbox.deleteSnapshot as jest.Mock).mockRejectedValueOnce(
+        Object.assign(
+          new Error(
+            "400: cannot delete template because there are paused sandboxes using it",
+          ),
+          { statusCode: 400 },
+        ),
+      );
+      await expect(
+        deleteSingleUserBackup({ userId, backupId: sampleBackup.backupId }),
+      ).rejects.toMatchObject({
+        holdingWorkspaces: expect.arrayContaining([
+          expect.objectContaining({ sandboxId: "sbx-unfinished-copy" }),
+        ]),
+      });
+    },
+  );
+
   test("rejects workspace switch when Cloud activity marker is active in Redis", async () => {
     const token = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
     redis.kv.set(
