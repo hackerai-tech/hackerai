@@ -79,6 +79,14 @@ const KeyboardShortcuts = dynamic(
   { ssr: false },
 );
 
+const RenewalSwitchDialog = dynamic(
+  () =>
+    import("@/app/components/RenewalSwitchDialog").then(
+      (module) => module.RenewalSwitchDialog,
+    ),
+  { ssr: false },
+);
+
 // Desktop wrapper component that connects ComputerSidebarBase to SharedChatContext
 function SharedComputerSidebarDesktop({
   messages,
@@ -316,6 +324,8 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
             onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
           />
           <SettingsDialogHost />
+          {/* Account settings opens this for an unpaid Ultra renewal. */}
+          <RenewalSwitchDialog />
         </>
       )}
       <div className="h-screen bg-background flex flex-col overflow-hidden">

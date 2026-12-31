@@ -47,6 +47,9 @@ jest.mock("@/app/components/ChatInput", () => ({ ChatInput: () => null }));
 jest.mock("@/app/components/KeyboardShortcuts", () => ({
   KeyboardShortcuts: () => null,
 }));
+jest.mock("@/app/hooks/useUpgrade", () => ({
+  useUpgrade: () => ({ handleUpgrade: jest.fn(), upgradeLoading: false }),
+}));
 jest.mock("../SharedMessages", () => ({
   SharedMessages: () => <p>Shared conversation</p>,
 }));
@@ -64,8 +67,14 @@ jest.mock("@/app/components/Sidebar", () => {
     ),
   };
 });
-jest.mock("@/app/components/SettingsDialog", () => ({
-  SettingsDialog: ({
+jest.mock("@/app/components/SettingsDialog", () => {
+  const renewal = jest.requireActual("@/lib/billing/renewal-switch-dialog");
+  const offer = {
+    targetPlan: "pro-plus-monthly-plan",
+    targetAmountDollars: 60,
+    currency: "usd",
+  };
+  const SettingsDialog = ({
     open,
     onOpenChange,
     initialTab,
@@ -78,9 +87,22 @@ jest.mock("@/app/components/SettingsDialog", () => ({
       <div role="dialog" aria-label="Settings">
         <p>Tab: {initialTab ?? "default"}</p>
         <button onClick={() => onOpenChange(false)}>Close settings</button>
+        <button
+          onClick={() =>
+            renewal.openRenewalSwitch({
+              offer,
+              surface: "account_settings",
+              renewalAmount: "$200.00",
+              onChanged: async () => undefined,
+            })
+          }
+        >
+          Switch plan
+        </button>
       </div>
-    ) : null,
-}));
+    ) : null;
+  return { SettingsDialog };
+});
 
 const renderSharedTask = async () => {
   render(<SharedChatView shareId="12345678-1234-1234-1234-123456789012" />);
@@ -103,6 +125,18 @@ it("opens Settings, and the requested tab, for a signed-in viewer", async () => 
   expect(
     await screen.findByRole("dialog", { name: "Settings" }),
   ).toHaveTextContent("Tab: Extra Usage");
+});
+
+it("opens the renewal switch that Account settings offers", async () => {
+  mockUser = { id: "viewer" };
+  await renderSharedTask();
+
+  fireEvent.click(await screen.findByRole("button", { name: "Settings" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Switch plan" }));
+
+  expect(
+    await screen.findByRole("dialog", { name: "Switch to Pro+" }),
+  ).toHaveTextContent("$200.00");
 });
 
 it("does not open Settings for a signed-out viewer", async () => {
