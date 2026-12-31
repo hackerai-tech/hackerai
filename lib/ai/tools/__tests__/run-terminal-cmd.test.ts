@@ -3014,7 +3014,7 @@ exit 7
       const run = jest
         .fn()
         .mockResolvedValue({ stdout: "", stderr, exitCode: -1 });
-      const { context } = makeContext({
+      const { context, writerWrites } = makeContext({
         sandbox: {
           sandboxKind: "centrifugo" as const,
           isWindows: () => false,
@@ -3045,6 +3045,16 @@ exit 7
       expect(JSON.stringify(model)).not.toMatch(
         /process started|partial stderr/i,
       );
+      expect(writerWrites).not.toContainEqual(
+        expect.objectContaining({
+          type: "data-terminal",
+          data: expect.objectContaining({
+            terminal: expect.stringContaining(
+              "Detached background process started",
+            ),
+          }),
+        }),
+      );
       if (stderr === STOP_UNCONFIRMED_MESSAGE)
         expect(JSON.stringify(model)).toContain(STOP_UNCONFIRMED_MESSAGE);
     },
@@ -3064,7 +3074,7 @@ exit 7
       },
     };
 
-    const { context } = makeContext({ sandbox: nonE2B });
+    const { context, writerWrites } = makeContext({ sandbox: nonE2B });
     const result = (await runTool(createRunTerminalCmd(context), {
       command: "sleep 30",
       is_background: true,
@@ -3088,6 +3098,16 @@ exit 7
     expect(options).not.toHaveProperty("retainOutput");
     expect(JSON.stringify(options)).not.toContain("terminal_tool");
     expect(internal).toEqual([undefined, "terminal_tool"]);
+    expect(writerWrites).toContainEqual(
+      expect.objectContaining({
+        type: "data-terminal",
+        data: expect.objectContaining({
+          terminal: expect.stringContaining(
+            "Detached background process started with PID: 1689",
+          ),
+        }),
+      }),
+    );
     expect(result.result.pid).toBe(1689);
     expect(result.result.session).toBeUndefined();
     expect(result.result.resumable).toBe(false);
