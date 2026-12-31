@@ -2194,6 +2194,7 @@ export const agentLongTask = task({
       resumeTrigger,
       getFailureSignalContext: (error) =>
         agentFailureSignalContext(error, triggerSignal, userStopSignal.signal),
+      getCompactionRunId: () => terminalAgentState?.compactionRunId,
       setRunMetadata: (key, value) => {
         metadata.set(key, value);
       },
