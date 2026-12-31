@@ -281,6 +281,7 @@ async function scheduleDeleteChatDocumentBatch(
   options: {
     delayMs?: number;
     subagentWaitAttempt?: number;
+    resumeDeleteAllSweep?: boolean;
   } = {},
 ) {
   await ctx.scheduler.runAfter(
@@ -292,6 +293,7 @@ async function scheduleDeleteChatDocumentBatch(
       ...(options.subagentWaitAttempt
         ? { subagentWaitAttempt: options.subagentWaitAttempt }
         : {}),
+      ...(options.resumeDeleteAllSweep ? { resumeDeleteAllSweep: true } : {}),
     },
   );
 }
@@ -613,10 +615,19 @@ async function deleteChatDocument(
   ctx: MutationCtx,
   chat: Doc<"chats">,
   subagentWaitAttempt = 0,
+  resumeDeleteAllSweep = false,
 ) {
+  const continuationOpts = resumeDeleteAllSweep
+    ? { resumeDeleteAllSweep: true }
+    : undefined;
   await prepareChatForDeletion(ctx, chat);
   if (await deleteChatStateBatch(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
@@ -636,7 +647,12 @@ async function deleteChatDocument(
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
@@ -659,26 +675,42 @@ async function deleteChatDocument(
         scanBudget,
       );
       if (result === "more_work") {
-        await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+        await scheduleDeleteChatDocumentBatch(
+          ctx,
+          chat.id,
+          chat.user_id,
+          continuationOpts,
+        );
         return;
       }
     }
 
     if (messages.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
-      await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+      await scheduleDeleteChatDocumentBatch(
+        ctx,
+        chat.id,
+        chat.user_id,
+        continuationOpts,
+      );
       return;
     }
   }
 
   const subagentResult = await deleteSubagentDataForChat(ctx, chat.id);
   if (subagentResult === "more_work") {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
   if (subagentResult === "waiting_on_active") {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id, {
       delayMs: getSubagentSettleDelayMs(subagentWaitAttempt),
       subagentWaitAttempt: subagentWaitAttempt + 1,
+      ...(resumeDeleteAllSweep ? { resumeDeleteAllSweep: true } : {}),
     });
     return;
   }
@@ -704,18 +736,52 @@ async function deleteChatDocument(
   }
 
   if (summaries.length > DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
   if (await deleteScopeBatch(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
   // Delete the chat itself
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
+
+  // When this chat was deferred from Delete all chats (due to an active
+  // subagent), resume the final orphan sweep once no chats remain.
+  if (resumeDeleteAllSweep) {
+    const remainingChat = await ctx.db
+      .query("chats")
+      .withIndex("by_user_and_updated", (q) => q.eq("user_id", chat.user_id))
+      .first();
+    if (!remainingChat) {
+      const hasRemainingRef = await ctx.db
+        .query("message_file_refs")
+        .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
+        .first();
+      const hasRemainingFile = hasRemainingRef
+        ? null
+        : await ctx.db
+            .query("files")
+            .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
+            .first();
+      if (hasRemainingRef || hasRemainingFile) {
+        await scheduleDeleteAllChatsBatch(ctx, chat.user_id);
+      }
+    }
+  }
 }
 
 async function deleteNextUserChatBatch(
@@ -831,6 +897,7 @@ async function deleteNextUserChatBatch(
       await scheduleDeleteChatDocumentBatch(ctx, chat.id, userId, {
         delayMs: getSubagentSettleDelayMs(0),
         subagentWaitAttempt: 1,
+        resumeDeleteAllSweep: true,
       });
       await scheduleDeleteAllChatsBatch(ctx, userId, {
         skipChatIds: [...skipChatIds, chat.id],
@@ -1935,6 +2002,7 @@ export const deleteChatForBackendBatch = internalMutation({
     chatId: v.string(),
     userId: v.string(),
     subagentWaitAttempt: v.optional(v.number()),
+    resumeDeleteAllSweep: v.optional(v.boolean()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -1966,7 +2034,12 @@ export const deleteChatForBackendBatch = internalMutation({
       return null;
     }
 
-    await deleteChatDocument(ctx, chat, args.subagentWaitAttempt ?? 0);
+    await deleteChatDocument(
+      ctx,
+      chat,
+      args.subagentWaitAttempt ?? 0,
+      args.resumeDeleteAllSweep ?? false,
+    );
     return null;
   },
 });

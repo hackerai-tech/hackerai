@@ -252,6 +252,7 @@ describe("chat deletion subagent backoff and deleteAllChats isolation", () => {
           chatId: "chat-active",
           userId: "user-1",
           subagentWaitAttempt: 1,
+          resumeDeleteAllSweep: true,
         },
       },
       {

@@ -31,7 +31,12 @@ jest.mock("convex/server", () => ({
 jest.mock("../fileAggregate", () => ({
   fileCountAggregate: { deleteIfExists: jest.fn() },
 }));
-import { deleteAllChats, deleteAllChatsBatch, deleteChat } from "../chats";
+import {
+  deleteAllChats,
+  deleteAllChatsBatch,
+  deleteChat,
+  deleteChatForBackendBatch,
+} from "../chats";
 import { runPurge } from "../crons";
 import { purgeExpiredUnattachedFiles } from "../fileStorage";
 import { createChatHistoryAccess } from "../lib/chatHistoryAccess";
@@ -939,4 +944,88 @@ it("reparents legacy branch-of-a-branch children when deleting middle branch the
   await run(deleteChat, chatDroppedMid.ctx, { chatId: "dm-b2" });
   expect(chatDroppedMid.fileNames()).toEqual([]);
   expect(chatDroppedMid.deletedObjects()).toEqual(["legacy-chain-dropped-mid"]);
+});
+
+it("sweeps orphaned attached files and stale refs after Delete all chats, including when a chat was deferred for an active subagent", async () => {
+  // 1. Direct orphan sweep: attached legacy file + stale ref row with no message referencing them.
+  const orphan = await savedChat();
+  const orphanFile = await orphan.upload("budget-retained-orphan", undefined, {
+    legacy: true,
+  });
+  await orphan.ctx.db.patch(orphanFile, { is_attached: true });
+  await orphan.ctx.db.insert("message_file_refs", {
+    user_id: OWNER,
+    file_id: orphanFile,
+    message_id: "deleted-msg-id",
+    chat_id: "deleted-chat-id",
+  });
+  await orphan.upload("draft-unattached-keep");
+
+  await runDeleteAllChatsToCompletion(orphan);
+  expect(orphan.tables.chats).toEqual([]);
+  expect(orphan.tables.messages).toEqual([]);
+  expect(orphan.tables.message_file_refs).toEqual([]);
+  expect(orphan.fileNames()).toEqual(["draft-unattached-keep"]);
+  expect(orphan.deletedObjects()).toEqual(["budget-retained-orphan"]);
+
+  // 2. Deferred Delete all: a chat with an active subagent is handed off to
+  // deleteChatForBackendBatch; once the subagent finishes and that final chat is
+  // deleted, the resumed sweep removes the orphaned attached file.
+  const deferred = await savedChat();
+  const deferredOrphan = await deferred.upload(
+    "deferred-delete-all-orphan",
+    undefined,
+    { legacy: true },
+  );
+  await deferred.ctx.db.patch(deferredOrphan, { is_attached: true });
+  await deferred.upload("deferred-draft-keep");
+  const subagentDocId = await deferred.ctx.db.insert("subagent_runs", {
+    subagent_id: "sa-active-1",
+    chat_id: "original",
+    user_id: OWNER,
+    status: "running",
+  });
+
+  // Start Delete all: defers `original` to deleteChatForBackendBatch with resumeDeleteAllSweep: true.
+  await runDeleteAllChatsToCompletion(deferred);
+  // While the deferred chat still exists, the orphan sweep has not removed its files yet.
+  expect(deferred.tables.chats.map((c: any) => c.id)).toEqual(["original"]);
+  expect(deferred.fileNames()).toEqual([
+    "deferred-delete-all-orphan",
+    "deferred-draft-keep",
+  ]);
+
+  // Subagent settles, then drain the deferred deleteChatForBackendBatch + resumed deleteAllChatsBatch.
+  await deferred.ctx.db.patch(subagentDocId, { status: "completed" });
+  const deferredCall = deferred.ctx.scheduler.runAfter.mock.calls.find(
+    ([, ref]) => ref === "chats.deleteChatForBackendBatch",
+  );
+  expect(deferredCall).toBeDefined();
+  let processed = deferred.ctx.scheduler.runAfter.mock.calls.length;
+  await run(deleteChatForBackendBatch, deferred.ctx, deferredCall![2]);
+  for (let guard = 0; guard < 20; guard += 1) {
+    const calls = deferred.ctx.scheduler.runAfter.mock.calls;
+    const pending = calls.slice(processed);
+    processed = calls.length;
+    const nextBatch = pending.filter(
+      ([, ref]) =>
+        ref === "chats.deleteChatForBackendBatch" ||
+        ref === "chats.deleteAllChatsBatch",
+    );
+    if (nextBatch.length === 0) break;
+    for (const [, ref, args] of nextBatch) {
+      await run(
+        ref === "chats.deleteChatForBackendBatch"
+          ? deleteChatForBackendBatch
+          : deleteAllChatsBatch,
+        deferred.ctx,
+        args,
+      );
+    }
+  }
+
+  expect(deferred.tables.chats).toEqual([]);
+  expect(deferred.tables.messages).toEqual([]);
+  expect(deferred.fileNames()).toEqual(["deferred-draft-keep"]);
+  expect(deferred.deletedObjects()).toEqual(["deferred-delete-all-orphan"]);
 });
