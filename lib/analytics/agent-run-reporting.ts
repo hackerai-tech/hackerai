@@ -342,6 +342,11 @@ export function createAgentRunReporting(context: {
     error: unknown,
   ) => FailureSignalContext | undefined;
   /**
+   * Read when the cancel hook reports; the shared runner assigns the ID on
+   * stream state after setup. The normal terminal already carries it.
+   */
+  getCompactionRunId?: () => string | undefined;
+  /**
    * Trigger run metadata sink for closed agent* outcome fields. Runtime
    * COMPLETED only means orchestration settled; these describe the Agent.
    */
@@ -815,6 +820,15 @@ export function createAgentRunReporting(context: {
         recoveryHistory(),
         outcome,
       );
+      let compactionRunId: string | undefined;
+      if (snapshot.terminalOnlyOnCancel) {
+        try {
+          const id = context.getCompactionRunId?.();
+          if (typeof id === "string" && id) compactionRunId = id;
+        } catch {
+          // A missing join key must not suppress the terminal.
+        }
+      }
       const fill = (event: "hackerai-agent_run" | "hackerai-usage_cost") => {
         once(
           event,
@@ -835,6 +849,9 @@ export function createAgentRunReporting(context: {
                   snapshot.usageMeasurement?.usage_canceled_call_source
                     ? snapshot.usageMeasurement
                     : {}),
+                  ...(compactionRunId && {
+                    compaction_run_id: compactionRunId,
+                  }),
                   ...agentRunRegionProperties(context.regions),
                   ...(generalDelegationAvailable && {
                     subagent_available: true,
