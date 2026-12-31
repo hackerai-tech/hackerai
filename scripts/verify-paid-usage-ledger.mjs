@@ -1301,6 +1301,77 @@ try {
     );
     assert.deepEqual(team.vacant(), []);
   });
+  await check(
+    "annual tier upgrades restore full target-tier monthly allowance on the next timer refill",
+    () => {
+      const key = "annual-tier-upgrade";
+      const ultraMax = 2000000;
+      const proratedAllocation = 425000;
+      command("SET", `${key}:stash`, "claim-annual");
+      command("SET", `${key}:claim`, "claim-annual");
+      assert.deepEqual(
+        command(
+          "EVAL",
+          applyTierChangeLua,
+          4,
+          key,
+          `${key}:stash`,
+          `${key}:claim`,
+          `${key}:completed`,
+          "claim-annual",
+          225000,
+          proratedAllocation,
+          ultraMax,
+          start,
+          start - 27 * day,
+          35 * 86400,
+          35 * 86400,
+          0,
+          200000,
+          ultraMax,
+          ultraMax,
+        ),
+        [1, 225000],
+      );
+      assert.equal(command("HGET", key, "cycleAllocation"), "425000");
+      assert.equal(command("HGET", key, "nextCycleAllocation"), "2000000");
+
+      // During the remaining 3 days of the current cycle, cap stays prorated.
+      assert.deepEqual(
+        evalLua(limitLua, key, [ultraMax, 30 * day, start + day, 25000]),
+        [1, 200000, start + 3 * day, proratedAllocation],
+      );
+
+      // Once the 30-day timer ticks, allocation and tokens restore to full Ultra.
+      assert.deepEqual(
+        evalLua(limitLua, key, [ultraMax, 30 * day, start + 3 * day, 50000]),
+        [1, ultraMax - 50000, start + 33 * day, ultraMax],
+      );
+      assert.equal(command("HGET", key, "cycleAllocation"), "2000000");
+      assert.equal(command("HGET", key, "nextCycleAllocation"), null);
+      assert.equal(command("HGET", key, "tierChangeConsumedOffset"), "0");
+
+      // Direct prorated timer-refill init also restores full allowance on next refill.
+      const initKey = "annual-prorated-init";
+      evalLua(initLua, initKey, [
+        100000,
+        200000,
+        ultraMax,
+        start,
+        start - 27 * day,
+        35 * 86400,
+        0,
+        ultraMax,
+      ]);
+      assert.equal(command("HGET", initKey, "nextCycleAllocation"), "2000000");
+      assert.deepEqual(
+        evalLua(limitLua, initKey, [ultraMax, 30 * day, start + 3 * day, 0]),
+        [1, ultraMax, start + 33 * day, ultraMax],
+      );
+      assert.equal(command("HGET", initKey, "cycleAllocation"), "2000000");
+      assert.equal(command("HGET", initKey, "nextCycleAllocation"), null);
+    },
+  );
   console.log(`${cases} real Redis ledger scenarios passed`);
 } finally {
   try {

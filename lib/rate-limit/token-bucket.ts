@@ -2485,6 +2485,7 @@ local cycleStartedAt = tonumber(ARGV[4])
 local refilledAt = tonumber(ARGV[5])
 local expireSeconds = tonumber(ARGV[6])
 local periodEndMs = tonumber(ARGV[7])
+local nextCycleAllocation = tonumber(ARGV[8]) or 0
 
 redis.call("DEL", bucketKey)
 redis.call(
@@ -2500,6 +2501,9 @@ if periodEndMs > 0 then
   redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
   redis.call("PERSIST", bucketKey)
 else
+  if nextCycleAllocation > 0 and nextCycleAllocation ~= allocation then
+    redis.call("HSET", bucketKey, "nextCycleAllocation", nextCycleAllocation)
+  end
   redis.call("EXPIRE", bucketKey, expireSeconds)
 end
 return remaining
@@ -2521,6 +2525,7 @@ local completedTtlSeconds = tonumber(ARGV[8])
 local periodEndMs = tonumber(ARGV[9])
 local carriedConsumed = tonumber(ARGV[10])
 local defaultAllocation = tonumber(ARGV[11]) or tierMax
+local nextCycleAllocation = tonumber(ARGV[12]) or 0
 
 if redis.call("GET", claimKey) ~= expectedClaim then
   return {0, 0}
@@ -2556,6 +2561,9 @@ if periodEndMs > 0 then
   redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
   redis.call("PERSIST", bucketKey)
 else
+  if nextCycleAllocation > 0 and nextCycleAllocation ~= allocation then
+    redis.call("HSET", bucketKey, "nextCycleAllocation", nextCycleAllocation)
+  end
   redis.call("EXPIRE", bucketKey, expireSeconds)
 end
 redis.call("SET", completedKey, "1", "EX", completedTtlSeconds)
@@ -2675,6 +2683,7 @@ const writeMonthlyBucketState = async (
   cycleAllocation: number,
   remainingCredits: number,
   periodEndSeconds?: number,
+  nextCycleAllocation?: number,
 ): Promise<void> => {
   const defaultAllocation = MONTHLY_CREDITS[tier] ?? 0;
   const tierMax = getMaxMonthlyCredits(tier);
@@ -2691,6 +2700,12 @@ const writeMonthlyBucketState = async (
     normalizedAllocation,
     Math.max(0, Math.round(remainingCredits)),
   );
+  const normalizedNextCycleAllocation =
+    nextCycleAllocation !== undefined &&
+    Number.isFinite(nextCycleAllocation) &&
+    nextCycleAllocation > 0
+      ? Math.min(tierMax, Math.round(nextCycleAllocation))
+      : 0;
   const nowMs = Date.now();
   const nowSeconds = Math.floor(nowMs / 1000);
   const refilledAt =
@@ -2699,25 +2714,30 @@ const writeMonthlyBucketState = async (
     periodEndSeconds > nowSeconds
       ? (periodEndSeconds - THIRTY_DAYS_SECONDS) * 1000
       : nowMs;
-  await redis.eval<
-    [number, number, number, number, number, number, number],
-    number
-  >(
+  const scriptArgs: number[] = [
+    normalizedRemaining,
+    normalizedAllocation,
+    tierMax,
+    nowMs,
+    refilledAt,
+    getCycleExpireSeconds(periodEndSeconds, nowSeconds),
+    periodEndSeconds &&
+    Number.isFinite(periodEndSeconds) &&
+    periodEndSeconds > 0
+      ? periodEndSeconds * 1000
+      : 0,
+  ];
+  if (
+    !periodEndSeconds &&
+    normalizedNextCycleAllocation > 0 &&
+    normalizedNextCycleAllocation !== normalizedAllocation
+  ) {
+    scriptArgs.push(normalizedNextCycleAllocation);
+  }
+  await redis.eval<number[], number>(
     SET_MONTHLY_BUCKET_STATE_SCRIPT,
     [getMonthlyBucketKey(userId, tier)],
-    [
-      normalizedRemaining,
-      normalizedAllocation,
-      tierMax,
-      nowMs,
-      refilledAt,
-      getCycleExpireSeconds(periodEndSeconds, nowSeconds),
-      periodEndSeconds &&
-      Number.isFinite(periodEndSeconds) &&
-      periodEndSeconds > 0
-        ? periodEndSeconds * 1000
-        : 0,
-    ],
+    scriptArgs,
   );
 };
 
@@ -2806,6 +2826,7 @@ export const applyProratedTierChangeBucket = async (
       number,
       number,
       number,
+      number,
     ],
     [number, number]
   >(
@@ -2830,6 +2851,9 @@ export const applyProratedTierChangeBucket = async (
         : 0,
       credits.consumedCredits,
       defaultAllocation,
+      // Restore the full target-tier monthly allowance on the next 30-day
+      // timer refill for annual tier changes.
+      newCycleMax,
     ],
   );
   if (applied !== 1) return null;
@@ -2889,6 +2913,7 @@ export const initProratedBucket = async (
       cycleAllocation,
       totalCredits,
       periodEndSeconds,
+      periodEndSeconds === undefined ? cycleMax : undefined,
     );
   } catch (error) {
     console.error(`[initProratedBucket] Failed for user ${userId}:`, error);
