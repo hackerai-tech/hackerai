@@ -180,7 +180,6 @@ describe("GET /api/sandbox/health (HAC-362)", () => {
         },
         warnings: [],
         thresholds: {
-          cpuWarningPct: 90,
           memoryWarningPct: 85,
           diskWarningPct: 85,
           tempStorageWarningPct: 80,

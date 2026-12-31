@@ -1,505 +1,462 @@
 import React from "react";
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
-  CloudSandboxHealthPanel,
-  CloudSandboxHealthTrigger,
-  useCloudSandboxHealth,
+  CloudSandboxHealthButton,
+  CloudSandboxHealthNotice,
+  CloudSandboxHealthProvider,
+  CloudSandboxHealthSettings,
 } from "../CloudSandboxHealth";
+import {
+  ComposerStateProvider,
+  useComposerActions,
+  useComposerInput,
+} from "@/app/contexts/ComposerState";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useIsVisuallyActive } from "@/lib/utils/visual-activity";
-import type { CloudHealthSnapshot } from "@/lib/sandbox/cloud-health";
+import { openSettingsDialog } from "@/lib/utils/settings-dialog";
+import {
+  cloudHealthAgentPrompt,
+  evaluateCloudHealthMetricsAndWarnings,
+  type CloudHealthSnapshot,
+  type CloudHealthWorkspaceState,
+  type SafeProcessEntry,
+} from "@/lib/sandbox/cloud-health";
 
 jest.mock("@/app/contexts/sidebar-selectors", () => ({
   useGlobalStateCoreCompat: jest.fn(),
 }));
-
 jest.mock("@/lib/utils/visual-activity", () => ({
   useIsVisuallyActive: jest.fn(() => true),
-  useVisibleSecondTick: jest.fn(() => 0),
 }));
-
 jest.mock("@/lib/utils/settings-dialog", () => ({
   openSettingsDialog: jest.fn(),
 }));
-
 jest.mock("@/lib/analytics/client", () => ({
   captureQueuedAuthenticatedEvent: jest.fn(),
 }));
 
-const GIB = 1024 * 1024 * 1024;
 const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
 
-function makeSnapshot(
-  overrides: Partial<CloudHealthSnapshot> = {},
-): CloudHealthSnapshot {
-  const nowMs = Date.now();
+type Usage = {
+  key?: string | null;
+  state?: CloudHealthWorkspaceState;
+  cpuPct?: number;
+  memoryPct?: number;
+  memoryTotalBytes?: number;
+  shmPct?: number;
+  items?: SafeProcessEntry[];
+  /** The server's clock, when it differs from the browser's. */
+  nowMs?: number;
+};
+
+/** A server reply whose warnings come from the real shared rules. */
+function snapshot({
+  key = "ws-a",
+  state = "running",
+  cpuPct = 20,
+  memoryPct = 40,
+  memoryTotalBytes = 4 * GIB,
+  shmPct = 10,
+  items = [],
+  nowMs = Date.now(),
+}: Usage = {}): CloudHealthSnapshot {
+  const shmBytes = 512 * MIB;
+  const tempStorage: CloudHealthSnapshot["tempStorage"] = {
+    status: "available",
+    observedAtMs: nowMs,
+    ageMs: 0,
+    tmp: {
+      mount: "/tmp",
+      fstype: "disk",
+      sizeBytes: 20 * GIB,
+      usedBytes: 5 * GIB,
+      availableBytes: 15 * GIB,
+      usedPct: 25,
+    },
+    shm: {
+      mount: "/dev/shm",
+      fstype: "tmpfs",
+      sizeBytes: shmBytes,
+      usedBytes: (shmBytes * shmPct) / 100,
+      availableBytes: (shmBytes * (100 - shmPct)) / 100,
+      usedPct: shmPct,
+    },
+  };
   return {
     enabled: true,
-    workspaceKey: "fp-ws-alpha",
-    state: "running",
+    workspaceKey: key,
+    state,
     observedAtMs: nowMs,
-    metrics: {
-      available: true,
-      stale: false,
-      sampledAtMs: nowMs - 4_000,
-      sampleAgeMs: 4_000,
-      sampleCount: 12,
-      cpuUsedPct: 48,
-      cpuCount: 4,
-      memoryUsedBytes: 2.2 * GIB,
-      memoryTotalBytes: 4 * GIB,
-      memoryUsedPct: 55,
-      oomKills: 0,
-      diskUsedBytes: 5 * GIB,
-      diskTotalBytes: 20 * GIB,
-      diskAvailableBytes: 15 * GIB,
-      diskUsedPct: 25,
-    },
-    tempStorage: {
-      status: "available",
-      observedAtMs: nowMs - 5_000,
-      ageMs: 5_000,
-      tmp: {
-        mount: "/tmp",
-        fstype: "disk",
-        sizeBytes: 20 * GIB,
-        usedBytes: 5 * GIB,
-        availableBytes: 15 * GIB,
-        usedPct: 25,
-      },
-      shm: {
-        mount: "/dev/shm",
-        fstype: "tmpfs",
-        sizeBytes: 256 * MIB,
-        usedBytes: 24 * MIB,
-        availableBytes: 232 * MIB,
-        usedPct: 9.4,
-      },
-    },
+    ...evaluateCloudHealthMetricsAndWarnings({
+      state,
+      samples: [15_000, 10_000, 5_000].map((ageMs) => ({
+        timestampMs: nowMs - ageMs,
+        cpuUsedPct: cpuPct,
+        cpuCount: 4,
+        memUsedBytes: (memoryTotalBytes * memoryPct) / 100,
+        memTotalBytes: memoryTotalBytes,
+        diskUsedBytes: 5 * GIB,
+        diskTotalBytes: 20 * GIB,
+      })),
+      tempStorage,
+      nowMs,
+    }),
+    tempStorage,
     uptime: {
-      activeSessionStartedAtMs: nowMs - 14 * 60_000,
-      workspaceCreatedAtMs: nowMs - 3 * 86_400_000,
-      leaseEndsAtMs: nowMs + 120_000,
+      activeSessionStartedAtMs: nowMs - 18 * 60_000,
+      workspaceCreatedAtMs: null,
+      leaseEndsAtMs: null,
       pausedExpiresAtMs: null,
     },
     processes: {
       scope: "sandbox_processes",
       label: "Sandbox processes",
-      observedAtMs: nowMs - 4_000,
+      observedAtMs: nowMs,
       stale: false,
-      items: [
-        {
-          id: "proc-201",
-          pid: 201,
-          displayName: "python3",
-          status: "running",
-          cpuPct: 41.2,
-          rssBytes: 180 * MIB,
-        },
-        {
-          id: "proc-208",
-          pid: 208,
-          displayName: "node",
-          status: "sleeping",
-          cpuPct: 1.5,
-          rssBytes: 96 * MIB,
-        },
-      ],
-      totalCount: 2,
+      items,
+      totalCount: items.length,
     },
-    warnings: [],
     thresholds: {
-      cpuWarningPct: 90,
       memoryWarningPct: 85,
       diskWarningPct: 85,
       tempStorageWarningPct: 80,
       sustainedMinSamples: 3,
       staleSampleMs: 90_000,
     },
-    ...overrides,
   };
 }
 
-function Harness({
-  open = true,
-  chatId = "chat-1",
-}: {
-  open?: boolean;
-  chatId?: string;
-}) {
-  const controller = useCloudSandboxHealth({ open, chatId });
+const process = (
+  id: number,
+  displayName: string,
+  cpuPct: number,
+  rssMib: number,
+): SafeProcessEntry => ({
+  id: `proc-${id}`,
+  displayName,
+  status: "running",
+  cpuPct,
+  rssBytes: rssMib * MIB,
+});
+
+const fetchMock = jest.fn();
+const reply = (body: unknown, status = 200) => ({
+  ok: status < 400,
+  status,
+  json: async () => body,
+});
+/** Every check from now on reports this usage at the time it is made. */
+const serve = (usage: Usage) =>
+  fetchMock.mockImplementation(async () => reply(snapshot(usage)));
+
+const events = (name: string) =>
+  jest
+    .mocked(captureQueuedAuthenticatedEvent)
+    .mock.calls.map(([call]) => call)
+    .filter(({ event }) => event === name);
+
+const setChatMode = jest.fn();
+const useWorkspace = (sandboxPreference: string, subscription = "pro") =>
+  jest
+    .mocked(useGlobalStateCoreCompat)
+    .mockReturnValue({ subscription, sandboxPreference, setChatMode } as never);
+
+function Composer() {
+  const input = useComposerInput();
+  const { setInput } = useComposerActions();
   return (
-    <div>
-      <CloudSandboxHealthTrigger
-        controller={controller}
-        panelId="test-cloud-health"
-      />
-      <CloudSandboxHealthPanel
-        controller={controller}
-        panelId="test-cloud-health"
-        open={open}
-      />
-    </div>
+    <textarea
+      data-testid="chat-input"
+      aria-label="Message"
+      value={input}
+      onChange={(event) => setInput(event.target.value)}
+    />
   );
 }
 
-describe("CloudSandboxHealth UI (HAC-362)", () => {
-  const fetchMock = jest.fn();
+function Workspace({
+  agentRunning = true,
+  computerOpen = true,
+}: {
+  agentRunning?: boolean;
+  computerOpen?: boolean;
+}) {
+  return (
+    <ComposerStateProvider>
+      <CloudSandboxHealthProvider agentRunning={agentRunning}>
+        <CloudSandboxHealthNotice placement="chat" />
+        <Composer />
+        <CloudSandboxHealthButton
+          phone={false}
+          open={computerOpen}
+          onRevealChat={jest.fn()}
+        />
+      </CloudSandboxHealthProvider>
+    </ComposerStateProvider>
+  );
+}
 
+/** Move time in short steps so React applies each reply before the next check. */
+const advance = async (ms: number) => {
+  for (let left = ms; left >= 0; left -= 5_000) {
+    await act(async () => {
+      await jest.advanceTimersByTimeAsync(Math.min(left, 5_000));
+    });
+  }
+  await act(async () => {});
+};
+const setup = () =>
+  userEvent.setup({ advanceTimers: (ms) => jest.advanceTimersByTime(ms) });
+const headerButton = () =>
+  screen.queryByRole("button", { name: /^Cloud workspace/ });
+
+describe("Cloud workspace health", () => {
   beforeEach(() => {
+    jest.useFakeTimers({ now: Date.parse("2026-12-30T15:00:00.000Z") });
     jest.clearAllMocks();
     global.fetch = fetchMock as unknown as typeof fetch;
-    (useIsVisuallyActive as jest.Mock).mockReturnValue(true);
-    (useGlobalStateCoreCompat as jest.Mock).mockReturnValue({
-      subscription: "pro",
-      sandboxPreference: "e2b",
-    });
+    jest.mocked(useIsVisuallyActive).mockReturnValue(true);
+    useWorkspace("e2b");
+    serve({});
   });
+  afterEach(() => jest.useRealTimers());
 
-  test("stays hidden and does not fetch for non-Cloud (Desktop/local) or free users", async () => {
-    (useGlobalStateCoreCompat as jest.Mock).mockReturnValue({
-      subscription: "pro",
-      sandboxPreference: "local",
-    });
-    const { container } = render(<Harness open />);
-    expect(container.textContent).toBe("");
+  it.each([
+    ["a local computer", "desktop", "pro", true],
+    ["a free account", "e2b", "free", true],
+    ["no Agent task running", "e2b", "pro", false],
+  ])("never checks with %s", async (_case, sandbox, plan, agentRunning) => {
+    useWorkspace(sandbox, plan);
+    serve({ shmPct: 95 });
+    render(<Workspace agentRunning={agentRunning} />);
+    await advance(60_000);
     expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
   });
 
-  test("renders populated health metrics, uptime semantics, sanitized processes, warnings, and deduplicated PostHog telemetry", async () => {
-    const user = userEvent.setup();
-    const warnedSnapshot = makeSnapshot({
-      warnings: [
-        {
-          dedupeId: "temp_storage:/dev/shm:critical",
-          resource: "temp_storage",
-          severity: "critical",
-          title: "Shared memory (/dev/shm) nearly full",
-          detail: "91% used (23 MiB free of 256 MiB tmpfs).",
-          nextStep:
-            "Ask the Agent to clear large files in /dev/shm so the workspace does not freeze.",
-          usagePct: 91,
-          usageBucket: "90_94",
-          affectedMount: "/dev/shm",
-          action: "data_controls",
-        },
+  it("shows nothing while the only thing under load is the CPU", async () => {
+    serve({ cpuPct: 100 });
+    render(<Workspace />);
+    await advance(60_000);
+    expect(fetchMock).toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(headerButton()).toBeNull();
+    expect(events("cloud_sandbox_health_warning_shown")).toHaveLength(0);
+  });
+
+  it("puts the fix in the message box without losing the draft or sending it", async () => {
+    const user = setup();
+    serve({ shmPct: 91, items: [process(1, "secret-tool", 10, 20)] });
+    render(<Workspace />);
+    await advance(0);
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Temporary storage is 91% full",
+    );
+
+    await user.type(screen.getByLabelText("Message"), "Then scan port 80");
+    const ask = screen.getByRole("button", { name: "Ask Agent to clear it" });
+    await user.click(ask);
+    await user.click(ask);
+    await advance(50);
+
+    const prompt = cloudHealthAgentPrompt({
+      resource: "temp_storage",
+      affectedMount: "/dev/shm",
+    });
+    expect(screen.getByLabelText("Message")).toHaveValue(
+      `Then scan port 80\n\n${prompt}`,
+    );
+    expect(screen.getByLabelText("Message")).toHaveFocus();
+    expect(setChatMode).toHaveBeenCalledWith("agent");
+    expect(events("cloud_sandbox_health_warning_shown")).toHaveLength(1);
+    expect(events("cloud_sandbox_health_action_clicked")[0]).toMatchObject({
+      properties: { resource: "temp_storage", action: "ask_agent" },
+    });
+    expect(
+      JSON.stringify(jest.mocked(captureQueuedAuthenticatedEvent).mock.calls),
+    ).not.toMatch(/secret-tool|port 80/);
+  });
+
+  it("offers a bigger workspace for memory only when there is one", async () => {
+    const user = setup();
+    serve({ memoryPct: 88 });
+    const { unmount } = render(<Workspace />);
+    await advance(0);
+    await user.click(
+      screen.getByRole("button", { name: "Change workspace size" }),
+    );
+    expect(openSettingsDialog).toHaveBeenCalledWith("Agents");
+    expect(screen.getByLabelText("Message")).toHaveValue("");
+    unmount();
+
+    serve({ memoryPct: 88, memoryTotalBytes: 8 * GIB });
+    render(<Workspace />);
+    await advance(0);
+    expect(
+      screen.getByRole("button", { name: "Ask Agent to free it up" }),
+    ).toBeInTheDocument();
+  });
+
+  it("stays dismissed until the problem gets worse or the workspace changes", async () => {
+    const user = setup();
+    serve({ shmPct: 84 });
+    render(<Workspace />);
+    await advance(0);
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+    await advance(30_000);
+    expect(screen.queryByRole("status")).toBeNull();
+    // The way back to it stays in Computer while the problem lasts.
+    expect(headerButton()).toBeInTheDocument();
+
+    serve({ shmPct: 93 });
+    await advance(30_000);
+    expect(screen.getByRole("status")).toHaveTextContent("93% full");
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+
+    // A recovering workspace has no key, so B must still be told from A.
+    serve({ key: null, state: "recovering" });
+    await advance(30_000);
+    serve({ key: "ws-b", shmPct: 93 });
+    await advance(30_000);
+    expect(screen.getByRole("status")).toHaveTextContent("93% full");
+  });
+
+  it("keeps checking a warning after the task ends, then stops once it clears", async () => {
+    serve({ shmPct: 91 });
+    const { rerender } = render(<Workspace />);
+    await advance(0);
+    rerender(<Workspace agentRunning={false} />);
+    await advance(30_000);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+
+    serve({ shmPct: 20 });
+    await advance(30_000);
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(events("cloud_sandbox_health_warning_recovered")).toHaveLength(1);
+
+    const checks = fetchMock.mock.calls.length;
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(checks);
+  });
+
+  it("drops a warning once its reading is too old to trust", async () => {
+    serve({ memoryPct: 95 });
+    render(<Workspace />);
+    await advance(0);
+    fetchMock.mockImplementation(async () =>
+      reply({ enabled: true, error: "unavailable" }, 503),
+    );
+    await advance(60_000);
+    expect(screen.getByRole("status")).toBeInTheDocument();
+    await advance(40_000);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("trusts a fresh reading when the browser clock is ahead", async () => {
+    serve({ memoryPct: 95, nowMs: Date.now() - 120_000 });
+    render(<Workspace />);
+    await advance(0);
+    expect(screen.getByRole("status")).toHaveTextContent("Memory is 95% full");
+  });
+
+  it("cancels a check in flight and stops when the page is hidden", async () => {
+    let signal: AbortSignal | undefined;
+    fetchMock.mockImplementation((_url: string, init: RequestInit) => {
+      signal = init.signal as AbortSignal;
+      return new Promise(() => {});
+    });
+    const { rerender } = render(<Workspace />);
+    await advance(0);
+    expect(signal?.aborted).toBe(false);
+
+    jest.mocked(useIsVisuallyActive).mockReturnValue(false);
+    rerender(<Workspace />);
+    expect(signal?.aborted).toBe(true);
+    await advance(120_000);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("explains the problem first in details, then the three biggest programs", async () => {
+    const user = setup();
+    serve({
+      cpuPct: 68,
+      shmPct: 91,
+      items: [
+        process(1, "python3", 4, 128),
+        process(2, "chromium", 40, 300),
+        process(3, "chromium", 12, 320),
+        process(4, "httpx", 216, 410),
+        process(5, "bash", 0, 4),
       ],
     });
-    fetchMock.mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => warnedSnapshot,
-    });
+    const { rerender } = render(<Workspace />);
+    await advance(0);
+    await user.click(headerButton()!);
 
-    render(<Harness open />);
-
-    const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
-    await user.click(trigger);
-
+    const details = screen.getByRole("dialog", { name: "Cloud workspace" });
+    expect(within(details).getByText("On for 18 min")).toBeInTheDocument();
     expect(
-      await screen.findByText(/Shared memory \(\/dev\/shm\) nearly full/i),
-    ).toBeInTheDocument();
-    expect(screen.getByText("python3")).toBeInTheDocument();
-    expect(screen.getByText(/Sandbox processes/i)).toBeInTheDocument();
-    expect(screen.getByText(/Active session/i)).toBeInTheDocument();
-    expect(screen.getByText(/Workspace age/i)).toBeInTheDocument();
+      within(details)
+        .getAllByRole("meter")
+        .map((meter) => meter.getAttribute("aria-valuetext")),
+    ).toEqual(["91% full", "68%", "1.6 of 4 GB", "5 of 20 GB"]);
+    // `ps` reports 216% of one core; that is 54% of this 4 vCPU workspace.
+    expect(
+      within(details)
+        .getAllByRole("row")
+        .slice(1)
+        .map((row) => row.textContent),
+    ).toEqual(["httpx54%410 MB", "chromium13%620 MB", "python31%128 MB"]);
 
-    // Verify PostHog events never leak process names.
-    await waitFor(() => {
-      expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          event: "cloud_sandbox_health_view_exposed",
-        }),
-      );
-      expect(captureQueuedAuthenticatedEvent).toHaveBeenCalledWith(
-        expect.objectContaining({
-          event: "cloud_sandbox_health_warning_shown",
-          properties: expect.objectContaining({
-            resource: "temp_storage",
-            severity: "critical",
-          }),
-        }),
-      );
-    });
-    const serializedAnalytics = JSON.stringify(
-      (captureQueuedAuthenticatedEvent as jest.Mock).mock.calls,
-    );
-    expect(serializedAnalytics).not.toContain("python3");
+    rerender(<Workspace computerOpen={false} />);
+    await advance(500);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
-  test("shows paused state clearly and resets old readings when switching workspace", async () => {
-    const user = userEvent.setup();
-    let current = makeSnapshot({ workspaceKey: "fp-ws-1" });
-    fetchMock.mockImplementation(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => current,
-    }));
-
-    render(<Harness open />);
-    const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
-    await user.click(trigger);
-    expect(await screen.findByText("python3")).toBeInTheDocument();
-
-    // Switch backend to a paused second workspace and click manual refresh.
-    current = makeSnapshot({
-      workspaceKey: "fp-ws-2",
-      state: "paused",
-      processes: {
-        scope: "background_tasks",
-        label: "Background tasks",
-        observedAtMs: null,
-        stale: false,
-        items: [],
-        totalCount: 0,
-      },
-    });
-    const refreshBtn = screen.getByRole("button", { name: /Refresh/i });
-    await user.click(refreshBtn);
-
-    await waitFor(() => {
-      expect(screen.getAllByText(/Paused/i).length).toBeGreaterThan(0);
-    });
-    expect(screen.queryByText("python3")).not.toBeInTheDocument();
-  });
-
-  test("preserves last non-null workspace key across recovering/null snapshots so switching A -> recovering -> B resets dismissals", async () => {
-    const user = userEvent.setup();
-    const cpuWarning = {
-      dedupeId: "cpu:warning",
-      resource: "cpu" as const,
-      severity: "warning" as const,
-      title: "High CPU usage",
-      detail: "93% sustained.",
-      nextStep: "Stop noisy background tasks.",
-      usagePct: 93,
-      usageBucket: "90_94" as const,
-    };
-
-    let current = makeSnapshot({
-      workspaceKey: "fp-ws-A",
-      warnings: [cpuWarning],
-    });
-    fetchMock.mockImplementation(async () => ({
-      ok: true,
-      status: 200,
-      json: async () => current,
-    }));
-
-    render(<Harness open />);
-    const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
-    await user.click(trigger);
-
-    expect(await screen.findByText(/High CPU usage/i)).toBeInTheDocument();
-    await user.click(
-      screen.getByRole("button", { name: /Dismiss High CPU usage warning/i }),
-    );
-    expect(screen.queryByText(/High CPU usage/i)).not.toBeInTheDocument();
-
-    // Intermediate recovering snapshot has workspaceKey: null.
-    current = makeSnapshot({
-      workspaceKey: null,
-      state: "recovering",
-      warnings: [],
-    });
-    await user.click(
-      screen.getByRole("button", { name: /Refresh sandbox health/i }),
-    );
-    await waitFor(() => {
+  describe("in Settings", () => {
+    it("shows readings when nothing is wrong", async () => {
+      serve({ cpuPct: 12 });
+      render(<CloudSandboxHealthSettings />);
+      await advance(0);
       expect(
-        screen.getByTestId("cloud-sandbox-health-state"),
-      ).toHaveTextContent("Recovering");
+        screen.getByRole("region", { name: "Cloud workspace usage" }),
+      ).toBeInTheDocument();
+      expect(screen.getByRole("meter", { name: "CPU" })).toHaveAttribute(
+        "aria-valuetext",
+        "12%",
+      );
+      expect(events("cloud_sandbox_health_view_exposed")).toHaveLength(1);
     });
 
-    // Switching to workspace B must clear A's dismissed warning.
-    current = makeSnapshot({
-      workspaceKey: "fp-ws-B",
-      state: "running",
-      warnings: [cpuWarning],
+    it("does not present old numbers for a paused workspace", async () => {
+      serve({ state: "paused" });
+      render(<CloudSandboxHealthSettings />);
+      await advance(0);
+      expect(screen.getByText("Paused")).toBeInTheDocument();
+      expect(screen.queryByRole("meter")).toBeNull();
     });
-    await user.click(
-      screen.getByRole("button", { name: /Refresh sandbox health/i }),
-    );
-    expect(await screen.findByText(/High CPU usage/i)).toBeInTheDocument();
-  });
 
-  test("expires retained warnings and marks stale readings unavailable after 90s without a new fetch", async () => {
-    jest.useFakeTimers();
-    const baseMs = Date.parse("2026-12-30T15:30:00.000Z");
-    jest.setSystemTime(baseMs);
-    try {
-      const warnedSnapshot = makeSnapshot({
-        observedAtMs: baseMs,
-        metrics: {
-          ...makeSnapshot().metrics,
-          sampledAtMs: baseMs - 4_000,
-          sampleAgeMs: 4_000,
-          cpuUsedPct: 95,
-        },
-        warnings: [
-          {
-            dedupeId: "cpu:critical",
-            resource: "cpu",
-            severity: "critical",
-            title: "CPU saturated",
-            detail: "95% sustained.",
-            nextStep: "Stop busy processes.",
-            usagePct: 95,
-            usageBucket: "95_plus",
-          },
-        ],
-      });
-
-      // First fetch succeeds; subsequent polls fail so retained snapshot ages.
-      fetchMock
-        .mockResolvedValueOnce({
-          ok: true,
-          status: 200,
-          json: async () => warnedSnapshot,
-        })
-        .mockResolvedValue({
-          ok: false,
-          status: 503,
-          json: async () => ({ enabled: true, error: "unavailable" }),
-        });
-
-      render(<Harness open />);
-      const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
-      await act(async () => {
-        trigger.click();
-      });
-
-      expect(await screen.findByText(/CPU saturated/i)).toBeInTheDocument();
-      expect(screen.getByTestId("cloud-health-cpu-value")).toHaveTextContent(
-        "95%",
+    it("lets the person retry a failed check", async () => {
+      const user = setup();
+      fetchMock.mockImplementation(async () =>
+        reply({ enabled: true, error: "timeout" }),
       );
+      render(<CloudSandboxHealthSettings />);
+      await advance(0);
+      serve({});
+      await user.click(screen.getByRole("button", { name: "Try again" }));
+      expect(await screen.findAllByRole("meter")).toHaveLength(3);
+    });
 
-      // Advance 100s (>90s freshness threshold) without a new successful reading.
-      await act(async () => {
-        jest.advanceTimersByTime(100_000);
-      });
-
-      await waitFor(() => {
-        expect(screen.queryByText(/CPU saturated/i)).not.toBeInTheDocument();
-      });
-      expect(
-        screen.getByTestId("cloud-sandbox-health-freshness"),
-      ).toHaveTextContent(/Stale reading/i);
-      expect(screen.getByTestId("cloud-health-cpu-value")).toHaveTextContent(
-        "Unavailable",
-      );
-    } finally {
-      jest.useRealTimers();
-    }
-  });
-
-  test("keeps fresh readings visible even when browser clock is 2 minutes ahead of server clock", async () => {
-    const serverNowMs = Date.parse("2026-12-30T15:30:00.000Z");
-    const browserAheadMs = serverNowMs + 120_000;
-    const dateNowSpy = jest.spyOn(Date, "now").mockReturnValue(browserAheadMs);
-    try {
-      const freshServerSnapshot = makeSnapshot({
-        observedAtMs: serverNowMs,
-        metrics: {
-          ...makeSnapshot().metrics,
-          sampledAtMs: serverNowMs - 4_000,
-          sampleAgeMs: 4_000,
-          cpuUsedPct: 94,
-          stale: false,
-        },
-        warnings: [
-          {
-            dedupeId: "cpu:warning",
-            resource: "cpu",
-            severity: "warning",
-            title: "High CPU usage",
-            detail: "94% sustained.",
-            nextStep: "Stop busy tasks.",
-            usagePct: 94,
-            usageBucket: "90_94",
-          },
-        ],
-      });
-      fetchMock.mockResolvedValue({
-        ok: true,
-        status: 200,
-        json: async () => freshServerSnapshot,
-      });
-
-      render(<Harness open />);
-      const trigger = await screen.findByTestId("cloud-sandbox-health-trigger");
-      await act(async () => {
-        trigger.click();
-      });
-
-      expect(await screen.findByText(/High CPU usage/i)).toBeInTheDocument();
-      expect(screen.getByTestId("cloud-health-cpu-value")).toHaveTextContent(
-        "94%",
-      );
-    } finally {
-      dateNowSpy.mockRestore();
-    }
-  });
-
-  test("stops active polling and aborts pending fetches when hidden or unmounted", async () => {
-    jest.useFakeTimers();
-    try {
-      const capturedSignals: AbortSignal[] = [];
-      let resolveSecondFetch!: (value: unknown) => void;
-      let callIndex = 0;
-
-      fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
-        callIndex += 1;
-        if (init?.signal) capturedSignals.push(init.signal);
-        if (callIndex === 1) {
-          return Promise.resolve({
-            ok: true,
-            status: 200,
-            json: async () => makeSnapshot(),
-          });
-        }
-        return new Promise((resolve) => {
-          resolveSecondFetch = resolve;
-        });
-      });
-
-      const { rerender, unmount } = render(<Harness open />);
-
-      // Initial visible fetch settles and starts polling interval.
-      await screen.findByTestId("cloud-sandbox-health-trigger");
+    it("stays hidden and stops asking while the feature is off", async () => {
+      fetchMock.mockImplementation(async () => reply({ enabled: false }));
+      const { container } = render(<CloudSandboxHealthSettings />);
+      await advance(120_000);
+      expect(container).toBeEmptyDOMElement();
       expect(fetchMock).toHaveBeenCalledTimes(1);
-
-      // Advance past collapsed polling interval (30s) so a second fetch is in flight.
-      await act(async () => {
-        jest.advanceTimersByTime(30_000);
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(capturedSignals[1]?.aborted).toBe(false);
-
-      // Hide the panel: pending request must abort and interval must stop.
-      rerender(<Harness open={false} />);
-      expect(capturedSignals[1]?.aborted).toBe(true);
-
-      await act(async () => {
-        jest.advanceTimersByTime(120_000);
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-
-      // Unmounting also keeps polling stopped.
-      resolveSecondFetch?.({
-        ok: true,
-        status: 200,
-        json: async () => makeSnapshot(),
-      });
-      unmount();
-      await act(async () => {
-        jest.advanceTimersByTime(120_000);
-      });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-    } finally {
-      jest.useRealTimers();
-    }
+    });
   });
 });

@@ -82,9 +82,8 @@ import {
   useDesktopWorkflow,
 } from "@/app/contexts/DesktopWorkflow";
 import {
-  CloudSandboxHealthPanel,
-  CloudSandboxHealthTrigger,
-  useCloudSandboxHealth,
+  CloudSandboxHealthButton,
+  CloudSandboxHealthNotice,
 } from "./CloudSandboxHealth";
 
 // Below Tailwind `sm`, previews replace the tab strip with back navigation.
@@ -298,8 +297,6 @@ export function ComputerWorkspace({
   const overlay = useComputerSidebarOverlay();
   const phone = useMediaQuery(PHONE_QUERY);
   const fullscreen = expanded && !overlay;
-  const cloudHealth = useCloudSandboxHealth({ open, chatId });
-  const cloudHealthPanelId = `${prefix}-cloud-health`;
   const frame = useRef<HTMLDivElement>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
   const tabMenuAnchor = useRef<HTMLElement | null>(null);
@@ -859,6 +856,10 @@ export function ComputerWorkspace({
     if (!overlay && openerRef.current?.isConnected)
       openerRef.current.focus({ preventScroll: true });
   };
+  const revealChat = () => {
+    if (overlay) closePanel();
+    else setExpanded(false);
+  };
 
   return (
     <div
@@ -1144,10 +1145,10 @@ export function ComputerWorkspace({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
-          <CloudSandboxHealthTrigger
-            controller={cloudHealth}
-            panelId={cloudHealthPanelId}
-            compact={phone}
+          <CloudSandboxHealthButton
+            phone={phone}
+            open={open}
+            onRevealChat={revealChat}
           />
           {!overlay && (
             <button
@@ -1167,11 +1168,13 @@ export function ComputerWorkspace({
             {overlay ? <X size={20} /> : <PanelRight size={16} />}
           </button>
         </div>
-        <CloudSandboxHealthPanel
-          controller={cloudHealth}
-          panelId={cloudHealthPanelId}
-          open={open}
-        />
+        {/* The chat shows this warning unless Computer is covering it. */}
+        {open && (overlay || fullscreen) && (
+          <CloudSandboxHealthNotice
+            placement="computer"
+            onRevealChat={revealChat}
+          />
+        )}
         <div className="min-h-0 flex-1 p-2 sm:p-3">
           <div
             role="tabpanel"

@@ -1,7 +1,8 @@
+import { CLOUD_WORKSPACE_SIZES } from "@/lib/ai/tools/utils/e2b-workspace-size";
+
 /**
  * Shared pure domain model, thresholds, freshness rules, warning evaluation,
- * and privacy-safe formatting for Cloud sandbox health in the Computer panel
- * and symmetric backend pressure-episode analytics.
+ * and privacy-safe formatting for Cloud sandbox health in the app and symmetric backend pressure-episode analytics.
  */
 
 export const CLOUD_SANDBOX_HEALTH_FLAG = "cloud-sandbox-health-panel-v1";
@@ -12,8 +13,8 @@ export const CLOUD_HEALTH_EVENT_VERSION = 1;
 export const CLOUD_HEALTH_SAMPLE_CADENCE_MS = 5_000;
 
 /**
- * Number of consecutive recent samples required before raising a sustained CPU
- * or memory pressure warning (~15 seconds at E2B's 5s cadence). Single or
+ * Number of consecutive recent samples required before raising a sustained
+ * memory pressure warning (~15 seconds at E2B's 5s cadence). Single or
  * two-sample spikes do not alert.
  */
 export const CLOUD_HEALTH_SUSTAINED_MIN_SAMPLES = 3;
@@ -34,16 +35,12 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 
 /**
- * Documented warning and recovery thresholds shared verbatim between the
- * Computer panel UI and backend treatment/control pressure-episode tracking.
+ * Documented warning and recovery thresholds shared verbatim between the app and
+ * backend treatment/control pressure-episode tracking. CPU has none: a scan is
+ * meant to keep it busy, and counting it would let a normal scan take a task's
+ * single pressure episode before the memory or storage problem people see.
  */
 export const CLOUD_HEALTH_THRESHOLDS = {
-  cpu: {
-    warningPct: 90,
-    criticalPct: 98,
-    recoveryPct: 80,
-    minSustainedSamples: CLOUD_HEALTH_SUSTAINED_MIN_SAMPLES,
-  },
   memory: {
     warningPct: 85,
     criticalPct: 92,
@@ -68,7 +65,8 @@ export const CLOUD_HEALTH_THRESHOLDS = {
   },
 } as const;
 
-export type CloudHealthResource = "cpu" | "memory" | "disk" | "temp_storage";
+/** Resources that can raise a warning. */
+export type CloudHealthResource = "memory" | "disk" | "temp_storage";
 
 export type CloudHealthSeverity = "warning" | "critical";
 
@@ -141,7 +139,7 @@ export type ProcessInventorySnapshot = {
   totalCount: number;
 };
 
-export type CloudHealthNextStepAction = "workspace_size" | "data_controls";
+export type CloudHealthAction = "ask_agent" | "workspace_size";
 
 export type CloudHealthWarning = {
   resource: CloudHealthResource;
@@ -150,11 +148,11 @@ export type CloudHealthWarning = {
   dedupeId: string;
   title: string;
   detail: string;
-  nextStep: string;
   usagePct: number | null;
   usageBucket: CloudHealthUsageBucket;
   affectedMount?: "/tmp" | "/dev/shm";
-  action?: CloudHealthNextStepAction;
+  /** The one fix offered beside the warning. */
+  action: CloudHealthAction;
 };
 
 export type CloudHealthUptime = {
@@ -197,7 +195,6 @@ export type CloudHealthSnapshot = {
   processes: ProcessInventorySnapshot;
   warnings: CloudHealthWarning[];
   thresholds: {
-    cpuWarningPct: number;
     memoryWarningPct: number;
     diskWarningPct: number;
     tempStorageWarningPct: number;
@@ -408,49 +405,33 @@ export function sanitizeProcessDisplayName(raw: string): string {
   return candidate || "process";
 }
 
-export function formatBytesBinary(bytes: number | null | undefined): string {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) {
-    return "Unavailable";
-  }
-  if (bytes < 1024) return `${Math.round(bytes)} B`;
-  if (bytes < MIB) return `${(bytes / 1024).toFixed(0)} KiB`;
-  if (bytes < GIB) {
-    const mib = bytes / MIB;
-    return `${mib >= 100 ? Math.round(mib) : mib.toFixed(1)} MiB`;
-  }
-  const gib = bytes / GIB;
-  return `${gib >= 10 ? gib.toFixed(1) : gib.toFixed(2)} GiB`;
+const trimZero = (value: number): string =>
+  value.toFixed(1).replace(/\.0$/, "");
+
+/** Sizes in the units Workspace size uses, where 4 GB is 4 x 1024 MB. */
+export function formatBytes(bytes: number): string {
+  // Round first so 1023.9 MB reads as 1 GB, not 1024 MB.
+  if (Math.round(bytes / MIB) < 1024) return `${Math.round(bytes / MIB)} MB`;
+  return `${trimZero(bytes / GIB)} GB`;
 }
 
-export function formatDurationShort(ms: number | null | undefined): string {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
-    return "Unavailable";
-  }
-  const totalSeconds = Math.floor(ms / 1000);
-  if (totalSeconds < 60) return `${totalSeconds}s`;
-  const totalMinutes = Math.floor(totalSeconds / 60);
-  const seconds = totalSeconds % 60;
-  if (totalMinutes < 60) {
-    return seconds > 0 && totalMinutes < 5
-      ? `${totalMinutes}m ${seconds}s`
-      : `${totalMinutes}m`;
-  }
-  const totalHours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (totalHours < 24) {
-    return minutes > 0 ? `${totalHours}h ${minutes}m` : `${totalHours}h`;
-  }
-  const days = Math.floor(totalHours / 24);
-  const hours = totalHours % 24;
-  return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+/** "3.1" and "4 GB" for "3.1 of 4 GB"; both keep a unit when they differ. */
+export function formatUsage(
+  usedBytes: number,
+  totalBytes: number,
+): { used: string; total: string } {
+  const used = formatBytes(usedBytes);
+  const total = formatBytes(totalBytes);
+  const unit = total.slice(-3);
+  return { used: used.endsWith(unit) ? used.slice(0, -3) : used, total };
 }
 
-export function formatRelativeAge(ageMs: number | null | undefined): string {
-  if (typeof ageMs !== "number" || !Number.isFinite(ageMs) || ageMs < 0) {
-    return "unknown";
-  }
-  if (ageMs < 5_000) return "just now";
-  return `${formatDurationShort(ageMs)} ago`;
+export function formatUptime(ms: number): string {
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return "Just started";
+  if (minutes < 60) return `On for ${minutes} min`;
+  const rest = minutes % 60;
+  return `On for ${Math.floor(minutes / 60)} hr${rest ? ` ${rest} min` : ""}`;
 }
 
 export function createUnavailableTempStorageSnapshot(): TempStorageSnapshot {
@@ -594,42 +575,7 @@ export function evaluateCloudHealthMetricsAndWarnings(
   const warnings: CloudHealthWarning[] = [];
 
   if (!stale && latest) {
-    // 1. Sustained CPU pressure
-    const cpuWarnStreak = countTrailingConsecutive(
-      validSamples,
-      (s) =>
-        Number.isFinite(s.cpuUsedPct) &&
-        s.cpuUsedPct >= CLOUD_HEALTH_THRESHOLDS.cpu.warningPct,
-    );
-    const cpuCritStreak = countTrailingConsecutive(
-      validSamples,
-      (s) =>
-        Number.isFinite(s.cpuUsedPct) &&
-        s.cpuUsedPct >= CLOUD_HEALTH_THRESHOLDS.cpu.criticalPct,
-    );
-    if (
-      cpuWarnStreak >= CLOUD_HEALTH_THRESHOLDS.cpu.minSustainedSamples &&
-      cpuUsedPct !== null
-    ) {
-      const severity: CloudHealthSeverity =
-        cpuCritStreak >= CLOUD_HEALTH_THRESHOLDS.cpu.minSustainedSamples
-          ? "critical"
-          : "warning";
-      warnings.push({
-        resource: "cpu",
-        severity,
-        dedupeId: `cpu:${severity}`,
-        title: severity === "critical" ? "CPU saturated" : "High CPU usage",
-        detail: `Sustained at ${Math.round(cpuUsedPct)}% across recent samples.`,
-        nextStep:
-          "Wait for active scans to finish, or ask the Agent to stop unneeded background tasks.",
-        usagePct: cpuUsedPct,
-        usageBucket: toUsageBucket(cpuUsedPct),
-        action: "workspace_size",
-      });
-    }
-
-    // 2. Sustained memory pressure (or observed OOM kills while memory stays elevated)
+    // 1. Sustained memory pressure
     const memWarnStreak = countTrailingConsecutive(validSamples, (s) => {
       const pct = computePct(
         finiteNonNegative(s.memUsedBytes),
@@ -652,28 +598,23 @@ export function evaluateCloudHealthMetricsAndWarnings(
         memCritStreak >= CLOUD_HEALTH_THRESHOLDS.memory.minSustainedSamples
           ? "critical"
           : "warning";
-      const oomSuffix =
-        oomKills && oomKills > 0
-          ? ` (${oomKills} out-of-memory ${oomKills === 1 ? "kill" : "kills"} recorded)`
-          : "";
+      const canGrow =
+        memoryTotalBytes !== null &&
+        memoryTotalBytes <
+          CLOUD_WORKSPACE_SIZES.performance.memoryMB * MIB * 0.75;
       warnings.push({
         resource: "memory",
         severity,
         dedupeId: `memory:${severity}`,
-        title:
-          severity === "critical"
-            ? "Memory nearly exhausted"
-            : "High memory usage",
-        detail: `Sustained at ${Math.round(memoryUsedPct)}% (${formatBytesBinary(memoryUsedBytes)} / ${formatBytesBinary(memoryTotalBytes)})${oomSuffix}.`,
-        nextStep:
-          "Ask the Agent to stop memory-heavy tools, or switch Workspace size to Performance for the next resume.",
+        title: `Memory is ${Math.round(memoryUsedPct)}% full`,
+        detail: "Programs may stop if it runs out.",
         usagePct: memoryUsedPct,
         usageBucket: toUsageBucket(memoryUsedPct),
-        action: "workspace_size",
+        action: canGrow ? "workspace_size" : "ask_agent",
       });
     }
 
-    // 3. Low root disk space
+    // 2. Low root disk space
     if (diskUsedPct !== null && diskAvailableBytes !== null) {
       const isCrit =
         diskUsedPct >= CLOUD_HEALTH_THRESHOLDS.disk.criticalPct ||
@@ -690,21 +631,22 @@ export function evaluateCloudHealthMetricsAndWarnings(
           resource: "disk",
           severity,
           dedupeId: `disk:${severity}`,
-          title:
-            severity === "critical"
-              ? "Disk space critically low"
-              : "Low disk space",
-          detail: `${formatBytesBinary(diskAvailableBytes)} available (${Math.round(diskUsedPct)}% used).`,
-          nextStep:
-            "Ask the Agent to remove large temporary or build files before running more tools.",
+          title: fullnessTitle(
+            "Disk",
+            diskUsedPct,
+            diskAvailableBytes,
+            CLOUD_HEALTH_THRESHOLDS.disk.warningPct,
+          ),
+          detail: "Commands may fail if it fills up.",
           usagePct: diskUsedPct,
           usageBucket: toUsageBucket(diskUsedPct),
+          action: "ask_agent",
         });
       }
     }
   }
 
-  // 4. Memory-backed temporary storage (/tmp and /dev/shm) ONLY when reliable,
+  // 3. Memory-backed temporary storage (/tmp and /dev/shm) ONLY when reliable,
   // fresh mount data confirms a tmpfs mount is filling up, independent of root disk.
   if (input.tempStorage.status === "available") {
     const tmpfsMounts = [input.tempStorage.tmp, input.tempStorage.shm].filter(
@@ -743,20 +685,21 @@ export function evaluateCloudHealthMetricsAndWarnings(
     }
 
     if (worstMount && worstSeverity) {
-      const mountLabel =
-        worstMount.mount === "/dev/shm"
-          ? "Shared memory (/dev/shm)"
-          : "Temporary storage (/tmp)";
       warnings.push({
         resource: "temp_storage",
         severity: worstSeverity,
         dedupeId: `temp_storage:${worstMount.mount}:${worstSeverity}`,
-        title: `${mountLabel} nearly full`,
-        detail: `${Math.round(worstMount.usedPct!)}% used (${formatBytesBinary(worstMount.availableBytes)} free of ${formatBytesBinary(worstMount.sizeBytes)} tmpfs).`,
-        nextStep: `Ask the Agent to clear large files in ${worstMount.mount} so the workspace does not freeze.`,
+        title: fullnessTitle(
+          "Temporary storage",
+          worstMount.usedPct!,
+          worstMount.availableBytes!,
+          CLOUD_HEALTH_THRESHOLDS.tempStorage.warningPct,
+        ),
+        detail: "Commands may freeze if it fills up.",
         usagePct: worstMount.usedPct,
         usageBucket: toUsageBucket(worstMount.usedPct),
         affectedMount: worstMount.mount,
+        action: "ask_agent",
       });
     }
   }
@@ -764,9 +707,35 @@ export function evaluateCloudHealthMetricsAndWarnings(
   return { metrics, warnings };
 }
 
+/** Small mounts warn on space left before their percentage looks high. */
+function fullnessTitle(
+  label: string,
+  usedPct: number,
+  availableBytes: number,
+  warningPct: number,
+): string {
+  return usedPct >= warningPct
+    ? `${label} is ${Math.round(usedPct)}% full`
+    : `${label} has ${formatBytes(availableBytes)} left`;
+}
+
+/** The message "Ask Agent" puts in the message box for the person to send. */
+export function cloudHealthAgentPrompt(
+  warning: Pick<CloudHealthWarning, "resource" | "affectedMount">,
+): string {
+  switch (warning.resource) {
+    case "temp_storage":
+      return `Temporary storage in the Cloud workspace is almost full. Delete files in ${warning.affectedMount ?? "/tmp and /dev/shm"} that nothing is using anymore, and keep anything we still need.`;
+    case "disk":
+      return "The Cloud workspace disk is almost full. Delete caches, build output and downloads we no longer need, keep my files and results, and tell me what you removed.";
+    case "memory":
+      return "The Cloud workspace is almost out of memory. Stop the programs using the most memory that we no longer need, and tell me what you stopped.";
+  }
+}
+
 /**
  * Determine whether a previously warned resource has cleanly recovered below
- * its hysteresis recovery threshold (used for both UI recovery notices and
+ * its hysteresis recovery threshold (shared by the app and
  * symmetric backend recovery telemetry).
  */
 export function hasResourceRecovered(
@@ -777,11 +746,6 @@ export function hasResourceRecovered(
 ): boolean {
   if (resource !== "temp_storage" && metrics.stale) return false;
   switch (resource) {
-    case "cpu":
-      return (
-        metrics.cpuUsedPct !== null &&
-        metrics.cpuUsedPct < CLOUD_HEALTH_THRESHOLDS.cpu.recoveryPct
-      );
     case "memory":
       return (
         metrics.memoryUsedPct !== null &&

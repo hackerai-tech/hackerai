@@ -156,11 +156,10 @@ function isActiveRecoveryState(
 
 function defaultThresholdsMeta() {
   return {
-    cpuWarningPct: CLOUD_HEALTH_THRESHOLDS.cpu.warningPct,
     memoryWarningPct: CLOUD_HEALTH_THRESHOLDS.memory.warningPct,
     diskWarningPct: CLOUD_HEALTH_THRESHOLDS.disk.warningPct,
     tempStorageWarningPct: CLOUD_HEALTH_THRESHOLDS.tempStorage.warningPct,
-    sustainedMinSamples: CLOUD_HEALTH_THRESHOLDS.cpu.minSustainedSamples,
+    sustainedMinSamples: CLOUD_HEALTH_THRESHOLDS.memory.minSustainedSamples,
     staleSampleMs: CLOUD_HEALTH_STALE_SAMPLE_MS,
   };
 }
