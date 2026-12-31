@@ -472,8 +472,10 @@ describe("searchMessages index failures", () => {
         messages: [
           said("msg-new", "chat-other", 900),
           said("msg-1", "both", 5),
+          said("msg-2", "partial", 7),
         ],
         chats: [
+          titled("partial", "Invoice to Acme", 2_000),
           titled("loose", "Invoice for Acme", 1_000),
           titled("both", "ACME  Invoice audit", 200),
           titled("named", "Acme invoice", 100),
@@ -490,6 +492,7 @@ describe("searchMessages index failures", () => {
     ).toEqual([
       ["both", "both"],
       ["named", "title"],
+      ["partial", "both"],
       ["chat-other", "message"],
       ["loose", "title"],
     ]);
