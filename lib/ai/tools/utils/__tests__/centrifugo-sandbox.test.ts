@@ -5043,7 +5043,11 @@ describe("CentrifugoSandbox", () => {
         });
       return {
         probes: () => calls.filter(({ command }) => command === PROBE),
-        copies: () => calls.filter(({ command }) => command.includes("cp -f")),
+        copies: () =>
+          calls.filter(
+            ({ command }) =>
+              command.includes("cp -f") || command.includes("copy /Y"),
+          ),
       };
     };
     let warn: jest.SpyInstance;
@@ -5073,7 +5077,10 @@ describe("CentrifugoSandbox", () => {
       // All 20 writes are in flight together, each its own file and Stop.
       expect(new Set(copies().map(({ command }) => command)).size).toBe(20);
       expect(copies()).toHaveLength(20);
-      for (const copy of copies()) expect(copy.signal).toBe(controller.signal);
+      for (const copy of copies()) {
+        expect(copy.command).toContain("cp -f");
+        expect(copy.signal).toBe(controller.signal);
+      }
       copies().forEach((copy, index) =>
         copy.resolve({ ...ok(), exitCode: index === 3 ? 1 : 0 }),
       );
@@ -5083,6 +5090,32 @@ describe("CentrifugoSandbox", () => {
       });
       expect(probes()).toHaveLength(1);
       expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("shares one literal shell reply and uses cmd to copy each file to its own destination", async () => {
+      const sandbox = createDesktopSandbox();
+      const { probes, copies } = controlCommands(sandbox);
+      const files = batchFiles(2);
+      const pending = uploadSandboxFiles(files, async () => sandbox);
+      await flush();
+      expect(probes()).toHaveLength(1);
+      expect(copies()).toHaveLength(0);
+      probes()[0].resolve(ok("$BASH_VERSION\r\n"));
+      await flush();
+
+      const writes = copies();
+      expect(writes).toHaveLength(files.length);
+      const commands = writes.map(({ command }) => command);
+      for (const [index, file] of files.entries()) {
+        expect(commands).toContainEqual(
+          expect.stringContaining(
+            `copy /Y "${file.path}" "C:\\temp\\hackerai-upload\\${index}\\copy.pdf"`,
+          ),
+        );
+      }
+      for (const write of writes) write.resolve(ok());
+      await expect(pending).resolves.toMatchObject({ failedCount: 0 });
+      expect(probes()).toHaveLength(1);
     });
 
     it("reports one stop refusal for every file without asking again, then asks afresh for a later batch", async () => {
