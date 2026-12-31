@@ -1776,7 +1776,6 @@ export const deleteFinding = mutation({
       if (scrubbedParts.length !== message.parts.length) {
         await ctx.db.patch(message._id, {
           parts: scrubbedParts,
-          update_time: Date.now(),
         });
       }
     }
@@ -1848,7 +1847,6 @@ export const deleteOccurrencesForFinding = internalMutation({
         if (scrubbedParts.length !== message.parts.length) {
           await ctx.db.patch(message._id, {
             parts: scrubbedParts,
-            update_time: Date.now(),
           });
         }
       }
