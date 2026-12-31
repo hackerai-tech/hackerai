@@ -47,11 +47,28 @@ export type ResearchTaskContext = {
   deployment?: { version: string };
 };
 
-type StructuredOutputResult<OUTPUT> = {
+/**
+ * Where structured output failed: generateText rejected text it could not parse
+ * or validate, the result had no output to read, or output parsed but the
+ * content filter stopped the response.
+ */
+type StructuredOutputFailureType =
+  "no_object" | "no_output" | "filtered_output";
+
+/** The metadata shared by SDK results and NoObjectGeneratedError. */
+type StructuredOutputMetadata = {
+  readonly finishReason?: unknown;
+  readonly usage?: unknown;
+  readonly response?: { readonly id?: unknown };
+};
+
+type StructuredOutputResult<OUTPUT> = StructuredOutputMetadata & {
   readonly output: OUTPUT;
-  readonly finishReason: unknown;
-  readonly usage: unknown;
-  readonly response: { readonly id?: unknown };
+};
+
+type DiagnosticContext = {
+  operation: ResearchStructuredOutputOperation;
+  ctx: ResearchTaskContext;
 };
 
 const readSafely = (read: () => unknown): unknown => {
@@ -83,12 +100,12 @@ const withDefinedValues = (fields: Record<string, unknown>) =>
 // spread the result, error, response, or provider metadata: they can carry
 // prompts, generated text, headers, or response bodies.
 function buildDiagnosticFields(
-  result: StructuredOutputResult<unknown>,
-  operation: ResearchStructuredOutputOperation,
-  ctx: ResearchTaskContext,
+  metadata: StructuredOutputMetadata,
+  failureType: StructuredOutputFailureType,
+  { operation, ctx }: DiagnosticContext,
 ) {
-  const finishReason = readSafely(() => result.finishReason);
-  const usage = readSafely(() => result.usage) as
+  const finishReason = readSafely(() => metadata.finishReason);
+  const usage = readSafely(() => metadata.usage) as
     | {
         inputTokens?: unknown;
         outputTokens?: unknown;
@@ -101,6 +118,7 @@ function buildDiagnosticFields(
   return withDefinedValues({
     diagnostic_version: 1,
     operation,
+    failure_type: failureType,
     finish_reason:
       typeof finishReason === "string" && FINISH_REASONS.has(finishReason)
         ? finishReason
@@ -114,7 +132,7 @@ function buildDiagnosticFields(
     // OpenRouter's generation record identifies the actual serving endpoint.
     configured_model_key: USER_RESEARCH_MODEL_KEY,
     openrouter_generation_id: matching(
-      readSafely(() => result.response.id),
+      readSafely(() => metadata.response?.id),
       OPENROUTER_GENERATION_ID_PATTERN,
     ),
     trigger_run_id: matching(
@@ -154,20 +172,40 @@ async function flushWithinBound() {
 }
 
 async function reportStructuredOutputFailure(
-  result: StructuredOutputResult<unknown>,
-  operation: ResearchStructuredOutputOperation,
-  ctx: ResearchTaskContext,
+  metadata: StructuredOutputMetadata,
+  failureType: StructuredOutputFailureType,
+  context: DiagnosticContext,
 ) {
   try {
     // System event: no userId, so no user or cohort identity is attached.
     phLogger.event(
       STRUCTURED_OUTPUT_FAILED_EVENT,
-      buildDiagnosticFields(result, operation, ctx),
+      buildDiagnosticFields(metadata, failureType, context),
     );
     await flushWithinBound();
   } catch {
     // Diagnostics are best effort.
   }
+}
+
+/**
+ * Publishes the same diagnostic when generateText itself rejects because the
+ * response failed structured parsing or validation. No result exists in that
+ * case, so readResearchStructuredOutput never runs. Other errors are ignored.
+ * This never throws; the caller rethrows the original error.
+ */
+export async function reportResearchGenerationRejection(
+  error: unknown,
+  context: DiagnosticContext,
+): Promise<void> {
+  if (readSafely(() => NoObjectGeneratedError.isInstance(error)) !== true) {
+    return;
+  }
+  await reportStructuredOutputFailure(
+    error as StructuredOutputMetadata,
+    "no_object",
+    context,
+  );
 }
 
 /**
@@ -179,13 +217,7 @@ async function reportStructuredOutputFailure(
  */
 export async function readResearchStructuredOutput<OUTPUT>(
   result: StructuredOutputResult<OUTPUT>,
-  {
-    operation,
-    ctx,
-  }: {
-    operation: ResearchStructuredOutputOperation;
-    ctx: ResearchTaskContext;
-  },
+  context: DiagnosticContext,
 ): Promise<OUTPUT> {
   let output: OUTPUT;
   try {
@@ -196,14 +228,14 @@ export async function readResearchStructuredOutput<OUTPUT>(
     if (readSafely(() => NoOutputGeneratedError.isInstance(error)) !== true) {
       throw error;
     }
-    await reportStructuredOutputFailure(result, operation, ctx);
+    await reportStructuredOutputFailure(result, "no_output", context);
     if (readSafely(() => result.finishReason) === "content-filter") {
       throw new ResearchContentFilterError({ cause: error });
     }
     throw error;
   }
   if (readSafely(() => result.finishReason) === "content-filter") {
-    await reportStructuredOutputFailure(result, operation, ctx);
+    await reportStructuredOutputFailure(result, "filtered_output", context);
     throw new ResearchContentFilterError();
   }
   return output;

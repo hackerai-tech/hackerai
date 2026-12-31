@@ -35,6 +35,7 @@ import {
 import {
   isResearchContentFilterRefusal,
   readResearchStructuredOutput,
+  reportResearchGenerationRejection,
   type ResearchTaskContext,
   type ResearchStructuredOutputOperation,
 } from "@/lib/research/structured-output-diagnostics";
@@ -48,15 +49,21 @@ async function generateResearchOutput<T>(
   ctx: ResearchTaskContext,
 ) {
   assertResearchPromptIsSafe(prompt, warnUnsafeResearchPrompt(operation));
-  const result = await generateText({
-    model: myProvider.languageModel(USER_RESEARCH_MODEL_KEY),
-    output: Output.object({ schema }),
-    providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
-    temperature: 0,
-    maxOutputTokens: operation === "profile" ? 6_000 : 8_000,
-    maxRetries: 1,
-    prompt,
-  });
+  let result;
+  try {
+    result = await generateText({
+      model: myProvider.languageModel(USER_RESEARCH_MODEL_KEY),
+      output: Output.object({ schema }),
+      providerOptions: USER_RESEARCH_PROVIDER_OPTIONS,
+      temperature: 0,
+      maxOutputTokens: operation === "profile" ? 6_000 : 8_000,
+      maxRetries: 1,
+      prompt,
+    });
+  } catch (error) {
+    await reportResearchGenerationRejection(error, { operation, ctx });
+    throw error;
+  }
   return {
     output: await readResearchStructuredOutput(result, { operation, ctx }),
     usage: result.usage,

@@ -2,11 +2,19 @@
 jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn() },
 }));
-import { generateText, NoOutputGeneratedError, Output } from "ai";
+import {
+  generateText,
+  NoObjectGeneratedError,
+  NoOutputGeneratedError,
+  Output,
+} from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { z } from "zod";
 import { phLogger } from "@/lib/posthog/server";
-import { readResearchStructuredOutput } from "../structured-output-diagnostics";
+import {
+  readResearchStructuredOutput,
+  reportResearchGenerationRejection,
+} from "../structured-output-diagnostics";
 
 const event = phLogger.event as jest.Mock;
 const flush = phLogger.flush as jest.Mock;
@@ -83,6 +91,7 @@ it("reports the finish reason and usage when the real SDK getter has no output",
   expect(event).toHaveBeenCalledWith("user_research_structured_output_failed", {
     diagnostic_version: 1,
     operation: "profile",
+    failure_type: "no_output",
     finish_reason: "length",
     input_tokens: 4_200,
     output_tokens: 6_000,
@@ -211,6 +220,7 @@ it("rethrows the identical error when publishing, flushing, or metadata reads fa
   expect(event).toHaveBeenCalledWith("user_research_structured_output_failed", {
     diagnostic_version: 1,
     operation: "synthesis",
+    failure_type: "no_output",
     finish_reason: "unavailable",
     configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
     trigger_run_id: "run_06gt0000000000000000000002",
@@ -255,10 +265,126 @@ it("omits metadata that fails validation instead of forwarding it", async () => 
   expect(fields).toEqual({
     diagnostic_version: 1,
     operation: "profile",
+    failure_type: "no_output",
     finish_reason: "unavailable",
     configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
   });
   expect(JSON.stringify(fields)).not.toMatch(/private|secret|user/);
+});
+
+describe("generateText rejections", () => {
+  const report = (error: unknown) =>
+    reportResearchGenerationRejection(error, { operation: "profile", ctx });
+
+  it.each([
+    ["malformed JSON", '{"summary":"private generated text'],
+    ["JSON outside the schema", '{"other":"private generated text"}'],
+  ])(
+    "reports bounded fields for %s from the real SDK",
+    async (_label, text) => {
+      const model = mockModel("length", text);
+      const error = await generate(model).catch((thrown) => thrown);
+      expect(NoObjectGeneratedError.isInstance(error)).toBe(true);
+      // Content-bearing properties must not even be read.
+      for (const key of ["text", "cause", "message", "stack"]) {
+        Object.defineProperty(error, key, {
+          get() {
+            throw new Error(`${key} was read`);
+          },
+        });
+      }
+
+      await report(error);
+
+      expect(model.doGenerateCalls).toHaveLength(1);
+      expect(event.mock.calls).toEqual([
+        [
+          "user_research_structured_output_failed",
+          {
+            diagnostic_version: 1,
+            operation: "profile",
+            failure_type: "no_object",
+            finish_reason: "length",
+            input_tokens: 4_200,
+            output_tokens: 6_000,
+            total_tokens: 10_200,
+            reasoning_tokens: 6_000,
+            configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
+            openrouter_generation_id: "gen-1731600000-AbCdEf123456",
+            trigger_run_id: "run_06gt0000000000000000000000",
+            trigger_attempt_number: 2,
+            trigger_deployment_version: "20261114.3",
+          },
+        ],
+      ]);
+      expect(flush).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("reports without optional metadata when it is missing or unreadable", async () => {
+    const missing = new NoObjectGeneratedError({
+      response: undefined as never,
+      usage: undefined as never,
+      finishReason: undefined as never,
+    });
+    const unreadable = new NoObjectGeneratedError({
+      response: undefined as never,
+      usage: undefined as never,
+      finishReason: undefined as never,
+    });
+    for (const key of ["finishReason", "usage", "response"]) {
+      Object.defineProperty(unreadable, key, {
+        get() {
+          throw new Error(`${key} unavailable`);
+        },
+      });
+    }
+
+    for (const error of [missing, unreadable]) {
+      event.mockClear();
+      await expect(report(error)).resolves.toBeUndefined();
+      expect(event.mock.calls[0][1]).toEqual({
+        diagnostic_version: 1,
+        operation: "profile",
+        failure_type: "no_object",
+        finish_reason: "unavailable",
+        configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
+        trigger_run_id: "run_06gt0000000000000000000000",
+        trigger_attempt_number: 2,
+        trigger_deployment_version: "20261114.3",
+      });
+    }
+  });
+
+  it("ignores unrecognized rejections, including one whose marker check throws", async () => {
+    const hostile = new Proxy(new Error("synthetic rejection"), {
+      has() {
+        throw new Error("marker unavailable");
+      },
+    });
+    const lookalike = Object.assign(new Error("No object generated."), {
+      name: "AI_NoObjectGeneratedError",
+      finishReason: "length",
+    });
+    for (const error of [hostile, lookalike, "not an error", undefined]) {
+      await expect(report(error)).resolves.toBeUndefined();
+    }
+    expect(event).not.toHaveBeenCalled();
+    expect(flush).not.toHaveBeenCalled();
+  });
+
+  it("never throws when publishing or flushing fails", async () => {
+    const error = await generate(mockModel("length", "{")).catch(
+      (thrown) => thrown,
+    );
+    flush.mockRejectedValueOnce(new Error("flush rejected"));
+    await expect(report(error)).resolves.toBeUndefined();
+    event.mockImplementation(() => {
+      throw new Error("capture failed");
+    });
+    await expect(report(error)).resolves.toBeUndefined();
+    expect(event).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("bounded flush", () => {
