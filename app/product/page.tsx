@@ -120,7 +120,7 @@ const permissionLevels = [
   },
   {
     label: "Full access",
-    copy: "Run commands and edit files without asking.",
+    copy: "Run automatically. We may ask before sensitive actions on connected machines.",
   },
 ] as const;
 

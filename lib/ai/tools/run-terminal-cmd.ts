@@ -1,3 +1,4 @@
+import { verifiedProjectBuildCleanup } from "./utils/project-build-cleanup";
 import { withTerminalCallTiming } from "./utils/terminal-call-timing";
 import { trackForegroundCommand } from "./utils/foreground-commands";
 import { tool, type Tool } from "ai";
@@ -470,6 +471,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
       // connected machine that was not reviewed.
       const hostCommandRisks = classifyHostCommand(command);
       let hostCommandGuard: string | undefined;
+      let verifiedCleanup: { sandbox: AnySandbox; root: string } | undefined;
       if (
         hostCommandRisks.length > 0 &&
         sandboxManager?.getEffectivePreference?.() !== "e2b"
@@ -479,7 +481,23 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             sandboxManager,
           });
           if (isCentrifugoSandbox(sandbox)) {
-            hostCommandGuard = describeHostCommandRisks(hostCommandRisks);
+            // Full access has only the host requester. Keep ordinary approval
+            // modes and interactive shells on their existing review paths.
+            const root =
+              !context.requestToolApproval &&
+              context.requestHostCommandApproval &&
+              !interactive &&
+              !is_background &&
+              hostCommandRisks.length === 1 &&
+              hostCommandRisks[0].category === "destructive"
+                ? await verifiedProjectBuildCleanup(
+                    command,
+                    sandbox,
+                    abortSignal,
+                  )
+                : undefined;
+            if (root) verifiedCleanup = { sandbox, root };
+            else hostCommandGuard = describeHostCommandRisks(hostCommandRisks);
           }
         } catch (error) {
           return {
@@ -518,7 +536,9 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           command,
           ...(terminalInspection ? { inspection: terminalInspection } : {}),
         },
-        ...(hostCommandGuard ? { hostCommandGuard } : {}),
+        ...(hostCommandGuard
+          ? { hostCommandGuard, hostRiskCategory: hostCommandRisks[0].category }
+          : {}),
       });
       if (approval && !approval.approved) {
         return {
@@ -539,7 +559,17 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           sandboxManager,
           expectedSandboxIdentity: approvedSandboxIdentity,
         });
-        if (
+        if (verifiedCleanup) {
+          if (
+            result.sandbox !== verifiedCleanup.sandbox ||
+            !isCentrifugoSandbox(result.sandbox) ||
+            result.sandbox.getWorkingDirectory() !== verifiedCleanup.root
+          ) {
+            throw new Error(
+              "The project changed during the build output check. The command was not run. Retry it in the selected project.",
+            );
+          }
+        } else if (
           hostCommandRisks.length > 0 &&
           !hostCommandGuard &&
           isCentrifugoSandbox(result.sandbox)
