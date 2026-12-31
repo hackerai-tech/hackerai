@@ -442,7 +442,7 @@ function fixIncompleteToolInvocations(messages: UIMessage[]): UIMessage[] {
  * This function removes `dynamic-tool` parts when there's already a matching
  * custom `tool-xxx` part with the same toolCallId.
  */
-function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
+export function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
   return messages.map((message) => {
     if (message.role !== "assistant" || !message.parts) {
       return message;
@@ -460,17 +460,42 @@ function removeDuplicateToolParts(messages: UIMessage[]): UIMessage[] {
         .map((p: any) => p.toolCallId),
     );
 
-    // Filter out dynamic-tool parts that duplicate custom tool-xxx parts
-    const filteredParts = message.parts.filter((p: any) => {
-      if (p.type === "dynamic-tool" && customToolIds.has(p.toolCallId)) {
-        return false; // Skip this duplicate
-      }
-      return true;
-    });
+    const metadata = message.metadata as Record<string, unknown> | undefined;
+    const rawOriginalIndices = metadata?.hackeraiOriginalPartIndices;
+    const originalIndices =
+      Array.isArray(rawOriginalIndices) &&
+      rawOriginalIndices.length === message.parts.length
+        ? (rawOriginalIndices as number[])
+        : undefined;
 
-    return filteredParts.length !== message.parts.length
-      ? { ...message, parts: filteredParts }
-      : message;
+    // Filter out dynamic-tool parts that duplicate custom tool-xxx parts while
+    // keeping any tracked original-message part coordinates aligned.
+    const filteredParts: UIMessage["parts"] = [];
+    const filteredOriginalIndices: number[] = [];
+    for (let i = 0; i < message.parts.length; i++) {
+      const p = message.parts[i] as any;
+      if (p.type === "dynamic-tool" && customToolIds.has(p.toolCallId)) {
+        continue; // Skip this duplicate
+      }
+      filteredParts.push(p);
+      if (originalIndices) {
+        filteredOriginalIndices.push(originalIndices[i]);
+      }
+    }
+
+    if (filteredParts.length === message.parts.length) {
+      return message;
+    }
+    return originalIndices
+      ? {
+          ...message,
+          parts: filteredParts,
+          metadata: {
+            ...metadata,
+            hackeraiOriginalPartIndices: filteredOriginalIndices,
+          },
+        }
+      : { ...message, parts: filteredParts };
   });
 }
 
