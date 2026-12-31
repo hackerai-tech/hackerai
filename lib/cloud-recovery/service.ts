@@ -417,8 +417,34 @@ async function eligibilityRefusal(
     };
   }
 }
+/**
+ * The worker refuses a Free organization before reboot, so renewing approval
+ * for one only repeats that failure. Missing or unresolved entitlement is
+ * refused the same way.
+ */
+async function entitlementRefusal(
+  userId: string,
+  organizationId: string | undefined,
+): Promise<ResolvedRecoveryView | null> {
+  try {
+    if (
+      organizationId &&
+      (await getCurrentAgentEntitlementContext({ userId, organizationId }))
+        .subscription !== "free"
+    )
+      return null;
+  } catch {
+    // An unresolved lookup is not evidence of a paid plan.
+  }
+  return {
+    status: "support",
+    reason: "ineligible",
+    eligibilityStage: "entitlement",
+  };
+}
 async function currentRecoveryView(
   userId: string,
+  organizationId: string | undefined,
   reconciled = false,
 ): Promise<ResolvedRecoveryView> {
   if (!process.env.CLOUD_DISK_RECOVERY_TARGETS) return { status: "hidden" };
@@ -455,7 +481,7 @@ async function currentRecoveryView(
       ) {
         // New incidents need fresh eligibility and fresh owner confirmation.
         if (await reconcileCompletedRecovery(userId))
-          return currentRecoveryView(userId, true);
+          return currentRecoveryView(userId, organizationId, true);
         if (await recoveryRedis().exists(activityKeyFor(userId)))
           return { status: "waiting" };
       }
@@ -475,7 +501,7 @@ async function currentRecoveryView(
       // A delayed worker cannot claim after this atomic revocation. If it won
       // first, the executing receipt is unchanged; no provider action is retried.
       await failConsent(userId, consent.token, Date.now() - 10 * 60000);
-      return currentRecoveryView(userId, true);
+      return currentRecoveryView(userId, organizationId, true);
     }
     if (consent.status === "failed") {
       if (consent.failurePhase !== "before_reboot")
@@ -486,7 +512,9 @@ async function currentRecoveryView(
       if (!failures) return { status: "hidden" };
       if (!sameTarget(failures, consent.target))
         return { status: "support", reason: "target_changed" };
-      const refusal = await eligibilityRefusal(userId, consent);
+      const refusal =
+        (await eligibilityRefusal(userId, consent)) ??
+        (await entitlementRefusal(userId, organizationId));
       if (refusal) return refusal;
       const renewed = await retryPreflightConsent(userId, consent, failures);
       return renewed
@@ -556,9 +584,12 @@ async function currentRecoveryView(
     ? { status: "offered", token: offered.token }
     : { status: "support", reason: "consent_conflict" };
 }
-export async function recoveryView(userId: string): Promise<RecoveryView> {
+export async function recoveryView(
+  userId: string,
+  organizationId?: string,
+): Promise<RecoveryView> {
   const { reason, eligibilityStage, providerIdentityCheck, ...view } =
-    await currentRecoveryView(userId);
+    await currentRecoveryView(userId, organizationId);
   // A hidden view without recorded failures is the ordinary case: no reads.
   if (view.status === "hidden" && !reason) return view;
   let consent: RecoveryConsent | null = null;
