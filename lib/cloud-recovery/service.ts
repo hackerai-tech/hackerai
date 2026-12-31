@@ -30,6 +30,7 @@ import {
   hasUnrecognizedWorkspaceMetadata,
   validateDiskRecoveryAuthorization,
   type DiskRecoveryAuthorization,
+  type DiskRecoveryInventoryStep,
 } from "@/lib/ai/tools/utils/e2b-disk-recovery";
 import {
   RECOVERY_FLAG,
@@ -275,6 +276,18 @@ const diskRecoveryStages = new Set([
   "reconnect",
   "release",
 ]);
+const diskRecoveryInventorySteps: ReadonlySet<unknown> =
+  new Set<DiskRecoveryInventoryStep>([
+    "probe_write",
+    "probe_read",
+    "probe_mismatch",
+    "readiness",
+    "listing",
+    "inventory_bound",
+    "metadata",
+    "runtime_diagnostics",
+    "claim_record",
+  ]);
 
 async function assertEligible(
   userId: string,
@@ -690,6 +703,11 @@ export async function executeCustomerRecovery(
       ...(error instanceof DiskRecoveryError &&
       diskRecoveryStages.has(error.stage)
         ? { disk_recovery_stage: error.stage }
+        : {}),
+      ...(error instanceof DiskRecoveryError &&
+      error.stage === "inventory" &&
+      diskRecoveryInventorySteps.has(error.details?.inventoryStep)
+        ? { disk_recovery_inventory_step: error.details?.inventoryStep }
         : {}),
     });
     // No provider error messages, snapshots, workspace ids or authorization in task output.

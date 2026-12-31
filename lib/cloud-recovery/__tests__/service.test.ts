@@ -968,6 +968,53 @@ it.each(["reboot", "capability", "preservation", "private-stage"])(
   },
 );
 
+it.each([
+  ["inventory", "probe_write", true],
+  ["inventory", "probe_read", true],
+  ["inventory", "probe_mismatch", true],
+  ["inventory", "readiness", true],
+  ["inventory", "listing", true],
+  ["inventory", "inventory_bound", true],
+  ["inventory", "metadata", true],
+  ["inventory", "runtime_diagnostics", true],
+  ["inventory", "claim_record", true],
+  ["inventory", "private-step", false],
+  ["inventory", { path: "private-path" }, false],
+  ["inventory", undefined, false],
+  ["backup", "listing", false],
+])(
+  "reports only an allowlisted inventory step (%s, %s)",
+  async (stage, inventoryStep, reported) => {
+    jest
+      .mocked(readConsent)
+      .mockResolvedValue({ ...consent, status: "confirmed" });
+    jest.mocked(recoverE2BDiskOnly).mockRejectedValueOnce(
+      new DiskRecoveryError(stage, "private-provider-message", {
+        inventoryStep,
+        sandboxId: "private-workspace",
+      }),
+    );
+    await expect(
+      executeCustomerRecovery("owner", token, "us-east-1"),
+    ).rejects.toThrow("support reconciliation");
+    expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+      [
+        "cloud_workspace_customer_recovery_completed",
+        {
+          userId: "owner",
+          outcome: "support_required",
+          recovery_failure_reason: "other",
+          recovery_stage: "disk_recovery",
+          recovery_reason: "operation_failed",
+          disk_recovery_stage: stage,
+          ...(reported && { disk_recovery_inventory_step: inventoryStep }),
+        },
+      ],
+    ]);
+    expect(recoverE2BDiskOnly).toHaveBeenCalledTimes(1);
+  },
+);
+
 it.each(["disabled", "lookup-error", "wrong-region"])(
   "settles confirmed consent when dispatch is %s, before provider work",
   async (condition) => {
