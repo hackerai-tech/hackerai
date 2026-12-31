@@ -588,6 +588,175 @@ it("cuts off a weekly Free response with the week's reset in old and new clients
   ).toMatchObject({ allowancePeriod: "weekly", resetTime: weeklyReset });
 });
 
+describe("BudgetMonitor monthly usage progress", () => {
+  const resetTime = new Date("2026-12-31T00:00:00.000Z");
+  // $60.00 plan with $50.38 (84%) used when the Agent run starts.
+  const agentSnapshot: BudgetSnapshot = {
+    monthlyLimitPoints: 600_000,
+    monthlyRemainingAtStart: 96_200,
+    monthlyResetTime: resetTime,
+    extraUsageEnabledAtStart: false,
+    extraUsageHasBalanceAtStart: false,
+    extraUsageBalanceAtStart: 0,
+    extraUsageAutoReload: false,
+  };
+  // Raw run cost that bills `points` included points at the paid 1.2x rate.
+  const costForBilledPoints = (points: number) => points / 12_000;
+  const progress = (usedDollars: number, remainingPercent: number) => ({
+    type: "data-monthly-usage-progress",
+    data: {
+      resetTime: resetTime.toISOString(),
+      limitDollars: 60,
+      usedDollars,
+      remainingPercent,
+    },
+    transient: true,
+  });
+  const run = (
+    snapshot: BudgetSnapshot,
+    options: ConstructorParameters<typeof BudgetMonitor>[3] = {
+      monthlyUsageProgress: true,
+    },
+    subscription: "pro" | "free" = "pro",
+  ) => {
+    const writer = makeWriter();
+    const monitor = new BudgetMonitor(snapshot, writer, subscription, options);
+    return (billedPoints: number) => {
+      const before = writer.write.mock.calls.length;
+      const decision = monitor.checkAfterStep(
+        costForBilledPoints(billedPoints),
+      );
+      return {
+        decision,
+        parts: writer.write.mock.calls.slice(before).map(([part]: any) => part),
+      };
+    };
+  };
+  const progressParts = (parts: Array<{ type: string }>) =>
+    parts.filter((part) => part.type === "data-monthly-usage-progress");
+
+  it("follows each step's displayed cents, leaving 90% and the cut-off to the existing warnings", () => {
+    const step = run(agentSnapshot);
+
+    // $50.384 still shows as $50.38.
+    expect(step(40).parts).toEqual([]);
+    expect(step(100).parts).toEqual([progress(50.39, 16)]);
+    expect(step(101).parts).toEqual([]);
+
+    // Crossing 90% sends only the existing threshold warning.
+    const atNinety = step(36_200).parts;
+    expect(progressParts(atNinety)).toEqual([]);
+    expect(atNinety).toEqual([
+      expect.objectContaining({
+        type: "data-rate-limit-warning",
+        data: expect.objectContaining({ severity: "warning", usedDollars: 54 }),
+      }),
+    ]);
+    expect(step(36_205).parts).toEqual([]);
+    expect(step(36_300).parts).toEqual([progress(54.01, 10)]);
+
+    const cutOff = step(96_200);
+    expect(cutOff.decision.type).toBe("abort");
+    expect(cutOff.parts).toEqual([
+      expect.objectContaining({
+        type: "data-rate-limit-warning",
+        data: expect.objectContaining({ cutOff: true, remainingPercent: 0 }),
+      }),
+    ]);
+  });
+
+  it("stops at the switch to extra usage", () => {
+    const step = run({
+      ...agentSnapshot,
+      extraUsageEnabledAtStart: true,
+      extraUsageHasBalanceAtStart: true,
+      extraUsageAutoReload: true,
+    });
+    expect(step(100).parts).toEqual([progress(50.39, 16)]);
+    const atLimit = step(96_200).parts;
+    expect(progressParts(atLimit)).toEqual([]);
+    expect(atLimit.at(-1)).toEqual(
+      expect.objectContaining({
+        data: expect.objectContaining({ warningType: "extra-usage-active" }),
+      }),
+    );
+    expect(step(97_000).parts).toEqual([]);
+  });
+
+  it("does not report usage below the 75% warning", () => {
+    const step = run({ ...agentSnapshot, monthlyRemainingAtStart: 180_000 });
+    expect(step(100).parts).toEqual([]);
+  });
+
+  it("starts from the upfront estimate the stream-start warning showed", () => {
+    // $50.40 shown at start: $50.38 used plus a $0.02 upfront estimate.
+    const snapshot = captureBudgetSnapshot({
+      rateLimitInfo: {
+        remaining: 96_000,
+        limit: 600_000,
+        resetTime,
+        pointsDeducted: 200,
+        monthly: { remaining: 96_000, limit: 600_000, resetTime },
+      },
+      extraUsageConfig: undefined,
+      subscription: "pro",
+    })!;
+    const step = run(snapshot);
+    expect(run(snapshot)(200).parts).toEqual([]); // $50.40 is already shown
+    // A cache hit can make the first step cheaper than the reservation.
+    expect(step(100).parts).toEqual([progress(50.39, 16)]);
+    expect(step(200).parts).toEqual([progress(50.4, 16)]);
+    expect(step(300).parts).toEqual([progress(50.41, 16)]);
+  });
+
+  it.each([
+    ["Ask", agentSnapshot, {}, "pro"],
+    ["Free", agentSnapshot, { monthlyUsageProgress: true }, "free"],
+    [
+      "the paid daily free allowance",
+      { ...agentSnapshot, paidDailyFreeAllowance: { mode: "agent" as const } },
+      { monthlyUsageProgress: true },
+      "pro",
+    ],
+    [
+      "a daily budget",
+      { ...agentSnapshot, budgetPeriod: "daily" as const },
+      { monthlyUsageProgress: true },
+      "pro",
+    ],
+    [
+      "a model billed entirely to extra usage",
+      {
+        ...agentSnapshot,
+        chargeAllUsage: true,
+        extraUsageEnabledAtStart: true,
+        extraUsageAutoReload: true,
+      },
+      { monthlyUsageProgress: true },
+      "pro",
+    ],
+  ] as const)("sends no progress for %s", (_, snapshot, options, tier) => {
+    const step = run(snapshot, options, tier);
+    for (const points of [100, 200, 300]) {
+      expect(progressParts(step(points).parts)).toEqual([]);
+    }
+  });
+
+  it("sends no progress when a scheduled run's spend cap pauses it", () => {
+    const step = run(agentSnapshot, {
+      monthlyUsageProgress: true,
+      agentRunSpendCap: { capDollars: 0.005, basis: "scheduled_run" },
+    });
+    const paused = step(100);
+    expect(paused.decision.type).toBe("abort-agent-run-spend-cap");
+    expect(paused.parts).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({ warningType: "agent-run-spend-cap" }),
+      }),
+    ]);
+  });
+});
+
 describe("BudgetMonitor stop headroom", () => {
   const noExtraUsage = {
     ...baseSnapshot,

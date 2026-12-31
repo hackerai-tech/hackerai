@@ -4285,6 +4285,7 @@ export const agentLongTask = task({
                   subscription,
                   {
                     extraUsageConfig,
+                    monthlyUsageProgress: true,
                     ...(payload.scheduledRun && {
                       agentRunSpendCap: {
                         capDollars: payload.scheduledRun.capDollars,
