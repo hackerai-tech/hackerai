@@ -440,6 +440,27 @@ const parseAgentTriggerRequestBody = async (
       ),
     };
   }
+  // Convex cannot store a lone surrogate, so saving this turn would fail on
+  // every retry. Only the last message is saved, and regenerate saves none.
+  const newMessage = body.messages.at(-1) as
+    { role: string; parts: unknown[] } | undefined;
+  if (
+    body.regenerate !== true &&
+    newMessage?.role === "user" &&
+    newMessage.parts.some((value) => {
+      const part = value as { type?: unknown; text?: unknown } | null;
+      return (
+        part?.type === "text" &&
+        typeof part.text === "string" &&
+        !part.text.isWellFormed()
+      );
+    })
+  ) {
+    throw new ChatSDKError(
+      "bad_request:api",
+      "Your message contains an incomplete character. Remove or retype it and send the message again.",
+    );
+  }
   if (
     body.agentRunRequestId !== undefined &&
     (typeof body.agentRunRequestId !== "string" ||
