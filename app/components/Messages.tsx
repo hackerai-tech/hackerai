@@ -549,6 +549,9 @@ export const Messages = memo(function Messages({
             toast.info(error.message);
             return;
           }
+          // A refused edit already reported why; keep the draft quietly.
+          if (error instanceof Error && error.name === "EditNotAdmittedError")
+            return;
           console.error("Failed to edit message:", error);
           toast.error(
             "Could not save your edit. Your draft is kept; please try again.",

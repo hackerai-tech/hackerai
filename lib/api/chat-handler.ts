@@ -27,6 +27,7 @@ import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
 import {
   isFinalAssistantSaveReceipt,
+  parseDeferredAskEdit,
   parseDeferredRegenerateAssistantIds,
   persistAskResponse,
 } from "./ask-regeneration";
@@ -143,6 +144,7 @@ import { geolocation } from "@vercel/functions";
 import { AbliterationVisionError } from "@/lib/chat/abliteration-vision";
 import { NextRequest } from "next/server";
 import {
+  commitFreeAskEdit,
   commitFreeAskRegenerateChain,
   getMessagesByChatId,
   getNotes,
@@ -344,6 +346,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate,
         limitRescue: rawLimitRescue,
         projectId: rawProjectId,
+        deferredAskEdit: rawEdit,
         deferredRegenerateAssistantIds: rawDeferredRegenerateAssistantIds,
       } = rawRequestBody as {
         messages: unknown;
@@ -358,6 +361,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate?: boolean;
         limitRescue?: unknown;
         projectId?: unknown;
+        deferredAskEdit?: unknown;
         deferredRegenerateAssistantIds?: unknown;
       };
       const mode = requireVercelChatMode(rawMode);
@@ -456,6 +460,20 @@ export const createChatHandler = () => {
       }
       usageRefundTracker.setUser(userId, subscription, organizationId);
       assertChatModeAccess({ mode, subscription });
+      const deferredAskEdit = parseDeferredAskEdit(rawEdit);
+      if (
+        deferredAskEdit &&
+        (subscription !== "free" ||
+          regenerate !== true ||
+          deferredRegenerateAssistantIds ||
+          requestMessages.length ||
+          useClientMessagesForRegenerate)
+      ) {
+        throw new ChatSDKError(
+          "bad_request:api",
+          "Invalid Free Ask edit request.",
+        );
+      }
       if (deferredRegenerateAssistantIds && subscription !== "free") {
         throw new ChatSDKError(
           "bad_request:api",
@@ -519,6 +537,7 @@ export const createChatHandler = () => {
           userId,
           subscription,
           newMessages: requestMessages,
+          deferredAskEdit,
           regenerate,
           mode,
           agentContextPolicy: getAgentContextPolicy({
@@ -530,6 +549,21 @@ export const createChatHandler = () => {
         }),
       ]);
       const { chat, isNewChat, fileTokens } = fetched;
+
+      if (deferredAskEdit) {
+        const question = fetched.truncatedMessages.at(-1);
+        if (
+          !chat ||
+          question?.role !== "user" ||
+          question.id !== deferredAskEdit.messageId ||
+          !question.parts.length
+        ) {
+          throw new ChatSDKError(
+            "bad_request:chat",
+            "This question changed. Reload and try again.",
+          );
+        }
+      }
 
       // Notes are injected right before streaming. Start the fetch now so it
       // overlaps the remaining preflight instead of adding a serial
@@ -610,7 +644,7 @@ export const createChatHandler = () => {
           : null;
       initialChatWritePromise?.catch(() => undefined);
 
-      if (subscription === "free") {
+      if (subscription === "free" && !deferredAskEdit) {
         await handleInitialChatAndUserMessage({
           chatId,
           userId,
@@ -926,6 +960,10 @@ export const createChatHandler = () => {
               })
         : undefined;
 
+      // A saved edit needs no initial message write. Delay the stream reset
+      // until admission checks pass, too.
+      if (deferredAskEdit) await prepareForNewStream({ chatId });
+
       // Start cancellation subscriber (Redis pub/sub with fallback to polling)
       let subscriberStopped = false;
       const cancellationSubscriber = await createCancellationSubscriber({
@@ -936,6 +974,26 @@ export const createChatHandler = () => {
           subscriberStopped = true;
         },
       });
+
+      // Apply edits only once the same request has passed quota, moderation
+      // and stream setup. A separate quota probe could race another request.
+      if (deferredAskEdit) {
+        try {
+          if (req.signal.aborted || userStopSignal.signal.aborted)
+            throw new ChatSDKError("bad_request:chat", "Edit canceled.");
+          if (todos !== undefined)
+            baseTodos = getBaseTodosForRequest(todos, { regenerate });
+          await commitFreeAskEdit({
+            chatId,
+            userId,
+            edit: deferredAskEdit,
+            todos,
+          });
+        } catch (error) {
+          await cancellationSubscriber.stop();
+          throw error;
+        }
+      }
 
       const summarizationTracker = new SummarizationTracker();
       const visionSummaryRecovery = createVisionSummaryRecoveryController({

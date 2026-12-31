@@ -339,11 +339,15 @@ export const prepareOutgoingChatRequestBody = ({
     };
   });
 
-  // Only deferred free-Ask regenerations use client-supplied todos; all other
-  // requests hydrate todos from Convex.
+  // Only deferred free-Ask regenerations and edits use client-supplied todos;
+  // all other requests hydrate todos from Convex.
   if (
     "todos" in restBody &&
-    !Array.isArray(restBody.deferredRegenerateAssistantIds)
+    !Array.isArray(restBody.deferredRegenerateAssistantIds) &&
+    !(
+      typeof restBody.deferredAskEdit === "object" &&
+      restBody.deferredAskEdit !== null
+    )
   ) {
     delete restBody.todos;
   }

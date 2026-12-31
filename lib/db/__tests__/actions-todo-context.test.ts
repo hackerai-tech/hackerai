@@ -119,3 +119,62 @@ it.each([
     ).toBe(retained);
   },
 );
+
+it("prepares the edited question with only retained stored files and no stale answer", async () => {
+  const file = {
+    type: "file",
+    fileId: "kept",
+    mediaType: "text/plain",
+    url: "stored",
+  };
+  const original = {
+    id: "q",
+    role: "user",
+    parts: [
+      { type: "text", text: "Old question" },
+      file,
+      { ...file, fileId: "removed" },
+    ],
+  };
+  mockQuery
+    .mockReset()
+    .mockResolvedValueOnce({ id: "chat-test", user_id: "user-test" })
+    .mockResolvedValueOnce({
+      page: [
+        {
+          id: "old-answer",
+          role: "assistant",
+          parts: [{ type: "text", text: "Original reply" }],
+        },
+        original,
+      ],
+      fileTokens: [
+        { fileId: "kept", tokenSize: 4 },
+        { fileId: "removed", tokenSize: 4 },
+      ],
+      isDone: true,
+      continueCursor: null,
+    });
+  const history = await getMessagesByChatId({
+    chatId: "chat-test",
+    userId: "user-test",
+    mode: "ask",
+    subscription: "free",
+    regenerate: true,
+    newMessages: [],
+    deferredAskEdit: {
+      messageId: "q",
+      newContent: "Revised question",
+      fileIds: ["kept"],
+      expectedAssistantIds: ["old-answer"],
+    },
+  });
+  expect(history.truncatedMessages).toEqual([
+    {
+      id: "q",
+      role: "user",
+      parts: [{ type: "text", text: "Revised question" }, file],
+    },
+  ]);
+  expect(original.parts[0]).toEqual({ type: "text", text: "Old question" });
+});

@@ -2049,12 +2049,15 @@ export const useChatHandlers = ({
       snapshot,
       trimmedMessages,
       cleanTodos,
+      reviseKept,
     }: {
       snapshot: ChatMessage[];
       trimmedMessages: ChatMessage[];
       cleanTodos: (current: typeof todos) => typeof todos;
+      /** Applies the admitted revision to the messages that remain. */
+      reviseKept?: (remaining: ChatMessage[]) => ChatMessage[];
     },
-  ) => {
+  ): Promise<"admitted" | "refused" | "settled" | "failed"> => {
     // The trailing chain: old assistant replies and hidden continuations.
     const oldChainIds = new Set(
       snapshot.slice(trimmedMessages.length).map((message) => message.id),
@@ -2089,13 +2092,17 @@ export const useChatHandlers = ({
           const nextTodos = cleanTodos(currentTodos);
           if (nextTodos !== currentTodos) setTodos(nextTodos);
           reconcileSidebar(trimmedMessages);
-          setMessages((current) =>
-            current.filter((message) => !oldChainIds.has(message.id)),
-          );
+          setMessages((current) => {
+            const remaining = current.filter(
+              (message) => !oldChainIds.has(message.id),
+            );
+            return reviseKept ? reviseKept(remaining) : remaining;
+          });
         },
       });
       // A definite non-gate refusal deleted nothing; its error stays in-thread.
       if (outcome === "refused") restoreSavedResponse();
+      return outcome;
     } catch (error) {
       restoreSavedResponse();
       toast.error(
@@ -2103,6 +2110,7 @@ export const useChatHandlers = ({
           ? error.message
           : "Your saved answer is unchanged. Try again later.",
       );
+      return "failed";
     }
   };
 
@@ -2379,6 +2387,13 @@ export const useChatHandlers = ({
       throw error;
     }
   };
+  // The edit was not admitted and its notice is already shown, so the editor
+  // keeps the draft without another toast.
+  const editNotAdmitted = () => {
+    const error = new Error("Your edit was not sent.");
+    error.name = "EditNotAdmittedError";
+    return error;
+  };
 
   const handleEditMessageImpl = async (
     messageId: string,
@@ -2407,6 +2422,18 @@ export const useChatHandlers = ({
       return;
     }
     checkEditSession();
+    // Free Ask keeps the saved question and answer until the server admits the
+    // revision; it never falls back to the edit mutation, which deletes first.
+    const deferEdit =
+      action.mode === "ask" && subscriptionRef.current === "free";
+    if (deferEdit) {
+      if (!regenerateAdmitted)
+        throw new Error("Free Ask edits need admission-aware delivery.");
+      if (
+        refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages))
+      )
+        throw editNotAdmitted();
+    }
     let stoppedGoalRun = false;
     // Fence scheduled continuations as well as an already attached worker.
     if (
@@ -2429,6 +2456,78 @@ export const useChatHandlers = ({
     }
     if (sendDisabledReasonRef.current || !action.ownsChat()) return;
     const agentRunRequestId = uuidv4();
+
+    // Build updated parts: text + remaining file parts
+    const buildUpdatedParts = (currentParts: any[]) => {
+      const newParts: any[] = [];
+
+      // Add text part if there's content
+      if (newContent.trim()) {
+        newParts.push({ type: "text", text: newContent });
+      }
+
+      // Keep file parts that are in remainingFileIds
+      if (remainingFileIds && remainingFileIds.length > 0) {
+        const remainingFileParts = currentParts.filter(
+          (part) =>
+            part.type === "file" &&
+            part.fileId &&
+            remainingFileIds.includes(part.fileId),
+        );
+        newParts.push(...remainingFileParts);
+      }
+
+      return newParts;
+    };
+    const reviseEditedMessage = (message: ChatMessage): ChatMessage => ({
+      ...message,
+      parts: buildUpdatedParts(message.parts),
+      ...(message.metadata?.userStopped
+        ? { metadata: { ...message.metadata, userStopped: undefined } }
+        : {}),
+    });
+
+    if (deferEdit) {
+      // The server applies the revision and replaces exactly this chain only
+      // at admission, so a refusal leaves the saved pair and the draft intact.
+      const discardedIds = messages
+        .slice(lastUserMessageIndex + 1)
+        .map((message) => message.id);
+      const cleanTodos = (current: typeof todos) =>
+        removeTodosBySourceMessages(current, discardedIds);
+      const outcome = await regenerateWithDeferredDeletion(
+        {
+          mode: action.mode,
+          messages: [],
+          regenerate: true,
+          agentRunRequestId,
+          sandboxPreference: action.sandboxPreference,
+          agentPermissionMode: action.agentPermissionMode,
+          selectedModel: action.selectedModel,
+          todos: cleanTodos(todos),
+          deferredAskEdit: {
+            messageId,
+            newContent,
+            fileIds: remainingFileIds ?? [],
+            expectedAssistantIds: getAutoContinueChainAssistantIds(messages),
+          },
+        },
+        {
+          snapshot: messages,
+          trimmedMessages: messages.slice(0, lastUserMessageIndex + 1),
+          cleanTodos,
+          reviseKept: (remaining) =>
+            remaining.map((message) =>
+              message.id === messageId ? reviseEditedMessage(message) : message,
+            ),
+        },
+      );
+      // Its notice is already shown (in-thread or as a toast). An unknown
+      // outcome is not replayed; the draft stays for the user to decide.
+      if (outcome !== "admitted") throw editNotAdmitted();
+      return;
+    }
+
     let savedGoal:
       | {
           generation: number;
@@ -2527,29 +2626,6 @@ export const useChatHandlers = ({
     setTodos(cleanedTodosForEdit);
     reconcileSidebar(messages.slice(0, editedMessageIndex + 1));
 
-    // Build updated parts: text + remaining file parts
-    const buildUpdatedParts = (currentParts: any[]) => {
-      const newParts: any[] = [];
-
-      // Add text part if there's content
-      if (newContent.trim()) {
-        newParts.push({ type: "text", text: newContent });
-      }
-
-      // Keep file parts that are in remainingFileIds
-      if (remainingFileIds && remainingFileIds.length > 0) {
-        const remainingFileParts = currentParts.filter(
-          (part) =>
-            part.type === "file" &&
-            part.fileId &&
-            remainingFileIds.includes(part.fileId),
-        );
-        newParts.push(...remainingFileParts);
-      }
-
-      return newParts;
-    };
-
     // Update local state to reflect the edit and remove subsequent messages
     setMessages((prevMessages) => {
       const editedMessageIndex = prevMessages.findIndex(
@@ -2559,14 +2635,9 @@ export const useChatHandlers = ({
       if (editedMessageIndex === -1) return prevMessages;
 
       const updatedMessages = prevMessages.slice(0, editedMessageIndex + 1);
-      const currentMessage = updatedMessages[editedMessageIndex];
-      updatedMessages[editedMessageIndex] = {
-        ...currentMessage,
-        parts: buildUpdatedParts(currentMessage.parts),
-        ...(currentMessage.metadata?.userStopped
-          ? { metadata: { ...currentMessage.metadata, userStopped: undefined } }
-          : {}),
-      };
+      updatedMessages[editedMessageIndex] = reviseEditedMessage(
+        updatedMessages[editedMessageIndex],
+      );
 
       return updatedMessages;
     });

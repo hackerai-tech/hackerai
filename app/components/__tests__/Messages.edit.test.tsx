@@ -522,6 +522,44 @@ describe("Messages virtualized row invalidation", () => {
     toastError.mockRestore();
   });
 
+  it("keeps the draft without a second notice when the edit was not admitted", async () => {
+    // The refusal is already shown in-thread (or by the handler's own toast).
+    const refused = new Error("Your edit was not sent.");
+    refused.name = "EditNotAdmittedError";
+    const onEditMessage = jest.fn().mockRejectedValue(refused);
+    const toastInfo = jest.spyOn(toast, "info");
+    const toastError = jest.spyOn(toast, "error");
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={messages}
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={onEditMessage}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+          isMobile
+        />
+      </DataStreamProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+    });
+
+    expect(screen.getByTestId("message-editor")).toHaveTextContent(
+      "Editing user-1",
+    );
+    expect(toastError).not.toHaveBeenCalled();
+    expect(toastInfo).not.toHaveBeenCalled();
+    toastInfo.mockRestore();
+    toastError.mockRestore();
+  });
+
   it("invalidates the virtualized row when editing starts", () => {
     render(
       <DataStreamProvider>
