@@ -239,6 +239,17 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
     };
   }, [taskTitle]);
 
+  // Upgrade buttons set #pricing, but plans open only in the chat shell.
+  useEffect(() => {
+    if (!user) return;
+    const openPlansInChatShell = () => {
+      if (window.location.hash !== "#pricing") return;
+      router.replace(`/${window.location.search}#pricing`);
+    };
+    window.addEventListener("hashchange", openPlansInChatShell);
+    return () => window.removeEventListener("hashchange", openPlansInChatShell);
+  }, [router, user]);
+
   const handleContinueChat = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isForking) return;
