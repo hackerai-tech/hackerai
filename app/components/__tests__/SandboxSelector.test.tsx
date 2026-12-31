@@ -476,6 +476,11 @@ describe("SandboxSelector", () => {
     fireEvent.click(
       screen.getByRole("button", { name: /This computer reconnecting/i }),
     );
+    // The primary color is black in the dark theme, so it cannot be read here.
+    expect(within(screen.getByRole("dialog")).getByText("Pro")).toHaveClass(
+      "bg-foreground/10",
+      "text-foreground",
+    );
     fireEvent.click(
       within(screen.getByRole("dialog")).getByRole("button", {
         name: /Cloud/i,

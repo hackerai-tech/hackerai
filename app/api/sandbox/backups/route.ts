@@ -23,6 +23,7 @@ import {
   MAX_VERIFIED_BACKUPS_PER_WORKSPACE,
   toBackupExperimentArm,
   type CloudBackupViewResponse,
+  type PublicRestoredCopy,
 } from "@/lib/cloud-backups/types";
 import {
   areBackupWritesDisabled,
@@ -42,7 +43,12 @@ import {
   deleteAllCloudWorkspaceBackupsForUser,
   deleteSingleUserBackup,
   formatBackupInUseMessage,
+  type HoldingRestoredWorkspace,
 } from "@/lib/cloud-backups/cleanup";
+import {
+  RestoredCopyDeleteError,
+  deleteRestoredCopy,
+} from "@/lib/cloud-backups/restored-copies";
 import {
   trackBackupAssignment,
   trackBackupPreferenceChanged,
@@ -83,6 +89,15 @@ async function authorizePaidUser(request: NextRequest) {
   }
   return userId;
 }
+
+const toPublicHoldingCopies = (
+  workspaces: readonly HoldingRestoredWorkspace[],
+): PublicRestoredCopy[] =>
+  workspaces.map(({ sandboxId, shortId, region }) => ({
+    id: sandboxId,
+    shortId,
+    region,
+  }));
 
 function flushPostHogBestEffort() {
   try {
@@ -246,13 +261,25 @@ export async function DELETE(request: NextRequest) {
     const url = new URL(request.url);
     const backupId = url.searchParams.get("backupId");
     const deleteAll = url.searchParams.get("all") === "1";
+    const copyId = url.searchParams.get("copyId");
 
-    if (!deleteAll && (!backupId || !/^wsb_[a-f0-9]{32}$/.test(backupId))) {
+    if (copyId !== null && !/^[A-Za-z0-9_-]{1,128}$/.test(copyId)) {
+      return json({ error: "Invalid restored copy identifier." }, 400);
+    }
+    if (
+      copyId === null &&
+      !deleteAll &&
+      (!backupId || !/^wsb_[a-f0-9]{32}$/.test(backupId))
+    ) {
       return json({ error: "Invalid backup identifier." }, 400);
     }
 
     const claim = await claimEvidenceDeletion(userId);
     try {
+      if (copyId !== null) {
+        await deleteRestoredCopy(userId, copyId);
+        return json({ deleted: 1 }, 200);
+      }
       if (deleteAll) {
         const result = await deleteAllCloudWorkspaceBackupsForUser(userId, {
           permanent: false,
@@ -278,10 +305,7 @@ export async function DELETE(request: NextRequest) {
               code: "backup_in_use",
               deleted: result.deleted,
               failed: result.failed,
-              holdingWorkspaces: uniqueHolding.map((w) => ({
-                shortId: w.shortId,
-                region: w.region,
-              })),
+              copies: toPublicHoldingCopies(uniqueHolding),
             },
             409,
           );
@@ -321,14 +345,14 @@ export async function DELETE(request: NextRequest) {
         {
           error: error.message,
           code: error.code,
-          holdingWorkspaces: error.holdingWorkspaces.map((w) => ({
-            shortId: w.shortId,
-            region: w.region,
-          })),
+          copies: toPublicHoldingCopies(error.holdingWorkspaces),
         },
         error.status,
       );
     }
-    return json({ error: "Could not delete backup. Try again." }, 503);
+    if (error instanceof RestoredCopyDeleteError) {
+      return json({ error: error.message, code: error.code }, error.status);
+    }
+    return json({ error: "Could not finish deleting. Try again." }, 503);
   }
 }

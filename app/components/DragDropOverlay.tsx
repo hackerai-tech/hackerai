@@ -24,7 +24,7 @@ export const DragDropOverlay = ({
       <div
         className={`flex flex-col items-center justify-center p-8 rounded-2xl border-2 border-dashed transition-all duration-200 ${
           isDragOver
-            ? "border-primary bg-card/95 text-foreground scale-105 shadow-lg"
+            ? "border-foreground bg-card/95 text-foreground scale-105 shadow-lg"
             : "border-border bg-card/90 text-muted-foreground"
         }`}
       >

@@ -623,6 +623,71 @@ describe("editing the latest Free Ask question", () => {
     expect(mockReleaseLock).toHaveBeenCalledTimes(1);
   });
 
+  // Each fixture also fails every later check, so the logged reason proves the
+  // guard still stops at the first failing check. Canary values come from the
+  // stored history and must never reach logs or the response.
+  it.each([
+    ["chat_missing", null, []],
+    ["question_missing", "chat", []],
+    [
+      "unexpected_role",
+      "chat",
+      [{ id: "ID_CANARY", role: "ROLE_CANARY", parts: [] }],
+    ],
+    [
+      "question_id_mismatch",
+      "chat",
+      [{ id: "ID_CANARY", role: "user", parts: [] }],
+    ],
+    ["empty_parts", "chat", [{ ...USER_MESSAGE, parts: [] }]],
+  ] as const)(
+    "logs only %s for a changed question and returns the unchanged error",
+    async (reason, chat, truncatedMessages) => {
+      mockGetMessagesByChatId.mockResolvedValueOnce({
+        chat: chat && { id: CHAT_ID, user_id: freeIdentity.userId, todos: [] },
+        isNewChat: false,
+        fileTokens: {},
+        truncatedMessages,
+      });
+
+      const response = await send("ask", body);
+
+      const expected = new ChatSDKError(
+        "bad_request:chat",
+        "This question changed. Reload and try again.",
+      ).toResponse();
+      expect(response.status).toBe(expected.status);
+      const responseBody = await response.json();
+      expect(responseBody).toEqual(await expected.json());
+      expect(responseBody).not.toHaveProperty("metadata");
+
+      const errorEvents = jest
+        .mocked(console.log)
+        .mock.calls.map(([line]) => JSON.parse(String(line)))
+        .filter((event) => event.outcome === "error");
+      expect(errorEvents).toHaveLength(1);
+      expect(errorEvents[0].error).toMatchObject({
+        code: "bad_request:chat",
+        cause: "This question changed. Reload and try again.",
+        metadata: { deferred_ask_edit_rejection: reason },
+      });
+      const output = JSON.stringify([
+        responseBody,
+        ...(["log", "info", "warn", "error"] as const).map(
+          (level) => jest.mocked(console[level]).mock.calls,
+        ),
+      ]);
+      expect(output).not.toContain("CANARY");
+
+      expect(mockHandleInitialChat).not.toHaveBeenCalled();
+      expect(mockPrepareStream).not.toHaveBeenCalled();
+      expect(mockCommitEdit).not.toHaveBeenCalled();
+      expect(mockCheckRateLimit).not.toHaveBeenCalled();
+      expect(mockCreateCancellationSubscriber).not.toHaveBeenCalled();
+      expect(mockReleaseLock).toHaveBeenCalledTimes(1);
+    },
+  );
+
   it.each([
     { regenerate: false },
     { messages: [USER_MESSAGE] },

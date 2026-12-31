@@ -57,6 +57,11 @@ jest.mock("@/lib/cloud-backups/restore", () => {
   };
 });
 
+jest.mock("@/lib/cloud-backups/restored-copies", () => ({
+  ...jest.requireActual("@/lib/cloud-backups/restored-copies"),
+  deleteRestoredCopy: jest.fn(async () => {}),
+}));
+
 jest.mock("@/lib/cloud-backups/cleanup", () => {
   const actual = jest.requireActual("@/lib/cloud-backups/cleanup");
   return {
@@ -83,9 +88,14 @@ import {
   deleteSingleUserBackup,
 } from "@/lib/cloud-backups/cleanup";
 import {
+  BackupRestoreError,
   restoreWorkspaceBackupAsNewCopy,
   switchToRestoredWorkspace,
 } from "@/lib/cloud-backups/restore";
+import {
+  RestoredCopyDeleteError,
+  deleteRestoredCopy,
+} from "@/lib/cloud-backups/restored-copies";
 import {
   buildBackupSnapshotName,
   saveUserBackupRecords,
@@ -342,6 +352,50 @@ describe("/api/sandbox/backups routes", () => {
     expect((await disableRes.json()).config.enabled).toBe(false);
   });
 
+  test("a restore refused at the copy limit offers copies that DELETE accepts, without touching backups", async () => {
+    const copy = {
+      id: "sbx-copy-abc123",
+      shortId: "abc123",
+      region: "us-east-1" as const,
+    };
+    (restoreWorkspaceBackupAsNewCopy as jest.Mock).mockRejectedValueOnce(
+      new BackupRestoreError("copy_limit", 409, "Delete a copy.", [copy]),
+    );
+    const refused = await RESTORE_POST(
+      new NextRequest("https://app.hackerai.co/api/sandbox/backups/restore", {
+        method: "POST",
+        headers: { origin: "https://app.hackerai.co" },
+        body: JSON.stringify({
+          backupId: "wsb_11111111111111111111111111111111",
+          confirmed: true,
+        }),
+      }),
+    );
+    expect(refused.status).toBe(409);
+    const { copies } = await refused.json();
+    expect(copies).toEqual([copy]);
+
+    const deleteCopy = () =>
+      DELETE(
+        new NextRequest(
+          `https://app.hackerai.co/api/sandbox/backups?copyId=${copies[0].id}`,
+          { method: "DELETE", headers: { origin: "https://app.hackerai.co" } },
+        ),
+      );
+    expect((await deleteCopy()).status).toBe(200);
+    expect(deleteRestoredCopy).toHaveBeenCalledWith(userId, copy.id);
+
+    (deleteRestoredCopy as jest.Mock).mockRejectedValueOnce(
+      new RestoredCopyDeleteError("copy_in_use", 409, "Switch first."),
+    );
+    const inUse = await deleteCopy();
+    expect(inUse.status).toBe(409);
+    expect((await inUse.json()).error).toBe("Switch first.");
+
+    expect(deleteSingleUserBackup).not.toHaveBeenCalled();
+    expect(deleteAllCloudWorkspaceBackupsForUser).not.toHaveBeenCalled();
+  });
+
   test("DELETE returns 409 naming holding restored copy on single and bulk backup-in-use refusals", async () => {
     (deleteSingleUserBackup as jest.Mock).mockRejectedValueOnce(
       new BackupInUseByRestoredWorkspaceError(
@@ -369,8 +423,8 @@ describe("/api/sandbox/backups routes", () => {
     const singleBody = await singleRes.json();
     expect(singleBody.code).toBe("backup_in_use");
     expect(singleBody.error).toContain("abc123 (Europe)");
-    expect(singleBody.holdingWorkspaces).toEqual([
-      { shortId: "abc123", region: "eu-central-1" },
+    expect(singleBody.copies).toEqual([
+      { id: "sbx-copy-abc123", shortId: "abc123", region: "eu-central-1" },
     ]);
 
     (deleteAllCloudWorkspaceBackupsForUser as jest.Mock).mockResolvedValueOnce({

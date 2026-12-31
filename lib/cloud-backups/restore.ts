@@ -10,6 +10,7 @@ import {
   cloudRecoveryConsentKey,
   cloudRecoveryHistoryKey,
   cloudResumeFailureKey,
+  cloudWorkspaceDeletionKey,
   cloudWorkspaceRegionKey,
   cloudWorkspaceSelectionHistoryKey,
   cloudWorkspaceStateKey,
@@ -32,15 +33,20 @@ import {
   resolveManagedEgress,
 } from "@/lib/cloud-network/managed-egress";
 import {
+  MAX_RESTORE_ATTEMPTS_PER_WINDOW,
+  MAX_RESTORED_COPIES,
   isAutomaticBackupSnapshotName,
   type CloudBackupRestoreFailureReason,
+  type PublicRestoredCopy,
   type WorkspaceBackupRestoreState,
 } from "./types";
+import { readRestoredCopies } from "./restored-copies";
 import {
   claimBackupRestore,
   listUserBackupRecords,
   readBackupRestoreState,
   recordRestoredCopyLineage,
+  reserveRestoreAttempt,
   updateBackupRestoreStateIfTokenMatches,
 } from "./store";
 import {
@@ -70,6 +76,8 @@ export class BackupRestoreError extends Error {
     readonly reason: CloudBackupRestoreFailureReason,
     readonly status: number,
     message: string,
+    /** Copies the user can delete to make room, when that is the way out. */
+    readonly copies?: PublicRestoredCopy[],
   ) {
     super(message);
     this.name = "BackupRestoreError";
@@ -208,6 +216,49 @@ async function discardUnusedStaleCopy(
     ...connectionOptions,
     requestTimeoutMs: 5_000,
   }).catch(() => {});
+}
+
+/**
+ * Why another copy may not be created now, or null when it may. Call only while
+ * holding the restore claim: it allows one restore per user at a time, so two
+ * requests can never both take the last place. An allowed attempt is counted.
+ */
+async function findRestoreLimitRefusal(
+  userId: string,
+): Promise<BackupRestoreError | null> {
+  try {
+    const { count, deletable } = await readRestoredCopies(userId);
+    if (count >= MAX_RESTORED_COPIES) {
+      const names = new Intl.ListFormat("en", { type: "disjunction" }).format(
+        deletable.map(
+          ({ shortId, region }) =>
+            `${shortId} (${region === "eu-central-1" ? "Europe" : "US"})`,
+        ),
+      );
+      return new BackupRestoreError(
+        "copy_limit",
+        409,
+        `You can keep up to ${MAX_RESTORED_COPIES} restored copies. Delete one you no longer need, then restore again: ${names}.`,
+        deletable,
+      );
+    }
+    const waitMs = await reserveRestoreAttempt(userId);
+    if (waitMs > 0) {
+      const minutes = Math.ceil(waitMs / 60_000);
+      return new BackupRestoreError(
+        "attempt_limit",
+        429,
+        `You can restore up to ${MAX_RESTORE_ATTEMPTS_PER_WINDOW} times an hour. Try again in ${minutes} minute${minutes === 1 ? "" : "s"}. Your current workspace is untouched.`,
+      );
+    }
+    return null;
+  } catch {
+    return new BackupRestoreError(
+      "limits_unavailable",
+      503,
+      "Could not check your existing restored copies, so no new copy was created. Your current workspace is untouched. Try again in a few minutes.",
+    );
+  }
 }
 
 /**
@@ -374,8 +425,10 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     );
   }
 
-  if (claim.replacedStale) {
-    await discardUnusedStaleCopy(args.userId, claim.replacedStale, startedAtMs);
+  const staleRestore =
+    claim.replaced?.status === "restoring" ? claim.replaced : null;
+  if (staleRestore) {
+    await discardUnusedStaleCopy(args.userId, staleRestore, startedAtMs);
   }
 
   trackBackupRestoreRequested({
@@ -387,22 +440,14 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     nowMs: startedAtMs,
   });
 
-  const failRestore = async (
-    reason: CloudBackupRestoreFailureReason,
-    status: number,
-    message: string,
+  const failWithState = async (
+    error: BackupRestoreError,
+    nextState: WorkspaceBackupRestoreState | null,
   ): Promise<never> => {
-    const failedAtMs = Date.now();
-    const failedState: WorkspaceBackupRestoreState = {
-      ...initialState,
-      status: "failed",
-      updatedAtMs: failedAtMs,
-      failureReason: reason,
-    };
     await updateBackupRestoreStateIfTokenMatches(
       args.userId,
       restoreToken,
-      failedState,
+      nextState,
     ).catch(() => {});
     trackBackupRestoreCompleted({
       userId: args.userId,
@@ -410,12 +455,23 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       outcome: "failed",
       region: backup.region,
       cluster: cluster.cluster,
-      durationMs: Math.max(0, failedAtMs - startedAtMs),
+      durationMs: Math.max(0, Date.now() - startedAtMs),
       sourceUnavailable: sourceUnavailableAtRequest,
+      failureReason: error.reason,
+    });
+    throw error;
+  };
+  const failRestore = (
+    reason: CloudBackupRestoreFailureReason,
+    status: number,
+    message: string,
+  ) =>
+    failWithState(new BackupRestoreError(reason, status, message), {
+      ...initialState,
+      status: "failed",
+      updatedAtMs: Date.now(),
       failureReason: reason,
     });
-    throw new BackupRestoreError(reason, status, message);
-  };
 
   // Re-verify the snapshot still exists in E2B before allocating compute.
   const snapshotPresent = await verifySnapshotStillExists({
@@ -459,6 +515,13 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
       503,
       "Could not verify your current network settings before restoring. Your current workspace is untouched.",
     );
+  }
+
+  const refusal = await findRestoreLimitRefusal(args.userId);
+  if (refusal) {
+    // Nothing was created, so bring back the previous restore's result. The
+    // same token can then be retried once there is room.
+    await failWithState(refusal, staleRestore ? null : claim.replaced);
   }
 
   let restoredSandbox: Sandbox | null = null;
@@ -751,6 +814,9 @@ export async function switchToRestoredWorkspace(args: {
     `if redis.call('EXISTS', KEYS[7]) == 1 then
        return -1
      end
+     if redis.call('EXISTS', KEYS[8]) == 1 then
+       return 0
+     end
      local consentRaw = redis.call('GET', KEYS[4])
      if consentRaw then
        local ok, consent = pcall(cjson.decode, consentRaw)
@@ -790,6 +856,7 @@ export async function switchToRestoredWorkspace(args: {
       cloudResumeFailureKey(args.userId),
       cloudRecoveryHistoryKey(args.userId),
       activityKeyFor(args.userId),
+      cloudWorkspaceDeletionKey(args.userId, restore.restoredSandboxId),
     ],
     [
       restore.region,

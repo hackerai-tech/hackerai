@@ -8,6 +8,7 @@ import {
   recoverE2BDiskOnly,
   validateDiskRecoveryAuthorization,
   REBOOT_REQUEST_TIMEOUT_MS,
+  type DiskRecoveryInventoryStep,
 } from "../e2b-disk-recovery";
 import { createHmac } from "node:crypto";
 
@@ -624,13 +625,81 @@ describe("customer recovery verification", () => {
       expect(finish).not.toHaveBeenCalled();
     },
   );
-  it("keeps the fence on lost probe contents", async () => {
-    read.mockResolvedValueOnce("corrupt");
-    await expect(recoverE2BDiskOnly(auth, customer)).rejects.toMatchObject({
-      stage: "inventory",
-    });
-    expect(finish).not.toHaveBeenCalled();
-    expect(update).toHaveBeenCalledWith({ step: "support_required" });
+  it.each<[DiskRecoveryInventoryStep, () => void]>([
+    [
+      "probe_write",
+      () => write.mockRejectedValueOnce(new Error("write failed")),
+    ],
+    ["probe_read", () => read.mockRejectedValueOnce(new Error("read failed"))],
+    ["probe_mismatch", () => read.mockResolvedValueOnce("corrupt")],
+    ["readiness", () => run.mockResolvedValueOnce({ exitCode: 1 })],
+    ["listing", () => list.mockRejectedValueOnce(new Error("list failed"))],
+    [
+      "inventory_bound",
+      () =>
+        list.mockResolvedValueOnce(
+          Array.from({ length: 1001 }, (_, index) => ({ name: `${index}` })),
+        ),
+    ],
+    [
+      "metadata",
+      () =>
+        list.mockResolvedValueOnce([
+          { name: "synthetic.txt", modifiedTime: new Date(NaN) },
+        ]),
+    ],
+    [
+      "runtime_diagnostics",
+      () =>
+        jest
+          .mocked(Sandbox.getMetrics)
+          .mockResolvedValueOnce([])
+          .mockImplementationOnce(() => {
+            throw new Error("diagnostics failed");
+          }),
+    ],
+    [
+      "claim_record",
+      () =>
+        update.mockImplementation(async ({ step }) => {
+          if (step === "inventory_observed") throw new Error("claim failed");
+        }),
+    ],
+  ])(
+    "names a failed inventory %s, keeps the fence and does not retry",
+    async (inventoryStep, fail) => {
+      state.mockResolvedValueOnce(null).mockResolvedValue({
+        phase: "recovery",
+        token: auth.idempotencyKey,
+      } as never);
+      fail();
+      await expect(recoverE2BDiskOnly(auth, customer)).rejects.toMatchObject({
+        stage: "inventory",
+        details: { fence: "retained", inventoryStep },
+      });
+      expect(connect).toHaveBeenCalledTimes(1);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(snapshot).not.toHaveBeenCalled();
+      expect(pause).not.toHaveBeenCalled();
+      expect(finish).not.toHaveBeenCalled();
+      expect(update).toHaveBeenCalledWith({ step: "support_required" });
+    },
+  );
+  it("leaves the operator's inventory error details unchanged", async () => {
+    list.mockRejectedValueOnce(new Error("list failed"));
+    const error = await recoverE2BDiskOnly(auth).catch((error) => error);
+    expect(error).toMatchObject({ stage: "inventory" });
+    expect(error.details).not.toHaveProperty("inventoryStep");
+  });
+  it("does not name an inventory step when listing fails after normal resume", async () => {
+    list
+      .mockResolvedValueOnce([])
+      .mockRejectedValueOnce(new Error("list failed"));
+    const error = await recoverE2BDiskOnly(auth, customer).catch(
+      (error) => error,
+    );
+    expect(error).toMatchObject({ stage: "normal_resume" });
+    expect(error.details).not.toHaveProperty("inventoryStep");
   });
   it("keeps the fence when bytes change across resume", async () => {
     const probe = createHmac("sha256", key)

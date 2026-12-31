@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { ComputerCodeBlock } from "../ComputerCodeBlock";
 
 describe("ComputerCodeBlock", () => {
@@ -35,6 +35,26 @@ describe("ComputerCodeBlock", () => {
         writable: true,
       });
     }
+  });
+
+  it("copies a block with the indentation of its first line", async () => {
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    render(
+      <ComputerCodeBlock language="unmapped-format">
+        {"  key:\n    nested: true\n"}
+      </ComputerCodeBlock>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    expect(
+      await screen.findByRole("button", { name: "Copied!" }),
+    ).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith("  key:\n    nested: true");
   });
 
   it("renders plain code directly for unmapped languages without mounting Shiki", () => {

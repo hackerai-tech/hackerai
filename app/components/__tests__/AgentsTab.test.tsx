@@ -16,6 +16,9 @@ jest.mock("@/app/contexts/GlobalState", () => ({
 jest.mock("../CloudNetworkSettings", () => ({
   CloudNetworkSettings: () => null,
 }));
+jest.mock("../CloudSandboxHealth", () => ({
+  CloudSandboxHealthSettings: () => null,
+}));
 jest.mock("../CloudWorkspaceSizeSetting", () => ({
   CloudWorkspaceSizeSetting: () => null,
 }));

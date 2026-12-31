@@ -62,6 +62,7 @@ function setup(
   observeUsage?: Parameters<
     typeof createAgentCancellationReporting
   >[0]["observeUsage"],
+  getCompactionRunId?: () => string | undefined,
 ) {
   const transport = bufferedPostHog();
   const posthog = transport.posthog as unknown as PostHog;
@@ -74,6 +75,7 @@ function setup(
     chatId: CHAT_ID,
     subscription: "free",
     endpoint: "/api/agent",
+    getCompactionRunId,
     setRunMetadata: (key, value) => {
       metadata[key] = value;
     },
@@ -253,10 +255,17 @@ describe("Agent cancellation reporting", () => {
   });
 
   it("reports a stuck cancellation once, reserving the cost UUID for real settlement", async () => {
-    const run = setup(async () => ({
-      usage_canceled_call_source: "provider_finish",
-      usage_canceled_call_provider_cost_dollars: 0.03,
-    }));
+    // The shared runner assigns the ID on mutable stream state after setup.
+    let streamState: { compactionRunId?: string } | undefined;
+    const run = setup(
+      async () => ({
+        usage_canceled_call_source: "provider_finish",
+        usage_canceled_call_provider_cost_dollars: 0.03,
+      }),
+      () => streamState?.compactionRunId,
+    );
+    streamState = {};
+    streamState.compactionRunId = "compaction_run_synthetic";
     run.cancellation.begin();
     await expireGrace(run.cancellation);
     await run.cancellation.finish();
@@ -266,6 +275,8 @@ describe("Agent cancellation reporting", () => {
         uuid: agentRunEventUuid(RUN_ID, "hackerai-agent_run"),
         properties: expect.objectContaining({
           terminal_reporting_source: "on_cancel",
+          // Joins the terminal to the run's compaction events.
+          compaction_run_id: "compaction_run_synthetic",
           usage_canceled_call_provider_cost_dollars: 0.03,
           outcome: "aborted",
           abort_source: "request_cancel",
@@ -283,6 +294,17 @@ describe("Agent cancellation reporting", () => {
         properties: expect.objectContaining({ cost_dollars: 0.1 }),
       }),
     ]);
+  });
+
+  it("omits the compaction run ID when cancellation arrives before stream setup", async () => {
+    // No stream state exists yet, so no ID has been assigned.
+    const run = setup(undefined, () => undefined);
+    run.cancellation.begin();
+    await expireGrace(run.cancellation);
+    await run.cancellation.finish();
+    const [terminal] = run.sent("hackerai-agent_run");
+    expect(terminal.properties.terminal_reporting_source).toBe("on_cancel");
+    expect(terminal.properties).not.toHaveProperty("compaction_run_id");
   });
 
   it("keeps the hook alive for an outstanding debit even if the terminal flush returns immediately", async () => {

@@ -1701,6 +1701,9 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // showed that same plain OPEN STARTED with its exact incarnation visible. Not daemon
   // startup, a socket it will create or a cause. Route decision only, never logged.
   capture_open_pre_socket_v1?: "still_started";
+  // Missing status socket after a successful plain OPEN. Only refines "older"
+  // (at least five minutes) for the selected wrapper. Absent means unmeasured.
+  capture_wrapper_older_age_v1?: "lt6m" | "gte6m";
   // Stream-status SDK rejection without an exit only: start means no process
   // handle was returned; wait means one was, with its acknowledgement latency.
   capture_sdk_command_diagnostic_version?: 1;
@@ -2334,6 +2337,7 @@ export async function captureBrowserFrame(
         | "capture_close_proof_failure_v1"
         | "capture_close_proof_publication_v1"
         | "capture_open_pre_socket_v1"
+        | "capture_wrapper_older_age_v1"
       > = {};
       try {
         if (error instanceof CommandExitError) {
@@ -2662,6 +2666,32 @@ export async function captureBrowserFrame(
                 parsed?.op1 === 1
               )
                 precondition.capture_open_pre_socket_v1 = "still_started";
+              // The helper also orders the two records; neither timestamp is exported,
+              // so recheck what is, including the sticky OPEN that cannot be newer.
+              const olderWrapperAge = parsed?.a1;
+              if (
+                stage === "stream_status" &&
+                code === 2 &&
+                statusRecognizesClosed &&
+                precondition.capture_precondition_reason === "socket_stat" &&
+                precondition.capture_precondition_error === "missing" &&
+                precondition.capture_wrapper_receipt_version === 1 &&
+                precondition.capture_wrapper_phase === "completed" &&
+                precondition.capture_wrapper_exit_code === 0 &&
+                precondition.capture_wrapper_session_matches === true &&
+                precondition.capture_wrapper_age === "older" &&
+                precondition.capture_open_receipt_status === "recorded" &&
+                precondition.capture_open_phase === "completed" &&
+                precondition.capture_open_exit_code === 0 &&
+                precondition.capture_open_session_matches === true &&
+                precondition.capture_open_age === "older" &&
+                precondition.capture_open_socket_return_status ===
+                  "owned_socket" &&
+                precondition.capture_open_info_flags === "none" &&
+                (olderWrapperAge === 1 || olderWrapperAge === 2)
+              )
+                precondition.capture_wrapper_older_age_v1 =
+                  olderWrapperAge === 1 ? "lt6m" : "gte6m";
               const daemonVersion = parsed?.dv;
               if (
                 precondition.capture_open_receipt_status === "recorded" &&

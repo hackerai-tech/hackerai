@@ -59,6 +59,7 @@ jest.mock("../MessageItem", () => ({
     message,
     onStartEdit,
     onSaveEdit,
+    onCancelEdit,
     onBranchMessage,
     status,
     finishReason,
@@ -75,6 +76,7 @@ jest.mock("../MessageItem", () => ({
     message: ChatMessage;
     onStartEdit: (messageId: string) => void;
     onSaveEdit: (content: string, files: string[]) => Promise<void>;
+    onCancelEdit: () => void;
     onBranchMessage: (messageId: string) => Promise<void>;
     status: string;
     finishReason?: string;
@@ -135,7 +137,7 @@ jest.mock("../MessageItem", () => ({
                 (part) => part.type === "file",
               )}
               onSave={onSaveEdit}
-              onCancel={() => {}}
+              onCancel={onCancelEdit}
             />
           </div>
         ) : canEdit ? (
@@ -493,44 +495,120 @@ describe("Messages virtualized row invalidation", () => {
     log.mockRestore();
   });
 
-  it("keeps the editor open while the session is loading", async () => {
-    const message =
-      "Your session is still loading. Please try again in a moment.";
-    const blocked = new Error(message);
-    blocked.name = "EditSessionLoadingError";
-    const onEditMessage = jest.fn().mockRejectedValue(blocked);
-    const toastInfo = jest.spyOn(toast, "info");
-    const toastError = jest.spyOn(toast, "error");
-    render(
-      <DataStreamProvider>
-        <Messages
-          chatId="chat-1"
-          messages={messages}
-          setMessages={jest.fn()}
-          onRegenerate={jest.fn()}
-          onRetry={jest.fn()}
-          onEditMessage={onEditMessage}
-          status="ready"
-          error={null}
-          scrollRef={createRef<HTMLElement>()}
-          contentRef={createRef<HTMLElement>()}
-          isMobile
-        />
-      </DataStreamProvider>,
-    );
-    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
-    await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    });
+  it.each([
+    [
+      "EditSessionLoadingError",
+      "Your session is still loading. Please try again in a moment.",
+    ],
+    ["SendDisabledEditError", "Wait for the attachment to finish removing."],
+  ])(
+    "keeps the editor open with the specific instruction for %s",
+    async (name, message) => {
+      const blocked = new Error(message);
+      blocked.name = name;
+      const onEditMessage = jest.fn().mockRejectedValue(blocked);
+      const toastInfo = jest.spyOn(toast, "info");
+      const toastError = jest.spyOn(toast, "error");
+      render(
+        <DataStreamProvider>
+          <Messages
+            chatId="chat-1"
+            messages={messages}
+            setMessages={jest.fn()}
+            onRegenerate={jest.fn()}
+            onRetry={jest.fn()}
+            onEditMessage={onEditMessage}
+            status="ready"
+            error={null}
+            scrollRef={createRef<HTMLElement>()}
+            contentRef={createRef<HTMLElement>()}
+            isMobile
+          />
+        </DataStreamProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
 
-    // The editor (and its buffer) stays mounted; no generic retry message.
-    expect(screen.getByTestId("message-editor")).toHaveTextContent(
-      "Editing user-1",
-    );
-    expect(toastInfo).toHaveBeenCalledWith(message);
-    expect(toastError).not.toHaveBeenCalled();
-    toastInfo.mockRestore();
-    toastError.mockRestore();
+      // The editor (and its buffer) stays mounted; no generic retry message.
+      expect(screen.getByTestId("message-editor")).toHaveTextContent(
+        "Editing user-1",
+      );
+      expect(toastInfo).toHaveBeenCalledWith(message);
+      expect(toastError).not.toHaveBeenCalled();
+      toastInfo.mockRestore();
+      toastError.mockRestore();
+    },
+  );
+
+  it("protects a reopened edit from a stalled save the user left", async () => {
+    jest.useFakeTimers();
+    const toastInfo = jest.spyOn(toast, "info");
+    try {
+      let finishStalledSave!: () => void;
+      const onEditMessage = jest.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishStalledSave = resolve;
+          }),
+      );
+      render(
+        <DataStreamProvider>
+          <Messages
+            chatId="chat-1"
+            messages={messages}
+            setMessages={jest.fn()}
+            onRegenerate={jest.fn()}
+            onRetry={jest.fn()}
+            onEditMessage={onEditMessage}
+            status="ready"
+            error={null}
+            scrollRef={createRef<HTMLElement>()}
+            contentRef={createRef<HTMLElement>()}
+            isMobile
+          />
+        </DataStreamProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(10_000);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "A newer draft" },
+      });
+
+      // Sending it alongside the stalled save would run the edit twice.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
+      expect(onEditMessage).toHaveBeenCalledTimes(1);
+      expect(toastInfo).toHaveBeenCalledWith(
+        expect.stringContaining("still saving"),
+      );
+
+      await act(async () => {
+        finishStalledSave();
+      });
+      expect(screen.getByRole("textbox")).toHaveValue("A newer draft");
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
+      expect(onEditMessage).toHaveBeenLastCalledWith(
+        "user-1",
+        "A newer draft",
+        [],
+      );
+    } finally {
+      toastInfo.mockRestore();
+      jest.useRealTimers();
+    }
   });
 
   it("keeps the draft without a second notice when the edit was not admitted", async () => {

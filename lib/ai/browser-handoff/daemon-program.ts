@@ -332,8 +332,8 @@ function validReceipt(receipt) {
     ['started', 'completed'].includes(receipt.phase) &&
     Number.isSafeInteger(receipt.at) && receipt.at >= 0;
 }
-function receiptAge(at) {
-  const age = Date.now() - at;
+function receiptAge(at, now = Date.now()) {
+  const age = now - at;
   return age < 0 ? 'unknown' : age < 10000 ? 'lt10s' : age < 60000 ? 'lt60s' : age < 300000 ? 'lt5m' : 'older';
 }
 function receiptExit(receipt) {
@@ -557,13 +557,14 @@ function wrapperReceipt() {
     const receipt = readReceipt('wrapper-receipt.json');
     if (!validReceipt(receipt)) return {};
     const sessionKey = createHash('sha256').update(name, 'utf8').digest('hex');
+    const wrapperObservedAt = Date.now();
     let result = {
       wrapper_receipt_version: 1,
       wrapper_action: receipt.action,
       wrapper_phase: receipt.phase,
       wrapper_exit: receiptExit(receipt),
       wrapper_session_matches: receipt.session_key === sessionKey,
-      wrapper_age: receiptAge(receipt.at),
+      wrapper_age: receiptAge(receipt.at, wrapperObservedAt),
       open_receipt_version: 1,
       // Older workers do not write the sticky receipt; absence is not no-open evidence.
       open_receipt_status: receipt.open_receipt_support === 1 ? 'not_observed' : 'unavailable',
@@ -769,6 +770,12 @@ function wrapperReceipt() {
         receipt.action === 'close' && receipt.phase === 'completed' && receipt.exit === 0 &&
         receipt.session_key === sessionKey && receipt.at === close.at &&
         Number.isInteger(close.c1) && close.c1 >= 0 && close.c1 <= 8) result.c1 = close.c1;
+    // Split the existing five-minute bucket at the six-minute runtime default.
+    // This measures time since the selected wrapper receipt, not daemon activity.
+    if (statusSocketMissing && result.wrapper_age === 'older' && receipt.phase === 'completed' &&
+        receipt.exit === 0 && receipt.session_key === sessionKey && open?.session_key === sessionKey &&
+        open.phase === 'completed' && open.exit === 0 && open.os1 === 1 && open.o1 === 0 &&
+        receipt.at >= open.at) result.a1 = wrapperObservedAt - receipt.at < 360000 ? 1 : 2;
     return result;
   } catch { return {}; }
 }
@@ -1072,9 +1079,12 @@ function finish(code, value) {
     // stdin eval is lower priority than the existing packet, including overlap.
     const stdinEval = value?.e1 === 2;
     if (stdinEval) delete value.e1;
-    // mk is lowest of all: it only refines m and is appended after stdin eval.
+    // mk is lowest of the exit3 codes: it only refines m and is appended after stdin eval.
     const multiHeldKept = value?.mk;
     if (multiHeldKept !== undefined) delete value.mk;
+    // Keep a1 outside legacy packing and only return it beside its OPEN evidence.
+    const olderWrapperAge = value?.a1;
+    if (olderWrapperAge !== undefined) delete value.a1;
     // Drop optional codes newest first at the parser cap. The unchecked CLI
     // fallback [1, 0] yields to cp1 (exit2) or e1 (exit3) when that swap alone fits.
     if (value?.op1 !== undefined && Buffer.byteLength(JSON.stringify(value)) > 544) delete value.op1;
@@ -1119,6 +1129,9 @@ function finish(code, value) {
     if (multiHeldKept !== undefined && value?.m === 2 &&
         Buffer.byteLength(JSON.stringify({ ...value, mk: multiHeldKept })) <= 544)
       value = { ...value, mk: multiHeldKept };
+    if (olderWrapperAge !== undefined && value?.os1 === 1 && value?.o1 === 0 &&
+        Buffer.byteLength(JSON.stringify({ ...value, a1: olderWrapperAge })) <= 544)
+      value = { ...value, a1: olderWrapperAge };
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
