@@ -1357,6 +1357,7 @@ const copyLocalFileToSandbox = async (
   localPath: string,
   signal?: AbortSignal,
   setupDeadlineAt?: number,
+  batch?: object,
 ): Promise<void> => {
   signal?.throwIfAborted();
   if (!sandbox.files?.copyLocal) {
@@ -1365,14 +1366,15 @@ const copyLocalFileToSandbox = async (
     );
   }
 
+  const options = {
+    ...(signal && { signal }),
+    ...(setupDeadlineAt !== undefined && { setupDeadlineAt }),
+    ...(batch && { batch }),
+  };
   await sandbox.files.copyLocal(
     sourcePath,
     localPath,
-    ...(setupDeadlineAt !== undefined
-      ? [{ ...(signal && { signal }), setupDeadlineAt }]
-      : signal
-        ? [{ signal }]
-        : []),
+    ...(Object.keys(options).length > 0 ? [options] : []),
   );
   signal?.throwIfAborted();
 };
@@ -1556,6 +1558,7 @@ const stageSandboxFile = async (
   options: UploadSandboxFilesOptions | undefined,
   probeBudget: { remaining: number },
   stagingAttempt: "initial" | "reconnect_retry",
+  localCopyBatch: object | undefined,
 ): Promise<SandboxFilePathRewrite | null> => {
   const signal = options?.signal;
   const setupDeadlineAt = options?.localCopySetupDeadlineAt;
@@ -1570,6 +1573,7 @@ const stageSandboxFile = async (
         file.localPath,
         signal,
         setupDeadlineAt,
+        localCopyBatch,
       );
     }
     return null;
@@ -2011,6 +2015,12 @@ const uploadSandboxFilesOnce = async (
 
   // Concurrent attachments share a cap; diagnostics must not amplify a failure.
   const probeBudget = { remaining: 3 };
+  // Overlapping local copies in this one attempt share a shell detection. A
+  // reconnect retry is a new batch; fallback copies are never part of one.
+  const localCopyBatch =
+    sandboxFiles.filter((file) => file.kind === "localPath").length > 1
+      ? {}
+      : undefined;
   let readinessFailure: unknown;
   let readinessFailed = false;
   try {
@@ -2036,6 +2046,7 @@ const uploadSandboxFilesOnce = async (
               options,
               probeBudget,
               stagingAttempt,
+              localCopyBatch,
             ),
           ),
         );
