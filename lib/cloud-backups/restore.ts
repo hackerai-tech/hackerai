@@ -40,7 +40,10 @@ import {
   type PublicRestoredCopy,
   type WorkspaceBackupRestoreState,
 } from "./types";
-import { readRestoredCopies } from "./restored-copies";
+import {
+  markWorkspaceForDeletion,
+  readRestoredCopies,
+} from "./restored-copies";
 import {
   claimBackupRestore,
   listUserBackupRecords,
@@ -142,15 +145,17 @@ async function verifySnapshotStillExists(args: {
  * An unfinished copy is listed in the workspace switcher, so the user may have
  * worked in it and then switched away. Every switch archives the previous
  * selection, so the current selection plus that history shows whether the copy
- * was ever selected. Unreadable or fenced state counts as selected.
+ * was ever selected. Unreadable or fenced state counts as selected. The copy
+ * cannot be selected after this check, so the caller can delete it.
  */
-async function wasWorkspaceEverSelected(
+async function blockAndCheckEverSelected(
   userId: string,
   sandboxId: string,
 ): Promise<boolean> {
   try {
     const redis = createRedisClient();
     if (!redis) return true;
+    await markWorkspaceForDeletion(userId, sandboxId);
     // Read the selection first: a switch between the two reads has then already
     // archived it, so the copy cannot be missed by both.
     const binding = await readCloudWorkspaceState(userId);
@@ -198,7 +203,7 @@ async function discardUnusedStaleCopy(
     return;
   }
   // Check last, so no slow provider call sits between this and the deletion.
-  if (await wasWorkspaceEverSelected(userId, sandboxId)) {
+  if (await blockAndCheckEverSelected(userId, sandboxId)) {
     // The new claim replaced the only record tying this copy to its backup.
     // Keep that link so a refused backup deletion can still name the copy.
     await recordRestoredCopyLineage(userId, {
@@ -227,6 +232,16 @@ async function findRestoreLimitRefusal(
   userId: string,
 ): Promise<BackupRestoreError | null> {
   try {
+    // Deleting every workspace sets this state first, then withdraws a restore
+    // that already holds the claim.
+    const binding = await readCloudWorkspaceState(userId);
+    if (binding?.phase === "cleanup" || binding?.phase === "deleted") {
+      return new BackupRestoreError(
+        "workspaces_deleted",
+        409,
+        "Your Cloud workspaces are being deleted, so no copy was created.",
+      );
+    }
     const { count, deletable } = await readRestoredCopies(userId);
     if (count >= MAX_RESTORED_COPIES) {
       const names = new Intl.ListFormat("en", { type: "disjunction" }).format(
@@ -525,6 +540,7 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
   }
 
   let restoredSandbox: Sandbox | null = null;
+  let claimHeld = true;
   try {
     const created = await createAtWorkspaceSize(workspaceSize, (resources) =>
       Sandbox.create(backup.snapshotId, {
@@ -552,16 +568,37 @@ export async function restoreWorkspaceBackupAsNewCopy(args: {
     restoredSandbox = created.sandbox;
     // Persist the created sandbox ID while still `restoring` so an interrupted
     // request or transient final-write error can safely reconcile the copy.
-    await updateBackupRestoreStateIfTokenMatches(args.userId, restoreToken, {
-      ...initialState,
-      restoredSandboxId: restoredSandbox.sandboxId,
-      updatedAtMs: Date.now(),
-    }).catch(() => {});
+    claimHeld = await updateBackupRestoreStateIfTokenMatches(
+      args.userId,
+      restoreToken,
+      {
+        ...initialState,
+        restoredSandboxId: restoredSandbox.sandboxId,
+        updatedAtMs: Date.now(),
+      },
+    ).catch(() => true);
   } catch {
     await failRestore(
       "create_failed",
       503,
       "Could not create a restored copy from this backup. Your current workspace is untouched.",
+    );
+  }
+
+  if (!claimHeld) {
+    // Deleting every workspace withdrew this restore while E2B was creating the
+    // copy, and may have listed the workspaces before this one existed.
+    await Sandbox.kill(restoredSandbox!.sandboxId, {
+      ...cluster.connectionOptions,
+      requestTimeoutMs: VERIFY_TIMEOUT_MS,
+    }).catch(() => {});
+    await failWithState(
+      new BackupRestoreError(
+        "workspaces_deleted",
+        409,
+        "This restore was stopped before it finished, so no copy was kept.",
+      ),
+      null,
     );
   }
 

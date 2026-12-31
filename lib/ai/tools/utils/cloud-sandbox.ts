@@ -47,6 +47,7 @@ import {
   registerE2BWorkspaceLease,
 } from "./cloud-workspace-guard";
 import { deleteAllCloudWorkspaceBackupsForUser } from "@/lib/cloud-backups/cleanup";
+import { withdrawRestoreInProgress } from "@/lib/cloud-backups/store";
 
 export type CloudSandboxAcquisitionContext = {
   resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
@@ -456,6 +457,7 @@ export async function terminateCloudSandboxesForUser(
   try {
     if (cleanup.migration && !process.env.E2B_API_KEY?.trim())
       throw new CloudWorkspaceUnavailableError();
+    await withdrawRestoreInProgress(userId);
     const totals = { total: 0, killed: 0, alreadyGone: 0 };
     const failures: unknown[] = [];
     for (const cluster of getConfiguredE2BClustersForCleanup()) {

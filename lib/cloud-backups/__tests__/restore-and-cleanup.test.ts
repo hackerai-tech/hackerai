@@ -79,6 +79,11 @@ import {
   cloudWorkspaceSelectionHistoryKey,
   cloudWorkspaceStateKey,
 } from "@/lib/ai/tools/utils/cloud-workspace-guard";
+import { terminateCloudSandboxesForUser } from "@/lib/ai/tools/utils/cloud-sandbox";
+import {
+  chooseWorkspace,
+  workspaceOptions,
+} from "@/lib/ai/tools/utils/cloud-workspace-options";
 import { hasUnrecognizedWorkspaceMetadata } from "@/lib/ai/tools/utils/e2b-disk-recovery";
 import {
   BackupRestoreError,
@@ -99,6 +104,7 @@ import {
   CLOUD_WORKSPACE_BACKUP_EXPIRY_ZSET,
   RESTORE_CLAIM_STALE_MS,
   buildBackupSnapshotName,
+  cloudWorkspaceBackupLockKey,
   cloudWorkspaceBackupRestoreKey,
   cloudWorkspaceBackupsKey,
   expiryZsetMember,
@@ -1866,6 +1872,191 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
         ).rejects.toMatchObject({ code: "copy_in_use" });
       }
       expect(e2b.sandboxes.size).toBe(3);
+    });
+  });
+
+  describe("while workspaces are being deleted or switched", () => {
+    let e2b: ReturnType<typeof installFakeE2B>;
+    const restore = () =>
+      restoreWorkspaceBackupAsNewCopy({
+        userId,
+        backupId: sampleBackup.backupId,
+        nowMs,
+      });
+
+    beforeEach(() => {
+      e2b = installFakeE2B(sampleBackup.snapshotName);
+      e2b.sandboxes.set(originalSandboxId, {
+        sandboxId: originalSandboxId,
+        name: "terminal-agent-sandbox",
+        state: "paused",
+        startedAt: new Date(nowMs),
+        metadata: {
+          userID: userId,
+          template: "terminal-agent-sandbox",
+          e2bCluster: "us",
+        },
+      });
+
+      // The saved-selection scripts that cleanup and the switcher run.
+      const evalBackupScript = redis.eval.getMockImplementation()!;
+      redis.eval.mockImplementation(async (script, keys, args) => {
+        const { kv } = redis;
+        if (!script.includes("local function equal")) {
+          return evalBackupScript(script, keys, args);
+        }
+        if (keys[0] === cloudWorkspaceStateKey(userId)) {
+          if ((kv.get(keys[0]) ?? "") !== args[0]) return 0;
+          if (args[1]) kv.set(keys[0], args[1]);
+          else kv.delete(keys[0]);
+          return 1;
+        }
+        const [regionKey, stateKey, , , , , historyKey, deletionKey] = keys;
+        if (
+          keys.slice(2, 6).some((key) => kv.has(key)) ||
+          kv.has(deletionKey) ||
+          kv.get(regionKey) !== args[0] ||
+          kv.get(stateKey) !== args[1]
+        ) {
+          return 0;
+        }
+        await redis.hset(historyKey, { [JSON.parse(args[1]).token]: args[1] });
+        kv.set(regionKey, args[2]);
+        kv.set(stateKey, args[3]);
+        return 1;
+      });
+      Object.assign(redis, {
+        mget: async (...keys: string[]) =>
+          Promise.all(keys.map((key) => redis.get(key))),
+      });
+    });
+
+    test.each([
+      ["account deletion", true],
+      ["workspace deletion", false],
+    ])(
+      "%s leaves no copy when E2B creates one after the workspaces were listed",
+      async (_case, permanent) => {
+        const createCopy = (
+          Sandbox.create as jest.Mock
+        ).getMockImplementation()!;
+        const requested = Promise.withResolvers<void>();
+        const listed = Promise.withResolvers<void>();
+        (Sandbox.create as jest.Mock).mockImplementationOnce(
+          async (...args) => {
+            requested.resolve();
+            await listed.promise;
+            return createCopy(...args);
+          },
+        );
+        const restoring = restore().catch((error: unknown) => error);
+        await requested.promise;
+
+        // Cleanup deletes the original only after it has listed the workspaces.
+        const kill = (Sandbox.kill as jest.Mock).getMockImplementation()!;
+        (Sandbox.kill as jest.Mock).mockImplementationOnce(async (id) => {
+          listed.resolve();
+          await restoring;
+          return kill(id);
+        });
+        await terminateCloudSandboxesForUser(userId, { permanent });
+
+        await expect(restoring).resolves.toMatchObject({
+          reason: "workspaces_deleted",
+        });
+        expect([...e2b.sandboxes.keys()]).toEqual([]);
+        await expect(listUserBackupRecords(userId)).resolves.toEqual([]);
+      },
+    );
+
+    test("creates no copy once the workspaces are being deleted", async () => {
+      redis.kv.set(
+        cloudWorkspaceStateKey(userId),
+        JSON.stringify({ version: 1, phase: "cleanup", token: randomUUID() }),
+      );
+
+      await expect(restore()).rejects.toMatchObject({
+        reason: "workspaces_deleted",
+        status: 409,
+      });
+      expect(Sandbox.create).not.toHaveBeenCalled();
+    });
+
+    test("deleting workspaces keeps the cleanup record of a snapshot still being created", async () => {
+      const snapshotName = buildBackupSnapshotName(
+        userId,
+        originalSandboxId,
+        "2026-12-30",
+      );
+      await recordPendingBackupAttempt(userId, {
+        attemptId: randomUUID(),
+        kind: "automatic_filesystem",
+        snapshotName,
+        sourceSandboxId: originalSandboxId,
+        region,
+        cluster: "us",
+        utcDay: "2026-12-30",
+        status: "in_progress",
+        startedAtMs: nowMs,
+        updatedAtMs: nowMs,
+        cleanupAfterMs: nowMs + 600_000,
+        expiresAtMs: nowMs + CLOUD_BACKUP_RETENTION_MS,
+      });
+      const lockKey = cloudWorkspaceBackupLockKey(userId, originalSandboxId);
+      redis.kv.set(lockKey, "running");
+      await terminateCloudSandboxesForUser(userId, { permanent: true });
+
+      // The backup job stopped right after E2B created the snapshot.
+      redis.kv.delete(lockKey);
+      (Sandbox.listSnapshots as jest.Mock).mockReturnValue({
+        hasNext: false,
+        nextItems: async () => [
+          { snapshotId: "snap_created_late", names: [snapshotName] },
+        ],
+      });
+      await sweepExpiredAndOrphanBackups({
+        nowMs: Date.now() + CLOUD_BACKUP_RETENTION_MS,
+      });
+
+      expect(Sandbox.deleteSnapshot).toHaveBeenCalledWith(
+        "snap_created_late",
+        expect.any(Object),
+      );
+      await expect(listPendingBackupAttemptsStrict(userId)).resolves.toEqual(
+        [],
+      );
+    });
+
+    test("restoring again never deletes the workspace a user is switching to", async () => {
+      const interrupted = await restore();
+      const copyId = interrupted.restoredSandboxId!;
+      redis.kv.set(
+        cloudWorkspaceBackupRestoreKey(userId),
+        JSON.stringify({
+          ...interrupted,
+          status: "restoring",
+          updatedAtMs: nowMs - RESTORE_CLAIM_STALE_MS - 1,
+        }),
+      );
+      const { token } = await workspaceOptions(userId, true);
+
+      // The switch arrives after the retry read the current selection.
+      const readHistory = redis.hgetall.getMockImplementation()!;
+      let switched = false;
+      redis.hgetall.mockImplementationOnce(async (key) => {
+        switched = await chooseWorkspace(userId, copyId, token).then(
+          () => true,
+          () => false,
+        );
+        return readHistory(key);
+      });
+      await restore();
+
+      const selected = JSON.parse(
+        redis.kv.get(cloudWorkspaceStateKey(userId))!,
+      ).destinationId;
+      expect(selected).toBe(switched ? copyId : originalSandboxId);
+      expect([...e2b.sandboxes.keys()]).toContain(selected);
     });
   });
 });
