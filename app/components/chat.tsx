@@ -1261,6 +1261,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     kind: "goal" | "ask";
     chatId: string;
     id: string;
+    /** Regenerations add no user message; match their agentRunRequestId. */
+    requestId?: string;
     resolve: () => void;
     termsGateRefused?: boolean;
     error?: Error;
@@ -1440,12 +1442,14 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                 const pending = messageAdmissionRef.current;
                 const request = JSON.parse(init.body as string) as {
                   chatId?: string;
+                  agentRunRequestId?: string;
                   messages?: { id?: string }[];
                 };
                 if (!pending || pending.chatId !== request.chatId) return null;
-                return pending.id === request.messages?.at(-1)?.id
-                  ? pending
-                  : null;
+                const matches = pending.requestId
+                  ? pending.requestId === request.agentRunRequestId
+                  : pending.id === request.messages?.at(-1)?.id;
+                return matches ? pending : null;
               })()
             : null;
         if (pendingAsk) pendingAsk.requestSent = true;
@@ -2022,6 +2026,66 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       return regenerateUnchecked(...args);
     },
     [regenerateUnchecked, computerSendDisabledReasonRef],
+  );
+  // Free Ask keeps the old answer in storage until the replacement saves.
+  // `onAdmitted` runs synchronously at HTTP OK, before the SDK
+  // reads the response. Resolves "admitted", "refused" (definite HTTP refusal,
+  // nothing deleted) or "settled" (outcome unknown); rejects on a Terms
+  // refusal. Other failures keep the existing in-thread handling.
+  const regenerateAdmitted = useCallback(
+    async ({
+      body,
+      onAdmitted,
+    }: {
+      body: Record<string, unknown> & { agentRunRequestId: string };
+      onAdmitted?: () => void;
+    }): Promise<"admitted" | "refused" | "settled"> => {
+      const disabledReason = computerSendDisabledReasonRef.current;
+      if (disabledReason) throw new Error(disabledReason);
+      if (messageAdmissionRef.current)
+        throw new Error("A message is already sending.");
+      const requestId = body.agentRunRequestId;
+      let resolveAdmission!: () => void;
+      const admitted = new Promise<void>((resolve) => {
+        resolveAdmission = resolve;
+      });
+      const pending: MessageAdmission = {
+        kind: "ask",
+        chatId,
+        id: requestId,
+        requestId,
+        accepted: false,
+        resolve: () => {
+          if (pending.accepted) return;
+          pending.accepted = true;
+          try {
+            onAdmitted?.();
+          } catch (error) {
+            // Cleanup must never turn an admitted request into a refused one.
+            console.error("Failed to apply admitted regeneration:", error);
+          }
+          resolveAdmission();
+        },
+      };
+      messageAdmissionRef.current = pending;
+      try {
+        // Only the serializable body reaches the SDK and the request.
+        await Promise.race([regenerate({ body }), admitted]);
+        if (pending.accepted) return "admitted";
+        if (!pending.termsGateRefused)
+          return pending.rejected ? "refused" : "settled";
+        if (isChatMountedRef.current && activeChatIdRef.current === chatId)
+          clearError?.();
+        throw (
+          pending.error ??
+          new Error("Your saved answer is unchanged. Try again later.")
+        );
+      } finally {
+        if (messageAdmissionRef.current === pending)
+          messageAdmissionRef.current = null;
+      }
+    },
+    [chatId, regenerate, clearError, computerSendDisabledReasonRef],
   );
 
   const { send: sendQueuedMessage, accept: acceptQueuedMessage } =
@@ -3173,6 +3237,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     messages,
     sendMessage,
     sendAdmittedMessage,
+    regenerateAdmitted,
     sendQueuedMessage:
       shouldUseAgentLong ||
       messageQueue.some((message) => message.deliveryStatus)

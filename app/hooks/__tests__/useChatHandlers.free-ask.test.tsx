@@ -357,6 +357,333 @@ describe("useChatHandlers Send now for a queued free Ask", () => {
   });
 });
 
+describe("useChatHandlers free Ask regeneration admission", () => {
+  const savedTranscript = [
+    {
+      id: "user-1",
+      role: "user",
+      parts: [{ type: "text", text: "Explain SSRF" }],
+    },
+    {
+      id: "assistant-1",
+      role: "assistant",
+      parts: [{ type: "text", text: "Saved answer" }],
+    },
+  ] as ChatMessage[];
+
+  type RegenerateAdmitted = (options: {
+    body: Record<string, unknown> & { agentRunRequestId: string };
+    onAdmitted?: () => void;
+  }) => Promise<"admitted" | "refused" | "settled">;
+
+  // A live transcript so functional updates are applied like React would.
+  let transcript: ChatMessage[];
+  const sdkRemovesLastAssistant = () => {
+    if (transcript.at(-1)?.role === "assistant")
+      transcript = transcript.slice(0, -1);
+  };
+  const newUserMessage = {
+    id: "user-new",
+    role: "user",
+    parts: [{ type: "text", text: "A newer question" }],
+  } as ChatMessage;
+  const newAssistant = {
+    id: "assistant-new",
+    role: "assistant",
+    parts: [{ type: "text", text: "New streamed answer" }],
+  } as ChatMessage;
+
+  const renderRegeneration = (
+    regenerateAdmitted: RegenerateAdmitted,
+    {
+      persisted = true,
+      chatId = "chat-1",
+      messages = savedTranscript,
+    }: { persisted?: boolean; chatId?: string; messages?: ChatMessage[] } = {},
+  ) => {
+    transcript = messages;
+    const setMessages = jest.fn(
+      (update: ChatMessage[] | ((current: ChatMessage[]) => ChatMessage[])) => {
+        transcript = typeof update === "function" ? update(transcript) : update;
+      },
+    );
+    const regenerate = jest.fn(async () => undefined);
+    const hook = renderHook(
+      ({ id }) =>
+        useChatHandlers({
+          chatId: id,
+          messages,
+          sendMessage: mockSendMessage,
+          regenerateAdmitted,
+          stop: jest.fn(),
+          regenerate,
+          setMessages,
+          isExistingChat: true,
+          isUserMessagePersisted: async () => persisted,
+          status: "ready",
+          isSendingNowRef: { current: false },
+          hasManuallyStoppedRef: { current: false },
+        }),
+      { initialProps: { id: chatId } },
+    );
+    return { ...hook, setMessages, regenerate };
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+    mockSubscription = "free";
+  });
+
+  it.each(["handleRegenerate", "handleRetry"] as const)(
+    "%s changes nothing before admission and restores the saved answer on a Terms refusal",
+    async (handler) => {
+      const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+      let setMessagesBeforeRequest = -1;
+      const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+        // While the request is pending, nothing local has been cleaned up.
+        setMessagesBeforeRequest = setMessages.mock.calls.length;
+        expect(mockSetTodos).not.toHaveBeenCalled();
+        sdkRemovesLastAssistant();
+        throw new Error("Accept the updated Terms to continue.");
+      });
+      const { result, setMessages, regenerate } =
+        renderRegeneration(regenerateAdmitted);
+
+      await act(async () => {
+        await result.current[handler]();
+      });
+
+      // No client deletion, no ordinary regenerate: nothing destructive ran.
+      expect(mockMutation).not.toHaveBeenCalled();
+      expect(setMessagesBeforeRequest).toBe(0);
+      expect(regenerate).not.toHaveBeenCalled();
+      expect(regenerateAdmitted).toHaveBeenCalledWith({
+        body: expect.objectContaining({
+          regenerate: true,
+          deferredRegenerateAssistantIds: ["assistant-1"],
+          agentRunRequestId: expect.any(String),
+        }),
+        onAdmitted: expect.any(Function),
+      });
+      // Only the SDK's optimistic removal is undone; todos were never touched.
+      expect(transcript).toEqual(savedTranscript);
+      expect(mockSetTodos).not.toHaveBeenCalled();
+      expect(errorToast).toHaveBeenCalledWith(
+        "Accept the updated Terms to continue.",
+      );
+      errorToast.mockRestore();
+    },
+  );
+
+  it("restores the saved answer after a definite non-gate refusal", async () => {
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      return "refused";
+    });
+    const { result } = renderRegeneration(regenerateAdmitted);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+
+    expect(transcript).toEqual(savedTranscript);
+  });
+
+  it("leaves an uncertain outcome to the existing in-thread handling", async () => {
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      return "settled";
+    });
+    const { result } = renderRegeneration(regenerateAdmitted);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+
+    expect(transcript).toEqual([savedTranscript[0]]);
+  });
+
+  it("never overwrites a newer message when Terms are refused", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      transcript = [...transcript, newUserMessage];
+      throw new Error("Accept the updated Terms to continue.");
+    });
+    const { result } = renderRegeneration(regenerateAdmitted);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+
+    expect(transcript).toEqual([savedTranscript[0], newUserMessage]);
+    errorToast.mockRestore();
+  });
+
+  it("never overwrites a same-ID revision of text or attachments when Terms are refused", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const revisedUser = {
+      ...savedTranscript[0],
+      parts: [
+        { type: "text", text: "Explain blind SSRF instead" },
+        {
+          type: "file",
+          mediaType: "text/plain",
+          filename: "scope.txt",
+          url: "",
+          fileId: "file-2",
+        },
+      ],
+    } as ChatMessage;
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      // Same IDs as the expected post-removal state, different content.
+      transcript = [revisedUser];
+      throw new Error("Accept the updated Terms to continue.");
+    });
+    const { result } = renderRegeneration(regenerateAdmitted);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+
+    expect(transcript).toEqual([revisedUser]);
+    errorToast.mockRestore();
+  });
+
+  it("cleans up at admission by exact old IDs, keeping the new streamed answer", async () => {
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async ({ onAdmitted }) => {
+        sdkRemovesLastAssistant();
+        // Even a reply that is already visible must survive the cleanup.
+        transcript = [...transcript, newAssistant];
+        expect(mockSetTodos).not.toHaveBeenCalled();
+        onAdmitted?.();
+        return "admitted";
+      },
+    );
+    const { result } = renderRegeneration(regenerateAdmitted, {
+      messages: [
+        ...savedTranscript,
+        {
+          id: "continue-1",
+          role: "user",
+          metadata: { isAutoContinue: true },
+          parts: [{ type: "text", text: "continue" }],
+        },
+        {
+          id: "assistant-2",
+          role: "assistant",
+          parts: [{ type: "text", text: "Saved continuation" }],
+        },
+      ] as ChatMessage[],
+    });
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(transcript).toEqual([savedTranscript[0], newAssistant]);
+    // Todos from the old chain are removed only at admission.
+    expect(mockSetTodos).toHaveBeenCalledTimes(1);
+    expect(mockSetTodos).toHaveBeenCalledWith([]);
+  });
+
+  it("does not clean up or restore a chat the user has left", async () => {
+    let settle!: (outcome: "admitted") => void;
+    let admit: (() => void) | undefined;
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      ({ onAdmitted }) =>
+        new Promise((resolve) => {
+          admit = onAdmitted;
+          settle = resolve;
+        }),
+    );
+    const { result, rerender, setMessages } =
+      renderRegeneration(regenerateAdmitted);
+
+    let regenerating!: Promise<void>;
+    await act(async () => {
+      regenerating = result.current.handleRegenerate();
+    });
+    rerender({ id: "chat-2" });
+    await act(async () => {
+      admit?.();
+      settle("admitted");
+      await regenerating;
+    });
+
+    expect(setMessages).not.toHaveBeenCalled();
+    expect(mockSetTodos).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("keeps saved progress after an unconfirmed request instead of retrying", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async () => "admitted",
+    );
+    const { result, setMessages, regenerate } = renderRegeneration(
+      regenerateAdmitted,
+      { persisted: false },
+    );
+
+    await act(async () => {
+      await result.current.handleRetry();
+    });
+
+    expect(regenerateAdmitted).not.toHaveBeenCalled();
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(setMessages).not.toHaveBeenCalled();
+    expect(errorToast).toHaveBeenCalledWith(
+      "Could not retry yet. Your saved answer is unchanged.",
+      expect.anything(),
+    );
+    errorToast.mockRestore();
+  });
+
+  it.each(["handleRegenerate", "handleRetry"] as const)(
+    "%s refuses a chain beyond the deferred bound without touching anything",
+    async (handler) => {
+      const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+      const longChain = [
+        savedTranscript[0],
+        ...Array.from({ length: 257 }, (_, index) => ({
+          id: `assistant-${index}`,
+          role: "assistant",
+          parts: [{ type: "text", text: `Part ${index}` }],
+        })),
+      ] as ChatMessage[];
+      const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+        async () => "admitted",
+      );
+      const { result, setMessages, regenerate } = renderRegeneration(
+        regenerateAdmitted,
+        { messages: longChain },
+      );
+
+      await act(async () => {
+        await result.current[handler]();
+      });
+
+      expect(mockMutation).not.toHaveBeenCalled();
+      expect(regenerate).not.toHaveBeenCalled();
+      expect(regenerateAdmitted).not.toHaveBeenCalled();
+      expect(setMessages).not.toHaveBeenCalled();
+      expect(mockSetTodos).not.toHaveBeenCalled();
+      expect(errorToast).toHaveBeenCalledWith(
+        "This answer is too long to rerun. It is unchanged.",
+        expect.objectContaining({
+          description: "Send a new message to continue.",
+        }),
+      );
+      errorToast.mockRestore();
+    },
+  );
+});
+
 describe("useChatHandlers free Ask history changes", () => {
   const savedTranscript = [
     {
@@ -395,24 +722,6 @@ describe("useChatHandlers free Ask history changes", () => {
     jest.clearAllMocks();
     mockSubscription = "free";
   });
-
-  it.each(["handleRegenerate", "handleRetry"] as const)(
-    "%s replaces a free Ask answer through the ordinary regenerate path",
-    async (handler) => {
-      const { result, regenerate } = renderReplacement();
-
-      await act(async () => {
-        await result.current[handler]();
-      });
-
-      expect(mockMutation).toHaveBeenCalledWith(
-        expect.objectContaining({ chatId: "chat-1", resetSummary: true }),
-      );
-      expect(regenerate).toHaveBeenCalledWith({
-        body: expect.objectContaining({ mode: "ask", regenerate: true }),
-      });
-    },
-  );
 
   it("edits the latest free Ask message", async () => {
     const { result, regenerate } = renderReplacement();

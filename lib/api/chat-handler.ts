@@ -889,8 +889,8 @@ export const createChatHandler = () => {
 
       chatLogger.getBuilder().setAssistantId(assistantMessageId);
 
-      // Older clients may defer replacing a saved Ask answer
-      // through setup, generation, cancellation and persistence failures.
+      // Free Ask keeps the saved answer through setup, generation,
+      // cancellation and persistence failures.
       // Here, after every admission/preflight check, only verify (read-only)
       // that the owned trailing chain is exactly the one being replaced; the
       // old chain is deleted only after the replacement is durably saved.

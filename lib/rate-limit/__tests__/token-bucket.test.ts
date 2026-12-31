@@ -338,6 +338,7 @@ describe("token-bucket", () => {
     const key = `free_agent_activation:v1:${subject}`;
     expect(isFreeQuotaSubjectRateLimitKey(key, subject)).toBe(true);
     expect(isFreeQuotaSubjectRateLimitKey(key, subject + "_other")).toBe(false);
+    expect(isFreeQuotaSubjectRateLimitKey(key + "_other", subject)).toBe(false);
   });
 
   describe("isUserRateLimitKey", () => {

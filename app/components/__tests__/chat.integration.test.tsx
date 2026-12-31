@@ -3286,6 +3286,111 @@ describe("Chat Component Integration", () => {
         ]);
       });
 
+      it.each([
+        ["admits at HTTP OK", 200, false],
+        ["admits even if its cleanup throws", 200, true],
+        ["rejects a Terms refusal", 403, false],
+        ["reports a definite non-Terms refusal", 429, false],
+        ["reports an unknown outcome after a server error", 500, false],
+      ] as const)(
+        "regeneration %s by matching its request ID",
+        async (_, status, cleanupThrows) => {
+          const log = jest.spyOn(console, "error").mockImplementation(() => {});
+          const onAdmitted = jest.fn(() => {
+            if (cleanupThrows) throw new Error("cleanup failed");
+          });
+          let cleanedBeforeResponseRead: boolean | undefined;
+          let sdkOptions: unknown;
+          mockDesktopState = { chatMode: "ask", subscription: "free" };
+          global.fetch = jest.fn(async () =>
+            status === 200
+              ? { ok: true, status }
+              : {
+                  ok: false,
+                  status,
+                  clone: () => ({
+                    json: async () =>
+                      status === 403
+                        ? {
+                            code: "forbidden:chat",
+                            cause: "Accept the Terms of Service to continue.",
+                            metadata: { terms_acceptance_required: true },
+                          }
+                        : status === 429
+                          ? { code: "rate_limit:chat", cause: "Limit reached" }
+                          : { code: "bad_request:api", cause: "Boom" },
+                  }),
+                },
+          ) as unknown as typeof fetch;
+          let finish!: () => void;
+          mockRegenerate.mockImplementationOnce(
+            async (options: { body: Record<string, unknown> }) => {
+              sdkOptions = options;
+              try {
+                await askTransport().transport.fetch("/api/chat", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    chatId: "queued-message-id",
+                    messages: [],
+                    ...options.body,
+                  }),
+                });
+              } catch (error) {
+                askTransport().onError(error as Error);
+                return;
+              }
+              // The SDK reads the response only after fetch returns it.
+              cleanedBeforeResponseRead = onAdmitted.mock.calls.length === 1;
+              // An admitted reply keeps streaming after HTTP OK.
+              await new Promise<void>((resolve) => {
+                finish = resolve;
+              });
+            },
+          );
+          render(
+            <TestWrapper>
+              <Chat autoResume={false} />
+            </TestWrapper>,
+          );
+          mockClearError.mockClear();
+          const body = {
+            regenerate: true,
+            agentRunRequestId: "regenerate-request-1",
+            deferredRegenerateAssistantIds: ["assistant-1"],
+          };
+          const regenerating = mockChatHandlerArgs.regenerateAdmitted!({
+            body,
+            onAdmitted,
+          });
+          try {
+            await act(async () => {
+              if (status === 200)
+                await expect(regenerating).resolves.toBe("admitted");
+              else if (status === 403)
+                await expect(regenerating).rejects.toThrow(
+                  "Accept the Terms of Service to continue.",
+                );
+              else
+                await expect(regenerating).resolves.toBe(
+                  status === 429 ? "refused" : "settled",
+                );
+            });
+            // The callback never reaches the SDK or the serialized request.
+            expect(sdkOptions).toEqual({ body });
+            if (status === 200) {
+              expect(cleanedBeforeResponseRead).toBe(true);
+            } else {
+              expect(onAdmitted).not.toHaveBeenCalled();
+            }
+            if (status === 403) expect(mockClearError).toHaveBeenCalled();
+            else expect(mockClearError).not.toHaveBeenCalled();
+          } finally {
+            await act(async () => finish?.());
+            log.mockRestore();
+          }
+        },
+      );
+
       it("leaves other Ask failures on their existing in-thread handling", async () => {
         mockDesktopState = { chatMode: "ask", subscription: "free" };
         global.fetch = jest.fn(async () => ({
