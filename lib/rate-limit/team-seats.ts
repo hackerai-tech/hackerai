@@ -11,7 +11,7 @@
  * full allowance is listed when someone is invited, so it goes before a cheaper
  * or used one. A new member who finds the list empty starts with a full
  * allowance. A paid renewal gives every seat a full allowance again and empties
- * the list.
+ * the list. Until a monthly Team's renewal is paid, no seat has any usage to give.
  */
 import { createRedisClient } from "./redis";
 import {
@@ -42,7 +42,10 @@ export const TEAM_SEAT_POINTS = MONTHLY_CREDITS["team"] ?? 0;
 /** Redis hash with the Team's vacant seats. Full ones may be missing. */
 const vacantSeatsKey = (orgId: string) => `team:vacant_seats:${orgId}`;
 
-/** Redis hash with the latest paid renewal and when its billing period ends. */
+/**
+ * Redis hash with the latest paid renewal and when its billing period ends. No
+ * end is known for yearly Teams, or for older ones until their next renewal.
+ */
 const seatCycleKey = (orgId: string) => `team:removed_usage_reset:${orgId}`;
 
 const seatsAddedKey = (orgId: string, invoiceId: string) =>
@@ -74,19 +77,27 @@ local take = ARGV[5] == "1"
 local paidSeats = tonumber(ARGV[6])
 
 local periodEnd = tonumber(redis.call("HGET", cycleKey, "billingPeriodEndMs")) or 0
-if periodEnd <= now then periodEnd = 0 end
+-- The paid month is over and the renewal is not paid yet, so no seat has usage.
+local unpaid = periodEnd > 0 and periodEnd <= now
 
 local function needsSeat(bucketKey)
   if redis.call("EXISTS", bucketKey) == 0 then return true end
   if redis.call("HEXISTS", bucketKey, "vacatedAtMs") == 1 then return true end
   -- They were not a member when the current period was paid for.
   local ownPeriodEnd = tonumber(redis.call("HGET", bucketKey, "billingPeriodEndMs"))
-  return ownPeriodEnd ~= nil and ownPeriodEnd <= now and periodEnd > 0
+  return ownPeriodEnd ~= nil and ownPeriodEnd <= now and periodEnd > now
 end
 
 local fullSeat = {
   allocationPoints = seatPoints,
   remainingPoints = seatPoints,
+  refreshesAtMs = 0,
+  usedUntilMs = now
+}
+
+local emptySeat = {
+  allocationPoints = seatPoints,
+  remainingPoints = 0,
   refreshesAtMs = 0,
   usedUntilMs = now
 }
@@ -97,6 +108,7 @@ end
 
 -- The seat with the most usage left goes first.
 local function bestSeat()
+  if unpaid then return emptySeat end
   local best, bestId
   local entries = redis.call("HGETALL", seatsKey)
   for i = 1, #entries, 2 do
@@ -113,6 +125,7 @@ end
 -- got its unused reservation back there if it failed. Also returns what does not
 -- fit on this seat.
 local function remainingFor(bucketKey, seat)
+  if unpaid then return 0, 0 end
   local left = tonumber(redis.call("HGET", bucketKey, "vacatedPoints"))
   if not left or redis.call("HGET", bucketKey, "seatOrgId") ~= orgId then
     return seat.remainingPoints, 0
@@ -367,6 +380,8 @@ const ADD_TEAM_SEATS_SCRIPT = `
 local ttl = tonumber(ARGV[1])
 if not redis.call("SET", KEYS[3], "1", "NX", "EX", ttl) then return 0 end
 local monthlyPeriodEnd = tonumber(ARGV[2])
+-- Also after the last paid month. A renewal paid once this invoice has replaced
+-- it as the latest one is skipped, so nothing else would record the new month.
 if monthlyPeriodEnd > 0 then
   redis.call("HSET", KEYS[2], "billingPeriodEndMs", monthlyPeriodEnd)
 end
@@ -544,4 +559,28 @@ export const renewTeamSeats = async (
     ),
   );
   return replies.map(toPaidCreditResetResult);
+};
+
+const CLEAR_TEAM_PAID_PERIOD_SCRIPT = `
+local current = redis.call("HGET", KEYS[1], "billingSubscriptionId")
+if current and current ~= ARGV[1] then return 0 end
+return redis.call("HDEL", KEYS[1], "billingPeriodEndMs")
+`;
+
+/**
+ * Forget when the paid month ends, because this subscription ended or is now
+ * yearly. Otherwise the old date would block members the Team has paid for.
+ */
+export const clearTeamPaidPeriod = async (
+  orgId: string,
+  subscriptionId: string,
+): Promise<void> => {
+  const redis = createRedisClient();
+  if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
+
+  await redis.eval(
+    CLEAR_TEAM_PAID_PERIOD_SCRIPT,
+    [seatCycleKey(orgId)],
+    [subscriptionId],
+  );
 };
