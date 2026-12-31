@@ -75,6 +75,7 @@ export {
   TEAM_SEAT_POINTS,
   addTeamSeats,
   getVacantSeats,
+  listFullTeamSeats,
   nextTeamSeat,
   removeVacantSeats,
   restoreVacantSeats,

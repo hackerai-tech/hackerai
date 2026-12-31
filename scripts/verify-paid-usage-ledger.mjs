@@ -722,7 +722,7 @@ try {
     const seatsKey = `${name}:seats`;
     const cycleKey = `${name}:cycle`;
     const bucket = (user) => `seat-member:${user}`;
-    const takeSeats = (users, at, take) =>
+    const takeSeats = (users, at, take, paidSeats = 0) =>
       command(
         "EVAL",
         takeSeatsLua,
@@ -735,12 +735,16 @@ try {
         at,
         30 * day,
         take,
+        paidSeats,
+        35 * 86400,
       );
     const open = () => command("HGETALL", seatsKey);
     return {
       bucket,
       next: (user, at) => takeSeats([user], at, 0),
       take: (users, at) => takeSeats([users].flat(), at, 1),
+      /** Invite someone to a Team that pays for this many seats. */
+      invite: (members, at, paidSeats) => takeSeats(members, at, 1, paidSeats),
       /** Spend from the member's allowance; false when it cannot cover it. */
       use: (user, points, at) =>
         evalLua(limitLua, bucket(user), [
@@ -821,7 +825,7 @@ try {
         return outcome;
       },
       remove: (...ids) => command("EVAL", removeSeatsLua, 1, seatsKey, ...ids),
-      /** What is left on each vacant seat that is not full, fullest first. */
+      /** What is left on each listed vacant seat, fullest first. */
       vacant: () =>
         Object.values(open())
           .map((seat) => JSON.parse(seat).remainingPoints)
@@ -929,6 +933,53 @@ try {
     team.take("each-6", start);
     assert.equal(team.left("each-6", start), seatPoints);
   });
+  await check("a full seat goes before a cheaper or used one", () => {
+    const team = teamOf("full-first");
+    team.renew("in_jan", start, january, ["full-admin", "full-eve"]);
+    // Four seats are paid for. Eve uses most of hers and leaves, and a fifth
+    // seat is bought late.
+    team.use("full-eve", 390000, start);
+    team.leave("full-eve", start);
+    team.buy("in_late", 1, 40000, january);
+    team.invite(["full-admin"], start, 5);
+    team.invite(["full-admin"], start + 1, 5);
+    assert.deepEqual(team.vacant(), [seatPoints, seatPoints, 40000, 10000]);
+
+    // The usage page shows the seat that the first request takes.
+    assert.equal(team.next("full-1", start)[1], seatPoints);
+    team.take(["full-1", "full-2", "full-3", "full-4"], start);
+    assert.deepEqual(
+      ["full-1", "full-2", "full-3", "full-4"].map((user) =>
+        team.left(user, start),
+      ),
+      [seatPoints, seatPoints, 40000, 10000],
+    );
+    assert.equal(team.left("full-1", january), 0);
+    // Every seat is taken, so another invitation finds none to list.
+    team.invite(
+      ["full-admin", "full-1", "full-2", "full-3", "full-4"],
+      start + 2,
+      5,
+    );
+    assert.deepEqual(team.vacant(), []);
+  });
+  await check("a refund stays with the Team when it does not fit", () => {
+    const team = teamOf("refund-overflow");
+    team.renew("in_jan", start, january, ["over-admin", "over-ann"]);
+    const cycle = team.debit("over-ann", 190000, start);
+    team.leave("over-ann", start);
+    team.invite(["over-admin"], start, 3);
+    // Her run fails after she leaves. The seat she returns to is already full.
+    evalLua(refundLua, team.bucket("over-ann"), [
+      "usage-refund:overflow",
+      40000,
+      seatPoints,
+      cycle,
+    ]);
+    team.take("over-ann", start);
+    assert.equal(team.left("over-ann", start), seatPoints);
+    assert.deepEqual(team.vacant(), [250000]);
+  });
   await check("a member who comes back takes a seat again", () => {
     const team = teamOf("returning");
     team.renew("in_jan", start, january, ["back-eve"]);
@@ -1025,8 +1076,17 @@ try {
     team.leave("year-new", start + 31 * day);
     team.take("year-next", start + 61 * day);
     assert.equal(team.left("year-next", start + 61 * day), seatPoints);
+
+    // So it goes before a seat that was bought late.
     team.use("year-next", 400000, start + 61 * day);
-    assert.equal(team.leave("year-next", start + 92 * day), 0);
+    team.leave("year-next", start + 62 * day);
+    team.buy("in_later", 1, 200000, yearEnd, true);
+    team.take(["year-6", "year-7"], start + 92 * day);
+    assert.equal(team.left("year-6", start + 92 * day), seatPoints);
+    assert.equal(team.left("year-7", start + 92 * day), 200000);
+    team.take("year-next", start + 92 * day);
+    team.use("year-next", 400000, start + 92 * day);
+    assert.equal(team.leave("year-next", start + 123 * day), 0);
   });
   await check(
     "a refill after leaving adds nothing to the seat taken next",
@@ -1044,6 +1104,9 @@ try {
       team.leave("refill-eve", start + 29 * day);
       const at = start + 31 * day;
       team.use("refill-eve", 10000, at);
+      // Her old seat has refreshed, so it goes to the next member first.
+      team.take("refill-ann", at);
+      assert.equal(team.left("refill-ann", at), seatPoints);
       assert.equal(team.next("refill-eve", at)[1], 40000);
       team.take("refill-eve", at);
       assert.equal(team.left("refill-eve", at), 40000);

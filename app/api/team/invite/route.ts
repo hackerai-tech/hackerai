@@ -9,6 +9,7 @@ import {
   type TeamInvitationLock,
 } from "@/lib/billing/team-invitation-lock";
 import { recordPendingTeamSeats } from "@/lib/billing/added-team-seats";
+import { listFullTeamSeats } from "@/lib/rate-limit";
 import { planLookupKeyToTier } from "@/lib/analytics/paid-funnel";
 import { isBillingEntitlementSubscriptionStatus } from "@/lib/auth/billing-backed-entitlements";
 
@@ -163,14 +164,13 @@ export const POST = async (req: NextRequest) => {
       console.log("User lookup failed, will send invitation anyway");
     }
 
-    // The new member may take a seat that was only just bought.
+    // The new member may take a seat that was only just bought. Record those
+    // first, so they are not mistaken for full ones.
+    const memberUserIds = currentMembers.map((member) => member.userId);
     for (const subscription of subscriptions) {
-      await recordPendingTeamSeats(
-        subscription,
-        organizationId,
-        currentMembers.map((member) => member.userId),
-      );
+      await recordPendingTeamSeats(subscription, organizationId, memberUserIds);
     }
+    await listFullTeamSeats(organizationId, memberUserIds, quantity);
 
     // Always send an invitation for explicit consent
     // This works for both existing and new users
