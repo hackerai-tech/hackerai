@@ -3871,6 +3871,8 @@ export async function createAgentStream(
             let inRunResult: InRunModelCompactionResult | null = null;
             let compactedBase:
               Awaited<ReturnType<typeof buildCompactedRollingBase>> | undefined;
+            let preparedUncoveredStepCount = 0;
+            let preparedUncoveredToolCallIds: string[] = [];
             try {
               if (preparedOpportunity) {
                 const newMessages = preparedOpportunity.newMessages(
@@ -3923,6 +3925,27 @@ export async function createAgentStream(
                       inRunResult = adopted;
                       compactedBase = adoptedBase;
                       preparedOutcome = "adopted";
+                      preparedUncoveredStepCount = newMessages.filter(
+                        (msg) => msg.role === "assistant",
+                      ).length;
+                      const uncoveredIds: string[] = [];
+                      for (const msg of newMessages) {
+                        if (!Array.isArray(msg.content)) continue;
+                        for (const part of msg.content) {
+                          if (
+                            part &&
+                            typeof part === "object" &&
+                            "toolCallId" in part &&
+                            typeof (part as { toolCallId?: unknown })
+                              .toolCallId === "string"
+                          ) {
+                            uncoveredIds.push(
+                              (part as { toolCallId: string }).toolCallId,
+                            );
+                          }
+                        }
+                      }
+                      preparedUncoveredToolCallIds = [...new Set(uncoveredIds)];
                     }
                   }
                 }
@@ -4005,6 +4028,12 @@ export async function createAgentStream(
                   summaryText: inRunResult.summaryText,
                   summarizationMarkerId: `summarization-status-${ctx.summarizationTracker.summarizationCount}`,
                   atStep: steps.length,
+                  ...(preparedUncoveredStepCount > 0
+                    ? { uncoveredStepCount: preparedUncoveredStepCount }
+                    : {}),
+                  ...(preparedUncoveredToolCallIds.length > 0
+                    ? { uncoveredToolCallIds: preparedUncoveredToolCallIds }
+                    : {}),
                   transcriptPath: inRunResult.transcriptPath,
                   transcriptSavePromise: inRunResult.transcriptSavePromise,
                   model:

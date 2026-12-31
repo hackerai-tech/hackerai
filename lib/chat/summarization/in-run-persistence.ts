@@ -53,6 +53,13 @@ export interface InRunCompactionCheckpoint {
   summarizationMarkerId: string;
   /** Zero-based step count when this compaction ran. */
   atStep: number;
+  /**
+   * For prepared-compaction adoption, tool call IDs and assistant-step count
+   * appended after preparation started (not covered by `checkpointText`) so
+   * `retained_tail` starts early enough to preserve them on reload.
+   */
+  uncoveredToolCallIds?: string[];
+  uncoveredStepCount?: number;
   /** Settled sandbox transcript path if available at compaction time. */
   transcriptPath?: string | null;
   /** Background sandbox transcript write promise if still in flight. */
@@ -119,18 +126,65 @@ const estimateTailPartTokens = (part: unknown): number => {
  * so `projectRetainedTailFromMessages` resumes right after the latest accepted
  * in-run compaction without dropping post-compaction steps or final text.
  */
+const walkBackToStepBoundary = (
+  reloadParts: readonly unknown[],
+  index: number,
+): number => {
+  let start = index;
+  for (let i = index - 1; i >= 0; i--) {
+    const part = reloadParts[i];
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "step-start"
+    ) {
+      return i;
+    }
+    if (getPartToolCallId(part) !== undefined) {
+      return i + 1;
+    }
+    start = i;
+  }
+  return start;
+};
+
+const findNthStepStartFromEnd = (
+  reloadParts: readonly unknown[],
+  endExclusive: number,
+  stepCount: number,
+): number => {
+  if (stepCount <= 0) return endExclusive;
+  let remaining = stepCount;
+  for (let i = Math.min(endExclusive, reloadParts.length) - 1; i >= 0; i--) {
+    const part = reloadParts[i];
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "step-start"
+    ) {
+      remaining -= 1;
+      if (remaining === 0) return i;
+    }
+  }
+  return 0;
+};
+
 export function computeInRunRetainedTail({
   messageId,
   rawParts,
   savedParts,
   markerId,
   budgetTokens,
+  uncoveredToolCallIds,
+  uncoveredStepCount,
 }: {
   messageId: string;
   rawParts: readonly UIMessagePart<any, any>[];
   savedParts: readonly UIMessagePart<any, any>[];
   markerId: string;
   budgetTokens: number;
+  uncoveredToolCallIds?: readonly string[];
+  uncoveredStepCount?: number;
 }): RetainedTailMetadata | undefined {
   const reloadParts = stripBackendUiOnlyParts("assistant", [...savedParts]);
   if (reloadParts.length === 0) return undefined;
@@ -175,43 +229,77 @@ export function computeInRunRetainedTail({
 
       if (!hasUsefulPostPart) {
         reloadStartPartIndex = reloadParts.length;
-      } else if (firstPostToolCallId) {
-        const toolIdx = reloadParts.findIndex(
-          (part) => getPartToolCallId(part) === firstPostToolCallId,
-        );
-        if (toolIdx >= 0) {
-          reloadStartPartIndex =
-            toolIdx > 0 && reloadParts[toolIdx - 1]?.type === "step-start"
-              ? toolIdx - 1
-              : toolIdx;
-        } else {
-          // Even the first post-compaction tool was dropped from the front;
-          // every surviving part belongs to the post-compaction tail.
-          reloadStartPartIndex = 0;
-        }
-      } else if (stepsAfterMarker > 0) {
-        let remainingSteps = stepsAfterMarker;
-        let matchedStepIndex = -1;
-        for (let i = reloadParts.length - 1; i >= 0; i--) {
-          if (reloadParts[i]?.type === "step-start") {
-            remainingSteps -= 1;
-            if (remainingSteps === 0) {
-              matchedStepIndex = i;
-              break;
-            }
-          }
-        }
-        reloadStartPartIndex = matchedStepIndex >= 0 ? matchedStepIndex : 0;
       } else {
-        // Post-compaction content had no tool calls or step-start markers
-        // (for example, a direct final text answer after compaction).
-        const preReloadCount = rawParts
-          .slice(0, rawMarkerIndex)
-          .filter((part) => !isBackendUiOnlyPart(part)).length;
-        reloadStartPartIndex =
-          preReloadCount < reloadParts.length ? preReloadCount : 0;
+        let stepBoundaryIndex: number | undefined;
+        if (stepsAfterMarker > 0) {
+          // `compactMessageForStorage` preserves `step-start` boundaries and
+          // only drops parts from the front, so counting `stepsAfterMarker`
+          // from the end finds the exact post-compaction boundary including
+          // any text/steer emitted before the first post-compaction tool.
+          stepBoundaryIndex = findNthStepStartFromEnd(
+            reloadParts,
+            reloadParts.length,
+            stepsAfterMarker,
+          );
+        }
+
+        let toolBoundaryIndex: number | undefined;
+        if (firstPostToolCallId) {
+          const toolIdx = reloadParts.findIndex(
+            (part) => getPartToolCallId(part) === firstPostToolCallId,
+          );
+          toolBoundaryIndex =
+            toolIdx >= 0 ? walkBackToStepBoundary(reloadParts, toolIdx) : 0;
+        }
+
+        if (
+          stepBoundaryIndex !== undefined &&
+          toolBoundaryIndex !== undefined
+        ) {
+          reloadStartPartIndex = Math.min(stepBoundaryIndex, toolBoundaryIndex);
+        } else if (stepBoundaryIndex !== undefined) {
+          reloadStartPartIndex = stepBoundaryIndex;
+        } else if (toolBoundaryIndex !== undefined) {
+          reloadStartPartIndex = toolBoundaryIndex;
+        } else {
+          // Post-compaction content had no tool calls or step-start markers
+          // (for example, a direct final text answer after compaction).
+          const preReloadCount = rawParts
+            .slice(0, rawMarkerIndex)
+            .filter((part) => !isBackendUiOnlyPart(part)).length;
+          reloadStartPartIndex =
+            preReloadCount < reloadParts.length ? preReloadCount : 0;
+        }
       }
     }
+  }
+
+  // If this checkpoint was adopted from a prepared summary, back up the
+  // retained-tail boundary (relative to the adoption marker boundary) to cover
+  // any steps/tool calls appended while preparation was running.
+  const markerStartIndex = reloadStartPartIndex;
+  if (uncoveredToolCallIds && uncoveredToolCallIds.length > 0) {
+    const uncoveredSet = new Set(uncoveredToolCallIds);
+    const earliestUncoveredIdx = reloadParts.findIndex((part) => {
+      const id = getPartToolCallId(part);
+      return id !== undefined && uncoveredSet.has(id);
+    });
+    if (earliestUncoveredIdx >= 0) {
+      reloadStartPartIndex = Math.min(
+        reloadStartPartIndex,
+        walkBackToStepBoundary(reloadParts, earliestUncoveredIdx),
+      );
+    }
+  }
+  if (uncoveredStepCount && uncoveredStepCount > 0 && markerStartIndex > 0) {
+    reloadStartPartIndex = Math.min(
+      reloadStartPartIndex,
+      findNthStepStartFromEnd(
+        reloadParts,
+        markerStartIndex,
+        uncoveredStepCount,
+      ),
+    );
   }
 
   const tailParts = reloadParts.slice(reloadStartPartIndex);
@@ -275,12 +363,13 @@ export async function persistLatestInRunCompactionAfterSave({
     resolvedTranscriptPath === undefined &&
     checkpoint.transcriptSavePromise
   ) {
-    // Non-blocking check: if the background transcript write already settled
-    // during the remaining steps of the run, include its link immediately.
+    // Race the original promise directly before attaching `.catch` so an
+    // already-fulfilled transcript promise settles in the first microtask and
+    // is included in the initial `saveChatSummary` write.
     resolvedTranscriptPath = await Promise.race([
-      checkpoint.transcriptSavePromise.catch(() => null),
+      checkpoint.transcriptSavePromise,
       Promise.resolve(undefined),
-    ]);
+    ]).catch(() => null);
   }
 
   const finalSummaryText =
@@ -297,6 +386,8 @@ export async function persistLatestInRunCompactionAfterSave({
     budgetTokens: getRetainedTailBudgetTokens(
       getSummarizationThresholdTokens(maxTokens),
     ),
+    uncoveredToolCallIds: checkpoint.uncoveredToolCallIds,
+    uncoveredStepCount: checkpoint.uncoveredStepCount,
   });
 
   await persistSummary(chatId, finalSummaryText, savedMessageId, {

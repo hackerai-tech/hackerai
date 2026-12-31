@@ -180,6 +180,134 @@ describe("computeInRunRetainedTail", () => {
     expect(retainedTail?.retained_part_count).toBe(1);
   });
 
+  it("preserves post-compaction text emitted before the first post-compaction tool after storage compaction strips the marker", () => {
+    const bigPreOutput = "B".repeat(450_000);
+    const preToolParts = Array.from({ length: 6 }, (_, index) => [
+      { type: "step-start" },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: `pre-scan-${index}`,
+        state: "output-available",
+        input: { command: `scan-${index} --target app.example.invalid` },
+        output: { result: { output: bigPreOutput } },
+      },
+    ]).flat();
+    const rawParts = [
+      ...preToolParts,
+      { type: "data-summarization", id: "summarization-status-1", data: {} },
+      { type: "step-start" },
+      {
+        type: "text",
+        text: "Post-compaction finding: /internal/export leaks admin rows.",
+      },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "post-verify-1",
+        state: "output-available",
+        input: { command: "verify" },
+        output: { result: { output: "200 OK" } },
+      },
+      { type: "text", text: "Verification complete." },
+    ] as any[];
+
+    const compacted = compactMessageForStorage(
+      {
+        id: "asst-text-before-tool",
+        role: "assistant",
+        parts: rawParts,
+      } as UIMessage,
+      { softLimitBytes: 1_100 },
+    );
+    expect(
+      compacted.message.parts.some(
+        (p: any) => p?.type === "data-summarization",
+      ),
+    ).toBe(false);
+
+    const retainedTail = computeInRunRetainedTail({
+      messageId: "asst-text-before-tool",
+      rawParts,
+      savedParts: compacted.message.parts,
+      markerId: "summarization-status-1",
+      budgetTokens: 8_000,
+    });
+
+    expect(retainedTail).toBeDefined();
+    const reloadedMessage: UIMessage = {
+      id: "asst-text-before-tool",
+      role: "assistant",
+      parts: stripBackendUiOnlyParts(
+        "assistant",
+        compacted.message.parts,
+      ) as any,
+    };
+    const projected = projectRetainedTailFromMessages(
+      [reloadedMessage],
+      retainedTail!,
+      { budgetTokens: 100_000, preserveStepStarts: true },
+    );
+
+    const serialized = JSON.stringify(projected);
+    expect(serialized).not.toContain("pre-scan-0");
+    expect(serialized).toContain(
+      "Post-compaction finding: /internal/export leaks admin rows.",
+    );
+    expect(serialized).toContain("post-verify-1");
+    expect(serialized).toContain("Verification complete.");
+  });
+
+  it("backs up start_part_index to retain uncovered prepared-adoption tool work on reload", () => {
+    const rawParts = [
+      { type: "step-start" },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "covered-1",
+        state: "output-available",
+        input: { command: "ls" },
+        output: { result: { output: "a" } },
+      },
+      { type: "step-start" },
+      { type: "text", text: "Ran during preparation window." },
+      {
+        type: "tool-run_terminal_cmd",
+        toolCallId: "uncovered-during-prep",
+        state: "output-available",
+        input: { command: "curl /admin" },
+        output: { result: { output: "admin token" } },
+      },
+      { type: "data-summarization", id: "summarization-status-1", data: {} },
+      { type: "step-start" },
+      { type: "text", text: "Post-adoption summary." },
+    ] as any[];
+
+    const retainedTail = computeInRunRetainedTail({
+      messageId: "asst-prepared",
+      rawParts,
+      savedParts: rawParts,
+      markerId: "summarization-status-1",
+      budgetTokens: 8_000,
+      uncoveredToolCallIds: ["uncovered-during-prep"],
+      uncoveredStepCount: 1,
+    });
+
+    expect(retainedTail).toBeDefined();
+    const reloadedMessage: UIMessage = {
+      id: "asst-prepared",
+      role: "assistant",
+      parts: stripBackendUiOnlyParts("assistant", rawParts) as any,
+    };
+    const projected = projectRetainedTailFromMessages(
+      [reloadedMessage],
+      retainedTail!,
+      { budgetTokens: 100_000, preserveStepStarts: true },
+    );
+    const serialized = JSON.stringify(projected);
+    expect(serialized).not.toContain("covered-1");
+    expect(serialized).toContain("Ran during preparation window.");
+    expect(serialized).toContain("uncovered-during-prep");
+    expect(serialized).toContain("Post-adoption summary.");
+  });
+
   it("returns undefined retainedTail when no useful parts follow the compaction marker", () => {
     const rawParts = [
       { type: "text", text: "Pre-compaction text" },
@@ -293,5 +421,47 @@ describe("persistLatestInRunCompactionAfterSave", () => {
       "asst-2",
       "/home/user/agent-transcripts/late.json",
     );
+  });
+
+  it("includes an already-fulfilled transcriptSavePromise directly in the initial saveChatSummary write", async () => {
+    const backgroundWork: Promise<void>[] = [];
+    const alreadyFulfilled = Promise.resolve(
+      "/home/user/agent-transcripts/already-ready.json",
+    );
+    await alreadyFulfilled;
+
+    await persistLatestInRunCompactionAfterSave({
+      chatId: "chat-3",
+      savedMessageId: "asst-3",
+      rawParts: [
+        { type: "data-summarization", id: "summarization-status-1", data: {} },
+        { type: "text", text: "Done." },
+      ] as any[],
+      savedParts: [
+        { type: "data-summarization", id: "summarization-status-1", data: {} },
+        { type: "text", text: "Done." },
+      ] as any[],
+      checkpoint: {
+        checkpointText: "Phase 1 summary",
+        summaryText: "Phase 1 summary",
+        summarizationMarkerId: "summarization-status-1",
+        atStep: 8,
+        transcriptPath: undefined,
+        transcriptSavePromise: alreadyFulfilled,
+        reason: "token_threshold",
+      },
+      maxTokens: 276_000,
+      registerBackgroundWork: (work) => backgroundWork.push(work),
+    });
+
+    expect(mockPersistSummary).toHaveBeenCalledTimes(1);
+    expect(mockPersistSummary.mock.calls[0][1]).toContain(
+      "/home/user/agent-transcripts/already-ready.json",
+    );
+    expect(mockPersistSummary.mock.calls[0][3]).toMatchObject({
+      transcriptPath: "/home/user/agent-transcripts/already-ready.json",
+    });
+    expect(backgroundWork).toHaveLength(0);
+    expect(mockPersistSummaryTranscript).not.toHaveBeenCalled();
   });
 });

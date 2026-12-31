@@ -2734,6 +2734,8 @@ export const createChatHandler = () => {
                                           summarizationTracker.processMessageForSave(
                                             msg,
                                           );
+                                        let persistedRetryParts:
+                                          typeof processed.parts | undefined;
 
                                         const acknowledgement =
                                           await observeFinish(
@@ -2769,6 +2771,9 @@ export const createChatHandler = () => {
                                                       state.streamFinishReason ===
                                                         "stop",
                                                   ),
+                                                onPersistedParts: (parts) => {
+                                                  persistedRetryParts = parts;
+                                                },
                                               }),
                                             "provider_retry",
                                           );
@@ -2780,6 +2785,33 @@ export const createChatHandler = () => {
                                           )
                                         ) {
                                           finalAssistantSaved = true;
+                                        }
+                                        if (
+                                          persistedRetryParts &&
+                                          state.latestInRunCompaction
+                                        ) {
+                                          const checkpoint =
+                                            state.latestInRunCompaction;
+                                          state.latestInRunCompaction =
+                                            undefined;
+                                          await persistLatestInRunCompactionAfterSave(
+                                            {
+                                              chatId,
+                                              savedMessageId: processed.id,
+                                              rawParts: processed.parts,
+                                              savedParts: persistedRetryParts,
+                                              checkpoint,
+                                              maxTokens:
+                                                ctxMaxTokens ||
+                                                getMaxTokensForSubscription(
+                                                  subscription,
+                                                  { mode },
+                                                ),
+                                              registerBackgroundWork:
+                                                registerBackgroundStreamWork,
+                                            },
+                                          );
+                                          await drainBackgroundStreamWork();
                                         }
                                       }
                                       return finalAssistantSaved;
@@ -3447,6 +3479,7 @@ export const createChatHandler = () => {
                                 registerBackgroundWork:
                                   registerBackgroundStreamWork,
                               });
+                              await drainBackgroundStreamWork();
                             }
                           }
                           return finalAssistantSaved;

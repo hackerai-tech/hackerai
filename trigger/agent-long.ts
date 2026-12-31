@@ -5578,6 +5578,7 @@ export const agentLongTask = task({
                       getMaxTokensForSubscription(subscription, { mode }),
                     registerBackgroundWork: registerBackgroundRunWork,
                   });
+                  await drainBackgroundRunWork();
                 }
               }
               writer.write({
@@ -7393,6 +7394,7 @@ export const agentLongTask = task({
                                 registerBackgroundWork:
                                   registerBackgroundRunWork,
                               });
+                              await drainBackgroundRunWork();
                             }
                           }
                         }
