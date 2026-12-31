@@ -53,6 +53,7 @@ let mockLoginSavePending = false;
 let mockSavedLoginsEnabled = true;
 let mockIsolationEnabled = false;
 let mockIsolatedBrowser = false;
+let mockPrivateSandbox = false;
 let mockAcceptsLoginSaves = true;
 const mockGetActiveBrowserUrl = jest.fn(
   async (..._args: unknown[]): Promise<string | null> => null,
@@ -206,8 +207,10 @@ jest.mock("@/lib/ai/browser-handoff/server", () => ({
   stopBrowserRelays: () => mockStopRelay(),
   connectBrowserSandbox: async () => {
     if (mockFailure === "connect") throw new Error("PRIVATE sandbox");
-    return {};
+    return mockPrivateSandbox ? { trafficAccessToken: "PRIVATE" } : {};
   },
+  isBrowserControlBlocked: (sandbox: { trafficAccessToken?: string }) =>
+    Boolean(sandbox.trafficAccessToken),
   getActiveBrowserSessionName: jest.fn(async () => {
     if (mockFailure === "read-active")
       throw new BrowserPreviewUnavailable("loading");
@@ -2491,6 +2494,27 @@ it("restores an originally running Agent after a failed initial takeover", async
   await take();
   expect(mockPaused).toBe(false);
   expect(mockState).toBe("agent");
+});
+
+it("shows a limited task's browser but refuses control without pausing the Agent", async () => {
+  mockState = "agent";
+  mockPaused = false;
+  mockFailure = "none";
+  mockPrivateSandbox = true;
+  try {
+    const watched = await preview(false);
+    expect(watched.status).toBe(200);
+    const body = await watched.json();
+    expect(body).toMatchObject({ controlBlocked: true });
+    expect(JSON.stringify(body)).not.toContain("PRIVATE");
+
+    expect((await take()).status).toBe(503);
+    expect(mockPause).not.toHaveBeenCalled();
+    expect(mockStartRelay).not.toHaveBeenCalled();
+    expect(mockState).toBe("agent");
+  } finally {
+    mockPrivateSandbox = false;
+  }
 });
 
 it("admits takeover from the dedicated waiting state", async () => {

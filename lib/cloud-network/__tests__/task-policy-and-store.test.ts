@@ -244,6 +244,7 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
       exposeLocalhostPorts: false,
+      allowPublicTraffic: false,
     });
 
     const internetNet = desiredTaskE2BNetwork(
@@ -259,6 +260,7 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
     expect(cidrOverlapsMandatoryDeny("0.0.0.0/8")).toBe(true);
     expect(() => normalizeTaskDestination("0.0.0.0/8")).toThrow();
     expect(internetNet.exposeLocalhostPorts).toBe(false);
+    expect(internetNet).not.toHaveProperty("allowPublicTraffic");
 
     const askInitial = desiredTaskE2BNetwork(
       { mode: "ask_before_connecting", allow: [] },
@@ -267,6 +269,7 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
     );
     expect(askInitial.allowOut).toEqual([]);
     expect(askInitial.denyOut).toEqual(["0.0.0.0/0"]);
+    expect(askInitial.allowPublicTraffic).toBe(false);
 
     const askExpanded = desiredTaskE2BNetwork(
       { mode: "ask_before_connecting", allow: [] },
@@ -275,18 +278,31 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
     );
     expect(askExpanded.allowOut).toEqual(["api.example.com"]);
     expect(askExpanded.denyOut).toEqual(["0.0.0.0/0"]);
+    expect(askExpanded.allowPublicTraffic).toBe(false);
 
+    const approvedReadback = {
+      allowOut: ["api.example.com"],
+      denyOut: ["0.0.0.0/0"],
+      allowPublicTraffic: false,
+      rules: {},
+    };
     expect(
-      verifyTaskNetworkReadback(
-        { allowOut: ["api.example.com"], denyOut: ["0.0.0.0/0"], rules: {} },
-        askExpanded,
-        null,
-        "us",
-      ),
+      verifyTaskNetworkReadback(approvedReadback, askExpanded, null, "us"),
     ).toBe(true);
+    // A sandbox the provider still exposes must not pass as limited.
+    for (const allowPublicTraffic of [true, undefined]) {
+      expect(
+        verifyTaskNetworkReadback(
+          { ...approvedReadback, allowPublicTraffic },
+          askExpanded,
+          null,
+          "us",
+        ),
+      ).toBe(false);
+    }
     expect(
       verifyTaskNetworkReadback(
-        { allowOut: ["evil.com"], denyOut: ["0.0.0.0/0"], rules: {} },
+        { ...approvedReadback, allowOut: ["evil.com"] },
         askExpanded,
         null,
         "us",
@@ -294,7 +310,7 @@ describe("HAC-361 task network policy, limits, E2B mapping, and Redis store", ()
     ).toBe(false);
     expect(
       verifyTaskNetworkReadback(
-        { allowOut: ["api.example.com"], denyOut: [], rules: {} },
+        { ...approvedReadback, denyOut: [] },
         askExpanded,
         null,
         "us",

@@ -155,4 +155,55 @@ describe("createTools isolated task sandbox publication and billing", () => {
     created.resumeE2BSandboxLeaseAfterWait();
     expect(fakeController.resumeAfterWait).toHaveBeenCalledTimes(1);
   });
+
+  // Taking control needs a public address, which limited sandboxes don't have.
+  test.each([
+    ["offline", false],
+    ["ask_before_connecting", false],
+    ["restricted", false],
+    ["internet", true],
+  ] as const)("in %s mode, offers browser takeover: %s", (mode, offered) => {
+    const created = createTools(
+      "user-1",
+      "chat-1",
+      { write: jest.fn() } as any,
+      "agent",
+      null,
+      [],
+      false,
+      "msg-1",
+      "e2b",
+      undefined,
+      undefined,
+      undefined,
+      "pro",
+      undefined,
+      "test-model",
+      undefined,
+      undefined,
+      false,
+      undefined,
+      undefined,
+      "run-1",
+      undefined,
+      {
+        isolatedTaskNetwork: {
+          policy: { mode, allow: [] },
+          sandboxManager: {
+            getSandboxInfo: () => ({ type: "cloud", provider: "e2b" }),
+            getEffectivePreference: () => "e2b",
+            getSandboxType: () => "cloud",
+            isSandboxUnavailable: () => false,
+          } as unknown as SandboxManager,
+          getApprovedDestinations: () => [],
+          getDeniedDestinations: () => [],
+          isPolicyVerified: () => true,
+        } as unknown as IsolatedTaskNetworkController,
+        isolatedBrowserSandbox: {} as IsolatedBrowserSandboxManager,
+        projectFindingsEnabled: true,
+      },
+    );
+    expect("browser_handoff" in created.tools).toBe(offered);
+    expect(created.tools).toHaveProperty("run_terminal_cmd");
+  });
 });

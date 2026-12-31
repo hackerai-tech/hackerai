@@ -111,6 +111,18 @@ it("allows takeover while the Agent is waiting for the user", async () => {
   expect(screen.getByRole("button", { name: "Exit takeover" })).toBeEnabled();
 });
 
+it("lets the user watch but not take control of a limited task's browser", async () => {
+  global.fetch = jest.fn(async () => response({ frame, controlBlocked: true }));
+  await mount();
+  expect(screen.getByText("Live preview")).toBeInTheDocument();
+  expect(
+    screen.getByText(/watch but not take control while this task’s internet/),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Take control of Agent browser" }),
+  ).not.toBeInTheDocument();
+});
+
 it("explains a lost control lease and offers recovery only after it expires", async () => {
   mockSession = {
     sessionId: "session-a",

@@ -56,6 +56,7 @@ jest.mock("@/lib/cloud-recovery/store", () => ({ failConsent: jest.fn() }));
 jest.mock("@/lib/ai/browser-handoff/server", () => ({
   BrowserPreviewUnavailable: class extends Error {},
   connectBrowserSandbox: jest.fn().mockResolvedValue({}),
+  isBrowserControlBlocked: () => false,
   getActiveBrowserSessionName: jest.fn().mockResolvedValue("default"),
   captureBrowserFrame: jest.fn().mockResolvedValue({ image: "fixture-frame" }),
 }));

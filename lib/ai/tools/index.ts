@@ -1,6 +1,9 @@
 import { createCloudNetworkPrompt } from "@/lib/cloud-network/prompt";
 import { renderTaskNetworkPrompt } from "@/lib/cloud-network/task-prompt";
-import { shouldDisableServerWebToolsForTaskPolicy } from "@/lib/cloud-network/task-policy";
+import {
+  isLimitedTaskNetworkPolicy,
+  shouldDisableServerWebToolsForTaskPolicy,
+} from "@/lib/cloud-network/task-policy";
 import { BrowserSessions } from "./utils/browser-sessions";
 import { IsolatedBrowserSandboxManager } from "./utils/isolated-browser-sandbox";
 import type { IsolatedTaskNetworkController } from "./utils/isolated-task-sandbox";
@@ -373,6 +376,11 @@ export const createTools = (
   const disableServerWebTools =
     runtimePolicy.disableServerWebTools === true ||
     shouldDisableServerWebToolsForTaskPolicy(isolatedTaskNetwork?.policy);
+  // Taking control streams through the sandbox's public address, which limited
+  // tasks don't have.
+  const canTakeBrowserControl = !isLimitedTaskNetworkPolicy(
+    isolatedTaskNetwork?.policy,
+  );
 
   const attachCurrentSandboxObserver = (
     manager: SandboxManager,
@@ -613,12 +621,13 @@ export const createTools = (
     // one-time object so model-specific tool schemas can be rebuilt for
     // provider fallback legs.
     const allTools = {
-      ...(browserSessions && {
-        browser_handoff: createBrowserHandoff(
-          browserSessions,
-          runtimePolicy.signal,
-        ),
-      }),
+      ...(browserSessions &&
+        canTakeBrowserControl && {
+          browser_handoff: createBrowserHandoff(
+            browserSessions,
+            runtimePolicy.signal,
+          ),
+        }),
       ...(browserSessions &&
         savedLogins &&
         isolatedRuntime && {
@@ -626,6 +635,7 @@ export const createTools = (
             browserSessions,
             runtimePolicy.signal,
             loadSavedLogins,
+            canTakeBrowserControl,
           ),
         }),
       run_terminal_cmd: createRunTerminalCmd(context),

@@ -33,6 +33,7 @@ import {
   type BrowserViewportFailureContext,
   captureBrowserFrame,
   connectBrowserSandbox,
+  isBrowserControlBlocked,
   getActiveBrowserSessionName,
   getActiveBrowserUrl,
   browserPauseFailureContext,
@@ -1139,6 +1140,9 @@ export const GET = withServiceQueryRecovery(async function GET(
       if (deferralReason) recordPreviewPending(request, deferralReason);
       return response;
     }
+    const controlBlocked = isBrowserControlBlocked(sandbox)
+      ? { controlBlocked: true }
+      : {};
     const frameImage = typeof frame.image === "string" ? frame.image : "";
     const frameHash = createHash("sha256").update(frameImage).digest("hex");
     const etagDigest = createHash("sha256")
@@ -1171,6 +1175,7 @@ export const GET = withServiceQueryRecovery(async function GET(
           frameHash,
           frameUnchanged: true,
           now: Date.now(),
+          ...controlBlocked,
         },
         200,
         frameHeaders,
@@ -1182,6 +1187,7 @@ export const GET = withServiceQueryRecovery(async function GET(
         frame,
         frameHash,
         now: Date.now(),
+        ...controlBlocked,
       },
       200,
       frameHeaders,
@@ -1454,6 +1460,8 @@ export async function POST(
     try {
       stage = "connect_sandbox";
       const sandbox = await connectBrowserSandbox(session);
+      if (isBrowserControlBlocked(sandbox))
+        throw new BrowserPreviewUnavailable("disconnected");
       stage = "read_active_session";
       if (
         (await getActiveBrowserSessionName(sandbox, session)) !==

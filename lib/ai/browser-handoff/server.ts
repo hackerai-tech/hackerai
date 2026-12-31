@@ -763,6 +763,14 @@ export async function connectBrowserSandbox(
   });
 }
 
+/**
+ * Human control streams from the relay's public address. E2B issues a traffic
+ * token only for sandboxes without one, and a browser stream can't send it.
+ */
+export function isBrowserControlBlocked(sandbox: Sandbox): boolean {
+  return Boolean(sandbox.trafficAccessToken);
+}
+
 /** Keep SDK read failures as loading; expose only bounded diagnostics to the owning GET. */
 export async function getActiveBrowserSessionName(
   sandbox: Sandbox,

@@ -416,7 +416,20 @@ export type TaskE2BNetworkConfig = {
     password: string;
   };
   exposeLocalhostPorts: false;
+  /** Set only on limited tasks. E2B fixes this when the sandbox is created. */
+  allowPublicTraffic?: false;
 };
+
+/** Tasks whose own internet access is limited or off. */
+export function isLimitedTaskNetworkPolicy(
+  policy: TaskNetworkPolicy | null | undefined,
+): boolean {
+  return (
+    policy?.mode === "offline" ||
+    policy?.mode === "restricted" ||
+    policy?.mode === "ask_before_connecting"
+  );
+}
 
 /**
  * Compute the COMPLETE atomic E2B `network` object for an isolated task
@@ -428,6 +441,7 @@ export type TaskE2BNetworkConfig = {
  * - Preserves `MANDATORY_DENY_OUT` on every mode and every update.
  * - Preserves attributed `egressProxy` routing when managed egress is active.
  * - Sets `exposeLocalhostPorts: false` to prevent localhost port exposure.
+ * - Gives limited tasks no public address, so only our own SDK calls reach them.
  */
 export function desiredTaskE2BNetwork(
   policy: TaskNetworkPolicy,
@@ -447,6 +461,7 @@ export function desiredTaskE2BNetwork(
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
       exposeLocalhostPorts: false,
+      allowPublicTraffic: false,
     };
   }
 
@@ -481,6 +496,7 @@ export function desiredTaskE2BNetwork(
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
       exposeLocalhostPorts: false,
+      allowPublicTraffic: false,
     };
   }
 
@@ -494,6 +510,7 @@ export function desiredTaskE2BNetwork(
     allowOut: [...base.allowOut].sort(),
     denyOut,
     exposeLocalhostPorts: false,
+    allowPublicTraffic: false,
   };
 }
 
@@ -516,6 +533,7 @@ type ProviderNetworkReadback =
       denyOut?: string[];
       egressProxy?: { address: string; username?: string };
       rules?: Record<string, unknown>;
+      allowPublicTraffic?: boolean;
     }
   | null
   | undefined;
@@ -541,6 +559,12 @@ export function verifyTaskNetworkReadback(
   if (!sameSortedStrings(actual.denyOut, expected.denyOut)) {
     return false;
   }
+  if (
+    expected.allowPublicTraffic === false &&
+    actual.allowPublicTraffic !== false
+  ) {
+    return false;
+  }
   return true;
 }
 
@@ -552,12 +576,7 @@ export function verifyTaskNetworkReadback(
 export function shouldDisableServerWebToolsForTaskPolicy(
   policy: TaskNetworkPolicy | null | undefined,
 ): boolean {
-  if (!policy || policy.mode === "workspace_default") return false;
-  return (
-    policy.mode === "offline" ||
-    policy.mode === "restricted" ||
-    policy.mode === "ask_before_connecting"
-  );
+  return isLimitedTaskNetworkPolicy(policy);
 }
 
 /** Opaque, non-reversible correlation key for PostHog funnels and joins. */

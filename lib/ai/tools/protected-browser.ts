@@ -118,6 +118,7 @@ export function createProtectedBrowser(
   sessions: BrowserSessions,
   signal?: AbortSignal,
   reloadSavedLogins?: (aliases: ReadonlySet<string>) => Promise<string | void>,
+  canTakeBrowserControl = true,
 ) {
   return tool({
     description: `Interact with a protected saved-login browser session or start a sign-in flow so the user can sign in and save a login. Use this tool (never shell agent-browser) for any loaded saved-login session or whenever the user asks to sign in and save or refresh a saved login. Supported actions are typed page interactions only (open, snapshot, click, fill, type, press, scroll, wait, back, forward, reload, get_text, get_url, get_title, get_value, close, list_sessions, start_sign_in). Protected sessions only navigate within their allowed sites. They never return an image of the page: read it with snapshot or get_text. When a result has loginExpired, the site signed that saved login out: stop testing as that account and ask the user to sign in again. A 403 or access denied page is not a sign-out. ${SIGNED_OUT_PAGE_RULE}`,
@@ -137,6 +138,13 @@ export function createProtectedBrowser(
         };
       }
       if (input.action === "start_sign_in") {
+        if (!canTakeBrowserControl) {
+          return {
+            ok: false,
+            message:
+              "Sign-in is unavailable: the user can't take control of the browser while this task's internet access is limited. Ask them to sign in from a new task with internet access on.",
+          };
+        }
         const started = await sessions.startProtectedSignIn(
           input.url,
           input.allowedOrigins,

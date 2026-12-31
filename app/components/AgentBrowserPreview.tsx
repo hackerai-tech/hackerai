@@ -255,6 +255,7 @@ function AgentBrowserPreviewInner({
   const [now, setNow] = useState(Date.now);
   const visuallyActive = useIsVisuallyActive();
   const [previewState, setPreviewState] = useState("loading");
+  const [controlBlocked, setControlBlocked] = useState(false);
   // The latest passive refresh yielded to the Agent's active browser WAIT, or
   // its status lookup was queued behind the Agent's still-running OPEN. It
   // never renews the frame's age or enables input; it only replaces the
@@ -469,6 +470,7 @@ function AgentBrowserPreviewInner({
     pausedForHiddenRef.current = false;
     frameEpoch.current++;
     setPreviewState("loading");
+    setControlBlocked(false);
     setRefreshDeferred(null);
     setExitOpen(false);
     const pending = pendingSignInDraft.current;
@@ -726,6 +728,7 @@ function AgentBrowserPreviewInner({
           : null;
         setRefreshDeferred(deferred);
         if (deferred) return;
+        if (data.frame) setControlBlocked(data.controlBlocked === true);
         if (
           response.ok &&
           response.status !== 202 &&
@@ -1170,6 +1173,7 @@ function AgentBrowserPreviewInner({
   const human = !!grant && !!session;
   // Tool history does not change this live, owner-scoped browser session.
   const canTake =
+    !controlBlocked &&
     !frameStale &&
     !human &&
     !exitRetryAvailable &&
@@ -1852,7 +1856,7 @@ function AgentBrowserPreviewInner({
               <Maximize2 size={14} aria-hidden /> Open browser
             </button>
           )}
-          {!human && (
+          {!human && !controlBlocked && (
             <button
               type="button"
               ref={openButtonRef}
@@ -2137,13 +2141,15 @@ function AgentBrowserPreviewInner({
                   : runActive
                     ? "Take control is available after an eligible Cloud Agent opens its browser."
                     : "This Agent run has ended, so browser control is unavailable. Ask the Agent to reopen the page and wait for you to take control."
-                : effectiveState === "human" && !human
-                  ? "If you just reloaded, controls will recover shortly. Otherwise, continue in the window already controlling this browser. The Agent stays paused."
-                  : !liveSelection
-                    ? "This browser is live. Take control to pause the Agent; the tool history below is earlier."
-                    : frameStale
-                      ? "Take control will be available when the live browser preview connects."
-                      : "Take control to click and type. The Agent’s browser actions pause until you resume."}
+                : controlBlocked
+                  ? "You can watch but not take control while this task’s internet access is limited."
+                  : effectiveState === "human" && !human
+                    ? "If you just reloaded, controls will recover shortly. Otherwise, continue in the window already controlling this browser. The Agent stays paused."
+                    : !liveSelection
+                      ? "This browser is live. Take control to pause the Agent; the tool history below is earlier."
+                      : frameStale
+                        ? "Take control will be available when the live browser preview connects."
+                        : "Take control to click and type. The Agent’s browser actions pause until you resume."}
             </span>
           ) : null}
           {showTouchControls && (

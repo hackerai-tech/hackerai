@@ -10,6 +10,9 @@ const MAX_SHOWN_DESTINATIONS = 10;
 const ISOLATED_BOUNDARY =
   "Applies ONLY to this isolated Cloud task's dedicated sandbox (separate from the user's shared Cloud workspace). Do not attempt to bypass this policy via another tool or route. Network permissions are strictly separate from tool and testing approvals.";
 
+const NO_BROWSER_CONTROL =
+  "The user cannot take control of the browser in this task.";
+
 const wrap = (body: string) =>
   `\n\n<cloud_task_network_policy>\n${ISOLATED_BOUNDARY}\n${body}\n</cloud_task_network_policy>`;
 
@@ -36,7 +39,7 @@ export function renderTaskNetworkPrompt(args: {
 
   if (policy.mode === "offline") {
     return wrap(
-      `${statusLine}Task network mode: Offline. Outbound internet is disabled in this isolated task sandbox and server-side web search/URL readers are disabled. Complete work strictly offline without retrying external network commands.`,
+      `${statusLine}Task network mode: Offline. Outbound internet is disabled in this isolated task sandbox and server-side web search/URL readers are disabled. Complete work strictly offline without retrying external network commands. ${NO_BROWSER_CONTROL}`,
     );
   }
 
@@ -60,7 +63,7 @@ export function renderTaskNetworkPrompt(args: {
       ? "Task network mode: Ask before connecting. Outbound access starts restricted. Before connecting to any destination not listed as approved, call `request_network_access` with the exact destination (hostname, wildcard, IPv4, or IPv4 CIDR) and a brief reason. Only explicit user approval expands access for this task; if denied, timed out, or canceled, leave it blocked and do not repeatedly ask for the same destination."
       : "Task network mode: Restricted. Only the explicitly approved destinations below are reachable from this isolated sandbox. Server-side web search and URL readers are disabled. Do not attempt to connect to unapproved destinations.";
     return wrap(
-      `${statusLine}${guidance}\n${allowedSection}${deniedSection}\n${CLOUD_TASK_NETWORK_LIMITATIONS_COPY}`,
+      `${statusLine}${guidance} ${NO_BROWSER_CONTROL}\n${allowedSection}${deniedSection}\n${CLOUD_TASK_NETWORK_LIMITATIONS_COPY}`,
     );
   };
 

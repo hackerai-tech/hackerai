@@ -292,6 +292,7 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     let mainNetwork: Record<string, unknown> = {
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
+      allowPublicTraffic: false,
       rules: {},
     };
     const mainSandbox = {
@@ -344,6 +345,7 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     let liveNetwork: Record<string, unknown> = {
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
+      allowPublicTraffic: false,
       rules: {},
     };
     const fakeMain = {
@@ -891,6 +893,7 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     let liveNetwork: Record<string, unknown> = {
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
+      allowPublicTraffic: false,
       rules: {},
     };
     const makeSandboxHandle = (id: string) =>
@@ -1309,6 +1312,7 @@ describe("HAC-361 isolated task sandbox, browser enforcement, and request_networ
     const offlineNet = {
       allowOut: [],
       denyOut: ["0.0.0.0/0"],
+      allowPublicTraffic: false,
       rules: {},
     };
     const subSetTimeout = jest.fn(async () => {});
