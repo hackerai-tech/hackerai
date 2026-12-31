@@ -1912,9 +1912,11 @@ describe("Cloud workspace restore, switch, cleanup, and experiment tracking", ()
           return 1;
         }
         const [regionKey, stateKey, , , , , historyKey, deletionKey] = keys;
+        // Refuse only what the real script refuses.
+        const checksDeletion = /'EXISTS',\s*KEYS\[8\]/.test(script);
         if (
           keys.slice(2, 6).some((key) => kv.has(key)) ||
-          kv.has(deletionKey) ||
+          (checksDeletion && kv.has(deletionKey)) ||
           kv.get(regionKey) !== args[0] ||
           kv.get(stateKey) !== args[1]
         ) {
