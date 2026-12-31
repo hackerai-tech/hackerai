@@ -204,6 +204,9 @@ pub fn build_command(
         }
     }
 
+    // Commands get no input unless the caller supplies it. Inherited input
+    // would let one wait on the terminal that Desktop was started from.
+    cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
 
@@ -847,5 +850,56 @@ mod tests {
         // The Boolean contract every other caller uses is unchanged.
         let mut again = build_command("sleep 30", None, None).spawn().unwrap();
         assert!(graceful_kill(&mut again).await);
+    }
+
+    /// Runs again in a process whose own input stays open and silent, as when
+    /// Desktop was started from a terminal.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_without_input_does_not_wait_on_the_input_of_the_app() {
+        use std::process::Stdio;
+        const CHILD: &str = "HACKERAI_EMPTY_INPUT_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "platform::tests::a_command_without_input_does_not_wait_on_the_input_of_the_app",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let open_input = child.stdin.take();
+            let result = child.wait_with_output().unwrap();
+            drop(open_input);
+            assert!(
+                result.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let command = build_command("cat; echo done", None, None)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .unwrap();
+                let output = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    command.wait_with_output(),
+                )
+                .await
+                .expect("cat must find its input already ended")
+                .unwrap();
+                assert_eq!(output.stdout, b"done\n");
+            });
     }
 }
