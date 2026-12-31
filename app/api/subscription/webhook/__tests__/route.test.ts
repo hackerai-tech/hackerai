@@ -46,6 +46,7 @@ const mockApplyProratedTierChangeBucket = jest.fn();
 const mockRenewTeamSeats = jest.fn();
 const mockTakeTeamSeats = jest.fn();
 const mockAddTeamSeats = jest.fn();
+const mockClearTeamPaidPeriod = jest.fn();
 const mockPostHogEvent = jest.fn();
 const mockPostHogInfo = jest.fn();
 const mockPostHogWarn = jest.fn();
@@ -173,6 +174,7 @@ jest.mock("@/lib/rate-limit", () => ({
   renewTeamSeats: mockRenewTeamSeats,
   takeTeamSeats: mockTakeTeamSeats,
   addTeamSeats: mockAddTeamSeats,
+  clearTeamPaidPeriod: mockClearTeamPaidPeriod,
   TEAM_SEAT_POINTS: 400_000,
 }));
 
@@ -4084,6 +4086,24 @@ describe("POST /api/subscription/webhook", () => {
       },
     );
 
+    // The date of the last paid month blocks members once it has passed.
+    it.each([
+      { now: "yearly", purchase: { yearly: true }, forgets: true },
+      { now: "monthly", purchase: {}, forgets: false },
+    ])(
+      "forgets the paid month only when the Team is now $now",
+      async ({ purchase, forgets }) => {
+        mockSeatPurchase(purchase);
+
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+        expect(mockClearTeamPaidPeriod.mock.calls).toEqual(
+          forgets ? [["org_team", "sub_team"]] : [],
+        );
+      },
+    );
+
     it("lets Stripe retry when the seats cannot be recorded", async () => {
       mockSeatPurchase();
       mockAddTeamSeats.mockRejectedValueOnce(new Error("redis down"));
@@ -5862,6 +5882,54 @@ describe("POST /api/subscription/webhook", () => {
       }),
     );
   });
+
+  it.each([
+    { plan: "team-monthly-plan", forgets: true },
+    // A personal plan can end in the organization that now has a Team.
+    { plan: "pro-monthly-plan", forgets: false },
+  ])(
+    "forgets the Team's paid month when its subscription ends ($plan)",
+    async ({ plan, forgets }) => {
+      mockConstructEvent.mockReturnValue({
+        id: "evt_ended",
+        type: "customer.subscription.deleted",
+        data: {
+          object: {
+            id: "sub_ended",
+            customer: "cus_ended",
+            items: {
+              data: [
+                {
+                  quantity: 2,
+                  price: {
+                    id: "price_ended",
+                    lookup_key: plan,
+                    recurring: { interval: "month", interval_count: 1 },
+                  },
+                },
+              ],
+            },
+            metadata: {},
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_ended",
+        metadata: { workOSOrganizationId: "org_ended" },
+      } as never);
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest.fn().mockResolvedValue([{ userId: "user_a" }]),
+      } as never);
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+
+      expect(mockClearTeamPaidPeriod.mock.calls).toEqual(
+        forgets ? [["org_ended", "sub_ended"]] : [],
+      );
+    },
+  );
 
   it("enriches payment-failed subscription cancellations with billing failure classification", async () => {
     mockConstructEvent.mockReturnValue({

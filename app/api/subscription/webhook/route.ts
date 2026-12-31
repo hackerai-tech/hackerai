@@ -12,6 +12,7 @@ import {
   stashTierChangeBucketState,
   applyProratedTierChangeBucket,
   renewTeamSeats,
+  clearTeamPaidPeriod,
 } from "@/lib/rate-limit";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -1584,6 +1585,9 @@ async function handleInvoicePaid(
     isEntitledSubscription &&
     resetMode.mode === "subscription_update_proration"
   ) {
+    if (!monthlyUsagePeriodEndSeconds(subscription)) {
+      await clearTeamPaidPeriod(orgId, subscription.id);
+    }
     await recordAddedTeamSeats(invoice, subscription, orgId, userIds);
   }
 
@@ -3338,6 +3342,7 @@ type SubscriptionDeletedStep =
   | "void_unpaid_canceled_renewal_invoice"
   | "resolve_subscription"
   | "resolve_user_ids_from_customer"
+  | "clear_team_paid_period"
   | "record_cancellation_completed"
   | "mark_retention_pause_effective"
   | "set_referral_codes_paid_eligibility"
@@ -3438,6 +3443,11 @@ async function handleSubscriptionDeleted(
   console.log(
     `[Subscription Webhook] subscription.deleted: tier ${tier ?? "unknown"} cancelled for ${userIds.length} user(s) (reason: ${cancellationReason ?? "none"})`,
   );
+
+  if (tier === "team" && orgId) {
+    diagnostic.subscriptionDeletedStep = "clear_team_paid_period";
+    await clearTeamPaidPeriod(orgId, subscription.id);
+  }
 
   diagnostic.subscriptionDeletedStep = "record_cancellation_completed";
   await recordCancellationCompleted({

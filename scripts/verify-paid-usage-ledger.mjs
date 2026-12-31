@@ -54,6 +54,7 @@ const vacateSeatLua = script(seatSource, "VACATE_TEAM_SEAT_SCRIPT");
 const addSeatsLua = script(seatSource, "ADD_TEAM_SEATS_SCRIPT");
 const removeSeatsLua = script(seatSource, "REMOVE_VACANT_SEATS_SCRIPT");
 const renewSeatsLua = script(seatSource, "RENEW_TEAM_SEATS_SCRIPT");
+const clearSeatPeriodLua = script(seatSource, "CLEAR_TEAM_PAID_PERIOD_SCRIPT");
 const directory = mkdtempSync(join(tmpdir(), "paid-ledger-"));
 const socket = join(directory, "redis.sock");
 const redisCli = process.env.REDIS_CLI_BIN ?? "redis-cli";
@@ -829,6 +830,9 @@ try {
           invoice,
           periodEnd,
         ).map(([outcome]) => outcome),
+      /** The subscription ended, or no longer has a paid month. */
+      clearPeriod: (subscription) =>
+        evalLua(clearSeatPeriodLua, cycleKey, [subscription]),
       remove: (...ids) => command("EVAL", removeSeatsLua, 1, seatsKey, ...ids),
       /** What is left on each listed vacant seat, fullest first. */
       vacant: () =>
@@ -1209,8 +1213,64 @@ try {
     team.leave("held-eve", at);
     assert.deepEqual(team.vacant(), [300000]);
     team.take("held-eve", at);
-    assert.equal(team.left("held-eve", at + 40 * day), 300000);
+    assert.equal(team.left("held-eve", at + 40 * day), 0);
+    team.renew("in_feb", at + day, february, ["held-eve"]);
+    assert.equal(team.left("held-eve", at + 2 * day), seatPoints);
   });
+  await check("nobody gets a seat's usage before its month is paid", () => {
+    const team = teamOf("unpaid");
+    const at = january + 60000;
+    team.renew("in_jan", start, january, ["unpaid-admin", "unpaid-gone"]);
+    team.use("unpaid-gone", 100000, start);
+    team.leave("unpaid-gone", start + day);
+
+    // One is new, and one left with usage on their seat. The usage page and the
+    // first request agree.
+    for (const user of ["unpaid-new", "unpaid-gone"]) {
+      assert.deepEqual(team.next(user, at), [seatPoints, 0, january]);
+      team.take(user, at);
+      assert.equal(team.next(user, at), null);
+      assert.equal(team.use(user, 1, at), false);
+      assert.equal(team.left(user, at + 31 * day), 0);
+    }
+
+    // The payment gives everyone a full seat, also who joined unnoticed.
+    const paid = at + day;
+    team.renew("in_feb", paid, february, ["unpaid-admin", "unpaid-new"]);
+    team.take("unpaid-late", paid);
+    for (const user of ["unpaid-admin", "unpaid-new", "unpaid-late"]) {
+      assert.equal(team.left(user, paid), seatPoints);
+      assert.equal(team.left(user, february), 0);
+    }
+  });
+  await check("a seat bought during the renewal records the new month", () => {
+    const team = teamOf("seat-renewal");
+    const at = january + 60000;
+    team.renew("in_jan", start, january, ["busy-admin"]);
+    team.take("busy-new", at);
+
+    // The seat's invoice becomes the latest one, so the webhook skips the
+    // renewal. Nobody may stay blocked for the month that was paid.
+    team.buy("in_seat", 1, 390000, february);
+    team.take(["busy-admin", "busy-new"], at);
+    assert.equal(team.left("busy-admin", at), 390000);
+    assert.equal(team.left("busy-new", at), seatPoints);
+  });
+  await check(
+    "an ended subscription does not block the Team's next one",
+    () => {
+      const team = teamOf("rejoined");
+      team.renew("in_jan", start, january, []);
+      // A late notice about an older subscription changes nothing.
+      team.clearPeriod("sub_older");
+      assert.equal(team.next("again-owner", january)[1], 0);
+
+      team.clearPeriod("sub_team");
+      assert.equal(team.next("again-owner", january)[1], seatPoints);
+      // The renewal itself stays known, so a repeated delivery adds nothing.
+      assert.deepEqual(team.renew("in_jan", start, january, ["again"]), [2]);
+    },
+  );
   await check("a seat reduction gives up each vacant seat once", () => {
     const team = teamOf("reduction");
     team.buy("in_seats", 3, 100000, january);
