@@ -44,14 +44,54 @@ function run(shell: string, flag: string, command: string, cwd: string) {
   return result;
 }
 
+function bashShell() {
+  const bash = windows ? findGitBash() : "/bin/bash";
+  if (!bash) throw new Error("The Windows scratch test requires Git Bash");
+  return bash;
+}
+
+test("scratch creation refuses an existing directory without running the child or deleting files", () => {
+  const bash = bashShell();
+  const command = withTerminalScratch("echo ran > child-started");
+  // Use the actual generated name in the shell's own /tmp namespace.
+  const directory = command.match(/\/tmp\/hackerai-[a-f0-9-]+/)?.[0];
+  if (!directory) throw new Error("Missing scratch directory");
+  const setup = run(
+    bash,
+    "-c",
+    `/bin/mkdir -- ${directory} && echo keep > ${directory}/sentinel`,
+    workspace,
+  );
+  expect(setup.status).toBe(0);
+  try {
+    const result = run(bash, "-c", `( ${command} ) 2>/dev/null`, workspace);
+    expect(result.status).toBe(1);
+    expect(existsSync(join(workspace, "child-started"))).toBe(false);
+    expect(
+      run(
+        bash,
+        "-c",
+        `/bin/cat ${directory}/sentinel`,
+        workspace,
+      ).stdout.trim(),
+    ).toBe("keep");
+  } finally {
+    run(
+      bash,
+      "-c",
+      `if test -f ${directory}/sentinel; then /bin/rm -- ${directory}/sentinel && /bin/rmdir -- ${directory}; fi`,
+      workspace,
+    );
+  }
+});
+
 test.each([0, 7])(
   "scratch cleanup preserves status %i and sibling files",
   (status) => {
     const cwd = workspace;
     mkdirSync(join(cwd, "keep"));
     writeFileSync(join(cwd, "keep", "data"), "keep");
-    const bash = windows ? findGitBash() : "/bin/bash";
-    if (!bash) throw new Error("The Windows scratch test requires Git Bash");
+    const bash = bashShell();
     const command = withTerminalScratch(
       [
         'test -d "$HACKERAI_SCRATCH" || exit 1',
