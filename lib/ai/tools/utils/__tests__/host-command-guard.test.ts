@@ -313,8 +313,6 @@ describe("classifyHostCommand", () => {
     "ls -la ~/.ssh",
     "ls -la $HOME/.ssh/",
     'ls -A "$HOME/.ssh"',
-    "cp /etc/hosts /tmp/hosts",
-    'cp "/etc/hosts" "/tmp/hosts.backup"',
     "echo 'rm -rf build'",
     'printf "%s\\n" "rm -rf ./build"',
   ])("recognizes a standalone low-risk operation: %s", (command) => {
@@ -470,7 +468,8 @@ describe("classifyHostCommand", () => {
 
   test.each([
     // The sensitive path is the source: still asks.
-    ["cp /etc/hosts /etc/hosts.backup", ["system_config"]],
+    ["cp /etc/hosts /tmp/hosts", ["system_config"]],
+    ['cp "/etc/hosts" "/tmp/hosts.backup"', ["system_config"]],
     ["cp ~/.bashrc /tmp/bashrc.bak", ["persistence"]],
     ["cp /tmp/hosts /etc/hosts", ["system_config"]],
     ["mv evil ~/.bashrc", ["persistence"]],
@@ -598,9 +597,7 @@ describe("classifyHostCommand", () => {
 
   test("names the place without claiming a write", () => {
     expect(
-      describeHostCommandRisks(
-        classifyHostCommand("cp /etc/hosts /etc/hosts.backup"),
-      ),
+      describeHostCommandRisks(classifyHostCommand("cp /etc/hosts /tmp/hosts")),
     ).toContain(
       "Safety check: this command involves system configuration in /etc.",
     );

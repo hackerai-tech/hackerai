@@ -1,5 +1,3 @@
-import { parseStaticCommandArgv } from "@/lib/chat/agent-approval-grants";
-
 /**
  * Host-side classifier for terminal commands that run on a user's own machine
  * (Desktop or Remote Control). It flags command classes that must reach a
@@ -11,8 +9,8 @@ import { parseStaticCommandArgv } from "@/lib/chat/agent-approval-grants";
  *
  * This is a lexical, best-effort check. It normalizes common quoting and
  * escaping tricks and flags decode-and-execute pipelines, but a determined
- * obfuscation can still evade it. Apart from simple copies of public config
- * to temporary files, a sensitive path on either side of a copy or move asks.
+ * obfuscation can still evade it. Any copy or move that names a sensitive
+ * path asks for approval, whether the path is the source or the destination.
  * A relative path that only becomes sensitive after a `cd` is not resolved.
  * It complements, and never replaces, the
  * approval modes and the isolation of the cloud sandbox.
@@ -430,26 +428,9 @@ const isSshDirectoryListing = (command: string): boolean =>
     command,
   );
 
-const isPublicConfigCopy = (command: string): boolean => {
-  if (!command.startsWith("cp ")) return false;
-  const argv = parseStaticCommandArgv(command);
-  if (!argv || argv.length !== 3 || argv[0] !== "cp") return false;
-  const [, source, destination] = argv;
-  return (
-    /^\/etc\/(?:hosts|os-release|resolv\.conf)$/.test(source) &&
-    /^\/tmp\/[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(destination) &&
-    classifyHostPath(destination, { access: "write" }).length === 0
-  );
-};
-
 export const classifyHostCommand = (command: string): HostCommandRisk[] => {
   const raw = command.trim();
-  if (
-    isLiteralPrint(raw) ||
-    isSshDirectoryListing(raw) ||
-    isPublicConfigCopy(raw)
-  )
-    return [];
+  if (isLiteralPrint(raw) || isSshDirectoryListing(raw)) return [];
   const variants = commandVariants(command);
   const risks: HostCommandRisk[] = [];
   const add = (category: HostCommandRiskCategory, label: string) => {
