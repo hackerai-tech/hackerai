@@ -9,7 +9,9 @@ import {
   AUTOMATIC_BACKUP_SNAPSHOT_PREFIX,
   CLOUD_BACKUP_DISCLOSURE_VERSION,
   CLOUD_WORKSPACE_BACKUPS_FLAG,
+  MAX_RESTORE_ATTEMPTS_PER_WINDOW,
   MAX_VERIFIED_BACKUPS_PER_WORKSPACE,
+  RESTORE_ATTEMPT_WINDOW_MS,
   RESTORE_CLAIM_STALE_MS,
   isAutomaticBackupSnapshotName,
   shortWorkspaceId,
@@ -54,6 +56,9 @@ export const cloudWorkspaceBackupLockKey = (
 
 export const cloudWorkspaceBackupRestoreKey = (userId: string) =>
   `cloud_workspace_backup_restore:v1:${userId}`;
+
+export const cloudWorkspaceBackupRestoreAttemptsKey = (userId: string) =>
+  `cloud_workspace_backup_restore_attempts:v1:${userId}`;
 
 export const cloudWorkspaceBackupRestoredCopiesKey = (userId: string) =>
   `cloud_workspace_backup_restored_copies:v1:${userId}`;
@@ -152,6 +157,9 @@ const restoreStateSchema = z
         "ownership_mismatch",
         "pause_failed",
         "restore_in_progress",
+        "copy_limit",
+        "attempt_limit",
+        "limits_unavailable",
       ])
       .optional(),
   })
@@ -968,12 +976,13 @@ export async function saveBackupRestoreState(
 /**
  * Atomically update the persisted restore state ONLY if the stored token still
  * matches `expectedToken`. Prevents an older or retried restore from
- * overwriting a newer restore claim after stale-claim takeover.
+ * overwriting a newer restore claim after stale-claim takeover. A null `next`
+ * removes the state.
  */
 export async function updateBackupRestoreStateIfTokenMatches(
   userId: string,
   expectedToken: string,
-  next: WorkspaceBackupRestoreState,
+  next: WorkspaceBackupRestoreState | null,
 ): Promise<boolean> {
   const redis = createRedisClient();
   if (!redis) throw new Error("Backup restore store unavailable");
@@ -984,26 +993,63 @@ export async function updateBackupRestoreStateIfTokenMatches(
      if not ok or type(cur) ~= 'table' or cur.token ~= ARGV[2] then
        return 0
      end
-     redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+     if ARGV[1] == '' then
+       redis.call('DEL', KEYS[1])
+     else
+       redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
+     end
      return 1`,
     [cloudWorkspaceBackupRestoreKey(userId)],
-    [JSON.stringify(next), expectedToken, String(RESTORE_RECORD_TTL_SECONDS)],
+    [
+      next ? JSON.stringify(next) : "",
+      expectedToken,
+      String(RESTORE_RECORD_TTL_SECONDS),
+    ],
   );
   return Number(updated) === 1;
+}
+
+/**
+ * Count one restore attempt. Returns 0 when it is allowed, otherwise how many
+ * milliseconds remain until the window ends. Refused attempts are not counted.
+ */
+export async function reserveRestoreAttempt(userId: string): Promise<number> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Backup restore store unavailable");
+  const waitMs = Number(
+    await redis.eval(
+      `if tonumber(redis.call('GET', KEYS[1]) or '0') >= tonumber(ARGV[1]) then
+         return math.max(redis.call('PTTL', KEYS[1]), 1)
+       end
+       if redis.call('INCR', KEYS[1]) == 1 then
+         redis.call('PEXPIRE', KEYS[1], ARGV[2])
+       end
+       return 0`,
+      [cloudWorkspaceBackupRestoreAttemptsKey(userId)],
+      [
+        String(MAX_RESTORE_ATTEMPTS_PER_WINDOW),
+        String(RESTORE_ATTEMPT_WINDOW_MS),
+      ],
+    ),
+  );
+  if (!Number.isFinite(waitMs)) {
+    throw new Error("Backup restore store unavailable");
+  }
+  return waitMs;
 }
 
 /**
  * Atomically claim a restore attempt when no fresh restore is active.
  * Stale `restoring` claims older than `RESTORE_CLAIM_STALE_MS` (5 min, exceeding
  * the 180s route timeout) can be taken over so interrupted restores never lock
- * the user out for 30 days.
+ * the user out for 30 days. A successful claim returns the state it replaced.
  */
 export async function claimBackupRestore(
   userId: string,
   next: WorkspaceBackupRestoreState,
   nowMs: number = Date.now(),
 ): Promise<
-  | { claimed: true; replacedStale?: WorkspaceBackupRestoreState | null }
+  | { claimed: true; replaced: WorkspaceBackupRestoreState | null }
   | { claimed: false; existing: WorkspaceBackupRestoreState | null }
 > {
   const redis = createRedisClient();
@@ -1025,8 +1071,8 @@ export async function claimBackupRestore(
            if updated > staleCutoff then
              return cjson.encode({ status = 'busy', existing = current })
            end
-           replaced = current
          end
+         replaced = current
        end
      end
      redis.call('SET', KEYS[1], ARGV[1], 'EX', tonumber(ARGV[3]))
@@ -1050,7 +1096,7 @@ export async function claimBackupRestore(
       : null;
     return {
       claimed: true,
-      replacedStale: parsedReplaced?.success ? parsedReplaced.data : null,
+      replaced: parsedReplaced?.success ? parsedReplaced.data : null,
     };
   }
   const parsedExisting = decoded?.existing
@@ -1133,6 +1179,35 @@ export async function removeRestoredCopyLineage(
     await redis.hdel(cloudWorkspaceBackupRestoredCopiesKey(userId), sandboxId);
   } catch {
     // Best-effort cleanup only.
+  }
+}
+
+/** Drop every saved reference to a restored copy that was just deleted. */
+export async function forgetRestoredCopy(
+  userId: string,
+  sandboxId: string,
+): Promise<void> {
+  await removeRestoredCopyLineage(userId, sandboxId);
+  try {
+    const restore = await readBackupRestoreState(userId);
+    if (restore?.restoredSandboxId === sandboxId) {
+      await updateBackupRestoreStateIfTokenMatches(userId, restore.token, null);
+    }
+    for (const record of await listUserBackupRecords(userId)) {
+      if (
+        record.status !== "verified" ||
+        !record.holdingRestoredSandboxIds?.includes(sandboxId)
+      ) {
+        continue;
+      }
+      await markBackupRecordRetainedByRestoredCopy(userId, record.backupId, {
+        holdingRestoredSandboxIds: record.holdingRestoredSandboxIds.filter(
+          (id) => id !== sandboxId,
+        ),
+      });
+    }
+  } catch {
+    // Best-effort: the copy itself is already gone.
   }
 }
 

@@ -1,4 +1,10 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { CloudWorkspaceBackupsSection } from "../CloudWorkspaceBackupsSection";
 import { captureQueuedAuthenticatedEvent } from "@/lib/analytics/client";
 
@@ -286,7 +292,9 @@ describe("CloudWorkspaceBackupsSection", () => {
           {
             error: heldErrorMessage,
             code: "backup_in_use",
-            holdingWorkspaces: [{ shortId: "xyz987", region: "eu-central-1" }],
+            copies: [
+              { id: "sbx-xyz987", shortId: "xyz987", region: "eu-central-1" },
+            ],
           },
           409,
         ),
@@ -338,6 +346,90 @@ describe("CloudWorkspaceBackupsSection", () => {
     expect(
       screen.getByText(/used by restored copy xyz987/i),
     ).toBeInTheDocument();
+    // The notice says to delete that copy, so it must offer a way to do it.
+    expect(
+      screen.getByRole("button", { name: "Delete restored copy xyz987" }),
+    ).toBeEnabled();
+  });
+
+  test("lets the user delete the chosen copy when a restore reaches the copy limit", async () => {
+    const now = Date.parse("2026-12-30T15:00:00.000Z");
+    const view = {
+      enabled: true,
+      writesPaused: false,
+      config: { enabled: true, disclosureVersion: 1, updatedAtMs: now },
+      currentWorkspaceRegion: "us-east-1",
+      currentWorkspaceUnavailable: false,
+      lastSuccessfulBackupAtMs: now,
+      backups: [
+        {
+          backupId: "wsb_11111111111111111111111111111111",
+          region: "us-east-1",
+          utcDay: "2026-12-30",
+          createdAtMs: now,
+          verifiedAtMs: now,
+          expiresAtMs: now + 30 * 86_400_000,
+          sourceWorkspaceShortId: "a1b2c3",
+          matchesCurrentWorkspace: true,
+        },
+      ],
+      restore: null,
+      limits: { maxPerWorkspace: 3, retentionDays: 30 },
+    };
+    const deleted: string[] = [];
+    mockFetch.mockImplementation(async (url: string, init: RequestInit) => {
+      if (url.endsWith("/restore")) {
+        return jsonResponse(
+          {
+            error: "You can keep up to 3 restored copies.",
+            reason: "copy_limit",
+            copies: ["copy-aaaaaa", "copy-bbbbbb"].map((id) => ({
+              id,
+              shortId: id.slice(-6),
+              region: "us-east-1",
+              lastStartedAtMs: now,
+            })),
+          },
+          409,
+        );
+      }
+      if (init.method === "DELETE") {
+        deleted.push(url);
+        return jsonResponse({ deleted: 1 });
+      }
+      return jsonResponse(view);
+    });
+
+    render(<CloudWorkspaceBackupsSection />);
+    const openRestore = await screen.findByRole("button", {
+      name: "Restore as a new workspace",
+    });
+    fireEvent.click(openRestore);
+    fireEvent.click(
+      within(await screen.findByRole("alertdialog")).getByRole("button", {
+        name: "Restore as a new workspace",
+      }),
+    );
+
+    fireEvent.click(
+      await screen.findByRole("button", {
+        name: "Delete restored copy bbbbbb",
+      }),
+    );
+    expect(deleted).toEqual([]);
+    const confirm = await screen.findByRole("alertdialog", {
+      name: "Delete restored copy bbbbbb?",
+    });
+    fireEvent.click(within(confirm).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() =>
+      expect(deleted).toEqual(["/api/sandbox/backups?copyId=copy-bbbbbb"]),
+    );
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("cloud-backups-notice"),
+      ).not.toBeInTheDocument(),
+    );
   });
 
   test("allows retrying restore when a persisted restoring state is older than the stale threshold", async () => {

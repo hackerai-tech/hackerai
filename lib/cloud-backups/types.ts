@@ -19,6 +19,16 @@ export const CLOUD_BACKUP_RETENTION_DAYS = 30;
 export const CLOUD_BACKUP_RETENTION_MS =
   CLOUD_BACKUP_RETENTION_DAYS * 24 * 60 * 60 * 1000;
 
+/** One restored copy for each of the backups kept per workspace. */
+export const MAX_RESTORED_COPIES = 3;
+
+/**
+ * Enough to try each kept backup twice. Failed attempts count too, so the
+ * window is short: an outage must not keep a user from their files for a day.
+ */
+export const MAX_RESTORE_ATTEMPTS_PER_WINDOW = 6;
+export const RESTORE_ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
+
 /** Primary experiment evaluation window after first qualifying resume failure. */
 export const CLOUD_BACKUP_FAILURE_RECOVERY_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -141,6 +151,14 @@ export type PublicBackupRestoreState = {
   failureReason?: CloudBackupRestoreFailureReason;
 };
 
+/** A restored copy the user can delete to make room for another. */
+export type PublicRestoredCopy = {
+  id: string;
+  shortId: string;
+  region: TriggerRunRegion;
+  lastStartedAtMs?: number;
+};
+
 export type CloudBackupRunOutcome =
   | "verified"
   | "reconciled_verified"
@@ -177,7 +195,10 @@ export type CloudBackupRestoreFailureReason =
   | "verification_failed"
   | "ownership_mismatch"
   | "pause_failed"
-  | "restore_in_progress";
+  | "restore_in_progress"
+  | "copy_limit"
+  | "attempt_limit"
+  | "limits_unavailable";
 
 export type CloudBackupViewResponse =
   | { enabled: false }
