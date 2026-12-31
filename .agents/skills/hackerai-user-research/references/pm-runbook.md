@@ -63,11 +63,11 @@ keys. The runner always calls the production gateway at
 `https://hackerai.co/api/internal/user-research`; no Preview URL or Preview PM
 gateway key is required. The gateway can start and read only
 `pm-user-research`, and it returns the cohort user IDs and aggregate result. The
-task runs one parallel worker per user and a final cohort synthesis. Both calls use
-`x-ai/grok-4.6` with OpenRouter reasoning set to low
-and zero-data-retention routing required.
+task runs one parallel worker per user and a final cohort synthesis. Both steps
+use DeepSeek V4.1 Flash with low reasoning and require zero data retention
+through OpenRouter.
 Comparison membership is converted to sanitized labels and pseudonyms before
-the final Grok 4.6 synthesis; internal user IDs are not sent to the model.
+the final synthesis. Internal user IDs stay out of the model request.
 
 Create the temporary request JSON outside the repository with mode 600, pass its
 path to the runner, then remove it. Never commit the request file. User IDs from

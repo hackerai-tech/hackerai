@@ -13,6 +13,7 @@ import {
   AutoReloadDisabledAlert,
   BuyExtraUsageDialog,
 } from "@/app/components/extra-usage";
+import { savedDollarsText } from "@/app/components/extra-usage/saved-dollars";
 import {
   captureAddCreditCtaClick,
   captureAddCreditCtaImpression,
@@ -582,7 +583,7 @@ const MemberSpendLimitDialog = ({
 }) => {
   const [limitInput, setLimitInput] = useState<string>(
     member.monthlyLimitDollars != null
-      ? String(member.monthlyLimitDollars)
+      ? savedDollarsText(member.monthlyLimitDollars)
       : "",
   );
   const [disabled, setDisabled] = useState<boolean>(member.disabled);

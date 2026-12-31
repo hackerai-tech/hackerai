@@ -1,4 +1,7 @@
-import { SUBAGENT_ACTIVE_STATUSES, type SubagentStatus } from "./contracts";
+import {
+  SUBAGENT_ACTIVE_STATUSES,
+  type SubagentStatus,
+} from "./status-constants";
 
 type AgentStatusRecord = {
   status?: unknown;

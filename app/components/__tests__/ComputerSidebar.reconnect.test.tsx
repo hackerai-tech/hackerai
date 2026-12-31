@@ -39,7 +39,11 @@ jest.mock("@/hooks/use-workspace-layout", () => ({
 
 jest.mock("next/dynamic", () => ({
   __esModule: true,
-  default: () => {
+  default: (loader?: () => Promise<unknown>) => {
+    const source = loader?.toString() ?? "";
+    if (source.includes("AgentBrowserPreview")) {
+      return require("../AgentBrowserPreview").AgentBrowserPreview;
+    }
     const DynamicComponent = () => <div data-testid="dynamic-component" />;
     return DynamicComponent;
   },

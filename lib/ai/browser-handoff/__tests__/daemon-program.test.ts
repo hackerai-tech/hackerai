@@ -36,6 +36,7 @@ function expectPacketBudgets(text: string) {
     h: _completedPreconnectHeld,
     g: _liveOtherPreconnectHeld,
     m: _multiHeldOverlap,
+    mk: _multiHeldKept,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -6783,16 +6784,24 @@ const heldBefore = (...inodes: number[]): OwnedState => ({
   beforeConnect: heldOnly(...inodes),
 });
 
-it.each<[string, OwnedState, number, number]>([
+// The last column is the kept count, sent only beside "some" of three or four.
+it.each<[string, OwnedState, number, number, number?]>([
   ["none of the two", heldBefore(4250), 2, 1],
   ["none of the two, with nothing held", heldBefore(), 2, 1],
   ["some of the two", heldBefore(4243, 4250), 2, 2],
   ["all of the two", heldBefore(4243, 4244), 2, 3],
   [
+    "none of three",
+    { ...heldOnly(4243, 4244, 4245), beforeConnect: heldOnly(4250) },
+    3,
+    1,
+  ],
+  [
     "some of three",
     { ...heldOnly(4243, 4244, 4245), beforeConnect: heldOnly(4244) },
     3,
     2,
+    1,
   ],
   [
     "all of four",
@@ -6804,12 +6813,14 @@ it.each<[string, OwnedState, number, number]>([
     3,
   ],
 ])(
-  "adds only the multi-held overlap code when the pre-connect sample held %s",
-  (_case, owned, held, code) => {
+  "reports the overlap and any ambiguous count when the pre-connect sample held %s",
+  // A rest element: a fifth declared parameter would make Jest pass a done callback.
+  (_case, owned, held, code, ...[kept]) => {
     const { d, text } = liveOtherDeadline(observedStatus, {}, owned);
-    const packet = JSON.parse(text);
+    const { mk, ...packet } = JSON.parse(text);
     const { m, ...existing } = packet;
     expect(m).toBe(code);
+    expect(mk).toBe(kept);
     expect(Object.keys(packet).at(-1)).toBe("m");
     const legacy = liveOtherDeadline(unobservedStatus, {}, owned);
     expect(existing).toEqual(JSON.parse(legacy.text));
@@ -6983,6 +6994,62 @@ it("appends the multi-held overlap code only into spare cap beside q1, displacin
   }
 });
 
+// "some" of three or four held covers one to three retained connections; mk tells them
+// apart. Beside the stdin eval declaration, previously the lowest-priority field.
+const stdinEvalStatus = {
+  ...observedStatus,
+  defer_wait: true,
+  defer_open: true,
+};
+const stdinEvalOptions: DaemonOptions = { receipt: { ...liveOther, e1: 2 } };
+it.each([
+  { held: [4243, 4244, 4245], before: [4245], kept: 1 },
+  // A connection gone by the deadline is not counted.
+  { held: [4243, 4244, 4245], before: [4243, 4245, 4250], kept: 2 },
+  { held: [4243, 4244, 4245, 4246], before: [4246, 4250, 4251], kept: 1 },
+  { held: [4243, 4244, 4245, 4246], before: [4243, 4246], kept: 2 },
+  { held: [4243, 4244, 4245, 4246], before: [4243, 4244, 4246], kept: 3 },
+])(
+  "appends kept count $kept of $held.length held after the stdin eval declaration",
+  ({ held, before, kept }) => {
+    const { text } = liveOtherDeadline(stdinEvalStatus, stdinEvalOptions, {
+      ...heldOnly(...held),
+      beforeConnect: heldOnly(...before),
+    });
+    const packet = JSON.parse(text);
+    expect(packet).toMatchObject({
+      q1: [1, 0, held.length],
+      m: 2,
+      e1: 2,
+      mk: kept,
+    });
+    expect(Object.keys(packet).slice(-3)).toEqual(["m", "e1", "mk"]);
+    expect(text).not.toMatch(/PRIVATE|424[0-9]|425[0-9]|socket:/);
+    expectPacketBudgets(text);
+  },
+);
+
+it("appends the kept count only into spare cap after every other field, displacing nothing", () => {
+  const charged = (chargedBytes: number, ...before: number[]) =>
+    liveOtherDeadline(
+      stdinEvalStatus,
+      { ...stdinEvalOptions, chargedBytes },
+      { ...heldOnly(4243, 4244, 4245), beforeConnect: heldOnly(...before) },
+    ).text;
+  // Full overlap sends the same-size m and never a kept count, so at each charge it is
+  // the packet this deadline would send without one.
+  const withoutKept = (chargedBytes: number) =>
+    charged(chargedBytes, 4243, 4244, 4245).replace('"m":3', '"m":2');
+  const fits = 544 - Buffer.byteLength(charged(0, 4243));
+  const lastField = ',"mk":1}';
+  expect(charged(fits, 4243)).toBe(withoutKept(fits).slice(0, -1) + lastField);
+  // One byte over; then where e1, m, q1 and older fields go in turn, freeing bytes.
+  for (const over of [1, 7, 8, 14, 15, 20, 21, 22, 40, 60])
+    expect(charged(fits + over, 4243)).toBe(withoutKept(fits + over));
+  expect(JSON.parse(withoutKept(fits + 7))).toMatchObject({ m: 2, e1: 2 });
+  expect(JSON.parse(withoutKept(fits + 60))).not.toHaveProperty("q1");
+});
+
 // The P842 shape: no CLOSE recorded, wrapper history and previous result, the OPEN's idle
 // declaration, a measured CLI, four held and none pending, with or without the OPEN
 // negotiation's eval declaration and a measured or missing .version sidecar.
@@ -7022,9 +7089,12 @@ it.each<[string, string | undefined, boolean, number]>([
     expect(Object.keys(packet)).toEqual([
       ...Object.keys(JSON.parse(legacy.text)),
       "m",
+      "mk",
     ]);
     expect(packet.m).toBe(2);
-    expect(Buffer.byteLength(text)).toBe(expectedLegacyBytes + 6);
+    expect(packet.mk).toBe(3);
+    // Six bytes for m, then seven for mk.
+    expect(Buffer.byteLength(text)).toBe(expectedLegacyBytes + 13);
     expect(packet).toMatchObject({
       close_receipt: [1, "not_observed"],
       q1: [1, 0, 4],

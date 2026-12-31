@@ -12,5 +12,15 @@ fn main() {
         println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
         println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
     }
-    tauri_build::build()
+
+    // Only debug builds load a locally served site, so only they give one access
+    // to the native commands. An explicit pattern turns off Tauri's own watch.
+    println!("cargo:rerun-if-changed=capabilities");
+    let capabilities = if std::env::var("PROFILE").as_deref() == Ok("debug") {
+        "./capabilities/**/*.json"
+    } else {
+        "./capabilities/*.json"
+    };
+    tauri_build::try_build(tauri_build::Attributes::new().capabilities_path_pattern(capabilities))
+        .expect("failed to run the Tauri build script")
 }

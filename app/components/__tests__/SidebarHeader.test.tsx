@@ -50,8 +50,11 @@ jest.mock("@/app/contexts/GlobalState", () => ({
   }),
 }));
 let mockSchedulesVisible = false;
+const mockUseFindingReports = jest.fn(() => ({
+  data: { visible: mockSchedulesVisible },
+}));
 jest.mock("@/app/hooks/useFindingReports", () => ({
-  useFindingReports: () => ({ data: { visible: mockSchedulesVisible } }),
+  useFindingReports: (...args: unknown[]) => mockUseFindingReports(...args),
 }));
 jest.mock("@/app/hooks/useChats", () => ({
   useChats: jest.fn(),
@@ -352,5 +355,41 @@ describe("findings navigation", () => {
     expect(mockCloseSidebar).not.toHaveBeenCalled();
     expect(handleCloseSidebar).not.toHaveBeenCalled();
     mockSchedulesVisible = false;
+  });
+
+  it("shows Schedules for paid users without fetching /api/schedules and disables focus revalidation for free users", () => {
+    mockSubscription = "pro";
+    mockSchedulesVisible = false;
+    const { rerender } = render(
+      <SidebarHeaderContent
+        handleCloseSidebar={jest.fn()}
+        isCollapsed={false}
+      />,
+    );
+
+    expect(screen.getByRole("link", { name: "Schedules" })).toBeVisible();
+    expect(mockUseFindingReports).toHaveBeenLastCalledWith({
+      enabled: false,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      revalidateIfStale: false,
+    });
+
+    mockSubscription = "free";
+    rerender(
+      <SidebarHeaderContent
+        handleCloseSidebar={jest.fn()}
+        isCollapsed={false}
+      />,
+    );
+    expect(
+      screen.queryByRole("link", { name: "Schedules" }),
+    ).not.toBeInTheDocument();
+    expect(mockUseFindingReports).toHaveBeenLastCalledWith({
+      enabled: true,
+      revalidateOnFocus: false,
+      revalidateOnReconnect: false,
+      revalidateIfStale: false,
+    });
   });
 });

@@ -133,7 +133,7 @@ export function FreeAskComputerActivation() {
         <div className="space-y-3 p-3">
           <div className="flex items-start gap-2">
             <Monitor
-              className="mt-0.5 size-5 shrink-0 text-muted-foreground"
+              className="size-5 shrink-0 text-muted-foreground"
               aria-hidden="true"
             />
             <div className="min-w-0 space-y-1">
@@ -168,7 +168,7 @@ export function FreeAskComputerActivation() {
         <div className="border-t p-3">
           <div className="mb-3 flex items-start gap-2">
             <Cloud
-              className="mt-0.5 size-5 shrink-0 text-muted-foreground"
+              className="size-5 shrink-0 text-muted-foreground"
               aria-hidden="true"
             />
             <div className="min-w-0 space-y-1">

@@ -1,7 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { readUIMessageStream, type UIMessage, type UIMessageChunk } from "ai";
+import type { UIMessage, UIMessageChunk } from "ai";
 
 import { readTriggerRunStream } from "@/lib/chat/trigger-browser-realtime";
 
@@ -85,7 +85,10 @@ export const useSubagentRealtime = ({
 
     void (async () => {
       try {
-        const token = await requestToken(subagentId, abort.signal);
+        const [token, { readUIMessageStream }] = await Promise.all([
+          requestToken(subagentId, abort.signal),
+          import("ai"),
+        ]);
         const chunks = readTriggerRunStream<unknown>(
           token.runId,
           token.streamId,

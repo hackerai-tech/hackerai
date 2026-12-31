@@ -156,6 +156,12 @@
   * {
     @apply border-border outline-ring/50;
   }
+  /* Tailwind's default ring offset is white, which glares on dark surfaces. */
+  *,
+  ::before,
+  ::after {
+    --tw-ring-offset-color: var(--background);
+  }
   body {
     @apply bg-background text-foreground;
   }

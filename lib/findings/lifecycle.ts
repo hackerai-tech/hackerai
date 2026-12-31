@@ -1,27 +1,21 @@
 import { z } from "zod";
+import {
+  FINDING_CLOSURE_CONTEXT_MAX,
+  FINDING_CLOSURE_REASON_LABELS,
+  FINDING_CLOSURE_REASONS,
+  FINDING_STATUSES,
+  type FindingClosureReason,
+  type FindingStatus,
+} from "./lifecycle-constants";
 
-export const FINDING_STATUSES = ["active", "closed"] as const;
-export type FindingStatus = (typeof FINDING_STATUSES)[number];
-
-export const FINDING_CLOSURE_REASONS = [
-  "already_fixed",
-  "wont_fix",
-  "false_positive",
-  "out_of_scope",
-] as const;
-export type FindingClosureReason = (typeof FINDING_CLOSURE_REASONS)[number];
-
-export const FINDING_CLOSURE_REASON_LABELS: Record<
-  FindingClosureReason,
-  string
-> = {
-  already_fixed: "Already fixed",
-  wont_fix: "Won't fix",
-  false_positive: "False positive",
-  out_of_scope: "Out of scope",
+export {
+  FINDING_CLOSURE_CONTEXT_MAX,
+  FINDING_CLOSURE_REASON_LABELS,
+  FINDING_CLOSURE_REASONS,
+  FINDING_STATUSES,
+  type FindingClosureReason,
+  type FindingStatus,
 };
-
-export const FINDING_CLOSURE_CONTEXT_MAX = 4_000;
 
 export const closeFindingInputSchema = z
   .object({

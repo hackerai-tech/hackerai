@@ -836,7 +836,7 @@ const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
             ).map((feature, index) => (
               <li key={index} className="relative">
                 <div className="flex justify-start gap-3.5">
-                  <feature.icon className="h-5 w-5 shrink-0" />
+                  <feature.icon className="mt-0.5 h-5 w-5 shrink-0" />
                   <span className="font-normal">{feature.text}</span>
                 </div>
               </li>

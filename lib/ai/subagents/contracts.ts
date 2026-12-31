@@ -1,4 +1,17 @@
 import { z } from "zod";
+import {
+  SUBAGENT_ACTIVE_STATUSES,
+  SUBAGENT_STATUSES,
+  SUBAGENT_TERMINAL_STATUSES,
+  type SubagentStatus,
+} from "./status-constants";
+
+export {
+  SUBAGENT_ACTIVE_STATUSES,
+  SUBAGENT_STATUSES,
+  SUBAGENT_TERMINAL_STATUSES,
+  type SubagentStatus,
+};
 
 export const SECURITY_TASK_SUBAGENT_PROFILE = "security_task" as const;
 export const SECURITY_VALIDATION_SUBAGENT_PROFILE =
@@ -74,17 +87,7 @@ export type SubagentProgressEventType = z.infer<
   typeof subagentProgressEventTypeSchema
 >;
 
-export const subagentStatusSchema = z.enum([
-  "queued",
-  "running",
-  "finalizing",
-  "completed",
-  "failed",
-  "canceled",
-  "timed_out",
-]);
-
-export type SubagentStatus = z.infer<typeof subagentStatusSchema>;
+export const subagentStatusSchema = z.enum(SUBAGENT_STATUSES);
 
 export const subagentVerdictSchema = z.enum([
   "confirmed",
@@ -516,16 +519,3 @@ export const subagentLifecycleDataSchema = z.object({
 });
 
 export type SubagentLifecycleData = z.infer<typeof subagentLifecycleDataSchema>;
-
-export const SUBAGENT_TERMINAL_STATUSES: ReadonlySet<SubagentStatus> = new Set([
-  "completed",
-  "failed",
-  "canceled",
-  "timed_out",
-]);
-
-export const SUBAGENT_ACTIVE_STATUSES: ReadonlySet<SubagentStatus> = new Set([
-  "queued",
-  "running",
-  "finalizing",
-]);

@@ -1,7 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 
 import { getUserID } from "@/lib/auth/get-user-id";
-import { deleteChatForBackend, getChatById } from "@/lib/db/actions";
+import {
+  deleteChatForBackend,
+  getChatStatusForBackend,
+} from "@/lib/db/actions";
 import { ChatSDKError } from "@/lib/errors";
 import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import {
@@ -30,7 +33,7 @@ export async function DELETE(
     let closedApprovalSession = false;
 
     for (let attempt = 0; attempt < MAX_DELETE_SNAPSHOT_ATTEMPTS; attempt++) {
-      const chat = await getChatById({ id: chatId });
+      const chat = await getChatStatusForBackend({ id: chatId });
       if (!chat) {
         return NextResponse.json(
           {

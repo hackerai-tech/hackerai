@@ -1,6 +1,13 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import {
+  type ComponentType,
+  Suspense,
+  lazy,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   ChevronDown,
   ChevronUp,
@@ -22,7 +29,29 @@ import {
   DialogTrigger,
 } from "@/components/ui/dialog";
 import { isShortcutTargetBlocked } from "@/lib/keyboard-shortcuts";
-import { MemoizedMarkdown } from "../MemoizedMarkdown";
+function PlainQuestionText({ content }: { content: string }) {
+  return (
+    <p dir="auto" className="whitespace-pre-wrap">
+      {content}
+    </p>
+  );
+}
+
+const LazyMemoizedMarkdown = lazy<ComponentType<{ content: string }>>(() =>
+  import("../MemoizedMarkdown")
+    .then((module) => ({
+      default: module.MemoizedMarkdown as ComponentType<{ content: string }>,
+    }))
+    .catch(() => ({ default: PlainQuestionText })),
+);
+
+function QuestionMarkdown({ content }: { content: string }) {
+  return (
+    <Suspense fallback={<PlainQuestionText content={content} />}>
+      <LazyMemoizedMarkdown content={content} />
+    </Suspense>
+  );
+}
 
 export function UserInputQuestionPanel({
   question,
@@ -170,7 +199,7 @@ export function UserInputQuestionPanel({
               className="max-h-24 overflow-hidden [@media(max-height:600px)]:max-h-15"
             >
               <div ref={questionContentRef}>
-                <MemoizedMarkdown content={question.question} />
+                <QuestionMarkdown content={question.question} />
               </div>
             </div>
             {questionOverflows && (
@@ -197,7 +226,7 @@ export function UserInputQuestionPanel({
                     tabIndex={0}
                     className="min-h-0 overflow-y-auto overscroll-contain rounded-sm p-1 break-words text-sm outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   >
-                    <MemoizedMarkdown content={question.question} />
+                    <QuestionMarkdown content={question.question} />
                   </div>
                   <DialogClose asChild>
                     <Button

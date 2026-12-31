@@ -284,6 +284,20 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     )
       return unavailable();
 
+    // Seat changes check who holds a seat and what each seat has already used.
+    if (
+      existing &&
+      subscriptionTierFromPrice(existing.items.data[0]?.price) === "team"
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "This account is already on a Team plan. Change seats in Settings > Members.",
+        },
+        { status: 409 },
+      );
+    }
+
     if (existing?.pending_update || resuming) {
       if (!ultra || !existing?.pending_update) return unavailable();
       const recovery = await resolvePendingUltraUpgrade(

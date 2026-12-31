@@ -45,7 +45,7 @@ jest.mock("@/lib/auth/get-user-id", () => ({
 }));
 
 jest.mock("@/lib/db/actions", () => ({
-  getChatById: mockGetChatById,
+  getChatStatusForBackend: mockGetChatById,
   deleteChatForBackend: mockDeleteChatForBackend,
 }));
 

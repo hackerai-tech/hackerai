@@ -113,19 +113,21 @@ Agent request and confirm its saved response survives reload. Resolve
 configuration failures before continuing. Never use masked configuration values
 as credentials or substitute Production.
 
-Run `pnpm test:changed` for local iteration: it runs Jest tests related to
-uncommitted changes with one worker, plus relevant Node tooling suites outside
-Jest. Tooling selection includes staged, unstaged and untracked paths; unknown
-paths or Git discovery failures run every tooling suite.
-The commit hook retains staged lint/format checks and type checking, then uses
-this focused command. It includes staged, unstaged and untracked files.
-Documentation-only changes may select no Jest tests. Configuration changes,
-dynamic imports, and missing dependency links can escape automatic selection, so
-this is a feedback shortcut, not full acceptance. PR CI compares committed
-changes against the PR base, runs related frontend tests or the full suite for
-shared runtime changes, and falls back to all checks for unknown paths or missing
-history. Main and nightly CI run all checks with coverage, except that a main push
-runs CodeQL only for the languages it changed. The required `CI` gate
+Use `pnpm test:changed` for related Jest tests (one worker) and selected Node
+tooling suites. The tooling runner checks staged, unstaged and untracked paths.
+Unknown paths or Git errors select all tooling suites. The commit hook runs
+staged lint and formatting, type checking and focused tests with Jest set to
+stop on the first failure.
+
+Docs may select no Jest tests. Run affected suites explicitly if configuration,
+dynamic imports or missing dependency links could hide a change. For full runs,
+`pnpm test` runs Jest only and `pnpm test:tooling` runs all Node tooling suites.
+Local checks alone cannot establish acceptance.
+
+PR CI compares committed changes against the PR base. It runs related frontend
+tests or the full suite for shared runtime changes. Unknown paths or missing
+history trigger all checks. Main and nightly CI run all checks with coverage, but
+main runs CodeQL only for changed languages. The required `CI` gate
 rejects failed, cancelled, missing, or unexpectedly skipped jobs, including
 server-side lint. The required `Review and security` status blocks new
 high/critical findings from selected CodeQL scans; inert documentation retains
@@ -133,9 +135,6 @@ intentional skips. CodeRabbit is advisory and is not required by that gate.
 Use the `Update review and security policy` workflow's PR-number input to
 re-evaluate after missing scan evidence becomes available. Automatic events use
 main; a maintainer can manually select a policy revision for a policy update.
-Run an explicit
-affected suite when the dependency graph cannot represent the change. Do not rerun
-the full suite locally for every review correction; use `pnpm test` when a local full run is needed.
 
 Run focused local tests first, with one worker for small suites. The repository
 limits Jest to two workers by default so concurrent worktrees do not each consume

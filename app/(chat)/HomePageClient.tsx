@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import dynamic from "next/dynamic";
 import { useConvexAuth } from "convex/react";
-import { ChatInput } from "../components/ChatInput";
+import { LandingChatInput } from "../components/ChatInput/LandingChatInput";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
 import { usePricingDialog } from "../hooks/usePricingDialog";
@@ -16,7 +16,7 @@ import { useTypingAnimation } from "../hooks/useTypingAnimation";
 import { upsertDraft } from "@/lib/utils/client-storage";
 import Loading from "@/components/ui/loading";
 import { useHasAuthenticatedBefore } from "../hooks/useHasAuthenticatedBefore";
-import { useHasPersistentChatHost } from "../components/ChatLayout";
+import { useHasPersistentChatHost } from "../contexts/PersistentChatHostContext";
 
 const Chat = dynamic(
   () => import("../components/chat").then((module) => module.Chat),
@@ -78,10 +78,6 @@ const UnauthenticatedContent = () => {
     navigateToAuth("/signup", { preferSignInForReturningUser: true });
   };
 
-  const handleStop = () => {
-    // No-op for unauthenticated users
-  };
-
   const animatedTail = useTypingAnimation({
     phrases: LOGIN_TYPING_TAILS,
     enabled: true,
@@ -134,19 +130,9 @@ const UnauthenticatedContent = () => {
 
           {/* Input */}
           <div className="w-full max-w-[800px]">
-            <ChatInput
+            <LandingChatInput
               onSubmit={handleSubmit}
-              onStop={handleStop}
-              onSendNow={() => {}}
-              status="ready"
-              isCentered={true}
-              isNewChat={true}
-              clearDraftOnSubmit={false}
               placeholder={animatedPlaceholder}
-              landingAppearance
-              autoFocus={false}
-              restoreDraftAttachments={false}
-              offlineProtection={false}
             />
           </div>
         </div>

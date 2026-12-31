@@ -1050,9 +1050,11 @@ export const getTeamExtraUsageAdminView = query({
             : 0;
         return {
           userId: m.user_id,
-          monthlyLimitDollars: m.monthly_limit_points
-            ? pointsToDollars(m.monthly_limit_points)
-            : undefined,
+          // A $0 limit blocks the member, so it must not read as "no limit".
+          monthlyLimitDollars:
+            m.monthly_limit_points === undefined
+              ? undefined
+              : pointsToDollars(m.monthly_limit_points),
           monthlySpentDollars: pointsToDollars(spent),
           disabled: m.disabled ?? false,
         };

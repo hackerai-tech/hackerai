@@ -60,8 +60,6 @@ export function ChatInputToolbar({
     setSandboxPreference,
     setSelectedModel,
     subscription,
-    freeAgentActivationStatus,
-    freeAgentGateActive = false,
   } = useGlobalStateCoreCompat();
   const { user } = useAuth();
   const showContextMeter = Boolean(
@@ -74,22 +72,8 @@ export function ChatInputToolbar({
     user &&
     chatModeAccessResolved &&
     !paidAgentOnlyActive &&
-    !freeDesktopAgentOnlyActive &&
-    !freeAgentGateActive,
+    !freeDesktopAgentOnlyActive,
   );
-  // Only the final introductory reply changes a decision, so stay quiet before.
-  const showLastAskReplyHint = Boolean(
-    user &&
-    chatMode === "ask" &&
-    freeAgentActivationStatus?.variant === "test" &&
-    !freeAgentActivationStatus.requiresAgent &&
-    freeAgentActivationStatus.introLimit -
-      freeAgentActivationStatus.completedAskResponses ===
-      1,
-  );
-  // Without a selected computer the gate notice is the setup entry point.
-  const hideSandboxSelector =
-    freeAgentGateActive && sandboxPreference === "e2b";
   const showFreeAskComputerActivation = Boolean(
     chatModeAccessResolved &&
     user &&
@@ -149,7 +133,7 @@ export function ChatInputToolbar({
                 >
                   <AgentPermissionSelector analyticsSurface="chat_input" />
                 </div>
-                {showSandboxSelector && !hideSandboxSelector ? (
+                {showSandboxSelector ? (
                   <div
                     className="hidden min-w-16 max-w-max flex-1 md:block"
                     data-testid="chat-input-desktop-sandbox"
@@ -166,14 +150,6 @@ export function ChatInputToolbar({
             {savedLoginControl}
             {taskNetworkControl}
             {goalControl}
-            {showLastAskReplyHint ? (
-              <span
-                className="ml-auto min-w-0 truncate text-xs text-muted-foreground"
-                data-testid="free-ask-last-reply-hint"
-              >
-                1 free Ask reply left
-              </span>
-            ) : null}
           </>
         )}
       </div>
@@ -200,9 +176,7 @@ export function ChatInputToolbar({
           {...submitStopProps}
           chatMode={chatMode}
           isPaid={subscription !== "free"}
-          useNeutralAgentStyle={
-            freeDesktopAgentOnlyActive || freeAgentGateActive
-          }
+          useNeutralAgentStyle={freeDesktopAgentOnlyActive}
           isOnline={isOnline}
         />
       </div>

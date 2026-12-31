@@ -247,3 +247,21 @@ it("persists the semantic validation version across a save and restoration", asy
   });
   expect((await getForBackend.handler(ctx, args)).batch).toEqual(verified);
 });
+
+it("consumeForBackend short-circuits without reading messages or patching chats when already consumed", async () => {
+  const ctx = context();
+  ctx.rows.chats.next_actions = {
+    messageId: args.messageId,
+    finishedAt: 123,
+    consumed: true,
+  };
+  const queriedTables: string[] = [];
+  const origQuery = ctx.db.query;
+  ctx.db.query = (table: string) => {
+    queriedTables.push(table);
+    return origQuery(table);
+  };
+  expect(await consumeForBackend.handler(ctx, args)).toBe(true);
+  expect(queriedTables).not.toContain("messages");
+  expect(ctx.db.patch).not.toHaveBeenCalled();
+});

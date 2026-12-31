@@ -192,6 +192,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn task_urls_are_one_encoded_chat_segment_on_the_trusted_main_origin() {
         for (main, chat_id, expected) in [
             (
@@ -328,8 +329,8 @@ mod tests {
     #[test]
     fn compiled_acl_gives_task_windows_no_desktop_commands_or_plugins() {
         let app = build_app();
-        let main = window(&app, "main", "http://localhost:3000/");
-        let task = window(&app, "task-acl", "http://localhost:3000/c/chat");
+        let main = window(&app, "main", "https://hackerai.co/");
+        let task = window(&app, "task-acl", "https://hackerai.co/c/chat");
 
         assert_eq!(
             invoke(&main, "desktop_workflow_capabilities", json!({})).unwrap(),
@@ -359,10 +360,11 @@ mod tests {
             let denial = invoke(&task, cmd, body).unwrap_err();
             assert!(denial.contains("not allowed"), "{cmd}: {denial}");
         }
-        assert_eq!(task_urls(&app), ["http://localhost:3000/c/chat"]);
+        assert_eq!(task_urls(&app), ["https://hackerai.co/c/chat"]);
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn main_opens_one_bounded_window_per_chat_on_its_live_origin() {
         let app = build_app();
         let main = window(&app, "main", "http://localhost:3000/c/current?x=1");
@@ -414,6 +416,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(not(debug_assertions), ignore = "needs a trusted localhost page")]
     fn reopening_a_task_ignores_an_existing_message_fragment() {
         let app = build_app();
         let main = window(&app, "main", "http://localhost:3000/c/current");

@@ -11,7 +11,7 @@ import {
   GOAL_CONTROL_GENERATION_CONFLICT,
   type GoalReconciliationStep,
 } from "@/lib/goals/reconciliation-diagnostics";
-import { getChatById } from "@/lib/db/actions";
+import { getChatStatusForBackend } from "@/lib/db/actions";
 import {
   cancelAgentTriggerRun,
   closeAgentApprovalSession,
@@ -133,7 +133,7 @@ export async function POST(req: NextRequest) {
       );
     const body = parsed.data;
     failureStage = "get_chat";
-    const chat = await getChatById({ id: body.chatId });
+    const chat = await getChatStatusForBackend({ id: body.chatId });
     if (!chat || chat.user_id !== userId)
       return Response.json({ message: "Chat unavailable" }, { status: 403 });
     const { action, ...fields } = body;

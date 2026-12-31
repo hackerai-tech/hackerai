@@ -47,7 +47,7 @@ import {
   FINDING_CLOSURE_CONTEXT_MAX,
   FINDING_CLOSURE_REASON_LABELS,
   FINDING_CLOSURE_REASONS,
-} from "@/lib/findings/lifecycle";
+} from "@/lib/findings/lifecycle-constants";
 import type {
   Cvss31Breakdown,
   FindingClosureReason,
@@ -57,7 +57,7 @@ import type {
 } from "@/types/finding";
 import { cn } from "@/lib/utils";
 import { getSourceMessageHref } from "@/lib/findings/source-message";
-import { findingEvidenceLabel } from "@/lib/findings/evidence-status";
+import { findingEvidenceLabel } from "@/lib/findings/evidence-status-constants";
 import {
   findingStatusLabel,
   getFindingDisposition,

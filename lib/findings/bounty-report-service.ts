@@ -1158,13 +1158,16 @@ export async function getBountyReportView({
         row.finding_updated_at,
       )
     : undefined;
+  const sections = sectionsOf(row);
   return {
     success: true as const,
     version: row.version,
     versions: row.versions,
     createdAt: row.created_at,
-    markdown: row.markdown,
-    sections: sectionsOf(row),
+    // Omit the duplicate rendered Markdown (~45-50% of payload) when structured
+    // sections are available; Copy/Download fetch `?format=markdown` on demand.
+    ...(sections === undefined ? { markdown: row.markdown } : {}),
+    sections,
     checks,
     canExport,
     secrets: toSecretViews(row.secrets, keptValues),

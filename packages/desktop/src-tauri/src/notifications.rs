@@ -299,7 +299,8 @@ mod tests {
     fn trusts_only_allowed_origins() {
         for (url, trusted) in [
             ("https://hackerai.co/c/x", true),
-            ("http://localhost:3000/", true),
+            // Only debug builds load a locally served site.
+            ("http://localhost:3000/", cfg!(debug_assertions)),
             ("http://hackerai.co/", false),
             ("https://hackerai.co.evil.test/", false),
             ("tauri://localhost/", false),

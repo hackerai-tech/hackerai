@@ -85,6 +85,46 @@ const rejection = (observation: string) => ({
 });
 
 describe("service registration boundary", () => {
+  it("accepts only dedicated signed incident calls and never a generic, legacy or cross-module credential", async () => {
+    const key = "b3".repeat(32);
+    const name = "abuseResponse:plan";
+    const actor = "service:abuse-response";
+    const handler = jest.fn(async () => null);
+    const registered = (query as any)({
+      args: { serviceKey: v.string(), actor: v.string() },
+      returns: v.null(),
+      handler,
+    });
+    const call = async (fn: string, serviceKey: string, identity = actor) => {
+      const args = await signServiceArgs(
+        { deployment, name: fn, type: "query" },
+        { serviceKey, actor: identity },
+      );
+      return registered.handler(context(fn, "query"), args);
+    };
+    const prior = { ...process.env };
+    try {
+      delete process.env.CONVEX_ABUSE_RESPONSE_KEY;
+      await expect(call(name, key)).rejects.toThrow(unauthorized);
+      process.env.CONVEX_ABUSE_RESPONSE_KEY = key;
+      process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL = String(Date.now() + 60000);
+      await expect(call(name, key)).resolves.toBeNull();
+      await expect(call(name, secret)).rejects.toThrow(unauthorized);
+      await expect(call(name, key, "operator")).rejects.toThrow(unauthorized);
+      await expect(call("abuseCases:read", key)).rejects.toThrow(unauthorized);
+      await expect(call("abuseResponse:other", key)).rejects.toThrow(
+        unauthorized,
+      );
+      await expect(
+        registered.handler(context(name, "query"), { serviceKey: key, actor }),
+      ).rejects.toThrow(unauthorized);
+      process.env.CONVEX_SERVICE_ROLE_KEY = key;
+      await expect(call(name, key)).rejects.toThrow(unauthorized);
+      expect(handler).toHaveBeenCalledTimes(1);
+    } finally {
+      process.env = prior;
+    }
+  });
   it.each([
     [query, "query"],
     [mutation, "mutation"],

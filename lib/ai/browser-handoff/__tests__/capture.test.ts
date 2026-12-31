@@ -7565,3 +7565,81 @@ it.each<[number, string | undefined]>([
     );
   },
 );
+
+/** That multi-held packet with three held, some of them (one unless overridden) kept. */
+const keptPacket = (override: Record<string, unknown> = {}) =>
+  multiHeldPacket({ q1: [1, 0, 3], mk: 1, ...override });
+
+it.each([
+  [1, 3],
+  [2, 3],
+  [1, 4],
+  [2, 4],
+  [3, 4],
+])(
+  "projects kept count %i of %i held beside the some overlap",
+  async (mk, held) => {
+    const { context } = await observeCompletedOpen(
+      keptPacket({ q1: [1, 0, held], mk }),
+    );
+    const { capture_multiheld_preconnect_kept_v1: projected, ...rest } =
+      context;
+    expect(projected).toBe(mk);
+    // Otherwise the same context as an older helper's packet, which has no kept count.
+    expect(rest).toEqual(
+      (
+        await observeCompletedOpen(
+          keptPacket({ q1: [1, 0, held], mk: undefined }),
+        )
+      ).context,
+    );
+    expect(rest).toMatchObject({
+      capture_multiheld_preconnect_overlap_v1: "some",
+      capture_daemon_socket_held_count: held,
+    });
+  },
+);
+
+it.each<[string, Record<string, unknown>]>([
+  ...[0, 3, 4, -1, 1.5, "1", true, [1], null, {}].map(
+    (mk) =>
+      [`the malformed count ${JSON.stringify(mk)}`, { mk }] as [
+        string,
+        Record<string, unknown>,
+      ],
+  ),
+  ["all four held counted as some", { q1: [1, 0, 4], mk: 4 }],
+  ["two held, where some already means one", { q1: [1, 0, 2] }],
+  ["five held", { q1: [1, 0, 5] }],
+  ["one pending", { q1: [1, 1, 3] }],
+  ["no overlap code", { m: undefined }],
+  ["the none overlap", { m: 1 }],
+  ["the all overlap", { m: 3 }],
+  ["a malformed overlap code", { m: "2" }],
+  ["a contradictory live-other code", { g: 1 }],
+])(
+  "omits the kept count and keeps every other field for %s",
+  async (_case, override) => {
+    const { context } = await observeCompletedOpen(keptPacket(override));
+    expect(context).not.toHaveProperty("capture_multiheld_preconnect_kept_v1");
+    expect(context).toEqual(
+      (await observeCompletedOpen(keptPacket({ ...override, mk: undefined })))
+        .context,
+    );
+  },
+);
+
+it.each<[number, number | undefined]>([
+  [544, 1],
+  [545, undefined],
+])(
+  "applies the UTF-8 byte cap to the kept count in a %i-byte packet",
+  async (bytes, kept) => {
+    const padding = bytes - Buffer.byteLength(keptPacket({ pad: "é" }));
+    const packet = keptPacket({ pad: "é" + " ".repeat(padding) });
+    expect(Buffer.byteLength(packet)).toBe(bytes);
+    const { context } = await observeCompletedOpen(packet);
+    expect(context.capture_multiheld_preconnect_kept_v1).toBe(kept);
+    expect(context.capture_daemon_socket_held_count).toBe(3);
+  },
+);

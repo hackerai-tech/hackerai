@@ -1,5 +1,5 @@
 import type { FindingDetailRecord } from "@/types/finding";
-import { findingEvidenceLabel } from "./evidence-status";
+import { findingEvidenceLabel } from "./evidence-status-constants";
 import { renderFindingMarkdown, type FindingCheckTextFormat } from "./markdown";
 import { getSourceMessageHref } from "./source-message";
 

@@ -1,4 +1,5 @@
 import { ConvexError, getDocumentSize, v } from "convex/values";
+import { DEEPSEEK_1214_SLUG } from "../lib/experiments/paid-deepseek-1017";
 import type { Doc } from "./_generated/dataModel";
 import {
   mutation,
@@ -33,6 +34,12 @@ const MIN_COMPARISON_GROUPS = 2;
 const MAX_COMPARISON_GROUPS = 4;
 const MIN_USERS_PER_COMPARISON_GROUP = 3;
 const SHA_256_PATTERN = /^[a-f0-9]{64}$/;
+
+// Older Trigger workers can still finish runs during a rolling deployment.
+const researchModelValidator = v.union(
+  v.literal(DEEPSEEK_1214_SLUG),
+  v.literal("x-ai/grok-4.6"),
+);
 
 const researchChatValidator = v.object({
   chatId: v.string(),
@@ -140,7 +147,7 @@ export const createRun = mutation({
       }),
     ),
     maxChatsPerUser: v.number(),
-    model: v.literal("x-ai/grok-4.6"),
+    model: researchModelValidator,
     reasoningEnabled: v.literal(true),
     reasoningEffort: v.literal("low"),
   },
@@ -607,7 +614,7 @@ export const saveUserProfile = mutation({
     pseudonym: v.string(),
     profile: researchUserProfileValidator,
     coverage: researchCoverageValidator,
-    model: v.literal("x-ai/grok-4.6"),
+    model: researchModelValidator,
     promptVersion: v.string(),
     ...usageFields,
   },
@@ -695,7 +702,7 @@ export const completeRun = mutation({
     serviceKey: v.string(),
     analysisId: v.string(),
     report: researchCohortReportValidator,
-    model: v.literal("x-ai/grok-4.6"),
+    model: researchModelValidator,
     promptVersion: v.string(),
     ...usageFields,
   },

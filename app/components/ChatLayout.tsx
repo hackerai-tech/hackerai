@@ -1,13 +1,6 @@
 "use client";
 
-import {
-  createContext,
-  useContext,
-  useEffect,
-  useRef,
-  useState,
-  useCallback,
-} from "react";
+import { useEffect, useRef, useState, useCallback } from "react";
 import dynamic from "next/dynamic";
 import { usePathname } from "next/navigation";
 import Loading from "@/components/ui/loading";
@@ -40,10 +33,12 @@ import {
   onOpenSettingsDialog,
 } from "@/lib/utils/settings-dialog";
 
-const PersistentChatHostContext = createContext(false);
+import {
+  PersistentChatHostContext,
+  useHasPersistentChatHost,
+} from "../contexts/PersistentChatHostContext";
 
-export const useHasPersistentChatHost = () =>
-  useContext(PersistentChatHostContext);
+export { useHasPersistentChatHost };
 
 const PersistentChat = dynamic(
   () => import("./chat").then((module) => module.Chat),

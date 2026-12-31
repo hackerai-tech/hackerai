@@ -48,6 +48,12 @@ async function completedChat(
   // Skip the possibly large newest message when it cannot change the result.
   if (onlyIfSaved && chat.next_actions?.messageId !== args.messageId)
     return null;
+  if (
+    allowPendingAssistant &&
+    chat.next_actions?.messageId === args.messageId &&
+    chat.next_actions.consumed === true
+  )
+    return chat;
   const latest = await ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
@@ -142,6 +148,12 @@ export const consumeForBackend = mutation({
   handler: async (ctx, args) => {
     const chat = await completedChat(ctx, args, true);
     if (!chat) return false;
+    if (
+      chat.next_actions?.messageId === args.messageId &&
+      chat.next_actions.consumed === true
+    ) {
+      return true;
+    }
     // Also fence an in-flight generation: a late save cannot revive dismissal.
     await ctx.db.patch(chat._id, {
       next_actions: {

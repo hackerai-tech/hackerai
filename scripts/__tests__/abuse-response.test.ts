@@ -96,6 +96,35 @@ test.each([
   },
 );
 
+test("a service operation needs its own credential and cannot assert a human identity", async () => {
+  const cli = ["status", "--service-operator", "--expect-convex-url", URL];
+  const dedicated = "a9".repeat(32);
+  const dedicatedEnv = {
+    NEXT_PUBLIC_CONVEX_URL: URL,
+    CONVEX_ABUSE_RESPONSE_KEY: dedicated,
+  };
+  const h = setup({ reference });
+  h.convex.query.mockResolvedValue(null);
+  expect(await main(cli, env, h.io, h.factories)).toBe(1);
+  expect(h.io.readInput).not.toHaveBeenCalled();
+  expect(await main(cli, dedicatedEnv, h.io, h.factories)).toBe(0);
+  expect(h.convex.query).toHaveBeenCalledWith(expect.anything(), {
+    actor: "service:abuse-response",
+    reference,
+    serviceKey: dedicated,
+  });
+  expect(h.out.join("")).not.toContain(dedicated);
+  for (const fields of [
+    { operator: "operator" },
+    { review: { reviewer: "reviewer" } },
+  ]) {
+    const forged = setup({ reference, ...fields });
+    expect(await main(cli, dedicatedEnv, forged.io, forged.factories)).toBe(1);
+    expect(forged.convex.query).not.toHaveBeenCalled();
+    expect(forged.err.join("")).not.toContain(dedicated);
+  }
+});
+
 test("Trigger commands use the strict adapters with the asserted environment's credentials", async () => {
   const { io, factories, err } = setup();
   await main(

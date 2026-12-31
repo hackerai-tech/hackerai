@@ -27,6 +27,7 @@ import {
   enforceRegionalSubscriptionFirst,
   subscriptionFirstCountryFromRequest,
 } from "@/lib/experiments/regional-subscription-first.server";
+import { ensureTeamSeat } from "@/lib/billing/team-seat-admission";
 import { NextRequest, NextResponse } from "next/server";
 import { ConvexError } from "convex/values";
 import { tasks, sessions } from "@trigger.dev/sdk";
@@ -797,6 +798,11 @@ export const createAgentTriggerPost = ({
         surface: "agent",
       });
       guardBoundary = undefined;
+      if (subscription === "team" && organizationId) {
+        guardBoundary = "account_access_gate";
+        await ensureTeamSeat(userId, organizationId);
+        guardBoundary = undefined;
+      }
       const userLocation = geolocation(req);
       const { triggerRegion: requestTriggerRegion, requestRegionClass } =
         getRegionalExecutionContextForVercelRequest(req, userLocation);

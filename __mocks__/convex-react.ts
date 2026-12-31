@@ -5,14 +5,27 @@ const mockAction = jest.fn().mockResolvedValue(undefined);
 export const useMutation = () => mockMutation;
 
 let mockQueryResult: unknown = undefined;
+let mockQueriesResolver:
+  ((queries: Record<string, unknown>) => Record<string, unknown>) | null = null;
 
 export const setMockQueryResult = (next: unknown): void => {
   mockQueryResult = next;
 };
 
+export const setMockQueriesResolver = (
+  resolver:
+    ((queries: Record<string, unknown>) => Record<string, unknown>) | null,
+): void => {
+  mockQueriesResolver = resolver;
+};
+
 export const useQuery = () => mockQueryResult;
 export const useQueries = (queries: Record<string, unknown>) =>
-  Object.fromEntries(Object.keys(queries).map((key) => [key, mockQueryResult]));
+  mockQueriesResolver
+    ? mockQueriesResolver(queries)
+    : Object.fromEntries(
+        Object.keys(queries).map((key) => [key, mockQueryResult]),
+      );
 
 export const useAction = () => mockAction;
 
@@ -54,6 +67,7 @@ export const setMockPaginatedQueryResult = (next: unknown): void => {
 
 export const resetMockConvexQueries = (): void => {
   mockQueryResult = undefined;
+  mockQueriesResolver = null;
   mockPaginatedResult = stablePaginatedResult;
 };
 
