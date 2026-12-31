@@ -1,5 +1,10 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
+import type { UIMessage } from "ai";
 import type { Id } from "../_generated/dataModel";
+import {
+  projectRetainedTailFromMessages,
+  selectRetainedTailForSummarization,
+} from "../../lib/chat/summarization/retained-tail";
 
 jest.mock("../lib/evidenceHolds", () => ({
   evidenceHoldLookup: () => async () => null,
@@ -373,6 +378,168 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
     });
 
     expect(mockCtx.db.insert).not.toHaveBeenCalled();
+    expect(mockCtx.db.patch).not.toHaveBeenCalled();
+  });
+
+  it("reloads a partial tail through projectRetainedTailFromMessages, compacts again, and stores original-message coordinates", async () => {
+    const rawParts: UIMessage["parts"] = [];
+    for (let i = 0; i < 40; i++) {
+      if (i % 5 === 0) {
+        rawParts.push({
+          type: "reasoning",
+          text: `internal thought ${i}`,
+        } as any);
+      } else if (i % 5 === 1) {
+        rawParts.push({ type: "step-start" } as any);
+      } else {
+        rawParts.push({
+          type: "tool-run_terminal_cmd",
+          toolCallId: `call-${i}`,
+          state: "output-available",
+          input: { command: `cmd-${i}` },
+          output: `marker-${i} ` + "payload-word ".repeat(35),
+        } as any);
+      }
+    }
+    const rawMessage: UIMessage = {
+      id: "msg-5",
+      role: "assistant",
+      parts: rawParts,
+    };
+
+    // First compaction splits deep into the 40-part message (start_part_index >= 30).
+    const firstCompaction = selectRetainedTailForSummarization([rawMessage], {
+      budgetTokens: 450,
+      preserveStepStarts: true,
+    });
+    expect(firstCompaction.cutoffMessageId).toBe("msg-5");
+    expect(firstCompaction.retainedTail?.start_message_id).toBe("msg-5");
+    const firstStart = firstCompaction.retainedTail!.start_part_index;
+    expect(firstStart).toBeGreaterThanOrEqual(25);
+
+    // Reload from the raw stored Convex message through projectRetainedTailFromMessages.
+    const reloadedTail = projectRetainedTailFromMessages(
+      [rawMessage],
+      firstCompaction.retainedTail!,
+      { preserveStepStarts: true },
+    );
+    expect(reloadedTail).toHaveLength(1);
+    expect(reloadedTail[0].parts.length).toBeLessThan(firstStart);
+
+    // Second compaction on the reloaded shorter slice must still report an
+    // original-message coordinate strictly greater than firstStart.
+    const secondCompaction = selectRetainedTailForSummarization(reloadedTail, {
+      budgetTokens: 180,
+      preserveStepStarts: true,
+    });
+    expect(secondCompaction.cutoffMessageId).toBe("msg-5");
+    expect(secondCompaction.retainedTail?.start_message_id).toBe("msg-5");
+    const secondStart = secondCompaction.retainedTail!.start_part_index;
+    expect(secondStart).toBeGreaterThan(firstStart);
+    expect(secondStart).toBeLessThan(rawParts.length);
+
+    // Persisting the second compaction over the first succeeds in saveLatestSummary.
+    setupMockDb(
+      { "msg-5": { _creationTime: 5_000, chat_id: CHAT_ID } },
+      makeSummaryDoc({
+        retained_tail: firstCompaction.retainedTail,
+      }),
+    );
+    const { saveLatestSummary } = await import("../chats");
+    await saveLatestSummary.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      chatId: CHAT_ID,
+      summaryText: "second deeper summary",
+      summaryUpToMessageId: "msg-5",
+      metadata: { retainedTail: secondCompaction.retainedTail as any },
+    });
+    expect(mockCtx.db.insert).toHaveBeenCalledWith(
+      "chat_summaries",
+      expect.objectContaining({
+        summary_up_to_message_id: "msg-5",
+        retained_tail: expect.objectContaining({
+          start_message_id: "msg-5",
+          start_part_index: secondStart,
+        }),
+      }),
+    );
+
+    // Reloading again from the raw Convex message yields the exact tail from
+    // secondStart onward without replaying parts summarized by compaction 2.
+    const secondReload = projectRetainedTailFromMessages(
+      [rawMessage],
+      secondCompaction.retainedTail!,
+      { preserveStepStarts: true },
+    );
+    const secondReloadJson = JSON.stringify(secondReload);
+    expect(secondReloadJson).toContain(`marker-${secondStart}`);
+    expect(secondReloadJson).not.toContain(`marker-${firstStart}`);
+  });
+
+  it("rejects late transcript attachment from an earlier same-cutoff summary version", async () => {
+    const newerSummary = makeSummaryDoc({
+      summary_text: "Summary B covering parts 0..35",
+      retained_tail: makeRetainedTail({
+        start_message_id: "msg-5",
+        start_part_index: 36,
+      }),
+    });
+    setupMockDb(
+      { "msg-5": { _creationTime: 5_000, chat_id: CHAT_ID } },
+      newerSummary,
+    );
+
+    const { attachLatestSummaryTranscript } = await import("../chats");
+
+    // Late transcript from Summary A (same cutoff msg-5, older summary text)
+    // must be rejected so it cannot overwrite Summary B's text.
+    const staleAttach = await attachLatestSummaryTranscript.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      chatId: CHAT_ID,
+      summaryUpToMessageId: "msg-5",
+      summaryText:
+        "Summary A covering parts 0..29\n\nFull transcript saved to: /tmp/a.json",
+      transcriptPath: "/tmp/a.json",
+    });
+    expect(staleAttach).toBe(false);
+    expect(mockCtx.db.patch).not.toHaveBeenCalled();
+
+    // Matching Summary B transcript succeeds once.
+    const validAttach = await attachLatestSummaryTranscript.handler(mockCtx, {
+      serviceKey: SERVICE_KEY,
+      chatId: CHAT_ID,
+      summaryUpToMessageId: "msg-5",
+      summaryText:
+        "Summary B covering parts 0..35\n\nFull transcript saved to: /tmp/b.json",
+      transcriptPath: "/tmp/b.json",
+    });
+    expect(validAttach).toBe(true);
+    expect(mockCtx.db.patch).toHaveBeenCalledWith(SUMMARY_DOC_ID, {
+      summary_text:
+        "Summary B covering parts 0..35\n\nFull transcript saved to: /tmp/b.json",
+      transcript_path: "/tmp/b.json",
+    });
+
+    // Once transcript_path is already set, another attachment is rejected.
+    mockCtx.db.patch.mockClear();
+    mockCtx.db.get.mockResolvedValue({
+      ...newerSummary,
+      summary_text:
+        "Summary B covering parts 0..35\n\nFull transcript saved to: /tmp/b.json",
+      transcript_path: "/tmp/b.json",
+    });
+    const duplicateAttach = await attachLatestSummaryTranscript.handler(
+      mockCtx,
+      {
+        serviceKey: SERVICE_KEY,
+        chatId: CHAT_ID,
+        summaryUpToMessageId: "msg-5",
+        summaryText:
+          "Summary B covering parts 0..35\n\nFull transcript saved to: /tmp/b.json",
+        transcriptPath: "/tmp/other.json",
+      },
+    );
+    expect(duplicateAttach).toBe(false);
     expect(mockCtx.db.patch).not.toHaveBeenCalled();
   });
 });

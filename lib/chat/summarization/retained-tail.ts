@@ -27,6 +27,30 @@ export interface RetainedTailSelection {
   cutoffMessageId: string | null;
 }
 
+type RetainedTailInternalMetadata = {
+  hackeraiRetainedTailProjection?: boolean;
+  hackeraiOriginalPartIndices?: number[];
+};
+
+const getOriginalPartIndices = (message: UIMessage): number[] | undefined => {
+  const indices = (message.metadata as RetainedTailInternalMetadata | undefined)
+    ?.hackeraiOriginalPartIndices;
+  return Array.isArray(indices) && indices.length === message.parts.length
+    ? indices
+    : undefined;
+};
+
+const withOriginalPartIndices = (
+  message: UIMessage,
+  originalPartIndices: number[],
+): UIMessage => ({
+  ...message,
+  metadata: {
+    ...(message.metadata as Record<string, unknown> | undefined),
+    hackeraiOriginalPartIndices: originalPartIndices,
+  },
+});
+
 /** Marks in-memory tail projections; this is not persisted summary metadata. */
 const markRetainedTailProjection = (message: UIMessage): UIMessage =>
   message.role === "user"
@@ -40,7 +64,7 @@ const markRetainedTailProjection = (message: UIMessage): UIMessage =>
     : message;
 
 export const isRetainedTailProjection = (message: UIMessage): boolean =>
-  (message.metadata as Record<string, unknown> | undefined)
+  (message.metadata as RetainedTailInternalMetadata | undefined)
     ?.hackeraiRetainedTailProjection === true;
 
 type FileTokens = Record<Id<"files">, number>;
@@ -58,6 +82,7 @@ type TailProjection = {
   projectedPartCount: number;
   startMessageIndex: number | null;
   startPartIndex: number;
+  originalStartPartIndex: number;
 };
 
 const RETAINED_TAIL_OMITTED_PART_TYPES = new Set([
@@ -179,6 +204,7 @@ const projectNewestTail = (
   let projectedPartCount = 0;
   let startMessageIndex: number | null = null;
   let startPartIndex = 0;
+  let originalStartPartIndex = 0;
   const reversedTail: UIMessage[] = [];
 
   for (
@@ -191,14 +217,21 @@ const projectNewestTail = (
     const message = messages[messageIndex];
     const parts = message.parts;
     if (parts.length === 0) continue;
+    const sourceOriginalIndices = getOriginalPartIndices(message);
+    const originalIndexOf = (partIndex: number): number =>
+      sourceOriginalIndices ? sourceOriginalIndices[partIndex] : partIndex;
 
     // Single backward pass: avoids Pass-1 JSON.stringify + BPE tokenization
     // of older dropped parts and avoids re-tokenizing kept tail parts.
     const reversedKept: UIMessage["parts"] = [];
+    const reversedOriginalIndices: number[] = [];
     // Buffer step-start markers and emit one only when an older useful part is
     // retained before it, preserving internal step boundaries without leaking
     // leading or trailing markers.
-    let pendingStepStart: UIMessage["parts"][number] | null = null;
+    let pendingStepStart: {
+      part: UIMessage["parts"][number];
+      originalIndex: number;
+    } | null = null;
     let keptUsefulCount = 0;
     let keptTokens = 0;
     let partialStartPartIndex: number | null = null;
@@ -209,10 +242,12 @@ const projectNewestTail = (
       partIndex: number,
     ) => {
       if (pendingStepStart) {
-        reversedKept.push(pendingStepStart);
+        reversedKept.push(pendingStepStart.part);
+        reversedOriginalIndices.push(pendingStepStart.originalIndex);
         pendingStepStart = null;
       }
       reversedKept.push(keptPart);
+      reversedOriginalIndices.push(originalIndexOf(partIndex));
       keptUsefulCount++;
       partialStartPartIndex = partIndex;
     };
@@ -224,7 +259,10 @@ const projectNewestTail = (
       // the SDK, but internal boundaries between retained parts must survive.
       if (preserveStepStarts && part?.type === "step-start") {
         if (reversedKept.length > 0 && pendingStepStart === null) {
-          pendingStepStart = part;
+          pendingStepStart = {
+            part,
+            originalIndex: originalIndexOf(partIndex),
+          };
         }
         continue;
       }
@@ -268,25 +306,40 @@ const projectNewestTail = (
         continue;
       }
       const wholeParts = reversedKept.reverse();
-      reversedTail.push({ ...message, parts: wholeParts });
+      const wholeOriginalIndices = reversedOriginalIndices.reverse();
+      const projectedWhole =
+        sourceOriginalIndices !== undefined
+          ? withOriginalPartIndices(
+              { ...message, parts: wholeParts },
+              wholeOriginalIndices,
+            )
+          : { ...message, parts: wholeParts };
+      reversedTail.push(projectedWhole);
       retainedTokens += keptTokens;
       retainedPartCount += keptUsefulCount;
       startMessageIndex = messageIndex;
       startPartIndex = 0;
+      originalStartPartIndex =
+        sourceOriginalIndices !== undefined ? wholeOriginalIndices[0] : 0;
       continue;
     }
 
     if (reversedKept.length > 0 && partialStartPartIndex !== null) {
-      reversedTail.push(
-        markRetainedTailProjection({
-          ...message,
-          parts: reversedKept.reverse(),
-        }),
-      );
+      const partialParts = reversedKept.reverse();
+      const partialOriginalIndices = reversedOriginalIndices.reverse();
+      const projectedPartial =
+        sourceOriginalIndices !== undefined
+          ? withOriginalPartIndices(
+              { ...message, parts: partialParts },
+              partialOriginalIndices,
+            )
+          : { ...message, parts: partialParts };
+      reversedTail.push(markRetainedTailProjection(projectedPartial));
       retainedTokens += keptTokens;
       retainedPartCount += keptUsefulCount;
       startMessageIndex = messageIndex;
       startPartIndex = partialStartPartIndex;
+      originalStartPartIndex = originalIndexOf(partialStartPartIndex);
     }
     break;
   }
@@ -298,6 +351,7 @@ const projectNewestTail = (
     projectedPartCount,
     startMessageIndex,
     startPartIndex,
+    originalStartPartIndex,
   };
 };
 
@@ -330,7 +384,7 @@ const buildMetadata = (
 
   return {
     start_message_id: sourceMessages[tail.startMessageIndex].id,
-    start_part_index: tail.startPartIndex,
+    start_part_index: tail.originalStartPartIndex,
     budget_tokens: Math.floor(budgetTokens),
     retained_tokens: tail.retainedTokens,
     retained_message_count: tail.messages.length,
@@ -436,10 +490,20 @@ export const projectRetainedTailFromMessages = (
     0,
     Math.min(retainedTail.start_part_index, firstMessage.parts.length),
   );
-  const retainedFirstMessage = {
-    ...firstMessage,
-    parts: firstMessage.parts.slice(startPartIndex),
-  };
+  const firstSourceIndices = getOriginalPartIndices(firstMessage);
+  const slicedParts = firstMessage.parts.slice(startPartIndex);
+  const slicedOriginalIndices = slicedParts.map((_, offset) =>
+    firstSourceIndices
+      ? firstSourceIndices[startPartIndex + offset]
+      : startPartIndex + offset,
+  );
+  const retainedFirstMessage = withOriginalPartIndices(
+    {
+      ...firstMessage,
+      parts: slicedParts,
+    },
+    slicedOriginalIndices,
+  );
   const candidates = [
     startPartIndex > 0
       ? markRetainedTailProjection(retainedFirstMessage)

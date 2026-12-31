@@ -3110,7 +3110,10 @@ export const attachLatestSummaryTranscript = mutation({
     const summary = await ctx.db.get(chat.latest_summary_id);
     if (
       !summary ||
-      summary.summary_up_to_message_id !== args.summaryUpToMessageId
+      summary.summary_up_to_message_id !== args.summaryUpToMessageId ||
+      summary.transcript_path !== undefined ||
+      summary.summary_text.length === 0 ||
+      !args.summaryText.startsWith(summary.summary_text)
     ) {
       return false;
     }

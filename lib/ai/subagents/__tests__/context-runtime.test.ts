@@ -690,4 +690,66 @@ describe("subagent model context at the SDK boundary", () => {
     expect(prompts[1]).not.toContain("OLD-PAYLOAD-0");
     expect(prompts[1]).toContain("FRESH-LOOKUP-RESULT");
   });
+
+  it("reuses prepared pruning and copies checkpoint IDs when no handoff notes are injected", async () => {
+    const summary = summaryModel(structuredSummary("UNUSED"), {
+      input: 1,
+      output: 1,
+    });
+    mockSummaryModels.set(PRIMARY_SUMMARY_MODEL, summary);
+    const objective = user(
+      "OBJECTIVE: enumerate endpoints without handoff notes",
+    );
+    const oldChunk = "endpoint-scan-line-value ".repeat(7_000);
+    // ~25k tokens each: RECENT-1 + RECENT-2 exceed the 40k protection window so
+    // old-0..7 are pruned on step 1; on step 2 a fresh ~25k tool result pushes
+    // RECENT-1 past the 40k window, yet its ~25k savings stays below the 40k
+    // PRUNE_BATCH_SAVINGS threshold ONLY if step 1 copied old-0..7 into
+    // modelPruneCheckpoint.prunedToolCallIds via the reuse branch.
+    const mediumChunk = "medium-endpoint-line-value ".repeat(5_000);
+    const history: ModelMessage[] = [objective];
+    for (let i = 0; i < 8; i++) {
+      history.push(...toolPair(`old-${i}`, `OLD-PAYLOAD-${i} ${oldChunk}`));
+    }
+    history.push(...toolPair("recent-1", `RECENT-1 ${mediumChunk}`));
+    history.push(...toolPair("recent-2", `RECENT-2 ${mediumChunk}`));
+
+    const { context, usageTracker } = createHarness({
+      history,
+      pinned: [objective],
+    });
+    const { model } = scriptedModel(["text"]);
+    const step1 = await context.prepareStep({
+      rawMessages: history,
+      languageModel: model,
+      modelId: "deepseek/deepseek-v4-flash",
+      system: SYSTEM,
+      tools,
+      getHandoffNotes: async () => [],
+    });
+    const step1Text = JSON.stringify(step1);
+    expect(step1Text).not.toContain("OLD-PAYLOAD-0");
+    expect(step1Text).toContain("RECENT-1");
+    expect(step1Text).toContain("RECENT-2");
+
+    const step2Raw = [
+      ...history,
+      ...toolPair("fresh-3", `FRESH-3 ${mediumChunk}`),
+    ];
+    const step2 = await context.prepareStep({
+      rawMessages: step2Raw,
+      languageModel: model,
+      modelId: "deepseek/deepseek-v4-flash",
+      system: SYSTEM,
+      tools,
+      getHandoffNotes: async () => [],
+    });
+    const step2Text = JSON.stringify(step2);
+    expect(summary.doGenerateCalls).toHaveLength(0);
+    expect(usageTracker.summarizationInputTokens).toBe(0);
+    expect(step2Text).not.toContain("OLD-PAYLOAD-0");
+    expect(step2Text).toContain("RECENT-1");
+    expect(step2Text).toContain("RECENT-2");
+    expect(step2Text).toContain("FRESH-3");
+  });
 });
