@@ -198,7 +198,7 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
     api.userCustomization.getUserCustomization,
     shouldLoadExtraUsage ? {} : "skip",
   );
-  const { data: teamExtraUsage } = useSWR(
+  const { data: teamExtraUsage, error: teamExtraUsageError } = useSWR(
     isTeam && usageVisible && user && !authLoading
       ? ([
           TEAM_EXTRA_USAGE_STATUS_SWR_KEY,
@@ -208,12 +208,22 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
         ] as const)
       : null,
     fetchTeamExtraUsageStatus,
+    // Reopening the menu quickly must still load the current team balance.
+    { dedupingInterval: 0 },
   );
+  const teamExtraUsageNotice = !isTeam
+    ? null
+    : !teamExtraUsage
+      ? teamExtraUsageError
+        ? "Unable to load"
+        : "Loading..."
+      : teamExtraUsage.enabled && teamExtraUsage.memberDisabled
+        ? "Paused"
+        : null;
   const hasMemberLimit = teamExtraUsage?.memberMonthlyLimitDollars != null;
   const extraUsage = isTeam
     ? {
         enabled: teamExtraUsage?.enabled ?? false,
-        paused: teamExtraUsage?.memberDisabled ?? false,
         balanceLabel: "Team balance",
         balanceDollars: teamExtraUsage?.balanceDollars ?? 0,
         spentLabel: hasMemberLimit ? "Your share" : "This month",
@@ -227,7 +237,6 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
       }
     : {
         enabled: userCustomization?.extra_usage_enabled ?? false,
-        paused: false,
         balanceLabel: "Extra balance",
         balanceDollars: extraUsageSettings?.balanceDollars ?? 0,
         spentLabel: "This month",
@@ -500,13 +509,13 @@ const SidebarUserNav = ({ isCollapsed = false }: { isCollapsed?: boolean }) => {
                           )}
                         </div>
                       </div>
-                      {extraUsage.enabled && extraUsage.paused && (
+                      {teamExtraUsageNotice && (
                         <div className="flex items-center justify-between py-1.5 text-sm text-muted-foreground">
                           <span>Team extra usage</span>
-                          <span>Paused</span>
+                          <span>{teamExtraUsageNotice}</span>
                         </div>
                       )}
-                      {extraUsage.enabled && !extraUsage.paused && (
+                      {extraUsage.enabled && !teamExtraUsageNotice && (
                         <>
                           <div className="flex items-center justify-between py-1.5 text-sm">
                             <span className="text-muted-foreground">

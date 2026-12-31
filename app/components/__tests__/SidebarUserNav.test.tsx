@@ -204,7 +204,7 @@ describe("SidebarUserNav usage", () => {
     monthlyBudgetUsd: 25,
   });
   const nav = () => (
-    <SWRConfig value={{ provider: () => new Map(), dedupingInterval: 0 }}>
+    <SWRConfig value={{ provider: () => new Map() }}>
       <SidebarUserNav />
     </SWRConfig>
   );
@@ -316,6 +316,42 @@ describe("SidebarUserNav usage", () => {
       expect(screen.getByText("$120.00 spent")).toBeInTheDocument();
       expect(screen.getByText("$300.00 limit")).toBeInTheDocument();
       expect(screen.queryByText("$999.00 available")).not.toBeInTheDocument();
+    });
+
+    it("reloads the team pool when the menu is reopened right away", async () => {
+      await openTeamUsage();
+      expect(await screen.findByText("$85.50 available")).toBeInTheDocument();
+
+      (global.fetch as jest.Mock<any>).mockResolvedValue({
+        ok: true,
+        json: async () => ({ ...teamStatus, balanceDollars: 25 }),
+      });
+      toggleMenu();
+      toggleMenu();
+
+      expect(await screen.findByText("$25.00 available")).toBeInTheDocument();
+      expect(global.fetch).toHaveBeenCalledTimes(2);
+    });
+
+    it("says the team pool is loading, then that it failed, beside included usage", async () => {
+      let failTeamStatus: () => void = () => {};
+      global.fetch = jest.fn<any>().mockReturnValue(
+        new Promise((resolve) => {
+          failTeamStatus = () => resolve({ ok: false, status: 500 });
+        }),
+      ) as any;
+      mockSubscription = "team";
+      loadUsage.mockResolvedValue(usageLeft(50));
+      render(nav());
+      openUsage();
+
+      expect(await screen.findByText("50% left")).toBeInTheDocument();
+      expect(screen.getByText("Team extra usage")).toBeInTheDocument();
+      expect(screen.getByText("Loading...")).toBeInTheDocument();
+
+      await act(async () => failTeamStatus());
+      expect(await screen.findByText("Unable to load")).toBeInTheDocument();
+      expect(screen.getByText("50% left")).toBeInTheDocument();
     });
 
     it("shows the member's own spend when an admin set them a limit", async () => {
