@@ -519,6 +519,7 @@ const unavailableGet = (
       // Appended after that, in a slot still left.
       capture_multiheld_preconnect_overlap_v1: multiHeldOverlap,
       capture_multiheld_preconnect_kept_v1: multiHeldKept,
+      capture_wrapper_older_age_v1: olderWrapperAge,
       // The final slot can hold either the wait script or the start origin.
       capture_status_script_v1: statusScript,
       capture_sdk_wait_stdout_v1: waitStdout,
@@ -774,7 +775,7 @@ const unavailableGet = (
         }),
     };
     const held = captureContext?.capture_daemon_socket_held_count;
-    phLogger.info("agent_browser_preview_get_unavailable", {
+    const keptFields = {
       ...diagnosticFields,
       // Only mixed sets of three or four leave the overlap count ambiguous.
       ...(diagnosticFields.capture_multiheld_preconnect_overlap_v1 === "some" &&
@@ -786,6 +787,20 @@ const unavailableGet = (
         Object.keys(diagnosticFields).length <
           MAX_BROWSER_PREVIEW_LOG_FIELDS && {
           capture_multiheld_preconnect_kept_v1: multiHeldKept,
+        }),
+    };
+    phLogger.info("agent_browser_preview_get_unavailable", {
+      ...keptFields,
+      // Last, so the extra age bucket never displaces existing evidence.
+      ...(stage === "capture_frame" &&
+        (olderWrapperAge === "lt6m" || olderWrapperAge === "gte6m") &&
+        keptFields.capture_stage === "stream_status" &&
+        keptFields.capture_command_exit_code === 2 &&
+        keptFields.capture_precondition_reason === "socket_stat" &&
+        keptFields.capture_precondition_error === "missing" &&
+        keptFields.capture_wrapper_age === "older" &&
+        Object.keys(keptFields).length < MAX_BROWSER_PREVIEW_LOG_FIELDS && {
+          capture_wrapper_older_age_v1: olderWrapperAge,
         }),
     });
     after(async () => {
