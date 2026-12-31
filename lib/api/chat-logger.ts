@@ -456,6 +456,17 @@ const compactChatErrorMetadata = (
   return Object.keys(compact).length > 0 ? compact : undefined;
 };
 
+// Keep diagnostics separate from ChatSDKError.metadata, which is sent to clients.
+const deferredAskEditRejections = [
+  "chat_missing",
+  "question_missing",
+  "unexpected_role",
+  "question_id_mismatch",
+  "empty_parts",
+] as const;
+export type DeferredAskEditRejection =
+  (typeof deferredAskEditRejections)[number];
+
 const isRetriableChatSDKError = (error: ChatSDKError): boolean =>
   error.type === "rate_limit" ||
   error.metadata?.providerErrorRetriable === true ||
@@ -1160,11 +1171,15 @@ export function createChatLogger(config: ChatLoggerConfig) {
     /**
      * Finalize and emit error event for ChatSDKError
      */
-    emitChatError(error: ChatSDKError) {
+    emitChatError(
+      error: ChatSDKError,
+      editRejection?: DeferredAskEditRejection,
+    ) {
       const cause =
         typeof error.cause === "string"
           ? truncateLogString(error.cause)
           : undefined;
+      const metadata = compactChatErrorMetadata(error.metadata);
 
       builder.setError({
         type: "ChatSDKError",
@@ -1173,7 +1188,13 @@ export function createChatLogger(config: ChatLoggerConfig) {
         cause,
         statusCode: error.statusCode,
         retriable: isRetriableChatSDKError(error),
-        metadata: compactChatErrorMetadata(error.metadata),
+        metadata:
+          editRejection && deferredAskEditRejections.includes(editRejection)
+            ? {
+                ...metadata,
+                deferred_ask_edit_rejection: editRejection,
+              }
+            : metadata,
       });
       logger.info(builder.build());
 
