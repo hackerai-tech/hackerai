@@ -652,4 +652,42 @@ describe("subagent model context at the SDK boundary", () => {
       jest.dontMock("@/lib/token-utils");
     }
   });
+
+  it("prunes old tool outputs before evaluating compaction so prunable history skips unnecessary summarization", async () => {
+    const summary = summaryModel(structuredSummary("UNUSED"), {
+      input: 1,
+      output: 1,
+    });
+    mockSummaryModels.set(PRIMARY_SUMMARY_MODEL, summary);
+    const objective = user("OBJECTIVE: enumerate endpoints on staging");
+    // 8 old tool outputs (~35k tokens each = ~280k tokens total) followed by
+    // 2 recent outputs (~25k tokens each = ~50k tokens) that fill the 40k
+    // protection window so pruning drops the older 8 outputs below 256k.
+    const chunk = "endpoint-scan-line-value ".repeat(7_000);
+    const recentChunk = "recent-endpoint-line-value ".repeat(5_000);
+    const history: ModelMessage[] = [objective];
+    for (let i = 0; i < 8; i++) {
+      history.push(...toolPair(`old-${i}`, `OLD-PAYLOAD-${i} ${chunk}`));
+    }
+    history.push(...toolPair("recent-1", `RECENT-1 ${recentChunk}`));
+    history.push(...toolPair("recent-2", `RECENT-2 ${recentChunk}`));
+
+    const { context, usageTracker } = createHarness({
+      history,
+      pinned: [objective],
+    });
+    const { model, prompts } = scriptedModel(["tool", "text"]);
+
+    const { error } = await runAttempt(context, model);
+
+    expect(error).toBeUndefined();
+    expect(summary.doGenerateCalls).toHaveLength(0);
+    expect(usageTracker.summarizationInputTokens).toBe(0);
+    expect(prompts).toHaveLength(2);
+    // Older tool outputs were pruned to placeholders while recent ones survived.
+    expect(prompts[0]).not.toContain("OLD-PAYLOAD-0");
+    expect(prompts[0]).toContain("RECENT-2");
+    expect(prompts[1]).not.toContain("OLD-PAYLOAD-0");
+    expect(prompts[1]).toContain("FRESH-LOOKUP-RESULT");
+  });
 });
