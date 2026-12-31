@@ -2,6 +2,10 @@
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
 import { goalResumeMessage } from "@/lib/goals/commands";
 import { CloudWorkspaceRecovery } from "./CloudWorkspaceRecovery";
+import {
+  CloudSandboxHealthNotice,
+  CloudSandboxHealthProvider,
+} from "./CloudSandboxHealth";
 import { CloudWorkspaceBackupsSection } from "./CloudWorkspaceBackupsSection";
 import { LocalAutoContinueNotice } from "./LocalAutoContinueNotice";
 import { cancelLocalAutoContinue } from "@/app/services/local-auto-continue-client";
@@ -27,6 +31,7 @@ import {
   useReducer,
   useCallback,
   useMemo,
+  type ReactNode,
   type RefObject,
 } from "react";
 import {
@@ -449,6 +454,25 @@ const ComputerSidebar = dynamic(
   () => import("./ComputerSidebar").then((m) => m.ComputerSidebar),
   { ssr: false },
 );
+
+/** Cloud workspace state shared by the chat and Computer. */
+function CloudWorkspaceProviders({
+  recoveryAdmission,
+  agentRunning,
+  children,
+}: {
+  recoveryAdmission: ReturnType<typeof useCloudRecoveryAdmission>;
+  agentRunning: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <CloudRecoveryAdmissionContext.Provider value={recoveryAdmission}>
+      <CloudSandboxHealthProvider agentRunning={agentRunning}>
+        {children}
+      </CloudSandboxHealthProvider>
+    </CloudRecoveryAdmissionContext.Provider>
+  );
+}
 
 // --- Streaming ephemeral state reducer ---
 // Consolidates high-frequency streaming state updates into a single dispatch
@@ -4052,7 +4076,10 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   );
 
   return (
-    <CloudRecoveryAdmissionContext.Provider value={cloudRecoveryAdmission}>
+    <CloudWorkspaceProviders
+      recoveryAdmission={cloudRecoveryAdmission}
+      agentRunning={!!activeDurableRunId}
+    >
       <StreamEffects
         finishReason={chatDataForCurrentChat?.finish_reason}
         sendDisabledReason={computerSendDisabledReason}
@@ -4284,6 +4311,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                     pauseGoalOnSend={pauseGoalOnSend}
                     topNotice={
                       <>
+                        <CloudSandboxHealthNotice placement="chat" />
                         {showChatLayout && showLocalAutoContinue && (
                           <LocalAutoContinueNotice
                             onStop={stopLocalAutoContinue}
@@ -4434,6 +4462,6 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
           />
         </div>
       </div>
-    </CloudRecoveryAdmissionContext.Provider>
+    </CloudWorkspaceProviders>
   );
 };
