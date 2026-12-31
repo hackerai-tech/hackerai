@@ -81,6 +81,27 @@ const getOwnedProject = async (
   return project;
 };
 
+const detachProjectNotesBatch = async (
+  ctx: MutationCtx,
+  userId: string,
+  projectId: Id<"projects">,
+): Promise<boolean> => {
+  const notes = await ctx.db
+    .query("notes")
+    .withIndex("by_user_and_project_and_target_and_updated", (q) =>
+      q.eq("user_id", userId).eq("project_id", projectId),
+    )
+    .take(PROJECT_TASK_DETACH_BATCH_SIZE + 1);
+
+  await Promise.all(
+    notes
+      .slice(0, PROJECT_TASK_DETACH_BATCH_SIZE)
+      .map((note) => ctx.db.patch(note._id, { project_id: undefined })),
+  );
+
+  return notes.length > PROJECT_TASK_DETACH_BATCH_SIZE;
+};
+
 const detachNextProjectTasksBatch = async (
   ctx: MutationCtx,
   projectId: Id<"projects">,
@@ -119,6 +140,7 @@ const detachNextProjectTasksBatch = async (
 
   if (
     tasks.length > PROJECT_TASK_DETACH_BATCH_SIZE ||
+    (await detachProjectNotesBatch(ctx, userId, projectId)) ||
     // Saved logins hold ciphertext bound to this project: delete them before
     // the project row so none outlives it.
     (await deleteProjectSavedLoginsBatch(ctx, userId, projectId))

@@ -187,8 +187,17 @@ export const createNoteForBackend = mutation({
         .query("chats")
         .withIndex("by_chat_id", (q) => q.eq("id", args.chatId!))
         .unique();
-      // Only the caller's own chat can place a note in a project.
-      if (chat?.user_id === args.userId) projectId = chat.project_id;
+      // Only attach a live, user-owned project that is not being deleted.
+      if (chat?.user_id === args.userId && chat.project_id) {
+        const project = await ctx.db.get(chat.project_id);
+        if (
+          project &&
+          project.user_id === args.userId &&
+          project.deletion_started_at === undefined
+        ) {
+          projectId = chat.project_id;
+        }
+      }
     }
     const tags = args.tags || [];
     const tokens = estimateNoteTokens(

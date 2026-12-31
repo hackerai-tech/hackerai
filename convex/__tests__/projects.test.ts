@@ -257,7 +257,7 @@ describe("projects", () => {
         patch,
         delete: deleteDocument,
         query: jest.fn<any>((table) =>
-          table === "saved_logins"
+          table === "saved_logins" || table === "notes"
             ? {
                 withIndex: jest.fn<any>().mockReturnValue({
                   take: jest.fn<any>().mockResolvedValue([]),
@@ -296,6 +296,64 @@ describe("projects", () => {
     );
     expect(projectEq).toHaveBeenNthCalledWith(1, "user_id", "user-1");
     expect(projectEq).toHaveBeenNthCalledWith(2, "project_id", "project-1");
+  });
+
+  it("detaches project-scoped notes in bounded batches before deleting the project", async () => {
+    const noteBatch = Array.from({ length: 51 }, (_, idx) => ({
+      _id: `note-${idx}`,
+      user_id: "user-1",
+      project_id: "project-1",
+    }));
+    const noteEq = jest.fn<any>().mockReturnThis();
+    const notesWithIndex = jest.fn<any>((indexName, applyIndex) => {
+      expect(indexName).toBe("by_user_and_project_and_target_and_updated");
+      applyIndex({ eq: noteEq });
+      return {
+        take: jest.fn<any>().mockResolvedValue(noteBatch),
+      };
+    });
+    const patch = jest.fn<any>().mockResolvedValue(undefined);
+    const deleteDocument = jest.fn<any>().mockResolvedValue(undefined);
+    const runAfter = jest.fn<any>().mockResolvedValue(undefined);
+    const ctx = {
+      auth: authenticated,
+      db: {
+        get: jest
+          .fn<any>()
+          .mockResolvedValueOnce(project)
+          .mockResolvedValueOnce({ ...project, deletion_started_at: 10 }),
+        patch,
+        delete: deleteDocument,
+        query: jest.fn<any>((table) =>
+          table === "notes"
+            ? { withIndex: notesWithIndex }
+            : {
+                withIndex: jest.fn<any>().mockReturnValue({
+                  take: jest.fn<any>().mockResolvedValue([]),
+                }),
+              },
+        ),
+      },
+      scheduler: { runAfter },
+    };
+
+    await deleteProject.handler(ctx as any, {
+      projectId: "project-1" as any,
+    });
+
+    expect(noteEq).toHaveBeenNthCalledWith(1, "user_id", "user-1");
+    expect(noteEq).toHaveBeenNthCalledWith(2, "project_id", "project-1");
+    // Detaches the first 50 notes and reschedules before deleting the project.
+    expect(patch).toHaveBeenCalledWith("note-0", { project_id: undefined });
+    expect(patch).toHaveBeenCalledWith("note-49", { project_id: undefined });
+    expect(patch).not.toHaveBeenCalledWith("note-50", {
+      project_id: undefined,
+    });
+    expect(runAfter).toHaveBeenCalledWith(0, "detachProjectTasksBatch", {
+      projectId: "project-1",
+      userId: "user-1",
+    });
+    expect(deleteDocument).not.toHaveBeenCalled();
   });
 
   it("paginates project tasks with strict sidebar projection without exposing private or bulky chat state", async () => {

@@ -59,6 +59,12 @@ const INDEXES: Record<string, string[]> = {
   by_chat_id: ["id"],
   by_user_and_updated: ["user_id", "update_time"],
   by_user_project_and_updated: ["user_id", "project_id"],
+  by_user_and_project_and_target_and_updated: [
+    "user_id",
+    "project_id",
+    "target",
+    "updated_at",
+  ],
 };
 
 // Convex orders undefined first and arrays after strings and numbers,
