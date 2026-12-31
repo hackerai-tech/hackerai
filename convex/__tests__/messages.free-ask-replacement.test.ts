@@ -716,9 +716,33 @@ describe("admitted Free Ask edits", () => {
       "doc-a2-continued",
     ]);
   });
+  it("replaces a question whose first answer was stopped before it was saved", async () => {
+    messages = messages.filter(({ id }) => !OLD_IDS.includes(id));
+    const { deleted, patches } = createCtx();
+    await expect(edit({ expectedAssistantIds: ["streaming"] })).resolves.toBe(
+      true,
+    );
+    expect(patches).toContainEqual([
+      "doc-u2",
+      expect.objectContaining({ content: "Edited question" }),
+    ]);
+    expect(deleted).toEqual([]);
+  });
+  it("removes the saved answer when the rerun replacing it was stopped", async () => {
+    const { deleted } = createCtx();
+    await expect(
+      edit({ expectedAssistantIds: ["streaming", ...OLD_IDS] }),
+    ).resolves.toBe(true);
+    expect(deleted.filter((id) => id.startsWith("doc-"))).toEqual([
+      "doc-a2",
+      "doc-a2-continued",
+    ]);
+  });
   it.each([
     { messageId: "u1" },
     { expectedAssistantIds: ["a2"] },
+    // Another tab replaced the answer this one still shows.
+    { expectedAssistantIds: ["replaced-elsewhere"] },
     { fileIds: ["unknown-file"] },
     { userId: OTHER },
   ])(

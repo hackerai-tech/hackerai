@@ -410,10 +410,10 @@ describe("useChatHandlers free Ask replacement admission", () => {
     );
     const regenerate = jest.fn(async () => undefined);
     const hook = renderHook(
-      ({ id }) =>
+      ({ id, shown = messages }: { id: string; shown?: ChatMessage[] }) =>
         useChatHandlers({
           chatId: id,
-          messages,
+          messages: shown,
           sendMessage: mockSendMessage,
           regenerateAdmitted,
           stop: jest.fn(),
@@ -425,7 +425,9 @@ describe("useChatHandlers free Ask replacement admission", () => {
           isSendingNowRef: { current: false },
           hasManuallyStoppedRef: { current: false },
         }),
-      { initialProps: { id: chatId } },
+      {
+        initialProps: { id: chatId } as { id: string; shown?: ChatMessage[] },
+      },
     );
     return { ...hook, setMessages, regenerate };
   };
@@ -834,6 +836,29 @@ describe("useChatHandlers free Ask replacement admission", () => {
     expect(mockSetTodos).toHaveBeenCalledTimes(1);
     expect(mockSetTodos).toHaveBeenCalledWith([retained]);
     expect(regenerateAdmitted.mock.calls[0][0].body.todos).toEqual([retained]);
+  });
+
+  it("replaces the saved answer too when an edit interrupts its rerun", async () => {
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async ({ onAdmitted }) => {
+        onAdmitted?.();
+        return "admitted";
+      },
+    );
+    const { result, rerender } = renderEdit(regenerateAdmitted);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+    // The old answer has left the page, but stays saved until the rerun is.
+    rerender({ id: "chat-1", shown: [editTranscript[0], newAssistant] });
+    await act(async () => {
+      await edit(result.current);
+    });
+
+    expect(
+      regenerateAdmitted.mock.calls[1][0].body.deferredAskEdit,
+    ).toMatchObject({ expectedAssistantIds: ["assistant-new", "assistant-1"] });
   });
 
   it("sends an empty expected chain for a question without a saved answer", async () => {
