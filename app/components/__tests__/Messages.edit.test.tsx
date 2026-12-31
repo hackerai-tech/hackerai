@@ -59,6 +59,7 @@ jest.mock("../MessageItem", () => ({
     message,
     onStartEdit,
     onSaveEdit,
+    onCancelEdit,
     onBranchMessage,
     status,
     finishReason,
@@ -75,6 +76,7 @@ jest.mock("../MessageItem", () => ({
     message: ChatMessage;
     onStartEdit: (messageId: string) => void;
     onSaveEdit: (content: string, files: string[]) => Promise<void>;
+    onCancelEdit: () => void;
     onBranchMessage: (messageId: string) => Promise<void>;
     status: string;
     finishReason?: string;
@@ -135,7 +137,7 @@ jest.mock("../MessageItem", () => ({
                 (part) => part.type === "file",
               )}
               onSave={onSaveEdit}
-              onCancel={() => {}}
+              onCancel={onCancelEdit}
             />
           </div>
         ) : canEdit ? (
@@ -539,6 +541,75 @@ describe("Messages virtualized row invalidation", () => {
       toastError.mockRestore();
     },
   );
+
+  it("protects a reopened edit from a stalled save the user left", async () => {
+    jest.useFakeTimers();
+    const toastInfo = jest.spyOn(toast, "info");
+    try {
+      let finishStalledSave!: () => void;
+      const onEditMessage = jest.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            finishStalledSave = resolve;
+          }),
+      );
+      render(
+        <DataStreamProvider>
+          <Messages
+            chatId="chat-1"
+            messages={messages}
+            setMessages={jest.fn()}
+            onRegenerate={jest.fn()}
+            onRetry={jest.fn()}
+            onEditMessage={onEditMessage}
+            status="ready"
+            error={null}
+            scrollRef={createRef<HTMLElement>()}
+            contentRef={createRef<HTMLElement>()}
+            isMobile
+          />
+        </DataStreamProvider>,
+      );
+      fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(10_000);
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+      fireEvent.change(screen.getByRole("textbox"), {
+        target: { value: "A newer draft" },
+      });
+
+      // Sending it alongside the stalled save would run the edit twice.
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
+      expect(onEditMessage).toHaveBeenCalledTimes(1);
+      expect(toastInfo).toHaveBeenCalledWith(
+        expect.stringContaining("still saving"),
+      );
+
+      await act(async () => {
+        finishStalledSave();
+      });
+      expect(screen.getByRole("textbox")).toHaveValue("A newer draft");
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Save" }));
+      });
+      expect(onEditMessage).toHaveBeenLastCalledWith(
+        "user-1",
+        "A newer draft",
+        [],
+      );
+    } finally {
+      toastInfo.mockRestore();
+      jest.useRealTimers();
+    }
+  });
 
   it("keeps the draft without a second notice when the edit was not admitted", async () => {
     // The refusal is already shown in-thread (or by the handler's own toast).
