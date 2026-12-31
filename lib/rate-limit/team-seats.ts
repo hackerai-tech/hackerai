@@ -85,14 +85,37 @@ local function bestSeat()
   }, bestId
 end
 
--- A run that was still going when they left kept using their old allowance.
-local function usedSinceLeaving(bucketKey)
+-- A run that was still going when they left kept using their old allowance, and
+-- got its unused reservation back there if it failed.
+local function remainingFor(bucketKey, seat)
   local left = tonumber(redis.call("HGET", bucketKey, "vacatedPoints"))
-  if not left then return 0 end
+  if not left or redis.call("HGET", bucketKey, "seatOrgId") ~= orgId then
+    return seat.remainingPoints
+  end
   local ownPeriodEnd = tonumber(redis.call("HGET", bucketKey, "billingPeriodEndMs"))
   local refilledAt = tonumber(redis.call("HGET", bucketKey, "refilledAt")) or now
-  if now >= (ownPeriodEnd or refilledAt + interval) then return 0 end
-  return math.max(0, left - (tonumber(redis.call("HGET", bucketKey, "tokens")) or left))
+  if now >= (ownPeriodEnd or refilledAt + interval) then return seat.remainingPoints end
+  local changed = (tonumber(redis.call("HGET", bucketKey, "tokens")) or left) - left
+  return math.max(0, math.min(seat.allocationPoints, seat.remainingPoints + changed))
+end
+
+-- A retried renewal must not refill a seat already taken in the period it paid
+-- for. A later billing event for the member stays in charge.
+local function recordRenewal(bucketKey)
+  local renewal = redis.call(
+    "HMGET", cycleKey,
+    "billingTransitionAtMs", "billingSubscriptionId", "billingInvoiceId"
+  )
+  local renewedAt = tonumber(renewal[1])
+  local ownEventAt = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
+  if not renewedAt or (ownEventAt and ownEventAt >= renewedAt) then return end
+  redis.call(
+    "HSET", bucketKey,
+    "billingTransitionType", "paid",
+    "billingTransitionAtMs", renewal[1],
+    "billingSubscriptionId", renewal[2],
+    "billingInvoiceId", renewal[3]
+  )
 end
 
 if not take then
@@ -101,7 +124,7 @@ if not take then
   local reset = periodEnd > 0 and periodEnd
     or seat.refreshesAtMs > 0 and seat.refreshesAtMs
     or now + interval
-  return {seat.allocationPoints, seat.remainingPoints, reset}
+  return {seat.allocationPoints, remainingFor(KEYS[3], seat), reset}
 end
 
 for i = 3, #KEYS do
@@ -110,8 +133,8 @@ for i = 3, #KEYS do
     if redis.call("HGET", bucketKey, "seatOrgId") ~= orgId then
       redis.call("DEL", bucketKey)
     end
-    local usedSince = usedSinceLeaving(bucketKey)
     local seat, seatId = bestSeat()
+    local remaining = remainingFor(bucketKey, seat)
     if seatId then redis.call("HDEL", seatsKey, seatId) end
     redis.call(
       "HDEL", bucketKey,
@@ -121,7 +144,7 @@ for i = 3, #KEYS do
     redis.call(
       "HSET", bucketKey,
       "seatOrgId", orgId,
-      "tokens", math.max(0, seat.remainingPoints - usedSince),
+      "tokens", remaining,
       "cycleTierMax", seatPoints,
       "cycleStartedAt", now
     )
@@ -134,6 +157,7 @@ for i = 3, #KEYS do
         "billingPeriodEndMs", periodEnd,
         "refilledAt", periodEnd - interval
       )
+      recordRenewal(bucketKey)
     elseif redis.call("HGET", bucketKey, "billingTransitionType") ~= "payment_failed" then
       -- Without a known renewal date, the seat keeps its own 30-day schedule.
       redis.call("HDEL", bucketKey, "billingPeriodEndMs")
