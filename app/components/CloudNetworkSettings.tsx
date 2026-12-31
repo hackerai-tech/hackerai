@@ -249,6 +249,11 @@ export function CloudNetworkSettings() {
           </p>
         </div>
       )}
+      {mode === "offline" && (
+        <p className="text-xs text-muted-foreground">
+          Blocks outgoing connections only.
+        </p>
+      )}
       {saved?.status === "failed" && (
         <p role="status" className="text-sm text-amber-600 dark:text-amber-400">
           The last update was not fully verified. Some workspaces may already
