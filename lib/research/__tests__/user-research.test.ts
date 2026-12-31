@@ -15,7 +15,7 @@ import {
   pmUserResearchGatewayRequestSchema,
   USER_RESEARCH_PROVIDER_OPTIONS,
 } from "../user-research";
-import { GROK_4_6_SLUG, myProvider } from "@/lib/ai/providers";
+import { myProvider } from "@/lib/ai/providers";
 
 const baseProfile = {
   summary: "A recurring security workflow.",
@@ -207,12 +207,12 @@ describe("user research privacy controls", () => {
     ).toThrow("must remain unique after privacy sanitization");
   });
 
-  it("pins Grok 4.6 for text-only research with low reasoning", () => {
-    expect(USER_RESEARCH_MODEL_KEY).toBe("model-grok-4.6");
+  it("pins DeepSeek V4.1 Flash for text-only research with low reasoning", () => {
+    expect(USER_RESEARCH_MODEL_KEY).toBe("model-deepseek-v4.1-flash-1214-pro");
     expect(
       (myProvider.languageModel(USER_RESEARCH_MODEL_KEY) as { modelId: string })
         .modelId,
-    ).toBe(GROK_4_6_SLUG);
+    ).toBe("deepseek/deepseek-v4.1-flash-1214");
     expect(USER_RESEARCH_PROVIDER_OPTIONS).toEqual({
       openrouter: {
         reasoning: { enabled: true, effort: "low" },

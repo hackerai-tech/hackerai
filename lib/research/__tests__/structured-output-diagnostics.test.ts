@@ -88,7 +88,7 @@ it("reports the finish reason and usage when the real SDK getter has no output",
     output_tokens: 6_000,
     total_tokens: 10_200,
     reasoning_tokens: 6_000,
-    configured_model_key: "model-grok-4.6",
+    configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
     openrouter_generation_id: "gen-1731600000-AbCdEf123456",
     trigger_run_id: "run_06gt0000000000000000000000",
     trigger_attempt_number: 2,
@@ -212,7 +212,7 @@ it("rethrows the identical error when publishing, flushing, or metadata reads fa
     diagnostic_version: 1,
     operation: "synthesis",
     finish_reason: "unavailable",
-    configured_model_key: "model-grok-4.6",
+    configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
     trigger_run_id: "run_06gt0000000000000000000002",
   });
 });
@@ -256,7 +256,7 @@ it("omits metadata that fails validation instead of forwarding it", async () => 
     diagnostic_version: 1,
     operation: "profile",
     finish_reason: "unavailable",
-    configured_model_key: "model-grok-4.6",
+    configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
   });
   expect(JSON.stringify(fields)).not.toMatch(/private|secret|user/);
 });

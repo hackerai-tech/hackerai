@@ -79,6 +79,27 @@ function readerStderrHint(stderr: string) {
   return "other";
 }
 
+const COMMAND_FRAME_STDERR_LIMIT = 16_384;
+// CPython's location line for `python3 -c` code, with or without a function.
+// The required newline rejects a line cut off by the limit.
+const COMMAND_FRAME =
+  /(?:^|\n) {2}File "<string>", line [1-9]\d*(?:, in (?:<[a-z]+>|[A-Za-z_]\w*))?\r?\n/;
+
+/** Refines only the "other" hint, where profile output can precede a Python
+ * failure. Any `python3 -c` can print this line, so a match is a hint too. */
+function readerExit1Diagnostics(stderr: string) {
+  const hint = readerStderrHint(stderr);
+  if (hint !== "other") return { local_reader_exit_1_stderr_v1: hint } as const;
+  return {
+    local_reader_exit_1_stderr_v1: hint,
+    local_reader_exit_1_command_frame_v1: COMMAND_FRAME.test(
+      stderr.slice(0, COMMAND_FRAME_STDERR_LIMIT),
+    )
+      ? "observed"
+      : "not_observed",
+  } as const;
+}
+
 /** Resolve an authenticated owner connection using the already-normalized
  * environment preference, then pin every read to its session. This path never
  * acquires a sandbox or chooses a different environment.
@@ -159,11 +180,7 @@ export async function accessLocalWorkspaceFiles(
               local_reader_delivered_exit_v1: deliveredExit,
               ...(deliveredExit === "exit_1" &&
               typeof result.stderr === "string"
-                ? {
-                    local_reader_exit_1_stderr_v1: readerStderrHint(
-                      result.stderr,
-                    ),
-                  }
+                ? readerExit1Diagnostics(result.stderr)
                 : {}),
             }
           : undefined,

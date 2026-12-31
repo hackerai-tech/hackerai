@@ -3,6 +3,7 @@ import type { Doc } from "../_generated/dataModel";
 import type { MutationCtx, QueryCtx } from "./serviceFunctions";
 import { validateServiceKey } from "./utils";
 import { abuseEvidenceKeyring } from "../../lib/abuse/keyring";
+import { RESPONSE_SERVICE } from "../../lib/abuse/service-operator";
 
 // The CLI renews this lease on every recorded step; an interrupted operator
 // process can be retried after it expires without overlapping a live one.
@@ -32,6 +33,7 @@ export function abuseResponseError(code: AbuseResponseErrorCode) {
 }
 
 export function isAbuseOperatorId(id: string): boolean {
+  if (id === RESPONSE_SERVICE) return false;
   return (process.env.ABUSE_OPERATOR_USER_IDS ?? "")
     .split(",")
     .map((value) => value.trim())

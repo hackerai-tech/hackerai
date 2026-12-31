@@ -58,8 +58,10 @@ import {
 } from "./schemas";
 
 const MAX_TEXT_FILE_READ_BYTES = 1024 * 1024;
-const MAX_TEXT_READ_RESULT_BYTES = 1024 * 1024;
 const MAX_FILE_READ_PAGE_CHARS = 128 * 1024;
+// Match the page char cap so E2B/Centrifugo/Desktop never transfer up to 1 MiB
+// only for buildNumberedFileContent to discard 88-97% immediately.
+const MAX_TEXT_READ_RESULT_BYTES = MAX_FILE_READ_PAGE_CHARS;
 const MAX_AUTO_REVIEW_FILE_CHANGE_CHARS = 24 * 1024;
 // Below 4 KiB, direct read+write uses fewer wire bytes than an inline Python
 // patch script + JSON envelope. Above 4 KiB (up to 1 MiB), patching inside E2B
@@ -1645,7 +1647,11 @@ function buildNumberedFileContent(args: {
       break;
     }
   }
-  if (fitsPageChars && safeCountTokens(numbered) <= FILE_READ_PAGE_MAX_TOKENS) {
+  if (
+    !payload.truncated &&
+    fitsPageChars &&
+    safeCountTokens(numbered) <= FILE_READ_PAGE_MAX_TOKENS
+  ) {
     return { content: `${header}${numbered}` };
   }
 
@@ -1680,6 +1686,7 @@ function buildNumberedFileContent(args: {
   // Omit duplicate raw text unless line-number framing alone pushed a file
   // whose raw source fits the read budget over the page limit.
   const preserveCompleteRaw =
+    !payload.truncated &&
     content.length <= MAX_FILE_READ_PAGE_CHARS &&
     safeCountTokens(content) <= FILE_READ_PAGE_MAX_TOKENS;
 
@@ -2638,6 +2645,7 @@ export const createFile = (
               target: path,
               brief,
               hostCommandGuard,
+              hostRiskCategory: hostFileRisks[0].category,
             });
             if (!approval.approved) {
               return { error: approval.reason, approvalDenied: true };
@@ -2693,7 +2701,12 @@ export const createFile = (
                       : {}),
                   complete: autoReviewContentComplete,
                 },
-                ...(hostCommandGuard ? { hostCommandGuard } : {}),
+                ...(hostCommandGuard
+                  ? {
+                      hostCommandGuard,
+                      hostRiskCategory: hostFileRisks[0].category,
+                    }
+                  : {}),
               });
               if (approval && !approval.approved) {
                 return {
@@ -2883,14 +2896,17 @@ export const createFile = (
                 };
               }
 
-              if (!readPayload.content || readPayload.content.trim() === "") {
+              if (
+                !readPayload.truncated &&
+                (!readPayload.content || readPayload.content.trim() === "")
+              ) {
                 return { error: "File is empty." };
               }
 
               // Return numbered content once; UI readers strip line prefixes on demand.
               return buildNumberedFileContent({
                 filename,
-                payload: { ...readPayload, content: readPayload.content },
+                payload: { ...readPayload, content: readPayload.content ?? "" },
                 requestedEndLine: range?.[1],
               });
             }

@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import type Stripe from "stripe";
 import { workos } from "../../workos";
 import { stripe } from "../../stripe";
 import { requireAdminOrg } from "../team-auth";
@@ -7,15 +8,19 @@ import {
   TeamInvitationLockUnavailableError,
   type TeamInvitationLock,
 } from "@/lib/billing/team-invitation-lock";
+import { recordPendingTeamSeats } from "@/lib/billing/added-team-seats";
 import { planLookupKeyToTier } from "@/lib/analytics/paid-funnel";
 import { isBillingEntitlementSubscriptionStatus } from "@/lib/auth/billing-backed-entitlements";
 
-const activeTeamSeatQuantity = async (
+const activeTeamSeats = async (
   stripeCustomerId: string,
-): Promise<number | null> => {
+): Promise<{
+  quantity: number;
+  subscriptions: Stripe.Subscription[];
+} | null> => {
   let startingAfter: string | undefined;
-  let seats = 0;
-  let foundTeamSubscription = false;
+  let quantity = 0;
+  const subscriptions: Stripe.Subscription[] = [];
 
   do {
     const page = await stripe.subscriptions.list({
@@ -41,8 +46,8 @@ const activeTeamSeatQuantity = async (
         ) {
           return null;
         }
-        foundTeamSubscription = true;
-        seats += item.quantity;
+        quantity += item.quantity;
+        subscriptions.push(subscription);
       }
     }
     if (!page.has_more) break;
@@ -53,7 +58,9 @@ const activeTeamSeatQuantity = async (
     startingAfter = lastSubscriptionId;
   } while (true);
 
-  return foundTeamSubscription && Number.isSafeInteger(seats) ? seats : null;
+  return subscriptions.length > 0 && Number.isSafeInteger(quantity)
+    ? { quantity, subscriptions }
+    : null;
 };
 
 export const POST = async (req: NextRequest) => {
@@ -85,15 +92,17 @@ export const POST = async (req: NextRequest) => {
     const organization =
       await workos.organizations.getOrganization(organizationId);
 
-    const quantity = organization.stripeCustomerId
-      ? await activeTeamSeatQuantity(organization.stripeCustomerId)
+    const teamSeats = organization.stripeCustomerId
+      ? await activeTeamSeats(organization.stripeCustomerId)
       : null;
-    if (quantity === null) {
+    if (teamSeats === null) {
       return NextResponse.json(
         { error: "Active Team subscription required" },
         { status: 403 },
       );
     }
+
+    const { quantity, subscriptions } = teamSeats;
 
     // Count current members and pending invitations across every page only
     // after billing has established an eligible Team seat allocation.
@@ -152,6 +161,15 @@ export const POST = async (req: NextRequest) => {
       }
     } catch {
       console.log("User lookup failed, will send invitation anyway");
+    }
+
+    // The new member may take a seat that was only just bought.
+    for (const subscription of subscriptions) {
+      await recordPendingTeamSeats(
+        subscription,
+        organizationId,
+        currentMembers.map((member) => member.userId),
+      );
     }
 
     // Always send an invitation for explicit consent

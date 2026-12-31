@@ -1461,6 +1461,10 @@ describe("host command guard approvals", () => {
       await flush();
 
       expect(pendingRequest().runPermissionMode).toBe(agentPermissionMode);
+      expect(phLogger.event).not.toHaveBeenCalledWith(
+        "agent_host_approval_requested",
+        expect.anything(),
+      );
     },
   );
 
@@ -1580,6 +1584,85 @@ describe("host command guard approvals", () => {
     expect(mockReviewAgentToolAction).not.toHaveBeenCalled();
     expect(slotClaims()).toBe(1);
     expect(result.settled).toBe(false);
+  });
+
+  it.each(["approved", "denied", "expired", "cancelled"] as const)(
+    "measures one host prompt and its %s outcome without command text",
+    async (outcome) => {
+      const start = Date.UTC(2026, 11, 1, 12);
+      const now = jest.spyOn(Date, "now").mockReturnValue(start);
+      const stop = new AbortController();
+      const { requestHostCommandApproval } = buildAgentApprovalRequesters(
+        requesterOptions({ signal: stop.signal }),
+      );
+      const result = track(
+        requestHostCommandApproval!({
+          ...guardedRequest,
+          hostRiskCategory: "secret_access",
+        }),
+      );
+      await flush();
+      // Multiple session records can arrive during a single interruption.
+      mockSessionWaits[0].resolve({
+        ok: true,
+        output: { type: "unrelated-session-record" },
+      });
+      await flush();
+      const waitMs = outcome === "expired" ? 3 * 60 * 60 * 1000 : 5000;
+      now.mockReturnValue(start + waitMs);
+      if (outcome === "expired" || outcome === "cancelled") {
+        if (outcome === "cancelled") stop.abort();
+        mockSessionWaits[1].resolve({
+          ok: false,
+          error: new Error(outcome === "expired" ? "Timed out" : "Stopped"),
+        });
+      } else {
+        mockSessionWaits[1].resolve({
+          ok: true,
+          output: signedDecision(
+            pendingApprovalId(),
+            outcome === "approved" ? "approve" : "deny",
+            "private reason",
+          ),
+        });
+      }
+      await flush();
+      expect(result.value).toMatchObject({ approved: outcome === "approved" });
+      const common = {
+        userId: "user-1",
+        trigger_run_id: "run-1",
+        operation: "terminal_execute",
+        run_permission_mode: "full_access",
+        host_risk_category: "secret_access",
+        $process_person_profile: false,
+      };
+      expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+        ["agent_host_approval_requested", common],
+        [
+          "agent_host_approval_resolved",
+          { ...common, outcome, wait_ms: waitMs },
+        ],
+      ]);
+    },
+  );
+
+  it("keeps the person's decision when measurement fails", async () => {
+    jest.mocked(phLogger.event).mockImplementationOnce(() => {
+      throw new Error("unavailable");
+    });
+    const { requestHostCommandApproval } =
+      buildAgentApprovalRequesters(requesterOptions());
+    const result = track(requestHostCommandApproval!(guardedRequest));
+    await flush();
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "approve"),
+    });
+    await flush();
+    expect(result.value).toMatchObject({
+      approved: true,
+      sandboxIdentity: "e2b",
+    });
   });
 
   it("does not claim the approval slot or wait before the suspend hook has finished", async () => {

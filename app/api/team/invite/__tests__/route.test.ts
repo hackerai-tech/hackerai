@@ -7,6 +7,7 @@ import {
   acquireTeamInvitationLock,
   TeamInvitationLockUnavailableError,
 } from "@/lib/billing/team-invitation-lock";
+import { addTeamSeats } from "@/lib/rate-limit";
 
 jest.mock("next/server", () => ({
   NextResponse: {
@@ -39,7 +40,16 @@ jest.mock("../../../workos", () => ({
 }));
 
 jest.mock("../../../stripe", () => ({
-  stripe: { subscriptions: { list: jest.fn() } },
+  stripe: {
+    subscriptions: { list: jest.fn() },
+    invoices: { list: jest.fn() },
+  },
+}));
+
+jest.mock("@/lib/rate-limit", () => ({
+  TEAM_SEAT_POINTS: 400_000,
+  addTeamSeats: jest.fn(),
+  takeTeamSeats: jest.fn(),
 }));
 
 // Jest maps @workos-inc/node to an app mock; use the installed SDK paginator so
@@ -78,6 +88,10 @@ const mockGetOrganization = workos.organizations
 const mockListSubscriptions = stripe.subscriptions.list as jest.MockedFunction<
   typeof stripe.subscriptions.list
 >;
+const mockListInvoices = stripe.invoices.list as jest.MockedFunction<
+  typeof stripe.invoices.list
+>;
+const mockAddSeats = addTeamSeats as jest.MockedFunction<typeof addTeamSeats>;
 const mockListMemberships = workos.userManagement
   .listOrganizationMemberships as jest.MockedFunction<
   typeof workos.userManagement.listOrganizationMemberships
@@ -140,6 +154,7 @@ describe("POST /api/team/invite", () => {
       workosList([[member("m1")]]) as never,
     );
     mockListInvitations.mockImplementation(workosList([[]]) as never);
+    mockListInvoices.mockReturnValue([] as never);
     mockListUsers.mockResolvedValue({ data: [] } as never);
     mockSendInvitation.mockResolvedValue({} as never);
   });
@@ -160,6 +175,61 @@ describe("POST /api/team/invite", () => {
     expect(assertOwned.mock.invocationCallOrder[0]).toBeLessThan(
       mockSendInvitation.mock.invocationCallOrder[0],
     );
+  });
+
+  it("records a seat bought moments ago before inviting someone to it", async () => {
+    const boughtAt = Math.floor(Date.now() / 1000);
+    const periodEnd = boughtAt + 3 * 24 * 60 * 60;
+    const price = {
+      id: "price_team",
+      lookup_key: "team-monthly-plan",
+      recurring: { interval: "month" },
+    };
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub-team",
+          status: "active",
+          items: {
+            data: [
+              {
+                quantity: 2,
+                current_period_start: periodEnd - 30 * 24 * 60 * 60,
+                current_period_end: periodEnd,
+                price,
+              },
+            ],
+          },
+        },
+      ],
+      has_more: false,
+    } as never);
+    const line = (amount: number, quantity: number) => ({
+      amount,
+      quantity,
+      pricing: { price_details: { price: price.id } },
+      parent: { subscription_item_details: { proration: true } },
+      period: { start: boughtAt, end: periodEnd },
+    });
+    mockListInvoices.mockReturnValue([
+      {
+        id: "in_increase",
+        billing_reason: "subscription_update",
+        lines: { data: [line(-400, 1), line(800, 2)] },
+      },
+    ] as never);
+    const steps: string[] = [];
+    mockAddSeats.mockImplementation(async (_orgId, invoiceId, added) => {
+      steps.push(`${invoiceId}: ${added.seats} x ${added.allocationPoints}`);
+    });
+    mockSendInvitation.mockImplementation((async () => {
+      steps.push("invite");
+    }) as never);
+
+    const response = await POST(request());
+
+    expect(response.status).toBe(200);
+    expect(steps).toEqual(["in_increase: 1 x 40000", "invite"]);
   });
 
   it("rejects a concurrent invitation before reading seat state", async () => {

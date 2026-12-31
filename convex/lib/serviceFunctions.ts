@@ -14,6 +14,10 @@ import {
   newPayerReportKey,
 } from "./newPayerReportAuth";
 import { guardContentDeletes } from "./contentDeletionGuard";
+import {
+  RESPONSE_SERVICE,
+  responseServiceKey,
+} from "../../lib/abuse/service-operator";
 export type {
   QueryCtx,
   MutationCtx,
@@ -31,6 +35,20 @@ type Context = generated.QueryCtx | generated.MutationCtx | generated.ActionCtx;
 type Definition = {
   handler: (ctx: Context, args: Record<string, unknown>) => unknown;
 };
+
+// Explicit list so new functions and the historical evidence APIs never
+// inherit this credential. The actor is included in the signed arguments.
+const responseOperations = new Set([
+  "abuseResponse:importCase",
+  "abuseResponse:plan",
+  "abuseResponse:apply",
+  "abuseResponse:discover",
+  "abuseResponse:recordTarget",
+  "abuseResponse:checkpoint",
+  "abuseResponse:finish",
+  "abuseResponse:retry",
+  "abuseResponse:status",
+]);
 
 export function serviceContext<T extends Context>(ctx: T): T {
   const wrapped = { ...ctx };
@@ -120,11 +138,16 @@ function wrapBuilder<T>(
         // Narrow workers get their own key, valid only for their module.
         // The new-payer report key signs exactly one read-only query.
         const reportOnly = metadata.name === NEW_PAYER_REPORT_FUNCTION;
-        const secret = reportOnly
-          ? newPayerReportKey()
-          : metadata.name.startsWith("userResearch:")
-            ? process.env.CONVEX_USER_RESEARCH_SERVICE_KEY
-            : process.env.CONVEX_SERVICE_ROLE_KEY;
+        const responseOnly =
+          args.actor === RESPONSE_SERVICE &&
+          responseOperations.has(metadata.name);
+        const secret = responseOnly
+          ? responseServiceKey(process.env)
+          : reportOnly
+            ? newPayerReportKey()
+            : metadata.name.startsWith("userResearch:")
+              ? process.env.CONVEX_USER_RESEARCH_SERVICE_KEY
+              : process.env.CONVEX_SERVICE_ROLE_KEY;
         const scope: ServiceScope = {
           deployment,
           name: metadata.name,
@@ -137,6 +160,7 @@ function wrapBuilder<T>(
           process.env.CONVEX_SERVICE_AUTH_LEGACY_UNTIL,
         );
         const legacyAllowed =
+          !responseOnly &&
           !reportOnly &&
           secret &&
           args.serviceKey === secret &&
@@ -178,6 +202,7 @@ function wrapBuilder<T>(
               process.env.CONVEX_SERVICE_ROLE_KEY,
               process.env.CONVEX_USER_RESEARCH_SERVICE_KEY,
               process.env.CONVEX_NEW_PAYER_REPORT_KEY,
+              process.env.CONVEX_ABUSE_RESPONSE_KEY,
             ]) {
               if (secret) clean = clean.split(secret).join("[Redacted]");
             }

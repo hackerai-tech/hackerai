@@ -26,13 +26,11 @@ import { ensureTeamSeat } from "@/lib/billing/team-seat-admission";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
 import {
-  enforceFreeAgentActivationAskAdmission,
-  evaluateFreeAgentActivation,
   isFinalAssistantSaveReceipt,
+  parseDeferredAskEdit,
   parseDeferredRegenerateAssistantIds,
-  persistThenRecordFreeAgentAskResponse,
-  type FreeAgentActivationEnrollment,
-} from "@/lib/activation/free-agent-activation.server";
+  persistAskResponse,
+} from "./ask-regeneration";
 import {
   appendProviderEmptyResponseFailure,
   getProviderOutputDiagnostics,
@@ -146,6 +144,7 @@ import { geolocation } from "@vercel/functions";
 import { AbliterationVisionError } from "@/lib/chat/abliteration-vision";
 import { NextRequest } from "next/server";
 import {
+  commitFreeAskEdit,
   commitFreeAskRegenerateChain,
   getMessagesByChatId,
   getNotes,
@@ -347,6 +346,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate,
         limitRescue: rawLimitRescue,
         projectId: rawProjectId,
+        deferredAskEdit: rawEdit,
         deferredRegenerateAssistantIds: rawDeferredRegenerateAssistantIds,
       } = rawRequestBody as {
         messages: unknown;
@@ -361,6 +361,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate?: boolean;
         limitRescue?: unknown;
         projectId?: unknown;
+        deferredAskEdit?: unknown;
         deferredRegenerateAssistantIds?: unknown;
       };
       const mode = requireVercelChatMode(rawMode);
@@ -459,6 +460,20 @@ export const createChatHandler = () => {
       }
       usageRefundTracker.setUser(userId, subscription, organizationId);
       assertChatModeAccess({ mode, subscription });
+      const deferredAskEdit = parseDeferredAskEdit(rawEdit);
+      if (
+        deferredAskEdit &&
+        (subscription !== "free" ||
+          regenerate !== true ||
+          deferredRegenerateAssistantIds ||
+          requestMessages.length ||
+          useClientMessagesForRegenerate)
+      ) {
+        throw new ChatSDKError(
+          "bad_request:api",
+          "Invalid Free Ask edit request.",
+        );
+      }
       if (deferredRegenerateAssistantIds && subscription !== "free") {
         throw new ChatSDKError(
           "bad_request:api",
@@ -469,21 +484,12 @@ export const createChatHandler = () => {
           },
         );
       }
-      let freeAgentActivation: FreeAgentActivationEnrollment | undefined;
       if (subscription === "free") {
         const lock = await acquireFreeRunConcurrencyLock(
           freeUsageSubject,
           FREE_RUN_LOCK_TTL_SECONDS,
         );
         releaseFreeRunLock = lock.release;
-        // Under the run lock and before quota or provider work, so parallel
-        // tabs cannot pass the introduction limit. This route is Ask-only.
-        freeAgentActivation = await evaluateFreeAgentActivation({
-          request: req,
-          identity,
-          posthog: (posthog ??= PostHogClient()),
-        });
-        await enforceFreeAgentActivationAskAdmission(freeAgentActivation);
       }
       const userLocation = geolocation(req);
       const { triggerRegion: executionRegion } =
@@ -531,6 +537,7 @@ export const createChatHandler = () => {
           userId,
           subscription,
           newMessages: requestMessages,
+          deferredAskEdit,
           regenerate,
           mode,
           agentContextPolicy: getAgentContextPolicy({
@@ -542,6 +549,21 @@ export const createChatHandler = () => {
         }),
       ]);
       const { chat, isNewChat, fileTokens } = fetched;
+
+      if (deferredAskEdit) {
+        const question = fetched.truncatedMessages.at(-1);
+        if (
+          !chat ||
+          question?.role !== "user" ||
+          question.id !== deferredAskEdit.messageId ||
+          !question.parts.length
+        ) {
+          throw new ChatSDKError(
+            "bad_request:chat",
+            "This question changed. Reload and try again.",
+          );
+        }
+      }
 
       // Notes are injected right before streaming. Start the fetch now so it
       // overlaps the remaining preflight instead of adding a serial
@@ -622,7 +644,7 @@ export const createChatHandler = () => {
           : null;
       initialChatWritePromise?.catch(() => undefined);
 
-      if (subscription === "free") {
+      if (subscription === "free" && !deferredAskEdit) {
         await handleInitialChatAndUserMessage({
           chatId,
           userId,
@@ -901,8 +923,8 @@ export const createChatHandler = () => {
 
       chatLogger.getBuilder().setAssistantId(assistantMessageId);
 
-      // A potentially gated free Ask regeneration keeps the old answer saved
-      // through setup, generation, cancellation and persistence failures.
+      // Free Ask keeps the saved answer through setup, generation,
+      // cancellation and persistence failures.
       // Here, after every admission/preflight check, only verify (read-only)
       // that the owned trailing chain is exactly the one being replaced; the
       // old chain is deleted only after the replacement is durably saved.
@@ -938,6 +960,14 @@ export const createChatHandler = () => {
               })
         : undefined;
 
+      // A saved edit needs no initial message write. Delay the stream reset
+      // until admission checks pass, too.
+      if (deferredAskEdit)
+        await prepareForNewStream({
+          chatId,
+          preserveCancellationSince: requestStartedAt,
+        });
+
       // Start cancellation subscriber (Redis pub/sub with fallback to polling)
       let subscriberStopped = false;
       const cancellationSubscriber = await createCancellationSubscriber({
@@ -948,6 +978,29 @@ export const createChatHandler = () => {
           subscriberStopped = true;
         },
       });
+
+      // Apply edits only once the same request has passed quota, moderation
+      // and stream setup. A separate quota probe could race another request.
+      if (deferredAskEdit) {
+        try {
+          if (req.signal.aborted || userStopSignal.signal.aborted)
+            throw new ChatSDKError("bad_request:chat", "Edit canceled.");
+          if (todos !== undefined)
+            baseTodos = getBaseTodosForRequest(todos, { regenerate });
+          const committed = await commitFreeAskEdit({
+            requestStartedAt,
+            chatId,
+            userId,
+            edit: deferredAskEdit,
+            todos,
+          });
+          if (!committed)
+            throw new ChatSDKError("bad_request:chat", "Edit canceled.");
+        } catch (error) {
+          await cancellationSubscriber.stop();
+          throw error;
+        }
+      }
 
       const summarizationTracker = new SummarizationTracker();
       const visionSummaryRecovery = createVisionSummaryRecoveryController({
@@ -1591,9 +1644,6 @@ export const createChatHandler = () => {
                 await reportIncompleteAskUsageCost?.("settlement");
                 throw error;
               }
-              // The free run lock is released by each caller's finally, after
-              // the final assistant save and activation counting, so another
-              // tab cannot pass Ask admission before this response is counted.
             };
 
             const backgroundStreamWork = new Set<Promise<void>>();
@@ -2655,8 +2705,7 @@ export const createChatHandler = () => {
                                   );
 
                                   // Only save NEW assistant messages from retry (skip already-saved user messages)
-                                  await persistThenRecordFreeAgentAskResponse({
-                                    enrollment: freeAgentActivation,
+                                  await persistAskResponse({
                                     mode,
                                     succeeded:
                                       outcome === "success" &&
@@ -3231,8 +3280,7 @@ export const createChatHandler = () => {
 
                       // Save messages (either full save or just append extraFileIds)
                       stepStart = beginStep("save_messages");
-                      await persistThenRecordFreeAgentAskResponse({
-                        enrollment: freeAgentActivation,
+                      await persistAskResponse({
                         mode,
                         succeeded:
                           outcome === "success" &&

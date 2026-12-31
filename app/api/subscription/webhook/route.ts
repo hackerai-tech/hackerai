@@ -6,15 +6,12 @@ import { api } from "@/convex/_generated/api";
 import Stripe from "stripe";
 import { v5 as uuidv5 } from "uuid";
 import {
-  addTeamSeats,
   freezeRateLimitBucketForDelinquency,
   resetRateLimitBucketAfterPayment,
   restoreAnnualAllowanceSchedule,
   stashTierChangeBucketState,
   applyProratedTierChangeBucket,
   startTeamSeatCycle,
-  takeTeamSeats,
-  TEAM_SEAT_POINTS,
 } from "@/lib/rate-limit";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -26,10 +23,16 @@ import {
   customerBalanceCoveredRenewal,
   getInvoicePaidBucketResetMode,
   replacedSubscriptionPeriodFromUpdateInvoice,
-  type SubscriptionInvoiceLineFacts,
 } from "@/lib/billing/subscription-invoice-reset";
 import { isSeatUsageAdjustmentLine } from "@/lib/billing/seat-reduction-credit";
-import { addedTeamSeats } from "@/lib/billing/team-seat-allowance";
+import {
+  invoiceLineFacts,
+  invoiceLineIsProration,
+  invoiceLineItems,
+  invoiceLinePriceId,
+  invoiceLineSubscriptionId,
+} from "@/lib/billing/invoice-lines";
+import { recordAddedTeamSeats } from "@/lib/billing/added-team-seats";
 import {
   priceBillingInterval,
   subscriptionMrrDollars,
@@ -159,72 +162,6 @@ function stripeEventOccurredAtMs(event: Stripe.Event): number {
     event.created > 0
     ? event.created * 1000
     : Date.now();
-}
-
-/** Return every invoice line, following Stripe pagination when necessary. */
-async function invoiceLineItems(
-  invoice: Stripe.Invoice,
-): Promise<Stripe.InvoiceLineItem[]> {
-  let lines = invoice.lines?.data ?? [];
-  if (invoice.lines?.has_more) {
-    lines = [];
-    for await (const line of stripe.invoices.listLineItems(invoice.id, {
-      limit: 100,
-    })) {
-      lines.push(line);
-    }
-  }
-  return lines;
-}
-
-function invoiceLineSubscriptionId(
-  line: Stripe.InvoiceLineItem,
-): string | undefined {
-  return (
-    stripeObjectId(line.subscription) ??
-    line.parent?.subscription_item_details?.subscription ??
-    line.parent?.invoice_item_details?.subscription ??
-    undefined
-  );
-}
-
-function invoiceLinePriceId(line: Stripe.InvoiceLineItem): string | undefined {
-  return (
-    stripeObjectId(line.pricing?.price_details?.price) ??
-    stripeObjectId(
-      (
-        line as Stripe.InvoiceLineItem & {
-          price?: string | Stripe.Price | null;
-        }
-      ).price,
-    ) ??
-    undefined
-  );
-}
-
-function invoiceLineIsProration(line: Stripe.InvoiceLineItem): boolean {
-  return (
-    line.parent?.subscription_item_details?.proration === true ||
-    line.parent?.invoice_item_details?.proration === true
-  );
-}
-
-function invoiceLineFacts(
-  line: Stripe.InvoiceLineItem,
-): SubscriptionInvoiceLineFacts {
-  return {
-    subscriptionId: invoiceLineSubscriptionId(line),
-    priceId: invoiceLinePriceId(line),
-    proration: invoiceLineIsProration(line),
-    amount: line.amount,
-    ...(typeof line.quantity === "number" && { quantity: line.quantity }),
-    periodStartSeconds: line.period?.start,
-    periodEndSeconds: line.period?.end,
-    creditedInvoiceId:
-      line.parent?.subscription_item_details?.proration_details?.credited_items
-        ?.invoice ?? undefined,
-    ...(isSeatUsageAdjustmentLine(line) && { seatUsageAdjustment: true }),
-  };
 }
 
 /** Return immutable billing details recorded on a subscription invoice line. */
@@ -1485,36 +1422,6 @@ function observePaymentRiskShadow(invoice: Stripe.Invoice): void {
       () => console.warn("[Payment risk shadow] Intake failed"),
     ),
   );
-}
-
-/**
- * Record seats bought partway through a period with the included usage their
- * prorated price paid for. Repeat deliveries change nothing.
- */
-async function recordAddedTeamSeats(
-  invoice: Stripe.Invoice,
-  subscription: Stripe.Subscription,
-  orgId: string,
-  memberUserIds: string[],
-): Promise<void> {
-  const item = subscription.items.data[0];
-  if (!item || item.current_period_end * 1000 <= Date.now()) return;
-
-  const added = addedTeamSeats(
-    (await invoiceLineItems(invoice)).map(invoiceLineFacts),
-    {
-      priceId: item.price.id,
-      isYearly: priceBillingInterval(item.price) === "year",
-      periodStartMs: item.current_period_start * 1000,
-      periodEndMs: item.current_period_end * 1000,
-    },
-    TEAM_SEAT_POINTS,
-  );
-  if (!added) return;
-
-  // Members who have not sent a request yet are on the seats bought earlier.
-  await takeTeamSeats(orgId, memberUserIds);
-  await addTeamSeats(orgId, invoice.id, added);
 }
 
 async function handleInvoicePaid(

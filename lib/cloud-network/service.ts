@@ -396,3 +396,32 @@ export const defaultNetworkSettings = (): NetworkSettings => ({
   revision: 0,
   status: "ready",
 });
+
+/**
+ * Apply and verify the user's current Cloud network policy and attributed
+ * managed egress on an owned sandbox (such as a newly restored backup copy)
+ * without requiring that sandbox to be the currently selected binding.
+ */
+export async function ensureCloudNetworkForOwnedSandbox(
+  sandbox: Sandbox,
+  userId: string,
+  cluster: E2BCluster,
+  signal?: AbortSignal,
+) {
+  const config = selectEgress(() => resolveManagedEgress(userId));
+  const egress = selectEgress(() => managedEgressForCluster(config, cluster));
+  const saved = await readNetworkSettings(userId);
+  const settings = saved ?? defaultNetworkSettings();
+  const verificationSignal = signal
+    ? AbortSignal.any([AbortSignal.timeout(30_000), signal])
+    : AbortSignal.timeout(30_000);
+  await applyToSandbox(
+    sandbox,
+    userId,
+    settings.policy,
+    cluster,
+    egress,
+    verificationSignal,
+    () => {},
+  );
+}
