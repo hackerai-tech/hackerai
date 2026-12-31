@@ -47,6 +47,7 @@ import {
   type HostCommandRisk,
   applyTerminalInput,
   classifyHostCommand,
+  getHostRiskReason,
   describeHostCommandRisks,
 } from "./utils/host-command-guard";
 import { terminalExecutionProvenance } from "./utils/terminal-execution-provenance";
@@ -348,6 +349,7 @@ export const createInteractTerminalSession = (context: ToolContext) => {
                 ? {
                     hostCommandGuard,
                     hostRiskCategory: hostRisks?.[0].category,
+                    hostRiskReason: hostRisks && getHostRiskReason(hostRisks),
                   }
                 : {}),
             }),
