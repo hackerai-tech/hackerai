@@ -25,6 +25,7 @@ import {
   Output,
 } from "ai";
 import { MockLanguageModelV3 } from "ai/test";
+import { getFunctionName } from "convex/server";
 import { mockMutation, mockQuery } from "@/__mocks__/convex/browser";
 import { myProvider } from "@/lib/ai/providers";
 import { phLogger } from "@/lib/posthog/server";
@@ -440,6 +441,11 @@ describe("structured output rejected inside generateText", () => {
     expect(
       JSON.stringify((phLogger.event as jest.Mock).mock.calls),
     ).not.toContain("syntheticModelCanary9d2b");
+    for (const [mutation, args] of mockMutation.mock.calls) {
+      expect(getFunctionName(mutation)).not.toBe("userResearch:completeRun");
+      expect(args).not.toHaveProperty("report");
+      expect(args).not.toMatchObject({ status: "completed" });
+    }
     expect(mockMutation.mock.calls.at(-1)?.[1]).toEqual(
       expect.objectContaining({
         error:
