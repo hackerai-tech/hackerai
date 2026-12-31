@@ -796,22 +796,47 @@ describe("POST /api/subscription-details", () => {
     },
   );
 
+  const currentPeriod = {
+    current_period_start: 1_800_000_000,
+    current_period_end: 1_802_592_000,
+  };
+  const stalePeriod = {
+    current_period_start: 1_700_000_000,
+    current_period_end: 1_702_592_000,
+  };
+
   it.each([
     {
-      change: "keeps the billing interval",
-      plan: "pro-plus-monthly-plan",
+      scenario: "from the item when the subscription has none",
+      itemPeriod: currentPeriod,
+      subscriptionPeriod: {},
       interval: "month",
       nextInvoiceDate: 1_802_592_000,
     },
     {
-      change: "moves to annual billing and restarts the cycle",
-      plan: "pro-plus-yearly-plan",
+      scenario: "from the item over a different subscription period",
+      itemPeriod: currentPeriod,
+      subscriptionPeriod: stalePeriod,
+      interval: "month",
+      nextInvoiceDate: 1_802_592_000,
+    },
+    {
+      scenario: "from the subscription when the item has none",
+      itemPeriod: {},
+      subscriptionPeriod: currentPeriod,
+      interval: "month",
+      nextInvoiceDate: 1_802_592_000,
+    },
+    {
+      scenario: "without a next invoice date when annual restarts the cycle",
+      itemPeriod: currentPeriod,
+      subscriptionPeriod: {},
       interval: "year",
       nextInvoiceDate: null,
     },
   ])(
-    "reads the billing period from the subscription item when the change $change",
-    async ({ plan, interval, nextInvoiceDate }) => {
+    "returns the current period $scenario",
+    async ({ itemPeriod, subscriptionPeriod, interval, nextInvoiceDate }) => {
       mockListPrices.mockResolvedValueOnce({
         data: [
           {
@@ -838,11 +863,11 @@ describe("POST /api/subscription-details", () => {
                     lookup_key: "pro-monthly-plan",
                     recurring: { interval: "month", interval_count: 1 },
                   },
-                  current_period_start: 1_800_000_000,
-                  current_period_end: 1_802_592_000,
+                  ...itemPeriod,
                 },
               ],
             },
+            ...subscriptionPeriod,
           },
         ],
       } as never);
@@ -852,7 +877,9 @@ describe("POST /api/subscription-details", () => {
       } as never);
 
       const { POST } = await import("../route");
-      const response = await POST(makeRequest({ plan }));
+      const response = await POST(
+        makeRequest({ plan: `pro-plus-${interval}ly-plan` }),
+      );
 
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({
