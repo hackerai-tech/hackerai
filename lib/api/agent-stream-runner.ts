@@ -3674,19 +3674,76 @@ export async function createAgentStream(
             const hasPreSummarizationDropped =
               Array.isArray(preSummarizationDropped) &&
               preSummarizationDropped.length > 0;
+            // Saved dropped attachments may only carry `fileId` (no `url`),
+            // because `preSummarizationDroppedMessages` bypasses live file
+            // preparation. Convert URL-less file parts into safe text
+            // descriptors so `convertToModelMessages` never emits an invalid
+            // file part without `data`.
+            const normalizeDroppedMessageForSummary = (
+              message: UIMessage,
+            ): UIMessage => {
+              if (!Array.isArray(message.parts)) return message;
+              let changed = false;
+              const nextParts = message.parts.map((part) => {
+                if (part?.type !== "file") return part;
+                const filePart = part as unknown as Record<string, unknown>;
+                const url = filePart.url;
+                if (typeof url === "string" && url.length > 0) return part;
+                changed = true;
+                const name =
+                  typeof filePart.filename === "string"
+                    ? filePart.filename
+                    : typeof filePart.name === "string"
+                      ? filePart.name
+                      : "attachment";
+                const mediaType =
+                  typeof filePart.mediaType === "string"
+                    ? filePart.mediaType
+                    : "";
+                return {
+                  type: "text" as const,
+                  text: `[Attached file: ${name}${mediaType ? ` (${mediaType})` : ""}]`,
+                };
+              });
+              return changed ? { ...message, parts: nextParts } : message;
+            };
             const mergePreSummarizationDropped = (
               base: UIMessage[],
             ): UIMessage[] => {
               if (!hasPreSummarizationDropped) return base;
-              const seen = new Set(base.map((message) => message.id));
-              const uniqueDropped = preSummarizationDropped.filter(
-                (message) => !seen.has(message.id),
+              const normalizedDropped = preSummarizationDropped.map(
+                normalizeDroppedMessageForSummary,
               );
-              if (uniqueDropped.length === 0) return base;
-              if (base.length > 0 && isSummaryMessage(base[0])) {
-                return [base[0], ...uniqueDropped, ...base.slice(1)];
+              // When a retained-tail projection partially trimmed a message,
+              // prefer the full unprojected dropped copy for compaction while
+              // preserving any leading summary message in position 0.
+              const fullById = new Map<string, UIMessage>();
+              const baseIds = new Set(base.map((message) => message.id));
+              const prefixOnly: UIMessage[] = [];
+              for (const dropped of normalizedDropped) {
+                if (baseIds.has(dropped.id)) {
+                  fullById.set(dropped.id, dropped);
+                } else {
+                  baseIds.add(dropped.id);
+                  prefixOnly.push(dropped);
+                }
               }
-              return [...uniqueDropped, ...base];
+              const hydratedBase =
+                fullById.size > 0
+                  ? base.map((message) => fullById.get(message.id) ?? message)
+                  : base;
+              if (prefixOnly.length === 0) return hydratedBase;
+              if (
+                hydratedBase.length > 0 &&
+                isSummaryMessage(hydratedBase[0])
+              ) {
+                return [
+                  hydratedBase[0],
+                  ...prefixOnly,
+                  ...hydratedBase.slice(1),
+                ];
+              }
+              return [...prefixOnly, ...hydratedBase];
             };
             const effectiveProjectionAuthoritative = hasPreSummarizationDropped
               ? false
@@ -3704,7 +3761,9 @@ export async function createAgentStream(
             const summarizationTranscriptMessages =
               state.transcriptSourceMessages
                 ? mergePreSummarizationDropped(state.transcriptSourceMessages)
-                : undefined;
+                : hasPreSummarizationDropped
+                  ? summarizationMessages
+                  : undefined;
             // Clear once consumed so a failed or skipped startup summary falls
             // back cleanly to the budget-bounded `state.finalMessages`.
             state.preSummarizationDroppedMessages = undefined;
@@ -3712,7 +3771,12 @@ export async function createAgentStream(
               compactionPolicy,
               messages: summarizationMessages,
               sourceUiMessages: summarizationSourceUiMessages,
-              modelMessages: rawModelMessages,
+              // When dropped turns are restored for startup compaction, omit
+              // the bounded `rawModelMessages` so both summary generation and
+              // transcript saving use the full merged UI history.
+              modelMessages: hasPreSummarizationDropped
+                ? undefined
+                : rawModelMessages,
               subscription: ctx.subscription,
               languageModel: effectiveModelInfo.languageModel,
               mode: ctx.mode,

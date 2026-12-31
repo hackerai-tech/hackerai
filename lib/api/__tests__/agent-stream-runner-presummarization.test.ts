@@ -313,4 +313,68 @@ describe("createAgentStream pre-summarization dropped prefix recovery", () => {
     ]);
     expect(state.preSummarizationDroppedMessages).toBeUndefined();
   });
+
+  it("normalizes URL-less saved file parts in dropped messages and passes undefined modelMessages plus merged transcriptMessages", async () => {
+    const turn1WithSavedFile: UIMessage = {
+      id: "turn-1",
+      role: "user",
+      parts: [
+        { type: "text", text: "Review attached scope" },
+        {
+          type: "file",
+          fileId: "file_123",
+          filename: "scope.pdf",
+          mediaType: "application/pdf",
+        } as any,
+      ],
+    };
+    const turn2User: UIMessage = {
+      id: "turn-2",
+      role: "user",
+      parts: [{ type: "text", text: "Continue audit" }],
+    };
+
+    mockRunSummarizationStep.mockResolvedValueOnce({
+      summarizationAttempted: true,
+      needsSummarization: false,
+    });
+
+    const state = initAgentStreamState([turn2User], {
+      usedTokens: 200_000,
+      maxTokens: 276_000,
+    });
+    state.sourceUiMessages = [turn2User];
+    state.preSummarizationDroppedMessages = [turn1WithSavedFile];
+
+    await createAgentStream("test-model", buildContext() as any, state);
+    const { prepareStep } = mockStreamText.mock.calls[0][0] as {
+      prepareStep: (args: {
+        messages: ModelMessage[];
+        steps: unknown[];
+      }) => Promise<unknown>;
+    };
+
+    await prepareStep({
+      messages: [{ role: "user", content: "Continue audit" }],
+      steps: [],
+    });
+
+    const call = mockRunSummarizationStep.mock.calls[0][0] as {
+      messages: UIMessage[];
+      modelMessages: ModelMessage[] | undefined;
+      transcriptMessages: UIMessage[] | undefined;
+    };
+    expect(call.modelMessages).toBeUndefined();
+    expect(call.transcriptMessages?.map((m) => m.id)).toEqual([
+      "turn-1",
+      "turn-2",
+    ]);
+    expect(call.messages[0].parts).toEqual([
+      { type: "text", text: "Review attached scope" },
+      {
+        type: "text",
+        text: "[Attached file: scope.pdf (application/pdf)]",
+      },
+    ]);
+  });
 });

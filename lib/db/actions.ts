@@ -2663,7 +2663,29 @@ export async function getMessagesByChatId({
               },
             );
 
-            if (truncatedAfterCutoff.length === 0) {
+            let projectedSource: UIMessage[] = [];
+            if (truncatedAfterCutoff.length > 0) {
+              const startIndex = availableChrono.findIndex(
+                (m) => m.id === retainedTail.start_message_id,
+              );
+              if (startIndex >= 0) {
+                const firstMessage = availableChrono[startIndex];
+                const startPartIndex = Math.max(
+                  0,
+                  Math.min(
+                    retainedTail.start_part_index,
+                    firstMessage.parts.length,
+                  ),
+                );
+                projectedSource = [
+                  {
+                    ...firstMessage,
+                    parts: firstMessage.parts.slice(startPartIndex),
+                  },
+                  ...availableChrono.slice(startIndex + 1),
+                ].filter((m) => m.parts.length > 0);
+              }
+            } else {
               const cutoffIndex = availableChrono.findIndex(
                 (m) => m.id === summaryUpToId,
               );
@@ -2671,6 +2693,7 @@ export async function getMessagesByChatId({
                 cutoffIndex >= 0
                   ? availableChrono.slice(cutoffIndex + 1)
                   : availableChrono;
+              projectedSource = messagesAfterCutoff;
               truncatedAfterCutoff = projectMessagesToTokenBudget(
                 messagesAfterCutoff,
                 {
@@ -2679,6 +2702,27 @@ export async function getMessagesByChatId({
                   preserveStepStarts: true,
                 },
               );
+            }
+
+            if (truncatedAfterCutoff.length > 0 && projectedSource.length > 0) {
+              const firstKeptId = truncatedAfterCutoff[0].id;
+              const firstKeptIdx = projectedSource.findIndex(
+                (m) => m.id === firstKeptId,
+              );
+              if (firstKeptIdx > 0) {
+                droppedAfterCutoff = projectedSource.slice(0, firstKeptIdx);
+              }
+              const fullFirstKept =
+                firstKeptIdx >= 0 ? projectedSource[firstKeptIdx] : undefined;
+              if (
+                fullFirstKept &&
+                fullFirstKept.parts.length >
+                  truncatedAfterCutoff[0].parts.length
+              ) {
+                // Include the full source copy of a partially projected head
+                // message so startup compaction sees its trimmed prefix too.
+                droppedAfterCutoff = [...droppedAfterCutoff, fullFirstKept];
+              }
             }
           } else if (budgetForMessages > 0) {
             // Legacy summaries only have a whole-message cutoff.
