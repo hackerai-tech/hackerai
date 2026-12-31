@@ -221,6 +221,7 @@ import {
   boundModelMessagesForSummarization,
   compactModelMessagesForSummarization,
   estimateSummaryInputTokens,
+  isSummaryMessage,
 } from "@/lib/chat/summarization/helpers";
 import {
   buildCompactedRollingBase,
@@ -520,6 +521,13 @@ export type AgentStreamState = {
   finalMessages: UIMessage[];
   /** UI history before injected reminders/notes, kept for source-derived checkpoints. */
   sourceUiMessages?: UIMessage[];
+  /**
+   * Older messages dropped strictly by pre-summarization token truncation at
+   * history load. Merged back into the step-0 durable summarization input so
+   * early turns (e.g. Turn 1 scope/specs) are summarized rather than silently
+   * lost when a single turn pushes history past the loading budget.
+   */
+  preSummarizationDroppedMessages?: UIMessage[];
   /** Raw UI messages captured before in-memory pruning, for transcript sidecars. */
   transcriptSourceMessages?: UIMessage[];
   /** Context-window usage data; updated after summarization and each step. */
@@ -3661,10 +3669,49 @@ export async function createAgentStream(
                 inputTokens: durablePreparedInputTokens,
               };
             }
+            const preSummarizationDropped =
+              state.preSummarizationDroppedMessages;
+            const hasPreSummarizationDropped =
+              Array.isArray(preSummarizationDropped) &&
+              preSummarizationDropped.length > 0;
+            const mergePreSummarizationDropped = (
+              base: UIMessage[],
+            ): UIMessage[] => {
+              if (!hasPreSummarizationDropped) return base;
+              const seen = new Set(base.map((message) => message.id));
+              const uniqueDropped = preSummarizationDropped.filter(
+                (message) => !seen.has(message.id),
+              );
+              if (uniqueDropped.length === 0) return base;
+              if (base.length > 0 && isSummaryMessage(base[0])) {
+                return [base[0], ...uniqueDropped, ...base.slice(1)];
+              }
+              return [...uniqueDropped, ...base];
+            };
+            const effectiveProjectionAuthoritative = hasPreSummarizationDropped
+              ? false
+              : projectionAuthoritative;
+            const effectiveDurablePreparedInputTokens =
+              hasPreSummarizationDropped
+                ? undefined
+                : durablePreparedInputTokens;
+            const summarizationMessages = mergePreSummarizationDropped(
+              state.finalMessages,
+            );
+            const summarizationSourceUiMessages = mergePreSummarizationDropped(
+              state.sourceUiMessages ?? state.finalMessages,
+            );
+            const summarizationTranscriptMessages =
+              state.transcriptSourceMessages
+                ? mergePreSummarizationDropped(state.transcriptSourceMessages)
+                : undefined;
+            // Clear once consumed so a failed or skipped startup summary falls
+            // back cleanly to the budget-bounded `state.finalMessages`.
+            state.preSummarizationDroppedMessages = undefined;
             const result = await runSummarizationStep({
               compactionPolicy,
-              messages: state.finalMessages,
-              sourceUiMessages: state.sourceUiMessages,
+              messages: summarizationMessages,
+              sourceUiMessages: summarizationSourceUiMessages,
               modelMessages: rawModelMessages,
               subscription: ctx.subscription,
               languageModel: effectiveModelInfo.languageModel,
@@ -3681,14 +3728,15 @@ export async function createAgentStream(
                 (ctx.contextUsageOn ? runtimePromptTokens : 0),
               ctxMaxTokens: activeContextBudget,
               providerInputTokens: state.lastStepInputTokens,
-              preparedInputTokens: durablePreparedInputTokens,
-              preparedInputTokensAuthoritative: projectionAuthoritative,
+              preparedInputTokens: effectiveDurablePreparedInputTokens,
+              preparedInputTokensAuthoritative:
+                effectiveProjectionAuthoritative,
               chatSystemPrompt: ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
               ),
-              transcriptMessages: state.transcriptSourceMessages,
+              transcriptMessages: summarizationTranscriptMessages,
               providerPromptPressure,
               onPhaseDuration: ctx.onStartupPhaseDuration,
               ...(generationStepIndex === 0 &&

@@ -1424,6 +1424,14 @@ export const createChatHandler = () => {
             );
 
             state.sourceUiMessages = processedMessages;
+            if (fetched.preSummarizationDroppedMessages?.length) {
+              state.preSummarizationDroppedMessages =
+                subscription === "free"
+                  ? stripImageAttachments(
+                      fetched.preSummarizationDroppedMessages,
+                    )
+                  : fetched.preSummarizationDroppedMessages;
+            }
 
             // Mid-stream budget enforcement. Paid users use their subscription
             // bucket; free users use an internal monthly cost cap.

@@ -190,7 +190,7 @@ describe("deferred free Ask regeneration chain callers", () => {
     });
   });
 
-  it("commits with the saved replacement, resetSummary and the final todos", async () => {
+  it("commits with the saved replacement and final todos without forcing resetSummary", async () => {
     const { commitFreeAskRegenerateChain, mockMutation } = await load();
     mockMutation.mockResolvedValueOnce(null as never);
 
@@ -209,9 +209,6 @@ describe("deferred free Ask regeneration chain callers", () => {
       userId: "user-1",
       expectedAssistantIds: ["a1", "a2"],
       replacementAssistantId: "r1",
-      // Matches the client regenerate path so the replaced answer is not
-      // kept in a conversation summary.
-      resetSummary: true,
       todos,
     });
   });
@@ -235,8 +232,8 @@ describe("deferred free Ask regeneration chain callers", () => {
     expect(mockMutation.mock.calls[0][1]).toMatchObject({
       replacementAssistantId: "retry-1",
       supersededAssistantId: "primary-1",
-      resetSummary: true,
     });
+    expect(mockMutation.mock.calls[0][1]).not.toHaveProperty("resetSummary");
     expect(mockMutation.mock.calls[1][1]).not.toHaveProperty(
       "supersededAssistantId",
     );
@@ -4950,7 +4947,113 @@ describe("getMessagesByChatId", () => {
     expect(mockQuery).toHaveBeenCalledTimes(2);
   });
 
-  it("does not inject a stored summary while regenerating", async () => {
+  it("preserves a valid pre-cutoff stored summary while regenerating and strips the trailing assistant", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const cutoffAssistant = {
+      id: "assistant-cutoff",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "earlier findings" }],
+    };
+    const lastUserMessage = {
+      id: "user-message-2",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "do recon on hackerai.co" }],
+    };
+    const trailingAssistant = {
+      id: "assistant-regenerated",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "stale answer to replace" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        latest_summary_id: "summary-1",
+      })
+      .mockResolvedValueOnce({
+        id: "summary-1",
+        summary_text: "Confirmed scope: app.example.invalid",
+        summary_up_to_message_id: "assistant-cutoff",
+      })
+      .mockResolvedValueOnce({
+        page: [trailingAssistant, lastUserMessage, cutoffAssistant],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      regenerate: true,
+      mode: "agent",
+    });
+
+    expect(result.truncatedMessages).toHaveLength(2);
+    expect(JSON.stringify(result.truncatedMessages[0])).toContain(
+      "Confirmed scope: app.example.invalid",
+    );
+    expect(result.truncatedMessages[1]).toEqual(lastUserMessage);
+    expect(JSON.stringify(result.truncatedMessages)).not.toContain(
+      "stale answer to replace",
+    );
+    expect(mockQuery).toHaveBeenCalledTimes(3);
+  });
+
+  it("discards a stored summary during regenerate when it covers the replaced assistant response", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const userMessage = {
+      id: "user-message-1",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "do recon on hackerai.co" }],
+    };
+    const replacedAssistant = {
+      id: "assistant-replaced",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "replaced assistant response" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        latest_summary_id: "summary-1",
+      })
+      .mockResolvedValueOnce({
+        id: "summary-1",
+        summary_text: "Summary containing replaced assistant response",
+        summary_up_to_message_id: "assistant-replaced",
+      })
+      .mockResolvedValueOnce({
+        page: [replacedAssistant],
+        isDone: true,
+        continueCursor: "",
+      })
+      .mockResolvedValueOnce({
+        page: [replacedAssistant, userMessage],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      regenerate: true,
+      mode: "agent",
+    });
+
+    expect(result.truncatedMessages).toEqual([userMessage]);
+    expect(JSON.stringify(result.truncatedMessages)).not.toContain(
+      "context_summary",
+    );
+    expect(mockQuery).toHaveBeenCalledTimes(4);
+  });
+
+  it("discards an orphaned stored summary during regenerate when its cutoff message is missing", async () => {
     const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
     const lastUserMessage = {
       id: "user-message-1",
@@ -4963,6 +5066,16 @@ describe("getMessagesByChatId", () => {
         id: "chat-1",
         user_id: "user-1",
         latest_summary_id: "summary-1",
+      })
+      .mockResolvedValueOnce({
+        id: "summary-1",
+        summary_text: "Orphaned summary",
+        summary_up_to_message_id: "deleted-cutoff",
+      })
+      .mockResolvedValueOnce({
+        page: [lastUserMessage],
+        isDone: true,
+        continueCursor: "",
       })
       .mockResolvedValueOnce({
         page: [lastUserMessage],
@@ -4983,7 +5096,80 @@ describe("getMessagesByChatId", () => {
     expect(JSON.stringify(result.truncatedMessages)).not.toContain(
       "context_summary",
     );
-    expect(mockQuery).toHaveBeenCalledTimes(2);
+  });
+
+  it("captures dropped Turn 1 messages in preSummarizationDroppedMessages while keeping truncatedMessages within budget", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const { countMessagesTokens } = await import("@/lib/token-utils");
+    const { getAgentHistoryBudget } =
+      await import("@/lib/ai/agent-context-budget");
+    const budget = getAgentHistoryBudget("free", "agent");
+    // Build Turn 1 + Turn 2 so combined tokens exceed budget while Turn 2 fits.
+    // Repeat a simple single-token word so token count is predictable.
+    const repeatTokens = (word: string, count: number) =>
+      `${word} `.repeat(count).trim();
+    const turn1User = {
+      id: "turn-1-user",
+      role: "user" as const,
+      parts: [
+        {
+          type: "text" as const,
+          text: `Scope target alpha.example.invalid ${repeatTokens("scope", Math.floor(budget * 0.25))}`,
+        },
+      ],
+    };
+    const turn1Assistant = {
+      id: "turn-1-assistant",
+      role: "assistant" as const,
+      parts: [
+        {
+          type: "text" as const,
+          text: repeatTokens("recon", Math.floor(budget * 0.85)),
+        },
+      ],
+    };
+    const turn2User = {
+      id: "turn-2-user",
+      role: "user" as const,
+      parts: [{ type: "text" as const, text: "Continue testing /admin" }],
+    };
+
+    const totalTokens = countMessagesTokens([
+      turn1User,
+      turn1Assistant,
+      turn2User,
+    ]);
+    expect(totalTokens).toBeGreaterThan(budget);
+    expect(
+      countMessagesTokens([turn1Assistant, turn2User]),
+    ).toBeLessThanOrEqual(budget);
+
+    mockQuery
+      .mockResolvedValueOnce({ id: "chat-1", user_id: "user-1" })
+      .mockResolvedValueOnce({
+        page: [turn2User, turn1Assistant, turn1User],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "free",
+      newMessages: [],
+      mode: "agent",
+    });
+
+    expect(result.truncatedMessages.map((m) => m.id)).toEqual([
+      "turn-1-assistant",
+      "turn-2-user",
+    ]);
+    expect(countMessagesTokens(result.truncatedMessages)).toBeLessThanOrEqual(
+      budget,
+    );
+    expect(result.preSummarizationDroppedMessages?.map((m) => m.id)).toEqual([
+      "turn-1-user",
+    ]);
   });
 });
 

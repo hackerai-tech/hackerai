@@ -509,17 +509,22 @@ const tryFallbackSummary = async (
     const cutoffMsg = cutoffMessages[i];
     const retainedTailStartId =
       previousSummaries[i].retained_tail?.start_message_id;
-    const retainedTailStartExists =
+    const retainedTailStartMsg =
       !retainedTailStartId ||
-      retainedTailStartId === previousSummaries[i].summary_up_to_message_id ||
-      !!(await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
-        .first());
+      retainedTailStartId === previousSummaries[i].summary_up_to_message_id
+        ? cutoffMsg
+        : await ctx.db
+            .query("messages")
+            .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
+            .first();
+    const retainedTailPredatesDeletion =
+      !retainedTailStartId ||
+      (retainedTailStartMsg !== null &&
+        retainedTailStartMsg._creationTime < earliestDeletedTime);
 
     if (
       cutoffMsg &&
-      retainedTailStartExists &&
+      retainedTailPredatesDeletion &&
       cutoffMsg._creationTime < earliestDeletedTime
     ) {
       await ctx.db.patch(summaryId, {
