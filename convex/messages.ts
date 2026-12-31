@@ -61,6 +61,7 @@ import {
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
 } from "../lib/utils/message-search";
+import { includesIgnoringCase } from "../lib/utils/text-match";
 
 /**
  * Extract text content from message parts for search and display
@@ -2972,6 +2973,12 @@ export const searchMessages = query({
         });
       }
 
+      // Someone who types a task's name wants that task before messages that
+      // only mention it, so a title holding the whole query ranks first.
+      const TITLE_HAS_QUERY_SCORE = 4;
+      const titleHasQuery = (title: string) =>
+        includesIgnoringCase(title.replace(/\s+/g, " "), searchQuery);
+
       // Add chat title results (only if not already added via message).
       // We skip the "recent message preview" lookup to avoid an N+1 per
       // title-only match — clients render the chat title itself in that row.
@@ -2985,7 +2992,9 @@ export const searchMessages = query({
           );
           if (existingResult) {
             existingResult.match_type = "both";
-            existingResult.relevance_score = 3; // Both matches get highest score
+            existingResult.relevance_score = titleHasQuery(chat.title)
+              ? TITLE_HAS_QUERY_SCORE
+              : 3; // Both matches rank above a message match alone
             existingResult.updated_at = chat.update_time; // Use chat's update time
           }
         } else {
@@ -2997,7 +3006,10 @@ export const searchMessages = query({
             updated_at: chat.update_time,
             chat_title: chat.title,
             match_type: "title",
-            relevance_score: 1, // Title-only matches get lower score
+            // A title sharing only some of the words ranks last
+            relevance_score: titleHasQuery(chat.title)
+              ? TITLE_HAS_QUERY_SCORE
+              : 1,
           });
         }
       }
