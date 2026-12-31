@@ -10,6 +10,7 @@ import { useIsMobile } from "@/hooks/use-mobile";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import Header from "@/app/components/Header";
 import ChatHeader from "@/app/components/ChatHeader";
+import { SettingsDialogHost } from "@/app/components/SettingsDialogHost";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet";
 import { useGlobalState } from "@/app/contexts/GlobalState";
@@ -310,9 +311,12 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
   return (
     <SharedChatProvider>
       {!authLoading && user && (
-        <KeyboardShortcuts
-          onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
-        />
+        <>
+          <KeyboardShortcuts
+            onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
+          />
+          <SettingsDialogHost />
+        </>
       )}
       <div className="h-screen bg-background flex flex-col overflow-hidden">
         {/* Header for unlogged users */}
