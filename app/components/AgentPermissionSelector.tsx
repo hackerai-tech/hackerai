@@ -67,7 +67,8 @@ const baseOptions: PermissionOption[] = [
   {
     id: "full_access",
     label: AGENT_PERMISSION_MODE_LABELS.full_access,
-    description: "Run commands and edit files without asking.",
+    description:
+      "Run automatically. We may ask before sensitive actions on connected machines.",
     shortLabel: AGENT_PERMISSION_MODE_LABELS.full_access,
     icon: ShieldAlert,
   },

@@ -3398,6 +3398,9 @@ exit 7
     test.each([
       "ls -la && cat /etc/os-release",
       'curl -o "/tmp/install.sh" https://example.com/install.sh && head /tmp/install.sh',
+      "ls -la ~/.ssh",
+      "echo 'rm -rf build'",
+      "cp /etc/hosts /tmp/hosts",
     ])("runs without a prompt: %s", async (command) => {
       const sandbox = makeLocalSandbox();
       const requestHostCommandApproval = deny();
@@ -3413,6 +3416,101 @@ exit 7
       expect(terminalCommands(sandbox)).toEqual([
         expect.stringContaining(command),
       ]);
+    });
+
+    const projectSandbox = () => ({
+      ...makeLocalSandbox(),
+      getWorkingDirectory: () => "/home/me/project",
+      supportsNativeFileRelay: () => true,
+      files: {
+        stat: jest.fn(async (path: string) => ({
+          kind:
+            path === "/home/me/project/build/CMakeCache.txt"
+              ? "file"
+              : "missing",
+        })),
+      },
+    });
+
+    test("Full access can clean verified build output in the selected project", async () => {
+      const sandbox = projectSandbox();
+      const requestHostCommandApproval = deny();
+      const { context } = makeContext({ sandbox, requestHostCommandApproval });
+      const command = "rm -rf ./build";
+      const result = await run(context, command);
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+      expect(result.result.exitCode).toBe(0);
+      expect(terminalCommands(sandbox)).toEqual([
+        expect.stringContaining(command),
+      ]);
+    });
+
+    test.each([
+      "rm -rf build other",
+      "rm -rf ../build",
+      "rm -rf build && rm -rf other",
+      "rm -rf dist",
+    ])(
+      "keeps approval for unverified or broader cleanup: %s",
+      async (command) => {
+        const sandbox = projectSandbox();
+        const { context } = makeContext({
+          sandbox,
+          requestHostCommandApproval: deny(),
+        });
+        expect((await run(context, command)).result.approvalDenied).toBe(true);
+        expect(sandbox.commands.run).not.toHaveBeenCalled();
+      },
+    );
+
+    test("a verified build still asks in a supervised run", async () => {
+      const sandbox = projectSandbox();
+      const requestToolApproval = deny();
+      const { context } = makeContext({
+        sandbox,
+        requestToolApproval,
+        requestHostCommandApproval: requestToolApproval,
+      });
+      expect((await run(context, "rm -rf build")).result.approvalDenied).toBe(
+        true,
+      );
+      expect(requestToolApproval).toHaveBeenCalledWith(
+        expect.objectContaining({ hostRiskCategory: "destructive" }),
+      );
+      expect(sandbox.files.stat).not.toHaveBeenCalled();
+      expect(sandbox.commands.run).not.toHaveBeenCalled();
+    });
+
+    test("an unavailable project marker still requires approval", async () => {
+      const sandbox = projectSandbox();
+      sandbox.files.stat.mockRejectedValue(new Error("offline"));
+      const { context } = makeContext({
+        sandbox,
+        requestHostCommandApproval: deny(),
+      });
+      expect((await run(context, "rm -rf build")).result.approvalDenied).toBe(
+        true,
+      );
+      expect(sandbox.commands.run).not.toHaveBeenCalled();
+    });
+
+    test("cleanup authorization cannot follow a different project", async () => {
+      const sandbox = projectSandbox();
+      const next = {
+        ...projectSandbox(),
+        getWorkingDirectory: () => "/home/me/other",
+      };
+      const { context, sandboxManager } = makeContext({
+        sandbox,
+        requestHostCommandApproval: deny(),
+      });
+      sandboxManager.getSandbox
+        .mockResolvedValueOnce({ sandbox })
+        .mockResolvedValue({ sandbox: next });
+      const result = await run(context, "rm -rf build");
+      expect(result.result.error).toContain("project changed");
+      expect(next.commands.run).not.toHaveBeenCalled();
+      expect(sandbox.commands.run).not.toHaveBeenCalled();
     });
 
     test("Ask for approval shows one prompt that carries the safety reason", async () => {

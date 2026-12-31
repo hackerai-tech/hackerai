@@ -326,6 +326,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
                   operation: "file_read",
                   target: flagged.map((file) => file.path).join("\n"),
                   hostCommandGuard,
+                  hostRiskCategory: flagged[0].risks[0].category,
                 })
               : undefined;
             if (!approval?.approved) {

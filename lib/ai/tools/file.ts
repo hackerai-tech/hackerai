@@ -2645,6 +2645,7 @@ export const createFile = (
               target: path,
               brief,
               hostCommandGuard,
+              hostRiskCategory: hostFileRisks[0].category,
             });
             if (!approval.approved) {
               return { error: approval.reason, approvalDenied: true };
@@ -2700,7 +2701,12 @@ export const createFile = (
                       : {}),
                   complete: autoReviewContentComplete,
                 },
-                ...(hostCommandGuard ? { hostCommandGuard } : {}),
+                ...(hostCommandGuard
+                  ? {
+                      hostCommandGuard,
+                      hostRiskCategory: hostFileRisks[0].category,
+                    }
+                  : {}),
               });
               if (approval && !approval.approved) {
                 return {

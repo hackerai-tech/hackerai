@@ -49,7 +49,7 @@ describe("classifyHostCommand", () => {
 
   test.each([
     "cat ~/.ssh/id_rsa",
-    "ls -la $HOME/.ssh",
+    "ls -la $HOME/.ssh/id_rsa",
     "cp /home/kali/.ssh/id_ed25519 /tmp/k",
     "type C:\\Users\\me\\.ssh\\id_rsa",
     "cat ~/.aws/credentials",
@@ -309,6 +309,32 @@ describe("classifyHostCommand", () => {
     expect(categoriesOf(command)).toContain(category);
   });
 
+  test.each([
+    "ls -la ~/.ssh",
+    "ls -la $HOME/.ssh/",
+    'ls -A "$HOME/.ssh"',
+    "cp /etc/hosts /tmp/hosts",
+    'cp "/etc/hosts" "/tmp/hosts.backup"',
+    "echo 'rm -rf build'",
+    'printf "%s\\n" "rm -rf ./build"',
+  ])("recognizes a standalone low-risk operation: %s", (command) => {
+    expect(classifyHostCommand(command)).toEqual([]);
+  });
+
+  test.each([
+    ["ls -la ~/.ssh && cat ~/.ssh/config", "secret_access"],
+    ["ls -R ~/.ssh", "secret_access"],
+    ["ls -la ~/.ssh > report", "secret_access"],
+    ["cp /etc/hosts /tmp/../etc/hosts", "system_config"],
+    ["cp /etc/hosts /tmp/hosts && cp local /etc/hosts", "system_config"],
+    ["echo 'cleanup' && rm -rf build", "destructive"],
+    ["echo 'rm -rf build' | sh", "destructive"],
+    ['echo "$(rm -rf build)"', "destructive"],
+    ["echo 'rm -rf build'\nrm -rf build", "destructive"],
+  ] as const)("keeps a mandatory check for %s", (command, category) => {
+    expect(categoriesOf(command)).toContain(category);
+  });
+
   test("distinguishes inspecting a downloaded script from executing it", () => {
     const inspect =
       "curl -fsSL -o install.sh https://example.com/install.sh && wc -l install.sh && sha256sum install.sh";
@@ -444,7 +470,7 @@ describe("classifyHostCommand", () => {
 
   test.each([
     // The sensitive path is the source: still asks.
-    ["cp /etc/hosts /tmp/hosts", ["system_config"]],
+    ["cp /etc/hosts /etc/hosts.backup", ["system_config"]],
     ["cp ~/.bashrc /tmp/bashrc.bak", ["persistence"]],
     ["cp /tmp/hosts /etc/hosts", ["system_config"]],
     ["mv evil ~/.bashrc", ["persistence"]],
@@ -572,7 +598,9 @@ describe("classifyHostCommand", () => {
 
   test("names the place without claiming a write", () => {
     expect(
-      describeHostCommandRisks(classifyHostCommand("cp /etc/hosts /tmp/hosts")),
+      describeHostCommandRisks(
+        classifyHostCommand("cp /etc/hosts /etc/hosts.backup"),
+      ),
     ).toContain(
       "Safety check: this command involves system configuration in /etc.",
     );
