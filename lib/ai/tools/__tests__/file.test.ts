@@ -25,6 +25,8 @@ import {
 } from "../utils/sandbox-file-uploader";
 import { phLogger } from "@/lib/posthog/server";
 import type { ToolContext } from "@/types";
+import { convertToModelMessages, type UIMessage } from "ai";
+import { createPromptSerializationTools } from "../prompt-serialization";
 
 type FakeCommandResult = {
   stdout: string;
@@ -518,6 +520,63 @@ describe("host file guard", () => {
 });
 
 describe("dedicated file_write executor", () => {
+  test.each(["file", "file_write"] as const)(
+    "rebuilds saved %s results as text without using the sandbox",
+    async (toolName) => {
+      const commandRun = jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/home/me/.ssh/screenshot.png",
+          mediaType: "image/png",
+          sizeBytes: VALID_PNG_BYTES.length,
+          kind: "image",
+          data: VALID_PNG_BASE64,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+      const context = makeContext(
+        makeSandbox(commandRun, { localLinux: true }),
+      );
+      const saved = {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [
+          {
+            type: `tool-${toolName}`,
+            toolCallId: "call-1",
+            state: "output-available",
+            input: {},
+            output: {
+              action: "view",
+              content: "Viewing image file: screenshot.png",
+              path: "/home/me/.ssh/screenshot.png",
+            },
+          },
+        ],
+      } as unknown as UIMessage;
+
+      const messages = await convertToModelMessages([saved], {
+        tools: createPromptSerializationTools({
+          file: createFile(context),
+          file_write: createFileWrite(context),
+        }),
+      });
+
+      expect(commandRun).not.toHaveBeenCalled();
+      expect(messages.at(-1)).toMatchObject({
+        role: "tool",
+        content: [
+          {
+            output: {
+              type: "text",
+              value: "Viewing image file: screenshot.png",
+            },
+          },
+        ],
+      });
+    },
+  );
+
   test.each(["write", "append"] as const)(
     "preserves intentional empty content for %s",
     async (action) => {
