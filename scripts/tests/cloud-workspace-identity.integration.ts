@@ -130,10 +130,12 @@ import {
   workspaceOptions,
   chooseWorkspace,
 } from "../../lib/ai/tools/utils/cloud-workspace-options";
+import { switchToRestoredWorkspace } from "../../lib/cloud-backups/restore";
 import { deleteRestoredCopy } from "../../lib/cloud-backups/restored-copies";
 import {
   cloudWorkspaceBackupRestoreAttemptsKey,
   reserveRestoreAttempt,
+  saveBackupRestoreState,
 } from "../../lib/cloud-backups/store";
 
 const owner = "synthetic-owner";
@@ -674,26 +676,97 @@ it("lets an owner select among same-region copies, switch back, and retain all f
   expect(Sandbox.kill).not.toHaveBeenCalled();
 });
 
-it("cannot select a restored copy while it is being deleted", async () => {
-  const copy = {
-    ...item("restored-copy", "us"),
+describe("switching to a restored copy that is being deleted", () => {
+  const copy = (id: string) => ({
+    ...item(id, "us"),
     name: "hac-wsb-0123456789abcdef-20261230",
-  };
-  inventory = [item("original", "us"), copy];
-  await chooseWorkspace(owner, "original", (await options()).token);
-  const { token } = await options();
-  jest.mocked(Sandbox.kill).mockImplementationOnce(async (id) => {
-    await expect(chooseWorkspace(owner, id, token)).rejects.toThrow();
+  });
+  const removeFromE2B = async (id: string) => {
     inventory = inventory.filter((found) => found.sandboxId !== id);
     return true;
+  };
+  const restoreToken = "00000000-0000-4000-8000-000000000001";
+
+  beforeEach(async () => {
+    inventory = [item("original", "us"), copy("copy-a"), copy("copy-b")];
+    jest.mocked(Sandbox.kill).mockImplementation(removeFromE2B);
+    await chooseWorkspace(owner, "original", (await options()).token);
   });
 
-  await deleteRestoredCopy(owner, copy.sandboxId);
+  it.each([
+    [
+      "workspace list",
+      async () => {
+        const { token } = await options();
+        return () => chooseWorkspace(owner, "copy-a", token);
+      },
+    ],
+    [
+      "restored copy",
+      async () => {
+        const { metadata } = copy("copy-a");
+        jest
+          .mocked(Sandbox.getInfo)
+          .mockImplementation(async () => ({ metadata }) as never);
+        await saveBackupRestoreState(owner, {
+          token: restoreToken,
+          backupId: "wsb_test",
+          sourceSandboxId: "original",
+          region: "us-east-1",
+          cluster: "us",
+          status: "verified",
+          startedAtMs: 1,
+          updatedAtMs: 1,
+          restoredSandboxId: "copy-a",
+          sourceUnavailableAtRequest: false,
+        });
+        return () => switchToRestoredWorkspace({ userId: owner, restoreToken });
+      },
+    ],
+  ])(
+    "refuses a %s switch that checked the copy before its deletion",
+    async (_name, prepare) => {
+      const switchToCopy = await prepare();
+      // The whole deletion runs after the switch has verified the copy.
+      mockBeforeEval = () => deleteRestoredCopy(owner, "copy-a");
 
-  expect(inventory.map((found) => found.sandboxId)).toEqual(["original"]);
-  expect(await state()).toMatchObject({ destinationId: "original" });
-  // Switching is available again straight away.
-  expect(await options()).toMatchObject({ currentId: "original" });
+      await expect(switchToCopy()).rejects.toThrow();
+
+      expect(inventory.map((found) => found.sandboxId)).not.toContain("copy-a");
+      expect(await state()).toMatchObject({ destinationId: "original" });
+    },
+  );
+
+  it("keeps protecting one copy when the deletion of another finishes first", async () => {
+    const reachE2B = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    let second: Promise<void> | undefined;
+    jest.mocked(Sandbox.kill).mockImplementation(async (id) => {
+      if (id === "copy-a") {
+        second = deleteRestoredCopy(owner, "copy-b");
+        await reachE2B.promise;
+      } else {
+        reachE2B.resolve();
+        await finish.promise;
+      }
+      return removeFromE2B(id);
+    });
+
+    await deleteRestoredCopy(owner, "copy-a");
+    const { token } = await options();
+    await expect(chooseWorkspace(owner, "copy-b", token)).rejects.toThrow();
+    finish.resolve();
+    await second;
+
+    expect(inventory.map((found) => found.sandboxId)).toEqual(["original"]);
+    expect(await state()).toMatchObject({ destinationId: "original" });
+  });
+
+  it("still allows a switch to another copy straight after a deletion", async () => {
+    await deleteRestoredCopy(owner, "copy-a");
+    await chooseWorkspace(owner, "copy-b", (await options()).token);
+    expect(await state()).toMatchObject({ destinationId: "copy-b" });
+  });
 });
 
 it("counts restore attempts in an hour that later attempts do not extend", async () => {

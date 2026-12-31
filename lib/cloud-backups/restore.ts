@@ -10,6 +10,7 @@ import {
   cloudRecoveryConsentKey,
   cloudRecoveryHistoryKey,
   cloudResumeFailureKey,
+  cloudWorkspaceDeletionKey,
   cloudWorkspaceRegionKey,
   cloudWorkspaceSelectionHistoryKey,
   cloudWorkspaceStateKey,
@@ -813,6 +814,9 @@ export async function switchToRestoredWorkspace(args: {
     `if redis.call('EXISTS', KEYS[7]) == 1 then
        return -1
      end
+     if redis.call('EXISTS', KEYS[8]) == 1 then
+       return 0
+     end
      local consentRaw = redis.call('GET', KEYS[4])
      if consentRaw then
        local ok, consent = pcall(cjson.decode, consentRaw)
@@ -852,6 +856,7 @@ export async function switchToRestoredWorkspace(args: {
       cloudResumeFailureKey(args.userId),
       cloudRecoveryHistoryKey(args.userId),
       activityKeyFor(args.userId),
+      cloudWorkspaceDeletionKey(args.userId, restore.restoredSandboxId),
     ],
     [
       restore.region,
