@@ -796,6 +796,74 @@ describe("POST /api/subscription-details", () => {
     },
   );
 
+  it.each([
+    {
+      change: "keeps the billing interval",
+      plan: "pro-plus-monthly-plan",
+      interval: "month",
+      nextInvoiceDate: 1_802_592_000,
+    },
+    {
+      change: "moves to annual billing and restarts the cycle",
+      plan: "pro-plus-yearly-plan",
+      interval: "year",
+      nextInvoiceDate: null,
+    },
+  ])(
+    "reads the billing period from the subscription item when the change $change",
+    async ({ plan, interval, nextInvoiceDate }) => {
+      mockListPrices.mockResolvedValueOnce({
+        data: [
+          {
+            id: "price_target",
+            unit_amount: 6000,
+            recurring: { interval, interval_count: 1 },
+            currency: "usd",
+          },
+        ],
+      } as never);
+      mockListSubscriptions.mockResolvedValueOnce({
+        data: [
+          {
+            id: "sub_123",
+            status: "active",
+            metadata: {},
+            default_payment_method: null,
+            items: {
+              data: [
+                {
+                  id: "si_123",
+                  price: {
+                    id: "price_pro",
+                    lookup_key: "pro-monthly-plan",
+                    recurring: { interval: "month", interval_count: 1 },
+                  },
+                  current_period_start: 1_800_000_000,
+                  current_period_end: 1_802_592_000,
+                },
+              ],
+            },
+          },
+        ],
+      } as never);
+      mockCreatePreview.mockResolvedValueOnce({
+        amount_due: 1750,
+        lines: { data: [{ amount: 3000 }, { amount: -1250 }] },
+      } as never);
+
+      const { POST } = await import("../route");
+      const response = await POST(makeRequest({ plan }));
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        currentPeriodStart: 1_800_000_000,
+        currentPeriodEnd: 1_802_592_000,
+        nextInvoiceDate,
+        nextInvoiceAmount: 60,
+      });
+    },
+  );
+
   it("persists subscription-change attribution in metadata and analytics", async () => {
     arrangeProToUltraChange();
 
