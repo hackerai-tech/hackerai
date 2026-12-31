@@ -21,7 +21,7 @@ export const createCheckFindingIndependently = (
   startCheck: StartFindingCheck,
 ) =>
   tool({
-    description: `Start an independent check of one saved High or Critical finding by a separate Agent. Call it only when the user asked for this check of this finding. It uses the user's credits. The separate Agent gets the claim and the user's scope from the saved report and this chat, never your proof or conclusions, so do not describe them anywhere for it.`,
+    description: `Start an independent check of one saved High or Critical finding by a separate Agent. Call it only when the user's message has the exact request that the finding's Check independently or Check again button writes, which names this tool and the finding_id. If they ask in their own words, point them to that button instead. It uses the user's credits. The separate Agent gets the claim and the user's scope from the saved report and this chat, never your proof or conclusions, so do not describe them anywhere for it.`,
     inputSchema: z.object({
       finding_id: z.string().trim().min(1).max(100),
     }),

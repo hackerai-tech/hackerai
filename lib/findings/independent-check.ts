@@ -79,19 +79,31 @@ export const findingCheckReason = ({
         ? "The check ended before it had a result."
         : undefined));
 
+/** What the finding shows after a check, in the words the user reads there. */
+export const findingCheckShown = (
+  check: CheckStatus & Pick<FindingCheckView, "reason">,
+) => ({
+  result: FINDING_CHECK_LABELS[findingCheckState(check)],
+  reason:
+    findingCheckReason(check) ??
+    (check.outdated
+      ? "The finding was edited after this check started, so the result may no longer apply."
+      : undefined),
+});
+
 const SCOPE_REFUSAL =
   "HackerAI could not read every limit you set in this task, because it was summarized or has an attached document. No check was started.";
 /** Why a check the user asked for did not start, for the user and the Agent. */
 export const FINDING_CHECK_REFUSALS: Record<string, string> = {
   not_requested:
-    "A check starts only when you ask for it. Use Check independently on the finding.",
+    "This check starts only from Check independently or Check again on the finding.",
   already_checking: "A check of this finding is already running.",
   already_checked_in_run:
-    "This finding was already checked in this task. Ask again in a new turn to check it again.",
+    "This finding was already checked in this task. After this reply, use Check again on the finding to start another.",
   severity: "Only High and Critical findings can be checked independently.",
   free_plan: "Independent checks need a paid plan.",
   finding_missing: "The finding is not available in this chat.",
-  finding_changed: "The finding changed just now. Ask for the check again.",
+  finding_changed: "The finding changed just now. Try the check again.",
   scope_unavailable: SCOPE_REFUSAL,
   active_limit: "Too many Agents are running in this task. Try again later.",
   total_limit: "This task reached its limit of Agents.",
