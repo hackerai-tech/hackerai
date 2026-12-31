@@ -84,6 +84,23 @@ export async function readRestoredCopies(
 }
 
 /**
+ * Stop a workspace from being selected while it is deleted. Switches check this
+ * mark in the same step that saves the selection, so once it is set, a workspace
+ * that is not selected cannot become selected. The mark expires instead of being
+ * cleared: a switch may have verified the workspace before its deletion.
+ */
+export async function markWorkspaceForDeletion(
+  userId: string,
+  sandboxId: string,
+): Promise<void> {
+  const redis = createRedisClient();
+  if (!redis) throw new Error("Workspace store unavailable");
+  await redis.set(cloudWorkspaceDeletionKey(userId, sandboxId), "1", {
+    ex: DELETION_MARK_TTL_SECONDS,
+  });
+}
+
+/**
  * Permanently delete one of the user's restored copies. Never deletes an
  * original workspace or the workspace the user currently has selected.
  */
@@ -101,14 +118,7 @@ export async function deleteRestoredCopy(
       "That restored copy no longer exists.",
     );
   }
-  const redis = createRedisClient();
-  if (!redis) throw new Error("Workspace store unavailable");
-  // Switches check this mark in the same step that saves the selection, so the
-  // copy cannot become selected after the check below. The mark expires instead
-  // of being cleared: a switch may have verified the copy before its deletion.
-  await redis.set(cloudWorkspaceDeletionKey(userId, sandboxId), "1", {
-    ex: DELETION_MARK_TTL_SECONDS,
-  });
+  await markWorkspaceForDeletion(userId, sandboxId);
   if ((await readSelectionText(userId)).includes(sandboxId)) {
     throw new RestoredCopyDeleteError(
       "copy_in_use",

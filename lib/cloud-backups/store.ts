@@ -160,6 +160,7 @@ const restoreStateSchema = z
         "copy_limit",
         "attempt_limit",
         "limits_unavailable",
+        "workspaces_deleted",
       ])
       .optional(),
   })
@@ -1039,6 +1040,19 @@ export async function reserveRestoreAttempt(userId: string): Promise<number> {
 }
 
 /**
+ * Withdraw a restore that is still creating its copy because every workspace is
+ * being deleted. Call after the cleanup state is saved and before workspaces are
+ * listed: a copy created earlier is then listed, and a later one is deleted by
+ * the restore itself once it finds its claim gone.
+ */
+export async function withdrawRestoreInProgress(userId: string): Promise<void> {
+  const restore = await readBackupRestoreState(userId);
+  if (restore?.status === "restoring") {
+    await updateBackupRestoreStateIfTokenMatches(userId, restore.token, null);
+  }
+}
+
+/**
  * Atomically claim a restore attempt when no fresh restore is active.
  * Stale `restoring` claims older than `RESTORE_CLAIM_STALE_MS` (5 min, exceeding
  * the 180s route timeout) can be taken over so interrupted restores never lock
@@ -1396,6 +1410,10 @@ export function getVisibleUserBackups(
     .sort((a, b) => b.createdAtMs - a.createdAtMs);
 }
 
+/**
+ * Pending snapshot attempts are not cleared here. The ones still listed belong to
+ * a backup job that may yet create a snapshot, and are its only cleanup record.
+ */
 export async function clearAllUserBackupKeys(
   userId: string,
   options: { permanent?: boolean } = {},
@@ -1413,7 +1431,6 @@ export async function clearAllUserBackupKeys(
   }
   const keysToDelete = [
     cloudWorkspaceBackupsKey(userId),
-    cloudWorkspaceBackupPendingKey(userId),
     cloudWorkspaceBackupRestoreKey(userId),
     cloudWorkspaceBackupRestoredCopiesKey(userId),
     ...(options.permanent

@@ -198,7 +198,8 @@ export type CloudBackupRestoreFailureReason =
   | "restore_in_progress"
   | "copy_limit"
   | "attempt_limit"
-  | "limits_unavailable";
+  | "limits_unavailable"
+  | "workspaces_deleted";
 
 export type CloudBackupViewResponse =
   | { enabled: false }
