@@ -12,6 +12,7 @@ import {
   getAbliterationHistoryEntry,
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
+import { internal } from "./_generated/api";
 import { query, mutation } from "./lib/serviceFunctions";
 import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
@@ -58,6 +59,7 @@ import {
   createLegacyFileRefScanBudget,
   filterUnreferencedMessageFileIds,
   recordMessageFileRefs,
+  reparentBranchedChildrenOnDelete,
   type LegacyFileRefScanBudget,
 } from "./lib/messageFileReferences";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
@@ -1858,7 +1860,7 @@ async function deleteMessageFiles(
   message: Doc<"messages">,
   fileIds: Id<"files">[] = message.file_ids ?? [],
   scanBudget?: LegacyFileRefScanBudget,
-  options?: { deletingMessage?: boolean },
+  options?: { deletingMessage?: boolean; reparentIncomplete?: boolean },
 ): Promise<void> {
   const unreferencedFileIds = await filterUnreferencedMessageFileIds(
     ctx,
@@ -1879,6 +1881,28 @@ async function deleteMessageFiles(
       console.error(`Failed to delete file ${fileId}:`, error);
     }
   }
+}
+
+async function reparentBeforeInlineMessageDelete(
+  ctx: MutationCtx,
+  msg: Doc<"messages">,
+  scanBudget: LegacyFileRefScanBudget,
+): Promise<boolean> {
+  if (!msg.source_message_id) return false;
+  const reparent = await reparentBranchedChildrenOnDelete(ctx, msg, scanBudget);
+  if (reparent.hasMore) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.chats.reparentDetachedBranchChildrenBatch,
+      {
+        userId: msg.user_id,
+        oldParentMessageId: msg.id,
+        newParentMessageId: msg.source_message_id,
+      },
+    );
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1911,11 +1935,17 @@ async function deleteTrailingResponseChain(
   // Delete files and messages
   const scanBudget = createLegacyFileRefScanBudget();
   for (const msg of messagesToDelete) {
+    const reparentIncomplete = await reparentBeforeInlineMessageDelete(
+      ctx,
+      msg,
+      scanBudget,
+    );
     await deleteMessageFiles(
       ctx,
       msg,
       msg.file_ids?.filter((fileId) => !protectedFileIds.has(fileId)),
       scanBudget,
+      reparentIncomplete ? { reparentIncomplete: true } : undefined,
     );
     if (msg.feedback_id) {
       try {
@@ -3322,7 +3352,18 @@ async function replaceEditedQuestion(
   ]);
 
   for (const msg of messages) {
-    await deleteMessageFiles(ctx, msg, msg.file_ids ?? [], scanBudget);
+    const reparentIncomplete = await reparentBeforeInlineMessageDelete(
+      ctx,
+      msg,
+      scanBudget,
+    );
+    await deleteMessageFiles(
+      ctx,
+      msg,
+      msg.file_ids ?? [],
+      scanBudget,
+      reparentIncomplete ? { reparentIncomplete: true } : undefined,
+    );
 
     if (msg.feedback_id) {
       try {

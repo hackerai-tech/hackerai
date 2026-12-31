@@ -3,10 +3,11 @@ import type { Doc, Id } from "../_generated/dataModel";
 import type { MutationCtx } from "./serviceFunctions";
 
 // Keep legacy fallback scans well within Convex's 16 MiB transaction read limit
-// even when deleting a batch of near-limit messages in one mutation.
-export const MAX_LEGACY_REF_SCAN_DOCS = 25;
+// even when deleting a batch of near-limit messages in one mutation, while
+// covering typical multi-branch legacy trees (e.g. 30+ normal-sized branches).
+export const MAX_LEGACY_REF_SCAN_DOCS = 200;
 export const MAX_LEGACY_REF_SCAN_BYTES = 2 * 1024 * 1024;
-const LEGACY_REF_SCAN_PAGE_SIZE = 4;
+const LEGACY_REF_SCAN_PAGE_SIZE = 16;
 
 export type LegacyFileRefScanBudget = {
   remainingDocs: number;
@@ -18,6 +19,108 @@ export function createLegacyFileRefScanBudget(): LegacyFileRefScanBudget {
     remainingDocs: MAX_LEGACY_REF_SCAN_DOCS,
     remainingBytes: MAX_LEGACY_REF_SCAN_BYTES,
   };
+}
+
+/**
+ * Reparent direct child messages pointing at `oldParentMessageId` so they point
+ * at `newParentMessageId` instead. Keeping `source_message_id` linked across
+ * intermediate deletions preserves one connected tree per original root message
+ * (even after the original root itself is deleted).
+ *
+ * Returns `hasMore: true` when the per-mutation scan budget was reached before
+ * all direct children were reparented so callers can continue in a follow-up batch.
+ */
+export async function reparentBranchedChildrenByParentId(
+  ctx: MutationCtx,
+  args: {
+    userId: string;
+    oldParentMessageId: string;
+    newParentMessageId: string;
+  },
+  scanBudget?: LegacyFileRefScanBudget,
+): Promise<{ reparentedCount: number; hasMore: boolean }> {
+  const { userId, oldParentMessageId, newParentMessageId } = args;
+  if (
+    !oldParentMessageId ||
+    !newParentMessageId ||
+    oldParentMessageId === newParentMessageId
+  ) {
+    return { reparentedCount: 0, hasMore: false };
+  }
+
+  const budget = scanBudget ?? createLegacyFileRefScanBudget();
+  let reparentedCount = 0;
+
+  for (;;) {
+    if (budget.remainingDocs <= 0 || budget.remainingBytes <= 0) {
+      return { reparentedCount, hasMore: true };
+    }
+    const limit = Math.min(LEGACY_REF_SCAN_PAGE_SIZE, budget.remainingDocs);
+    const page: {
+      page: Doc<"messages">[];
+      isDone: boolean;
+      pageStatus?: string | null;
+    } = await (
+      ctx.db
+        .query("messages")
+        .withIndex("by_user_source_message_id", (q) =>
+          q.eq("user_id", userId).eq("source_message_id", oldParentMessageId),
+        ) as any
+    ).paginate({
+      cursor: null,
+      numItems: limit,
+      maximumRowsRead: limit,
+      maximumBytesRead: budget.remainingBytes,
+    });
+
+    let patchedAnyInPage = false;
+    for (const child of page.page) {
+      budget.remainingDocs -= 1;
+      budget.remainingBytes -= getDocumentSize(child);
+      if (child.id !== newParentMessageId) {
+        await ctx.db.patch(child._id, {
+          source_message_id: newParentMessageId,
+        });
+        reparentedCount += 1;
+        patchedAnyInPage = true;
+      }
+    }
+
+    if (page.pageStatus === "SplitRequired") {
+      return { reparentedCount, hasMore: true };
+    }
+    if (page.isDone) {
+      return { reparentedCount, hasMore: false };
+    }
+    if (!patchedAnyInPage) {
+      return { reparentedCount, hasMore: false };
+    }
+  }
+}
+
+/**
+ * Reparent direct children of a copied message being deleted (`M1` pointing to
+ * `M0`) onto `M1.source_message_id` (`M0`). Root messages (`source_message_id`
+ * unset) do not need reparenting: their children stay linked under `M0`'s ID
+ * as a shared virtual root.
+ */
+export async function reparentBranchedChildrenOnDelete(
+  ctx: MutationCtx,
+  message: Doc<"messages">,
+  scanBudget?: LegacyFileRefScanBudget,
+): Promise<{ reparentedCount: number; hasMore: boolean }> {
+  if (!message.source_message_id) {
+    return { reparentedCount: 0, hasMore: false };
+  }
+  return reparentBranchedChildrenByParentId(
+    ctx,
+    {
+      userId: message.user_id,
+      oldParentMessageId: message.id,
+      newParentMessageId: message.source_message_id,
+    },
+    scanBudget,
+  );
 }
 
 /**
@@ -61,20 +164,19 @@ export async function recordMessageFileRefs(
  *   from creation, so checking `by_file_id` is O(1) (~120 bytes) and works for
  *   any branch depth, edit/delete order, and message size.
  * - Legacy files (without `ref_tracked: true`) first check `message_file_refs`
- *   (catching any branch created after this rollout in O(1)). If none remain:
- *   - Legacy copied messages (`source_message_id` set) retain the file, matching
- *     pre-rollout safety so broken legacy chains never lose an ancestor's file.
- *   - Legacy root messages run a byte- and row-bounded BFS over
- *     `by_user_source_message_id` (visiting descendants even if an intermediate
- *     branch dropped the file) and fail safe (retaining the file) whenever the
- *     scan hits the doc or byte budget.
+ *   (catching any branch created after this rollout in O(1)). If none remain,
+ *   we walk up `source_message_id` via `by_message_id` to find the tree's root
+ *   ID (live or deleted virtual root) and run a byte- and row-bounded BFS over
+ *   `by_user_source_message_id` from that root. This proves whether any live
+ *   ancestor, sibling, or descendant still references the file so the last
+ *   surviving branch cleans it up while failing safe on budget exhaustion.
  */
 export async function filterUnreferencedMessageFileIds(
   ctx: MutationCtx,
   message: Doc<"messages">,
   candidateFileIds: Id<"files">[] = message.file_ids ?? [],
   scanBudget?: LegacyFileRefScanBudget,
-  options?: { deletingMessage?: boolean },
+  options?: { deletingMessage?: boolean; reparentIncomplete?: boolean },
 ): Promise<Id<"files">[]> {
   const deletingMessage = options?.deletingMessage !== false;
   if (deletingMessage) {
@@ -125,24 +227,64 @@ export async function filterUnreferencedMessageFileIds(
       continue;
     }
 
-    // Legacy untracked file: a copied message cannot safely prove no legacy
-    // ancestor or detached sibling still references the file, so keep it.
-    if (message.source_message_id) continue;
-
     legacyCandidates.add(fileId);
+  }
+
+  if (legacyCandidates.size === 0 || options?.reparentIncomplete) {
+    return trackedUnreferenced;
+  }
+
+  const budget = scanBudget ?? createLegacyFileRefScanBudget();
+  let rootId = message.id;
+  const ancestorSeen = new Set<string>([message.id]);
+  let currentSourceId = message.source_message_id;
+  let incomplete = false;
+
+  // Walk upward to the original root ID (which may already be deleted, acting
+  // as the shared virtual root for all surviving branches). Stops immediately
+  // if a live ancestor still references every candidate legacy file.
+  while (currentSourceId && legacyCandidates.size > 0) {
+    if (ancestorSeen.has(currentSourceId)) {
+      incomplete = true;
+      break;
+    }
+    ancestorSeen.add(currentSourceId);
+    if (budget.remainingDocs <= 0 || budget.remainingBytes <= 0) {
+      incomplete = true;
+      break;
+    }
+    const ancestor = await ctx.db
+      .query("messages")
+      .withIndex("by_message_id", (q) => q.eq("id", currentSourceId!))
+      .first();
+    if (!ancestor || ancestor.user_id !== message.user_id) {
+      rootId = currentSourceId;
+      break;
+    }
+    budget.remainingDocs -= 1;
+    budget.remainingBytes -= getDocumentSize(ancestor);
+    if (ancestor._id !== message._id && ancestor.file_ids?.length) {
+      for (const fileId of ancestor.file_ids) {
+        legacyCandidates.delete(fileId);
+      }
+      if (legacyCandidates.size === 0) break;
+    }
+    rootId = ancestor.id;
+    currentSourceId = ancestor.source_message_id;
   }
 
   if (legacyCandidates.size === 0) {
     return trackedUnreferenced;
   }
+  if (incomplete) {
+    return trackedUnreferenced;
+  }
 
-  // Byte- and row-bounded BFS over legacy descendants from this root message.
-  // Enqueue every visited child even if it dropped the file so grandchildren
-  // in legacy `M0 -> M1 -> M2` chains are still discovered.
-  const budget = scanBudget ?? createLegacyFileRefScanBudget();
-  const queue: string[] = [message.id];
-  const visited = new Set<string>([message.id]);
-  let incomplete = false;
+  // Byte- and row-bounded BFS over legacy descendants from `rootId`.
+  // Enqueue every visited child (including `message` itself when editing) even
+  // if it dropped the file so grandchildren in legacy chains are discovered.
+  const queue: string[] = [rootId];
+  const visited = new Set<string>([rootId]);
 
   while (queue.length > 0 && legacyCandidates.size > 0 && !incomplete) {
     const parentId = queue.shift()!;
