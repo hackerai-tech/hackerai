@@ -1009,6 +1009,11 @@ describe("POST rejection diagnostics", () => {
         local_reader_delivered_exit_v1: "exit_1",
         local_reader_exit_1_stderr_v1: "python_traceback",
       },
+      {
+        local_reader_delivered_exit_v1: "exit_1",
+        local_reader_exit_1_stderr_v1: "other",
+        local_reader_exit_1_command_frame_v1: "observed",
+      },
     ] as const)(
       "logs only the delivered list diagnostics for $local_reader_delivered_exit_v1 without returning them",
       async (diagnostics) => {
