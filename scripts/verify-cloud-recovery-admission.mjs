@@ -187,6 +187,7 @@ try {
     "selection-result",
     "selection-activity",
     "selection-history",
+    "selection-deletion",
   ];
   const makeSelectionBinding = (destinationId, region, token) => ({
     version: 1,
@@ -246,7 +247,7 @@ try {
       .destinationId,
     "chosen-eu",
   );
-  for (const fence of selectionKeys.slice(2, 6)) {
+  for (const fence of [...selectionKeys.slice(2, 6), selectionKeys[7]]) {
     command("DEL", ...selectionKeys);
     command("SET", fence, "preserved");
     assert.equal(selectWorkspace("", null, "us-east-1", secondBinding), 0);
