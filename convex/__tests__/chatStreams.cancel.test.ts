@@ -129,28 +129,36 @@ describe("cancelStreamFromClient", () => {
     );
   });
 
-  it("still persists todos when the stream was already marked canceled", async () => {
-    const { cancelStreamFromClient } = await import("../chatStreams");
-    const { ctx, patch } = makeCtx({
-      _id: "chat-doc-1",
-      id: "chat-1",
-      user_id: "user-1",
-      active_stream_id: undefined,
-      canceled_at: 123,
-    });
+  it.each([true, false])(
+    "refreshes a previous Stop during preflight without marking another run finished (include todos: %s)",
+    async (includeTodos) => {
+      const { cancelStreamFromClient } = await import("../chatStreams");
+      const { ctx, patch } = makeCtx({
+        _id: "chat-doc-1",
+        id: "chat-1",
+        user_id: "user-1",
+        active_stream_id: undefined,
+        canceled_at: 123,
+      });
 
-    // Nothing was running, so this Stop must not be reported as ending a run.
-    expect(
-      await cancelStreamFromClient.handler(ctx, {
-        chatId: "chat-1",
-        todos,
-      }),
-    ).toBe(false);
+      const requestStartedAt = Date.now();
+      // Nothing was running, so this Stop must not be reported as ending a run.
+      expect(
+        await cancelStreamFromClient.handler(ctx, {
+          chatId: "chat-1",
+          ...(includeTodos ? { todos } : {}),
+        }),
+      ).toBe(false);
 
-    expect(patch).toHaveBeenCalledWith("chat-doc-1", { todos });
-    const update = patch.mock.calls[0]?.[1] as Record<string, unknown>;
-    expect(update).not.toHaveProperty("last_run_finished_at");
-  });
+      expect(patch).toHaveBeenCalledWith("chat-doc-1", {
+        canceled_at: expect.any(Number),
+        ...(includeTodos ? { todos } : {}),
+      });
+      const update = patch.mock.calls[0]?.[1] as Record<string, unknown>;
+      expect(update.canceled_at).toBeGreaterThanOrEqual(requestStartedAt);
+      expect(update).not.toHaveProperty("last_run_finished_at");
+    },
+  );
 
   it("preserves the stored plan when cancellation omits the optional snapshot", async () => {
     const { cancelStreamFromClient } = await import("../chatStreams");

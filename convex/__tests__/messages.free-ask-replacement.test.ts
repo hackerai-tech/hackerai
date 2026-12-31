@@ -692,13 +692,16 @@ describe("admitted Free Ask edits", () => {
       ...overrides,
     });
   };
-  it("refuses a stop saved after stream preparation even before the subscriber sees it", async () => {
-    const { deleted, patches } = createCtx();
-    chat!.canceled_at = 1001;
-    await expect(edit()).resolves.toBe(false);
-    expect(patches).toEqual([]);
-    expect(deleted).toEqual([]);
-  });
+  it.each([1000, 1001])(
+    "leaves the saved turn intact when Stop is recorded at %i before the subscriber sees it",
+    async (canceledAt) => {
+      const { deleted, patches } = createCtx();
+      chat!.canceled_at = canceledAt;
+      await expect(edit()).resolves.toBe(false);
+      expect(patches).toEqual([]);
+      expect(deleted).toEqual([]);
+    },
+  );
   it("updates the latest question and removes only the matched response chain", async () => {
     const { deleted, patches } = createCtx();
     await expect(edit()).resolves.toBe(true);
