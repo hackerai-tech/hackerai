@@ -549,7 +549,7 @@ describe("dedicated file_write executor", () => {
             output: {
               action: "view",
               content: "Viewing image file: screenshot.png",
-              path: "/home/me/.ssh/screenshot.png",
+              path: "/home/me/screenshot.png",
             },
           },
         ],
@@ -593,6 +593,17 @@ describe("dedicated file_write executor", () => {
         action === "append" ? "line one\nline two\n" : "",
         { user: "user" },
       );
+      // The model gets the summary, not the saved contents.
+      expect(
+        await tool.toModelOutput!({
+          toolCallId: "call-1",
+          input: {},
+          output: result,
+        } as never),
+      ).toEqual({
+        type: "text",
+        value: expect.stringMatching(/^File (written|appended): \S+$/),
+      });
     },
   );
 
