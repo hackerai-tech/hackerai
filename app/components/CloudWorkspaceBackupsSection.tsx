@@ -30,6 +30,7 @@ import {
   RESTORE_CLAIM_STALE_MS,
   toBackupAgeBucket,
   type CloudBackupViewResponse,
+  type PublicRestoredCopy,
   type PublicWorkspaceBackup,
 } from "@/lib/cloud-backups/types";
 
@@ -83,11 +84,22 @@ export function CloudWorkspaceBackupsSection({
   const [restoring, setRestoring] = useState(false);
   const [switching, setSwitching] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<
-    PublicWorkspaceBackup | "all" | null
+    PublicWorkspaceBackup | PublicRestoredCopy | "all" | null
   >(null);
   const [deleting, setDeleting] = useState(false);
   const [showWorkspaceSwitcher, setShowWorkspaceSwitcher] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Restored copies the current notice asks the user to choose from.
+  const [deletableCopies, setDeletableCopies] = useState<PublicRestoredCopy[]>(
+    [],
+  );
+  const showNotice = (
+    message: string | null,
+    copies: PublicRestoredCopy[] = [],
+  ) => {
+    setNotice(message);
+    setDeletableCopies(copies);
+  };
 
   const exposedKeyRef = useRef<string | null>(null);
 
@@ -173,7 +185,7 @@ export function CloudWorkspaceBackupsSection({
   ) => {
     if (savingPreference) return;
     setSavingPreference(true);
-    setNotice(null);
+    showNotice(null);
     try {
       const response = await fetch("/api/sandbox/backups", {
         method: "PUT",
@@ -210,7 +222,8 @@ export function CloudWorkspaceBackupsSection({
   const confirmRestore = async () => {
     if (!restoreTarget || restoring) return;
     setRestoring(true);
-    setNotice(null);
+    showNotice(null);
+    let copies: PublicRestoredCopy[] | undefined;
     try {
       const token = globalThis.crypto?.randomUUID?.();
       const response = await fetch("/api/sandbox/backups/restore", {
@@ -224,15 +237,17 @@ export function CloudWorkspaceBackupsSection({
       });
       const payload = (await response.json().catch(() => ({}))) as {
         error?: string;
+        copies?: PublicRestoredCopy[];
       };
       if (!response.ok) {
+        copies = payload.copies;
         throw new Error(
           payload.error ||
             "Could not restore this backup. Your current workspace is untouched.",
         );
       }
       setRestoreTarget(null);
-      setNotice(
+      showNotice(
         "Restored copy created and verified. Your original workspace is untouched until you choose to switch.",
       );
       toast.success("Restored copy ready.");
@@ -242,7 +257,8 @@ export function CloudWorkspaceBackupsSection({
         cause instanceof Error
           ? cause.message
           : "Could not restore this backup. Your current workspace is untouched.";
-      setNotice(message);
+      setRestoreTarget(null);
+      showNotice(message, copies);
       toast.error(message);
       await loadView();
     } finally {
@@ -253,7 +269,7 @@ export function CloudWorkspaceBackupsSection({
   const handleSwitchToRestored = async (token: string) => {
     if (switching) return;
     setSwitching(true);
-    setNotice(null);
+    showNotice(null);
     try {
       const response = await fetch("/api/sandbox/backups/switch", {
         method: "POST",
@@ -272,7 +288,7 @@ export function CloudWorkspaceBackupsSection({
       window.dispatchEvent(
         new CustomEvent("hackerai:cloud-workspace-selected"),
       );
-      setNotice(
+      showNotice(
         "Switched to the restored workspace. Your previous workspace remains untouched and selectable.",
       );
       toast.success("Switched to restored workspace.");
@@ -282,41 +298,58 @@ export function CloudWorkspaceBackupsSection({
         cause instanceof Error
           ? cause.message
           : "Could not switch workspaces right now.";
-      setNotice(message);
+      showNotice(message);
       toast.error(message);
     } finally {
       setSwitching(false);
     }
   };
 
+  const copyToDelete =
+    deleteTarget && deleteTarget !== "all" && "shortId" in deleteTarget
+      ? deleteTarget
+      : null;
+
   const confirmDelete = async () => {
     if (!deleteTarget || deleting) return;
     setDeleting(true);
-    setNotice(null);
+    // A copy that could not be deleted keeps its choices on screen.
+    let copies: PublicRestoredCopy[] | undefined = copyToDelete
+      ? deletableCopies
+      : undefined;
+    showNotice(null);
     try {
-      const url =
+      const query =
         deleteTarget === "all"
-          ? "/api/sandbox/backups?all=1"
-          : `/api/sandbox/backups?backupId=${encodeURIComponent(deleteTarget.backupId)}`;
-      const response = await fetch(url, { method: "DELETE" });
+          ? "all=1"
+          : "backupId" in deleteTarget
+            ? `backupId=${encodeURIComponent(deleteTarget.backupId)}`
+            : `copyId=${encodeURIComponent(deleteTarget.id)}`;
+      const response = await fetch(`/api/sandbox/backups?${query}`, {
+        method: "DELETE",
+      });
       const payload = (await response.json().catch(() => ({}))) as {
         error?: string;
+        copies?: PublicRestoredCopy[];
       };
       if (!response.ok) {
+        copies = payload.copies ?? copies;
         throw new Error(payload.error || "Could not delete backup.");
       }
       setDeleteTarget(null);
       toast.success(
         deleteTarget === "all"
           ? "All automatic workspace backups deleted."
-          : "Workspace backup deleted.",
+          : copyToDelete
+            ? "Restored copy deleted."
+            : "Workspace backup deleted.",
       );
       await loadView();
     } catch (cause) {
       const message =
         cause instanceof Error ? cause.message : "Could not delete backup.";
       setDeleteTarget(null);
-      setNotice(message);
+      showNotice(message, copies);
       toast.error(message);
       await loadView();
     } finally {
@@ -490,13 +523,39 @@ export function CloudWorkspaceBackupsSection({
       )}
 
       {notice && (
-        <p
-          role="status"
+        <div
           data-testid="cloud-backups-notice"
           className="mt-2 rounded-md border bg-muted/40 px-3 py-2 text-xs text-foreground"
         >
-          {notice}
-        </p>
+          <p role="status">{notice}</p>
+          {deletableCopies.length > 0 && (
+            <ul className="mt-2 space-y-1.5">
+              {deletableCopies.map((copy) => (
+                <li
+                  key={copy.id}
+                  className="flex flex-wrap items-center justify-between gap-2"
+                >
+                  <span>
+                    {copy.shortId} · {regionLabel(copy.region)}
+                    {copy.lastStartedAtMs
+                      ? ` · last started ${formatDateTime(copy.lastStartedAtMs)}`
+                      : ""}
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="min-h-11 sm:min-h-8"
+                    aria-label={`Delete restored copy ${copy.shortId}`}
+                    disabled={deleting}
+                    onClick={() => setDeleteTarget(copy)}
+                  >
+                    Delete copy
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
       )}
 
       {/* Active or completed restore banner */}
@@ -745,7 +804,7 @@ export function CloudWorkspaceBackupsSection({
         </AlertDialogContent>
       </AlertDialog>
 
-      {/* Delete backup(s) confirmation dialog */}
+      {/* Delete backup(s) or restored copy confirmation dialog */}
       <AlertDialog
         pending={deleting}
         open={deleteTarget !== null}
@@ -758,12 +817,16 @@ export function CloudWorkspaceBackupsSection({
             <AlertDialogTitle>
               {deleteTarget === "all"
                 ? "Delete all automatic workspace backups?"
-                : "Delete this workspace backup?"}
+                : copyToDelete
+                  ? `Delete restored copy ${copyToDelete.shortId}?`
+                  : "Delete this workspace backup?"}
             </AlertDialogTitle>
             <AlertDialogDescription>
               {deleteTarget === "all"
                 ? "This permanently removes all automatic backups for your Cloud workspace. Backups still used by a restored workspace copy will be kept until that copy is deleted. Your active workspace files are not affected."
-                : "This permanently removes this backup snapshot. Backups still used by a restored workspace copy cannot be deleted until that copy is deleted. Your active workspace files are not affected."}
+                : copyToDelete
+                  ? "This permanently deletes every file in this restored copy, including changes you made there. Your current workspace, other copies and backups are not affected."
+                  : "This permanently removes this backup snapshot. Backups still used by a restored workspace copy cannot be deleted until that copy is deleted. Your active workspace files are not affected."}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
