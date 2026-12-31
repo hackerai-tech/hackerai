@@ -1,4 +1,6 @@
-use super::{check_update, UpdateFlow, UpdateGateRef, UpdatePrompts, UpdateStop};
+use super::{
+    check_update, install_failed_message, UpdateFlow, UpdateGateRef, UpdatePrompts, UpdateStop,
+};
 use crate::update_safety::{Operation, Receipt, RestartResult, UpdateGate};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -241,6 +243,21 @@ async fn download_deadline_preserves_signature_verification() {
     .unwrap();
     let error = update.download(|_, _| {}, || {}).await.unwrap_err();
     assert!(matches!(error, Error::Minisign(_)), "{error:?}");
+}
+
+#[test]
+fn a_failed_installation_names_its_reason_after_the_safety_warning() {
+    let error = Error::Io(std::io::Error::other("No space left\n  on device"));
+    let message = install_failed_message(&error.to_string());
+    let (warning, reason) = message.split_once("\n\n").expect("a reason");
+    assert!(warning.contains("cannot confirm what changed"), "{message}");
+    assert_eq!(reason, "Reason: No space left on device");
+
+    // An installer's own output can be long. Cut it between characters.
+    let long = install_failed_message(&"é".repeat(5_000));
+    let (_, reason) = long.split_once("\n\n").expect("a reason");
+    assert_eq!(reason, format!("Reason: {}…", "é".repeat(200)));
+    assert_eq!(install_failed_message(" \n"), warning);
 }
 
 /// Accepts every prompt. The first retry prompt ends the held active work,

@@ -3443,6 +3443,22 @@ fn update_dialog(
     }
 }
 
+/// Ends with the installer's own reason, so a full disk and a missing
+/// permission no longer look the same. The reason stays short and on one line.
+fn install_failed_message(error: &str) -> String {
+    const MAX_REASON_CHARS: usize = 200;
+    let message = "The installer reported an error, and Desktop cannot confirm what changed. Close and reopen HackerAI Desktop to check its version before trying again.";
+    let reason = error.split_whitespace().collect::<Vec<_>>().join(" ");
+    if reason.is_empty() {
+        return message.to_string();
+    }
+    let mut short: String = reason.chars().take(MAX_REASON_CHARS).collect();
+    if short.len() < reason.len() {
+        short.push('…');
+    }
+    format!("{message}\n\nReason: {short}")
+}
+
 async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
     let Some(_check) = update_safety::CheckGuard::acquire() else {
         return;
@@ -3471,7 +3487,7 @@ async fn check_for_updates(app: tauri::AppHandle, silent: bool) {
                 move |update, bytes| {
                     update.install(bytes).map_err(|error| {
                         log::error!("Desktop update installation failed: {error}");
-                        "The installer reported an error, and Desktop cannot confirm what changed. Close and reopen HackerAI Desktop to check its version before trying again.".to_string()
+                        install_failed_message(&error.to_string())
                     })?;
                     restart_app.restart();
                 },
