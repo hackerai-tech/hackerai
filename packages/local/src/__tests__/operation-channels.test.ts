@@ -5,6 +5,7 @@ import {
 } from "../operation-channels";
 import {
   CentrifugoMessageReassembler,
+  RELAY_QUEUE_MAX_MESSAGES,
   RelayOutputOverflowError,
 } from "../centrifugo-transport";
 
@@ -374,7 +375,7 @@ describe("operation channels", () => {
       if (isolated) subs[0].emit("publication", { data: cancel });
       else await router.dispatch(cancel, handle);
       expect(handle).toHaveBeenCalledWith(cancel);
-      const rest = Array.from({ length: 256 }, () =>
+      const rest = Array.from({ length: RELAY_QUEUE_MAX_MESSAGES }, () =>
         router.publish(
           { type: "stdout", commandId: "noisy", data: "queued" },
           legacyPublish,

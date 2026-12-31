@@ -249,9 +249,10 @@ export class CentrifugoMessageReassembler {
 
 // Per operation, including the publish waiting for acknowledgement. This allows
 // a maximum-size file reply plus a burst of output without retaining an
-// unlimited number of callbacks when the relay is slow.
+// unlimited number of callbacks when the relay is slow. Terminal bursts arrive
+// in pieces of about 14 KiB or more, so they reach the byte limit first.
 export const RELAY_QUEUE_MAX_BYTES = 4 * 1024 * 1024;
-export const RELAY_QUEUE_MAX_MESSAGES = 256;
+export const RELAY_QUEUE_MAX_MESSAGES = 512;
 
 export class RelayOutputOverflowError extends Error {
   constructor(

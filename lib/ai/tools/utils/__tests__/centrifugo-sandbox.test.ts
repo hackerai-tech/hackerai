@@ -9796,6 +9796,36 @@ describe("CentrifugoSandbox", () => {
       expect(mockSubscriptions).toHaveLength(2);
     });
 
+    it("marks a write as unconfirmed only once it was sent and never answered", async () => {
+      const sandbox = createDesktopSandbox();
+      const failureOf = (request: Promise<unknown>) =>
+        request.then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+      const neverSent = failureOf(sandbox.files.write("C:\\repo\\a.txt", "a"));
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(await neverSent).toMatchObject({ changeUnconfirmed: false });
+
+      const unanswered = failureOf(sandbox.files.write("C:\\repo\\a.txt", "a"));
+      await jest.advanceTimersByTimeAsync(0);
+      mockSubscriptions[1].emit("subscribed");
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(mockSubscriptions[1].publish).toHaveBeenCalledTimes(1);
+      expect(await unanswered).toMatchObject({ changeUnconfirmed: true });
+
+      // Reading changes nothing, so it is always safe to repeat.
+      const unansweredRead = failureOf(
+        sandbox.files.readText("C:\\repo\\a.txt"),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      mockSubscriptions[2].emit("subscribed");
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(mockSubscriptions[2].publish).toHaveBeenCalledTimes(1);
+      expect(await unansweredRead).toMatchObject({ changeUnconfirmed: false });
+    });
+
     it("batches isolated-channel Desktop writes up to 256 KiB as single UTF-8 file_write without inner base64 and keeps frames <= 15", async () => {
       const sandbox = new CentrifugoSandbox(
         "user-1",

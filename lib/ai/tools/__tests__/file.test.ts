@@ -1,4 +1,6 @@
 import { IncompleteFileWriteError } from "../utils/incomplete-file-write";
+import { LocalFileRequestError } from "../utils/local-sandbox-errors";
+import { prepareAgentFinishContinuation } from "@/lib/chat/agent-long-provider-retry";
 jest.mock("../utils/sandbox-file-uploader", () => ({
   getSandboxUploadedFileUrl: jest.fn(),
   uploadSandboxFileToConvex: jest.fn(),
@@ -548,6 +550,49 @@ describe("dedicated file_write executor", () => {
     expect(result).toEqual({ error: "connection lost after dispatch" });
     expect(sandbox.files.write).toHaveBeenCalledTimes(1);
     expect(commandRun).not.toHaveBeenCalled();
+  });
+
+  test("asks for a read before repeating an append whose reply was lost", async () => {
+    const { sandbox } = makeNativeDesktopSandbox();
+    const lostReply = new LocalFileRequestError(
+      "timeout",
+      "Desktop file request timed out after 120000ms",
+    );
+    lostReply.changeUnconfirmed = true;
+    sandbox.files.append.mockRejectedValue(lostReply);
+    sandbox.files.write.mockRejectedValue(lostReply);
+    const input = {
+      action: "append",
+      path: "C:\\repo\\output.txt",
+      text: "one more line",
+    };
+    const output = await runTool(createFileWrite(makeContext(sandbox)), input);
+    expect(output).toEqual({
+      error: expect.stringContaining("Read it before you try again"),
+      executionOutcome: "unknown",
+    });
+    // An automatic continuation could append the same line a second time.
+    expect(
+      prepareAgentFinishContinuation(
+        [
+          {
+            id: "answer",
+            role: "assistant",
+            parts: [
+              {
+                type: "tool-file_write",
+                toolCallId: "call-1",
+                state: "output-available",
+                input,
+                output,
+              },
+              { type: "step-start" },
+            ],
+          },
+        ],
+        "stop",
+      ),
+    ).toBeUndefined();
   });
 
   test("returns an unknown outcome with rewrite guidance for an interrupted chunked write", async () => {
