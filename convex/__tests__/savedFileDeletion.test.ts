@@ -1029,3 +1029,146 @@ it("sweeps orphaned attached files and stale refs after Delete all chats, includ
   expect(deferred.fileNames()).toEqual(["deferred-draft-keep"]);
   expect(deferred.deletedObjects()).toEqual(["deferred-delete-all-orphan"]);
 });
+
+it("keeps a legacy file when deleting a branch whose copied-from message was deleted before release", async () => {
+  // 1. Pre-release broken chain: original M0 -> [M1 deleted before release] -> M2.
+  // Deleting M2 must NOT delete the file because M0 still uses it.
+  const chat = await savedChat();
+  const legacyFile = await chat.upload("pre-release-broken-chain", undefined, {
+    legacy: true,
+  });
+  await chat.ctx.db.patch(legacyFile, { is_attached: true });
+  await chat.ctx.db.insert("messages", {
+    id: "orig-m0",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "original still uses file" }],
+    file_ids: [legacyFile],
+    update_time: 1,
+  });
+  await chat.ctx.db.insert("chats", {
+    id: "branch-2",
+    title: "Branch 2",
+    user_id: OWNER,
+    update_time: 3,
+  });
+  await chat.ctx.db.insert("messages", {
+    id: "branch-m2",
+    chat_id: "branch-2",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "copied from pre-release deleted M1" }],
+    file_ids: [legacyFile],
+    source_message_id: "missing-pre-release-m1",
+    update_time: 3,
+  });
+
+  await run(deleteChat, chat.ctx, { chatId: "branch-2" });
+  expect(chat.fileNames()).toEqual(["pre-release-broken-chain"]);
+  expect(chat.deletedObjects()).toEqual([]);
+  await expect(chat.downloads("original")).resolves.toEqual([
+    "pre-release-broken-chain",
+  ]);
+
+  // Deleting original afterward removes the file cleanly.
+  await run(deleteChat, chat.ctx, { chatId: "original" });
+  expect(chat.fileNames()).toEqual([]);
+  expect(chat.deletedObjects()).toEqual(["pre-release-broken-chain"]);
+
+  // 2. Compound case: M0 -> [M1 deleted pre-release] -> M2 AND M0 -> M3.
+  // Even after M0 is deleted post-release (recording legacy_deleted_root_message_id = M0),
+  // deleting M2 (pointing to missing M1 !== M0) still preserves the file for M3.
+  const compound = await savedChat();
+  const compoundFile = await compound.upload(
+    "pre-release-broken-with-sibling",
+    undefined,
+    { legacy: true },
+  );
+  await compound.ctx.db.patch(compoundFile, { is_attached: true });
+  await compound.ctx.db.insert("messages", {
+    id: "cmp-m0",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "orig" }],
+    file_ids: [compoundFile],
+    update_time: 1,
+  });
+  await compound.ctx.db.insert("chats", {
+    id: "cmp-b2",
+    title: "Branch 2",
+    user_id: OWNER,
+    update_time: 2,
+  });
+  await compound.ctx.db.insert("messages", {
+    id: "cmp-m2",
+    chat_id: "cmp-b2",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "detached pre-release grandchild" }],
+    file_ids: [compoundFile],
+    source_message_id: "cmp-missing-m1",
+    update_time: 2,
+  });
+  await compound.ctx.db.insert("chats", {
+    id: "cmp-b3",
+    title: "Branch 3",
+    user_id: OWNER,
+    update_time: 3,
+  });
+  await compound.ctx.db.insert("messages", {
+    id: "cmp-m3",
+    chat_id: "cmp-b3",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "sibling under M0" }],
+    file_ids: [compoundFile],
+    source_message_id: "cmp-m0",
+    update_time: 3,
+  });
+
+  await run(deleteChat, compound.ctx, { chatId: "original" });
+  expect(
+    (await compound.ctx.db.get(compoundFile))?.legacy_deleted_root_message_id,
+  ).toBe("cmp-m0");
+  await run(deleteChat, compound.ctx, { chatId: "cmp-b2" });
+  expect(compound.fileNames()).toEqual(["pre-release-broken-with-sibling"]);
+  expect(compound.deletedObjects()).toEqual([]);
+
+  // Deleting the final linked sibling M3 (pointing to cmp-m0) now cleans up the file.
+  await run(deleteChat, compound.ctx, { chatId: "cmp-b3" });
+  expect(compound.fileNames()).toEqual([]);
+  expect(compound.deletedObjects()).toEqual([
+    "pre-release-broken-with-sibling",
+  ]);
+
+  // 3. Legacy file branched AFTER release (has message_file_refs): deleting original
+  // first records legacy_deleted_root_message_id, so deleting the branch cleans it up.
+  const postBranch = await savedChat();
+  const postBranchFile = await postBranch.upload(
+    "legacy-branched-after-release",
+    undefined,
+    { legacy: true },
+  );
+  await postBranch.ctx.db.patch(postBranchFile, { is_attached: true });
+  await postBranch.ctx.db.insert("messages", {
+    id: "pb-m0",
+    chat_id: "original",
+    user_id: OWNER,
+    role: "assistant",
+    parts: [{ type: "text", text: "orig" }],
+    file_ids: [postBranchFile],
+    update_time: 1,
+  });
+  const pbBranchId = await run(branchChat, postBranch.ctx, {
+    messageId: "pb-m0",
+  });
+  await run(deleteChat, postBranch.ctx, { chatId: "original" });
+  expect(postBranch.fileNames()).toEqual(["legacy-branched-after-release"]);
+  await run(deleteChat, postBranch.ctx, { chatId: pbBranchId });
+  expect(postBranch.fileNames()).toEqual([]);
+  expect(postBranch.deletedObjects()).toEqual([
+    "legacy-branched-after-release",
+  ]);
+});

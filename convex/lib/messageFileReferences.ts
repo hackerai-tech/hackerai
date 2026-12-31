@@ -211,13 +211,43 @@ export async function filterUnreferencedMessageFileIds(
 
   const trackedUnreferenced: Id<"files">[] = [];
   const legacyCandidates = new Set<Id<"files">>();
+  const legacyFilesById = new Map<Id<"files">, Doc<"files">>();
+  const retainedLegacyRootFileIds: Id<"files">[] = [];
+
+  const markLegacyRootDeleted = async (fileIds: Iterable<Id<"files">>) => {
+    if (message.source_message_id) return;
+    for (const fileId of fileIds) {
+      const file = legacyFilesById.get(fileId);
+      if (
+        file &&
+        !file.ref_tracked &&
+        file.legacy_deleted_root_message_id !== message.id
+      ) {
+        await ctx.db.patch(fileId, {
+          legacy_deleted_root_message_id: message.id,
+        });
+      }
+    }
+  };
 
   for (const fileId of uniqueFileIds) {
     const survivingRef = await ctx.db
       .query("message_file_refs")
       .withIndex("by_file_id", (q) => q.eq("file_id", fileId))
       .first();
-    if (survivingRef) continue;
+    if (survivingRef) {
+      // If a legacy file's original root message is deleted or detaches the
+      // file while a post-release branch still holds a reference row, record
+      // the root message ID so the last surviving branch can safely clean it up.
+      if (!message.source_message_id) {
+        const file = await ctx.db.get(fileId);
+        if (file && !file.ref_tracked) {
+          legacyFilesById.set(fileId, file);
+          retainedLegacyRootFileIds.push(fileId);
+        }
+      }
+      continue;
+    }
 
     const file = await ctx.db.get(fileId);
     if (!file) continue;
@@ -227,22 +257,32 @@ export async function filterUnreferencedMessageFileIds(
       continue;
     }
 
+    legacyFilesById.set(fileId, file);
     legacyCandidates.add(fileId);
   }
 
+  if (retainedLegacyRootFileIds.length > 0) {
+    await markLegacyRootDeleted(retainedLegacyRootFileIds);
+  }
+
   if (legacyCandidates.size === 0 || options?.reparentIncomplete) {
+    if (options?.reparentIncomplete && legacyCandidates.size > 0) {
+      await markLegacyRootDeleted(legacyCandidates);
+    }
     return trackedUnreferenced;
   }
 
+  const initialLegacyCandidates = [...legacyCandidates];
   const budget = scanBudget ?? createLegacyFileRefScanBudget();
   let rootId = message.id;
   const ancestorSeen = new Set<string>([message.id]);
   let currentSourceId = message.source_message_id;
   let incomplete = false;
 
-  // Walk upward to the original root ID (which may already be deleted, acting
-  // as the shared virtual root for all surviving branches). Stops immediately
-  // if a live ancestor still references every candidate legacy file.
+  // Walk upward to the original root ID. If an ancestor is missing, keep any
+  // legacy file unless its `legacy_deleted_root_message_id` proves that exact
+  // missing ID was the original root deleted/detached after release (protecting
+  // pre-release broken chains where an intermediate branch was deleted earlier).
   while (currentSourceId && legacyCandidates.size > 0) {
     if (ancestorSeen.has(currentSourceId)) {
       incomplete = true;
@@ -258,6 +298,14 @@ export async function filterUnreferencedMessageFileIds(
       .withIndex("by_message_id", (q) => q.eq("id", currentSourceId!))
       .first();
     if (!ancestor || ancestor.user_id !== message.user_id) {
+      for (const fileId of [...legacyCandidates]) {
+        if (
+          legacyFilesById.get(fileId)?.legacy_deleted_root_message_id !==
+          currentSourceId
+        ) {
+          legacyCandidates.delete(fileId);
+        }
+      }
       rootId = currentSourceId;
       break;
     }
@@ -277,6 +325,7 @@ export async function filterUnreferencedMessageFileIds(
     return trackedUnreferenced;
   }
   if (incomplete) {
+    await markLegacyRootDeleted(initialLegacyCandidates);
     return trackedUnreferenced;
   }
 
@@ -349,7 +398,17 @@ export async function filterUnreferencedMessageFileIds(
 
   if (incomplete) {
     // Fail safe: retain any legacy files whose descendant tree was not fully scanned.
+    await markLegacyRootDeleted(initialLegacyCandidates);
     return trackedUnreferenced;
+  }
+
+  if (!message.source_message_id) {
+    const retainedLegacy = initialLegacyCandidates.filter(
+      (fileId) => !legacyCandidates.has(fileId),
+    );
+    if (retainedLegacy.length > 0) {
+      await markLegacyRootDeleted(retainedLegacy);
+    }
   }
 
   return [...trackedUnreferenced, ...legacyCandidates];

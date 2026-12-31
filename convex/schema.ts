@@ -1220,6 +1220,12 @@ export default defineSchema({
     // Set when newly attached files are tracked in `message_file_refs` from birth,
     // allowing O(1) reference-count cleanup without scanning historical messages.
     ref_tracked: v.optional(v.boolean()),
+    // Set to the original root message's `id` when a legacy (untracked) file is
+    // detached from or deleted with its original root message after this release
+    // while branched copies survive. Distinguishes a known post-release root
+    // deletion from a pre-release broken chain where an intermediate branch was
+    // deleted before release.
+    legacy_deleted_root_message_id: v.optional(v.string()),
     upload_reservation_id: v.optional(v.id("file_upload_reservations")),
   })
     .index("by_user_id", ["user_id"])
