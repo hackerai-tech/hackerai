@@ -392,7 +392,8 @@ const runsFile = (variant: string, file: string): boolean => {
   if (!name) return false;
   return new RegExp(
     [
-      String.raw`\b(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|perl|ruby|node|php|powershell|pwsh|source)\b(?:\s+-\S+)*\s+\S*?${name}(?=\s|$|[;&|)])`,
+      // A word boundary alone treats the .sh in "install.sh URL" as a shell.
+      String.raw`(?<![\w.])(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|perl|ruby|node|php|powershell|pwsh|source)\b(?:\s+-\S+)*\s+\S*?${name}(?=\s|$|[;&|)])`,
       String.raw`(?:^|[;&|(\n]\s*)\.\s+\S*?${name}(?=\s|$|[;&|)])`,
       String.raw`(?:^|[;&|(\n]\s*)(?:\.?[\\/]|[^\s;&|]*[\\/])${name}(?=\s|$|[;&|)])`,
     ].join("|"),
