@@ -83,10 +83,15 @@ export async function runNewPayerAutoExplanation(args: {
   run: { isTest: unknown; isReplay: unknown };
   environmentType: unknown;
   publicKey: string | undefined;
-  read: () => Promise<{ messages: ReviewMessage[]; truncated: boolean }>;
+  read: () => Promise<{
+    messages: ReviewMessage[];
+    truncated: boolean;
+    context?: string;
+  }>;
   explain: (args: {
     messages: ReviewMessage[];
     readLimitReached: boolean;
+    readContext?: string;
     publicKey: KeyObject;
   }) => Promise<NewPayerExplainOutput>;
   record: (
@@ -118,6 +123,7 @@ export async function runNewPayerAutoExplanation(args: {
   const output = await args.explain({
     messages: excerpt.messages,
     readLimitReached: excerpt.truncated,
+    readContext: excerpt.context,
     publicKey,
   });
   const { version, status, coverage, providerReportedUsd, report } = output;

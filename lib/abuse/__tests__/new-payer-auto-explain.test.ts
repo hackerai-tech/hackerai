@@ -28,7 +28,7 @@ const sealed = {
   ciphertext: "c",
 } as const;
 const output: NewPayerExplainOutput = {
-  version: "new-payer-review-explain-v9",
+  version: "new-payer-review-explain-v10",
   status: "sealed",
   coverage: "complete",
   providerReportedUsd: 0.03,
@@ -39,6 +39,7 @@ function setup(overrides: Partial<Parameters<typeof run>[0]> = {}) {
   const read = jest.fn(async () => ({
     messages: [{ role: "user" as const, text: "Synthetic request." }],
     truncated: false,
+    context: "complete",
   }));
   const explain = jest.fn(async () => output);
   const record = jest.fn(async () => ({ status: "recorded" as const }));
@@ -65,10 +66,13 @@ describe("automatic new payer explanation", () => {
       explanation: "sealed",
     });
     expect(explain).toHaveBeenCalledWith(
-      expect.objectContaining({ readLimitReached: false }),
+      expect.objectContaining({
+        readLimitReached: false,
+        readContext: "complete",
+      }),
     );
     expect(record).toHaveBeenCalledWith({
-      version: "new-payer-review-explain-v9",
+      version: "new-payer-review-explain-v10",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.03,

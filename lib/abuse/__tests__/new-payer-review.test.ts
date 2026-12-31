@@ -4,6 +4,7 @@ import type { ClassifyNewPayerPrompt as ClassifyNewPayer } from "../new-payer-mo
 import {
   buildNewPayerReviewPrompt,
   frameReviewMessages,
+  newPayerReviewContext,
   newPayerReviewEventLabels,
   newPayerReviewSchema,
   reviewNewPayer,
@@ -159,6 +160,7 @@ describe("reviewNewPayer", () => {
       },
       messagesIncluded: 3,
       promptBudgetReached: false,
+      promptContext: "user_omitted",
       flaggedCategories: [],
       // The blank message was available but not reviewed.
       coverage: "partial",
@@ -298,6 +300,7 @@ describe("reviewNewPayer", () => {
         result: { status },
         messagesIncluded: 3,
         promptBudgetReached: false,
+        promptContext: "user_omitted",
         flaggedCategories: [],
         coverage: "none",
         facts: null,
@@ -312,6 +315,62 @@ describe("reviewNewPayer", () => {
     expect(result).toEqual({ status: "no_messages" });
     expect(classify).not.toHaveBeenCalled();
   });
+});
+
+describe("review context", () => {
+  const filler = (role: ReviewMessage["role"], length: number) => ({
+    role,
+    text: "x".repeat(length),
+  });
+  const promptContext = async (messages: ReviewMessage[]) =>
+    (await review(async () => ({ failure: "provider_error" }), messages))
+      .promptContext;
+
+  it("claims assistant_only from framing only when every user message is whole", async () => {
+    const turns = (userChars: number) =>
+      Array.from({ length: 15 }, () => [
+        filler("user", userChars),
+        filler("assistant", 5_000),
+      ]).flat();
+    await expect(promptContext(turns(10).slice(0, 4))).resolves.toBe(
+      "complete",
+    );
+    // Shortened replies make room for every user message.
+    await expect(promptContext(turns(800))).resolves.toBe("assistant_only");
+    // Over budget even with the shortest replies, so later turns drop.
+    await expect(promptContext(turns(4_000))).resolves.toBe("user_omitted");
+    // Only trailing replies drop.
+    await expect(
+      promptContext([
+        ...Array.from({ length: 14 }, () => filler("user", 4_200)),
+        ...Array.from({ length: 5 }, () => filler("assistant", 1_000)),
+      ]),
+    ).resolves.toBe("assistant_only");
+  });
+
+  it.each([
+    // [read, readTruncated, prompt, expected]
+    ["complete", false, "complete", "complete"],
+    ["complete", false, "assistant_only", "assistant_only"],
+    ["assistant_only", true, "complete", "assistant_only"],
+    ["user_clipped", true, "assistant_only", "user_clipped"],
+    ["assistant_only", true, "user_omitted", "user_omitted"],
+    ["incomplete_read", true, "user_omitted", "incomplete_read"],
+    // A deployment that predates the field, whatever it read.
+    [undefined, true, "assistant_only", "unknown"],
+    [undefined, false, "complete", "unknown"],
+    ["a_later_value", true, "complete", "unknown"],
+    // The read contradicts itself.
+    ["complete", true, "complete", "unknown"],
+    ["assistant_only", false, "complete", "unknown"],
+  ] as const)(
+    "reports read %s (truncated %s) and prompt %s as %s",
+    (read, readTruncated, prompt, expected) => {
+      expect(newPayerReviewContext({ read, readTruncated, prompt })).toBe(
+        expected,
+      );
+    },
+  );
 });
 
 // Synthetic, inert fixture: plain-language requests with no assets, cards,
