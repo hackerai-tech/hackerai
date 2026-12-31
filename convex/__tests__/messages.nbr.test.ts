@@ -261,7 +261,8 @@ describe("NBR message wire-byte reductions", () => {
     });
 
     expect(result.page).toHaveLength(2);
-    const msgMatch = result.page[0];
+    // The title holds the whole query, so its task comes before the message.
+    const [titleMatch, msgMatch] = result.page;
     expect(msgMatch.id).toBe("msg-big");
     expect(msgMatch.content.length).toBeLessThanOrEqual(
       MESSAGE_SEARCH_SNIPPET_MAX_CHARS,
@@ -278,7 +279,7 @@ describe("NBR message wire-byte reductions", () => {
     expect(1 - snippetBytes / fullBytes).toBeGreaterThanOrEqual(0.95);
 
     // Title-only match still returns empty content.
-    expect(result.page[1]).toMatchObject({
+    expect(titleMatch).toMatchObject({
       id: "title-chat-title-only",
       content: "",
       match_type: "title",
@@ -393,7 +394,10 @@ describe("searchMessages index failures", () => {
   };
   const outage = new Error("search index unavailable");
 
-  const search = (indexes: Record<"messages" | "chats", unknown[] | Error>) =>
+  const search = (
+    indexes: Record<"messages" | "chats", unknown[] | Error>,
+    searchQuery = "invoice",
+  ) =>
     (searchMessages as any).handler(
       {
         auth: {
@@ -415,7 +419,7 @@ describe("searchMessages index failures", () => {
         },
       },
       {
-        searchQuery: "invoice",
+        searchQuery,
         paginationOpts: { cursor: null, numItems: 20 },
       },
     );
@@ -446,6 +450,49 @@ describe("searchMessages index failures", () => {
       isDone: true,
       continueCursor: "",
     });
+  });
+
+  it("puts titles holding the searched text before messages that mention it", async () => {
+    const titled = (id: string, title: string, update_time: number) => ({
+      ...chat,
+      id,
+      title,
+      update_time,
+    });
+    const said = (id: string, chat_id: string, update_time: number) => ({
+      ...message(),
+      id,
+      chat_id,
+      content: "the acme invoice was sent",
+      update_time,
+    });
+
+    const { page } = await search(
+      {
+        messages: [
+          said("msg-new", "chat-other", 900),
+          said("msg-1", "both", 5),
+        ],
+        chats: [
+          titled("loose", "Invoice for Acme", 1_000),
+          titled("both", "ACME  Invoice audit", 200),
+          titled("named", "Acme invoice", 100),
+        ],
+      },
+      "acme invoice",
+    );
+
+    expect(
+      page.map((row: { chat_id: string; match_type: string }) => [
+        row.chat_id,
+        row.match_type,
+      ]),
+    ).toEqual([
+      ["both", "both"],
+      ["named", "title"],
+      ["chat-other", "message"],
+      ["loose", "title"],
+    ]);
   });
 
   it("keeps the matches of the index that was searched", async () => {
