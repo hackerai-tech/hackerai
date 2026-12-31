@@ -720,6 +720,13 @@ export default defineSchema({
     .index("by_chat_id", ["chat_id"])
     .index("by_feedback_id", ["feedback_id"])
     .index("by_user_id", ["user_id"])
+    // Staged so deploys do not block on backfilling the large messages table.
+    // Enable and query it in #3506 once the Production backfill completes;
+    // staged indexes cannot be queried.
+    .index("by_user_source_message_id", {
+      fields: ["user_id", "source_message_id"],
+      staged: true,
+    })
     .searchIndex("search_content", {
       searchField: "content",
       filterFields: ["user_id"],
