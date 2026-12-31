@@ -1,3 +1,5 @@
+import { listReports } from "@/lib/db/actions";
+
 type MessageLike = {
   role?: string;
   content?: unknown;
@@ -104,11 +106,24 @@ function hasToolInvocation(
 
 /**
  * Expose finding retest and variant-hunt tools only when the chat already has
- * finding activity or a user prompt asks for retesting/hunting/saved findings.
+ * finding activity or a saved finding, or a user prompt asks for
+ * retesting/hunting/saved findings.
+ *
+ * The saved finding is looked up because a summary or a shortened history
+ * leaves out the tool calls, and a user can ask about a fix in words or a
+ * language that no pattern matches.
  */
-export function shouldExposeFindingWorkflowTools(
-  messages: readonly MessageLike[],
-): boolean {
+export async function shouldExposeFindingWorkflowTools({
+  messages,
+  userId,
+  chatId,
+  isNewChat,
+}: {
+  messages: readonly MessageLike[];
+  userId: string;
+  chatId: string;
+  isNewChat: boolean;
+}): Promise<boolean> {
   if (
     hasToolInvocation(
       messages,
@@ -118,9 +133,21 @@ export function shouldExposeFindingWorkflowTools(
   ) {
     return true;
   }
-  return messages.some((message) =>
-    extractUserText(message).some((text) =>
-      FINDING_WORKFLOW_PROMPT_PATTERN.test(text),
-    ),
-  );
+  if (
+    messages.some((message) =>
+      extractUserText(message).some((text) =>
+        FINDING_WORKFLOW_PROMPT_PATTERN.test(text),
+      ),
+    )
+  ) {
+    return true;
+  }
+  if (isNewChat) return false;
+  try {
+    const saved = await listReports({ userId, chatId, limit: 1, cursor: null });
+    return saved.success && saved.reports.length > 0;
+  } catch {
+    // Like an unavailable flag: the run goes on without these tools.
+    return false;
+  }
 }

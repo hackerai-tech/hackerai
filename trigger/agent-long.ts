@@ -2748,14 +2748,18 @@ export const agentLongTask = task({
       let requestHasImages =
         countFileAttachments(messagesForProcessing).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const findingWorkflowToolsRelevant =
-        shouldExposeFindingWorkflowTools(processedMessages);
-      const findingRetestAssignment = findingWorkflowToolsRelevant
-        ? isFindingRetestsEnabled(userId)
-        : Promise.resolve(false);
-      const findingHuntAssignment = findingWorkflowToolsRelevant
-        ? isFindingHuntsEnabled(userId)
-        : Promise.resolve(false);
+      const findingWorkflowToolsRelevant = shouldExposeFindingWorkflowTools({
+        messages: processedMessages,
+        userId,
+        chatId,
+        isNewChat: !!isNewChat,
+      });
+      const findingRetestAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingRetestsEnabled(userId),
+      );
+      const findingHuntAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingHuntsEnabled(userId),
+      );
       const budgetFinishEligible = !activeGoal && !payload.scheduledRun;
       const lateRunFlags = resolveAgentRunFlag({
         signal: userStopSignal.signal,
