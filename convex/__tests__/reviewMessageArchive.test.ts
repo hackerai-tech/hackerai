@@ -207,6 +207,29 @@ describe("readReviewMessageExcerpt with archived messages", () => {
     });
   });
 
+  it("reports an incomplete read when only an assistant copy was recovered or unusable", async () => {
+    await chat("chat_1");
+    await message("live", FROM + 1, "live text");
+    await expect(read({ includeContext: true })).resolves.toMatchObject({
+      truncated: false,
+      context: "complete",
+    });
+
+    await deleteHeld(
+      await message("gone", FROM + 2, "recovered", { role: "assistant" }),
+    );
+    await expect(read({ includeContext: true })).resolves.toMatchObject({
+      recoveredCount: 1,
+      context: "incomplete_read",
+    });
+
+    // The unreadable copy could have been the user's.
+    fake.tables.data_hold_archive.at(-1).parts = 9;
+    const unusable = await read({ includeContext: true });
+    expect(texts(unusable)).toEqual(["live text"]);
+    expect(unusable.context).toBe("incomplete_read");
+  });
+
   it("prefers a live message and returns each original once", async () => {
     await chat("chat_1");
     const live = await message("same_id", FROM + 1, "live version");

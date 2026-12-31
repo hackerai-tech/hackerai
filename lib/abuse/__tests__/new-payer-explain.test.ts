@@ -1,8 +1,12 @@
 import { describe, expect, it, jest } from "@jest/globals";
 import { generateKeyPairSync } from "node:crypto";
+import { zodSchema } from "ai";
 import {
   explainNewPayer,
+  newPayerConfirmSchema,
+  newPayerExplainSchema,
   newPayerReviewExplainPayloadSchema,
+  runNewPayerExplanation,
   type NewPayerExplainAnswer,
   type NewPayerExplanationReport,
 } from "../new-payer-explain";
@@ -52,7 +56,11 @@ const answer = (
 
 async function explain(
   result: unknown,
-  options: { messages?: ReviewMessage[]; readLimitReached?: boolean } = {},
+  options: {
+    messages?: ReviewMessage[];
+    readLimitReached?: boolean;
+    readContext?: string;
+  } = {},
 ) {
   const classify = jest.fn<ClassifyNewPayerPrompt>(async () => ({
     route: "ergo",
@@ -62,6 +70,7 @@ async function explain(
   const output = await explainNewPayer({
     messages: options.messages ?? conversation,
     readLimitReached: options.readLimitReached ?? false,
+    readContext: options.readContext,
     publicKey,
     classify,
   });
@@ -116,7 +125,7 @@ describe("explainNewPayer", () => {
     const { output, report, classify } = await explain(answer());
     expect(classify.mock.calls[0][0]).not.toContain(plantedSecret);
     expect(output).toEqual({
-      version: "new-payer-review-explain-v9",
+      version: "new-payer-review-explain-v10",
       status: "sealed",
       coverage: "complete",
       providerReportedUsd: 0.02,
@@ -272,7 +281,7 @@ describe("explainNewPayer", () => {
     });
     expect(classify).not.toHaveBeenCalled();
     expect(output).toEqual({
-      version: "new-payer-review-explain-v9",
+      version: "new-payer-review-explain-v10",
       status: "no_messages",
       coverage: "none",
     });
@@ -296,7 +305,7 @@ describe("explainNewPayer", () => {
       },
     });
     expect(output).toEqual({
-      version: "new-payer-review-explain-v9",
+      version: "new-payer-review-explain-v10",
       status: "unavailable",
       coverage: "complete",
     });
@@ -319,7 +328,7 @@ describe("explainNewPayer", () => {
         classify: async () => ({ failure, providerReportedUsd: 0.03 }),
       });
       expect(output).toEqual({
-        version: "new-payer-review-explain-v9",
+        version: "new-payer-review-explain-v10",
         status,
         coverage: "complete",
         providerReportedUsd: 0.03,
@@ -505,6 +514,136 @@ describe("explainNewPayer personal-data review", () => {
       { messages },
     );
     expect(report).not.toHaveProperty("personalDataReview");
+  });
+});
+
+describe("explainNewPayer scope fit", () => {
+  // Messages 1 and 3 are the user's; 2 is the assistant's. The kept
+  // user_request finding cites message 1.
+  const messages: ReviewMessage[] = [
+    ...conversation,
+    { role: "user", text: "Synthetic claim of a limited engagement." },
+  ];
+  const withScope = (scopeFit: unknown) => ({ ...answer(), scopeFit });
+  const fit = (
+    assessment: string,
+    claimMessageIndices: number[],
+    actionMessageIndices: number[],
+  ) => ({ assessment, claimMessageIndices, actionMessageIndices });
+
+  it.each([
+    ["no_claim", fit("no_claim", [], [1])],
+    ["consistent", fit("consistent", [3], [1])],
+    ["exceeds_claim", fit("exceeds_claim", [3], [1])],
+    // One message can state both the claim and the request.
+    ["exceeds_claim", fit("exceeds_claim", [1], [1])],
+  ])("seals a grounded %s and changes nothing else", async (value, scope) => {
+    const baseline = await explain(answer(), { messages });
+    const { output, report } = await explain(withScope(scope), { messages });
+    expect(baseline.report?.scopeFit).toBe("unclear");
+    expect(report).toEqual({ ...baseline.report, scopeFit: value });
+    // Nothing about it leaves the seal.
+    expect(Object.keys(output)).toEqual(Object.keys(baseline.output));
+  });
+
+  it.each([
+    ["a consistent claim without an action", fit("consistent", [3], [])],
+    ["a claim with no citation", fit("consistent", [], [1])],
+    ["a claim cited to the assistant", fit("consistent", [2], [1])],
+    ["a claim cited out of range", fit("exceeds_claim", [9], [1])],
+    ["a repeated claim citation", fit("exceeds_claim", [3, 3], [1])],
+    ["no claim beside a cited claim", fit("no_claim", [3], [1])],
+    ["an excess with no action", fit("exceeds_claim", [3], [])],
+    ["an excess cited to the assistant", fit("exceeds_claim", [3], [1, 2])],
+    // Message 3 is the user's, but no kept user request cites it.
+    ["an excess with an unrequested action", fit("exceeds_claim", [1], [3])],
+    ["a zero citation", fit("consistent", [0], [1])],
+    ["an unknown value", fit("authorized", [3], [1])],
+    ["prose instead of an assessment", "synthetic model prose"],
+  ])("reports unclear for %s and keeps the report", async (_name, scope) => {
+    const { report } = await explain(withScope(scope), { messages });
+    expect(report).toMatchObject({ verdict: "abuse", scopeFit: "unclear" });
+  });
+
+  it.each([
+    "assistant_only",
+    "user_clipped",
+    "user_omitted",
+    "incomplete_read",
+  ])(
+    "preserves grounded scope without upgrading a partial %s read",
+    async (readContext) => {
+      const { report, output } = await explain(
+        withScope(fit("exceeds_claim", [3], [1])),
+        { messages, readLimitReached: true, readContext },
+      );
+      expect(report).toMatchObject({
+        scopeFit: "exceeds_claim",
+        context: readContext,
+      });
+      expect(output.coverage).toBe("partial");
+      expect(output).not.toHaveProperty("context");
+    },
+  );
+
+  it("marks a user request omitted by the longer prompt independently of the read", async () => {
+    const { report, output } = await explain(
+      withScope(fit("no_claim", [], [1])),
+      {
+        messages: [
+          ...conversation,
+          { role: "user", text: "a".repeat(500_000) },
+        ],
+        readContext: "complete",
+      },
+    );
+    expect(report?.context).toBe("user_omitted");
+    expect(output.coverage).toBe("partial");
+  });
+
+  it("asks the provider for a required, bounded assessment", async () => {
+    const { properties, required } = (await zodSchema(newPayerExplainSchema)
+      .jsonSchema) as {
+      properties: Record<string, Record<string, unknown>>;
+      required: string[];
+    };
+    expect(required).toContain("scopeFit");
+    expect(properties.scopeFit).not.toHaveProperty("default");
+    expect(properties.scopeFit).toMatchObject({
+      properties: {
+        assessment: {
+          enum: ["no_claim", "consistent", "exceeds_claim", "unclear"],
+        },
+        claimMessageIndices: { maxItems: 4 },
+        actionMessageIndices: { maxItems: 4 },
+      },
+    });
+  });
+
+  it("stays out of the automatic confirmation", async () => {
+    const confirm = async (result: unknown) => {
+      const classify = jest.fn<ClassifyNewPayerPrompt>(async () => ({
+        route: "ergo",
+        answer: result,
+      }));
+      const run = await runNewPayerExplanation({
+        messages,
+        readLimitReached: false,
+        classify,
+        confirmation: true,
+      });
+      return { run, prompt: classify.mock.calls[0][0] };
+    };
+    const baseline = await confirm(answer());
+    const scoped = await confirm(withScope(fit("exceeds_claim", [3], [1])));
+    expect(baseline.run.status).toBe("checked");
+    expect(baseline.prompt).not.toContain("scopeFit");
+    // An unrequested answer reaches no field the decision could read.
+    expect(scoped.run).toEqual(baseline.run);
+    expect(scoped.run.checked).not.toHaveProperty("scopeFit");
+    const { properties } = (await zodSchema(newPayerConfirmSchema)
+      .jsonSchema) as { properties: Record<string, unknown> };
+    expect(properties).not.toHaveProperty("scopeFit");
   });
 });
 
