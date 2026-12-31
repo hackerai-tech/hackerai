@@ -89,6 +89,8 @@ import {
 } from "./user-message-context";
 
 import { buildRuntimeContext, appendRuntimeContext } from "./runtime-context";
+import { buildTranscriptNotice } from "./in-run-persistence";
+import type { SummaryPersistenceMetadata } from "./helpers";
 
 export type { SummarizationResult, SummarizationUsage } from "./helpers";
 
@@ -506,29 +508,6 @@ export interface CheckAndSummarizeOptions {
   registerBackgroundWork?: BackgroundWorkRegistrar;
   startupCompaction?: StartupCompactionContext;
 }
-
-/**
- * Builds the instructional notice appended to summaryText pointing the agent
- * to the saved transcript file on the sandbox filesystem.
- */
-const buildTranscriptNotice = (path: string): string => `
-
-Transcript location:
-   This is the full JSON transcript of your past conversation with the user (pre- and post-summary): ${path}
-
-   If anything about the task or current state is unclear (missing context, ambiguous requirements, uncertain decisions, exact wording, IDs/paths, errors/logs, tool inputs/outputs), you should consult this transcript rather than guessing.
-
-   How to use it:
-   - Search first for relevant keywords (task name, filenames, IDs, errors, tool names).
-   - Then read a small window around the matching lines to reconstruct intent and state.
-   - Avoid reading the entire file; it can be very large.
-
-   Format:
-   - JSON array of messages, each with "role" and "parts" (or "content" for model messages)
-   - Tool calls: parts with type "tool-<name>" containing "input" and "output" fields
-   - Tool results (model format): separate role "tool" messages with "tool-result" content
-   - Text: parts with type "text"
-   - Reasoning: parts with type "reasoning"`;
 
 const summarizeFileTokensForLog = (fileTokens: Record<Id<"files">, number>) => {
   const values = Object.values(fileTokens).filter(
@@ -1212,6 +1191,12 @@ export interface CompactModelMessagesInRunOptions {
 export interface InRunModelCompactionResult {
   summaryMessage: UIMessage;
   summaryText: string;
+  /** Base checkpoint text before any optional transcript notice. */
+  checkpointText?: string;
+  transcriptPath?: string | null;
+  transcriptSavePromise?: Promise<string | null>;
+  compactionModel?: string;
+  compactionReason?: SummaryPersistenceMetadata["reason"];
   summarizationUsage: SummarizationResult["summarizationUsage"];
   userMessageContextTokens: number;
   runtimeContextTokens?: number;
@@ -1224,27 +1209,36 @@ const buildInRunCompactionResult = ({
   modelMessages,
   todos,
   savedPath,
+  transcriptSavePromise,
+  compactionReason,
 }: {
   summary: { text: string; usage: SummarizationUsage };
   sourceUiMessages: UIMessage[];
   modelMessages: ModelMessage[];
   todos: Todo[];
   savedPath: string | null | undefined;
+  transcriptSavePromise?: Promise<string | null>;
+  compactionReason?: SummaryPersistenceMetadata["reason"];
 }): InRunModelCompactionResult => {
   const userMessageContext = buildUserMessageContext(
     sourceUiMessages,
     modelMessages,
   );
   const runtimeContext = buildRuntimeContext(sourceUiMessages, modelMessages);
-  let finalSummaryText = appendUserMessageContext(
-    summary.text,
-    userMessageContext,
+  const checkpointText = appendRuntimeContext(
+    appendUserMessageContext(summary.text, userMessageContext),
+    runtimeContext,
   );
-  finalSummaryText = appendRuntimeContext(finalSummaryText, runtimeContext);
+  let finalSummaryText = checkpointText;
   if (savedPath) finalSummaryText += buildTranscriptNotice(savedPath);
   return {
     summaryMessage: buildSummaryMessage(finalSummaryText, todos),
     summaryText: finalSummaryText,
+    checkpointText,
+    transcriptPath: savedPath,
+    transcriptSavePromise,
+    compactionModel: summary.usage.model,
+    compactionReason,
     summarizationUsage: summary.usage,
     userMessageContextTokens: safeCountTokens(userMessageContext),
     runtimeContextTokens: safeCountTokens(runtimeContext),
@@ -1394,9 +1388,17 @@ export const finishPreparedInRunCompaction = async ({
     abortSignal?.addEventListener("abort", release, { once: true });
     try {
       abortSignal?.throwIfAborted();
-      const savedPath = await Promise.race([transcriptSave.promise, deadline]);
+      const racedPath = await Promise.race([transcriptSave.promise, deadline]);
       abortSignal?.throwIfAborted();
-      return buildInRunCompactionResult({ ...resultInput, savedPath });
+      const settledPath = transcriptSave.getSettledPath();
+      const savedPath = racedPath ?? settledPath;
+      return buildInRunCompactionResult({
+        ...resultInput,
+        savedPath,
+        transcriptSavePromise:
+          savedPath === undefined ? transcriptSave.promise : undefined,
+        compactionReason: "token_threshold",
+      });
     } finally {
       clearTimeout(timer);
       abortSignal?.removeEventListener("abort", release);
@@ -1519,12 +1521,22 @@ export const compactModelMessagesInRun = async ({
     registerBackgroundWork?.(transcriptSave.promise.then(() => undefined));
 
     const summaryResult = await summaryPromise;
+    const savedPath = transcriptSave.getSettledPath();
+    const persistedReason: SummaryPersistenceMetadata["reason"] =
+      compactionReason === "provider_pressure"
+        ? "provider_pressure"
+        : compactionReason === "provider_input_tokens"
+          ? "provider_input_threshold"
+          : "token_threshold";
     const result = buildInRunCompactionResult({
       summary: summaryResult,
       sourceUiMessages,
       modelMessages,
       todos,
-      savedPath: transcriptSave.getSettledPath(),
+      savedPath,
+      transcriptSavePromise:
+        savedPath === undefined ? transcriptSave.promise : undefined,
+      compactionReason: persistedReason,
     });
 
     console.info(

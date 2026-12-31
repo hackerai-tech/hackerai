@@ -202,6 +202,7 @@ import {
   type CompactModelMessagesInRunOptions,
   type InRunModelCompactionResult,
 } from "@/lib/chat/summarization";
+import type { InRunCompactionCheckpoint } from "@/lib/chat/summarization/in-run-persistence";
 import {
   isPreparedCompactionWindow,
   PreparedRollingCompaction,
@@ -522,6 +523,12 @@ export type AgentStreamState = {
   sourceUiMessages?: UIMessage[];
   /** Raw UI messages captured before in-memory pruning, for transcript sidecars. */
   transcriptSourceMessages?: UIMessage[];
+  /**
+   * Latest accepted in-run compaction checkpoint from this stream attempt.
+   * Persisted to `chat_summaries` after `saveMessage` so 850 KB storage
+   * compaction does not discard early-phase discoveries across turns.
+   */
+  latestInRunCompaction?: InRunCompactionCheckpoint;
   /** Context-window usage data; updated after summarization and each step. */
   ctxUsage: { usedTokens: number; maxTokens: number };
   lastStepInputTokens: number;
@@ -666,6 +673,7 @@ export const resetAgentStreamStateForRetry = (
 ): void => {
   state.openRouterMetadata = {};
   state.lastStepInputTokens = 0;
+  state.latestInRunCompaction = undefined;
   state.budgetStepFinish = undefined;
   state.stoppedDueToStepLimit = false;
   state.streamFinishReason = undefined;
@@ -3714,6 +3722,7 @@ export async function createAgentStream(
                 state.ctxUsage = result.contextUsage;
               }
               state.finalMessages = result.summarizedMessages;
+              state.latestInRunCompaction = undefined;
               if (ctx.mode === "agent")
                 initialSourceDigests = providerRecoverySourceDigests(
                   await convertToModelMessagesWithSteers(state.finalMessages, {
@@ -3990,6 +3999,19 @@ export async function createAgentStream(
                   inRunResult.summarizationUsage,
                   ctx.usageTracker,
                 );
+                state.latestInRunCompaction = {
+                  checkpointText:
+                    inRunResult.checkpointText ?? inRunResult.summaryText,
+                  summaryText: inRunResult.summaryText,
+                  summarizationMarkerId: `summarization-status-${ctx.summarizationTracker.summarizationCount}`,
+                  atStep: steps.length,
+                  transcriptPath: inRunResult.transcriptPath,
+                  transcriptSavePromise: inRunResult.transcriptSavePromise,
+                  model:
+                    inRunResult.compactionModel ??
+                    inRunResult.summarizationUsage?.model,
+                  reason: inRunResult.compactionReason,
+                };
                 writeSummarizationCompleted(
                   ctx.writer,
                   ctx.summarizationTracker.summarizationCount,

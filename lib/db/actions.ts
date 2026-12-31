@@ -1541,6 +1541,7 @@ export async function saveMessage({
   wasPreemptiveTimeout,
   userInitiatedAbort,
   abliterationRouting,
+  onPersistedParts,
 }: {
   chatId: string;
   userId: string;
@@ -1566,6 +1567,8 @@ export async function saveMessage({
   wasPreemptiveTimeout?: boolean;
   userInitiatedAbort?: boolean;
   abliterationRouting?: AbliterationRoutingMarker;
+  /** Optional observer called with the exact storage-compacted parts after save succeeds. */
+  onPersistedParts?: (parts: UIMessagePart<any, any>[]) => void;
 }) {
   let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
@@ -1737,6 +1740,13 @@ export async function saveMessage({
             );
           } catch {
             // Diagnostics must never retry or fail an acknowledged mutation.
+          }
+        }
+        if (result !== "stale_run" && onPersistedParts) {
+          try {
+            onPersistedParts(partsForSave);
+          } catch {
+            // Optional persistence observer must never fail a saved message.
           }
         }
         return result;

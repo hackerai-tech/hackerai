@@ -171,6 +171,7 @@ import {
   getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
+import { persistLatestInRunCompactionAfterSave } from "@/lib/chat/summarization/in-run-persistence";
 import {
   hasVisibleAssistantContent,
   shouldSkipAbortedMessageSave,
@@ -3321,6 +3322,15 @@ export const createChatHandler = () => {
                             // only patch existing messages (add files/usage), don't create new ones.
                             // Budget/provider/system aborts must insert partial work if no row exists.
                             let acknowledgement: unknown;
+                            const useUpdateOnly =
+                              shouldUseUpdateOnlyForAbortedSave({
+                                isAborted,
+                                isUserInitiatedAbort,
+                              })
+                                ? true
+                                : undefined;
+                            let persistedAssistantParts:
+                              typeof processedMessage.parts | undefined;
                             try {
                               acknowledgement = await observeFinish(
                                 "save_message",
@@ -3347,13 +3357,7 @@ export const createChatHandler = () => {
                                           state.streamFinishReason === "stop",
                                       ),
                                     userInitiatedAbort: isUserInitiatedAbort,
-                                    updateOnly:
-                                      shouldUseUpdateOnlyForAbortedSave({
-                                        isAborted,
-                                        isUserInitiatedAbort,
-                                      })
-                                        ? true
-                                        : undefined,
+                                    updateOnly: useUpdateOnly,
                                     isHidden:
                                       isAutoContinue &&
                                       processedMessage.role === "user"
@@ -3361,6 +3365,13 @@ export const createChatHandler = () => {
                                         : undefined,
                                     wasAborted: isAborted,
                                     wasPreemptiveTimeout: isPreemptiveAbort,
+                                    onPersistedParts:
+                                      processedMessage.role === "assistant" &&
+                                      !useUpdateOnly
+                                        ? (parts) => {
+                                            persistedAssistantParts = parts;
+                                          }
+                                        : undefined,
                                   }),
                                 "primary",
                               );
@@ -3414,6 +3425,28 @@ export const createChatHandler = () => {
                               )
                             ) {
                               finalAssistantSaved = true;
+                            }
+                            if (
+                              processedMessage.role === "assistant" &&
+                              persistedAssistantParts &&
+                              state.latestInRunCompaction
+                            ) {
+                              const checkpoint = state.latestInRunCompaction;
+                              state.latestInRunCompaction = undefined;
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processedMessage.id,
+                                rawParts: processedMessage.parts,
+                                savedParts: persistedAssistantParts,
+                                checkpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundStreamWork,
+                              });
                             }
                           }
                           return finalAssistantSaved;

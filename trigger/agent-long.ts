@@ -293,6 +293,7 @@ import {
   createAgentRuntimeCheckpoint,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
+import { persistLatestInRunCompactionAfterSave } from "@/lib/chat/summarization/in-run-persistence";
 import {
   AGENT_BUDGET_FINISH_FLAG,
   finishAgentBudgetTurn,
@@ -5541,6 +5542,7 @@ export const agentLongTask = task({
                   ),
                   expiredApprovalToolCallIds,
                 );
+                let persistedAssistantParts: UIMessage["parts"] | undefined;
                 await saveMessage({
                   chatId,
                   userId,
@@ -5558,7 +5560,25 @@ export const agentLongTask = task({
                   abliterationRouting: abliteratedTelemetry?.getRoutingMarker(
                     !retryAborted && state.streamFinishReason === "stop",
                   ),
+                  onPersistedParts: (parts) => {
+                    persistedAssistantParts = parts;
+                  },
                 });
+                if (persistedAssistantParts && state.latestInRunCompaction) {
+                  const checkpoint = state.latestInRunCompaction;
+                  state.latestInRunCompaction = undefined;
+                  await persistLatestInRunCompactionAfterSave({
+                    chatId,
+                    savedMessageId: processed.id,
+                    rawParts: processed.parts,
+                    savedParts: persistedAssistantParts,
+                    checkpoint,
+                    maxTokens:
+                      ctxMaxTokens ||
+                      getMaxTokensForSubscription(subscription, { mode }),
+                    registerBackgroundWork: registerBackgroundRunWork,
+                  });
+                }
               }
               writer.write({
                 type: "message-metadata",
@@ -7306,6 +7326,15 @@ export const agentLongTask = task({
                           ) {
                             continue;
                           }
+                          const useUpdateOnly =
+                            shouldUseUpdateOnlyForAbortedSave({
+                              isAborted,
+                              isUserInitiatedAbort,
+                            })
+                              ? true
+                              : undefined;
+                          let persistedAssistantParts:
+                            UIMessage["parts"] | undefined;
                           await saveMessage({
                             chatId,
                             userId,
@@ -7330,19 +7359,41 @@ export const agentLongTask = task({
                                   state.streamFinishReason === "stop",
                               ),
                             // A Trigger abort alone does not establish a user stop.
-                            updateOnly: shouldUseUpdateOnlyForAbortedSave({
-                              isAborted,
-                              isUserInitiatedAbort,
-                            })
-                              ? true
-                              : undefined,
+                            updateOnly: useUpdateOnly,
                             isHidden:
                               isAutoContinue && processed.role === "user"
                                 ? true
                                 : undefined,
+                            onPersistedParts:
+                              processed.role === "assistant" && !useUpdateOnly
+                                ? (parts) => {
+                                    persistedAssistantParts = parts;
+                                  }
+                                : undefined,
                           });
                           if (processed.role === "assistant") {
                             savedAssistantMessage = true;
+                            if (
+                              persistedAssistantParts &&
+                              state.latestInRunCompaction
+                            ) {
+                              const checkpoint = state.latestInRunCompaction;
+                              state.latestInRunCompaction = undefined;
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processed.id,
+                                rawParts: processed.parts,
+                                savedParts: persistedAssistantParts,
+                                checkpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundRunWork,
+                              });
+                            }
                           }
                         }
 
