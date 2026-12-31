@@ -450,7 +450,11 @@ function Readings({
         className={cn(
           "mt-3.5 grid",
           large ? "gap-5" : "gap-4",
-          wide && "gap-x-6 sm:grid-cols-3",
+          wide && "gap-x-6",
+          wide &&
+            (problems.length + healthy.length === 4
+              ? "sm:grid-cols-2"
+              : "sm:grid-cols-3"),
         )}
       >
         {problems.map(
