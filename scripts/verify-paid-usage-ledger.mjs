@@ -27,7 +27,10 @@ const script = (source, name) => {
     new RegExp(`const ${name} = \u0060([\\s\\S]*?)\u0060;`),
   );
   assert.ok(match, `Missing production script ${name}`);
-  return match[1];
+  // Both paid resets share this part.
+  return match[1].replace("${PAID_BUCKET_RESET_LUA}", () =>
+    script(bucketSource, "PAID_BUCKET_RESET_LUA"),
+  );
 };
 const limitLua = script(limitSource, "PAID_BUCKET_LIMIT_SCRIPT");
 const paidLua = script(bucketSource, "APPLY_PAID_BUCKET_RESET_SCRIPT");
@@ -50,7 +53,7 @@ const takeSeatsLua = script(seatSource, "TAKE_TEAM_SEATS_SCRIPT");
 const vacateSeatLua = script(seatSource, "VACATE_TEAM_SEAT_SCRIPT");
 const addSeatsLua = script(seatSource, "ADD_TEAM_SEATS_SCRIPT");
 const removeSeatsLua = script(seatSource, "REMOVE_VACANT_SEATS_SCRIPT");
-const startSeatCycleLua = script(seatSource, "START_TEAM_SEAT_CYCLE_SCRIPT");
+const renewSeatsLua = script(seatSource, "RENEW_TEAM_SEATS_SCRIPT");
 const directory = mkdtempSync(join(tmpdir(), "paid-ledger-"));
 const socket = join(directory, "redis.sock");
 const redisCli = process.env.REDIS_CLI_BIN ?? "redis-cli";
@@ -718,6 +721,11 @@ try {
     },
   );
   const seatPoints = 400000;
+  // The production lifetime, so a seat list that expires within a year is caught.
+  const seatTtl = seatSource
+    .match(/SEAT_STATE_TTL_SECONDS = ([\d* ]+);/)[1]
+    .split("*")
+    .reduce((product, factor) => product * Number(factor), 1);
   const teamOf = (name) => {
     const seatsKey = `${name}:seats`;
     const cycleKey = `${name}:cycle`;
@@ -736,7 +744,7 @@ try {
         30 * day,
         take,
         paidSeats,
-        35 * 86400,
+        seatTtl,
       );
     const open = () => command("HGETALL", seatsKey);
     return {
@@ -752,6 +760,10 @@ try {
           30 * day,
           at,
           points,
+          0,
+          "",
+          seatPoints,
+          1,
         ])[0] === 1,
       /** Reserve usage for a run and return the cycle its refund needs. */
       debit: (user, points, at) =>
@@ -776,7 +788,7 @@ try {
           seatPoints,
           at,
           30 * day,
-          35 * 86400,
+          seatTtl,
           `seat:${Math.random()}`,
         ),
       buy: (invoice, seats, allocationPoints, periodEnd, yearly = false) =>
@@ -787,7 +799,7 @@ try {
           seatsKey,
           cycleKey,
           `${name}:added:${invoice}`,
-          35 * 86400,
+          seatTtl,
           yearly ? 0 : periodEnd,
           JSON.stringify({
             allocationPoints,
@@ -797,33 +809,26 @@ try {
           }),
           ...Array.from({ length: seats }, (_, i) => `${invoice}:${i}`),
         ),
-      renew: (invoice, at, periodEnd, members = []) => {
-        const outcome = command(
+      /** Renew for the current members. Returns each one's outcome code. */
+      renew: (invoice, at, periodEnd, members = []) =>
+        command(
           "EVAL",
-          startSeatCycleLua,
-          2,
+          renewSeatsLua,
+          2 + members.length,
           seatsKey,
           cycleKey,
+          ...members.map(bucket),
+          seatPoints,
+          seatPoints,
+          seatPoints,
+          at,
+          periodEnd > 0 ? periodEnd - 30 * day : at,
+          35 * 86400,
           at,
           "sub_team",
           invoice,
           periodEnd,
-        );
-        for (const user of members)
-          evalLua(paidLua, bucket(user), [
-            seatPoints,
-            seatPoints,
-            seatPoints,
-            at,
-            periodEnd > 0 ? periodEnd - 30 * day : at,
-            35 * 86400,
-            at,
-            "sub_team",
-            invoice,
-            periodEnd,
-          ]);
-        return outcome;
-      },
+        ).map(([outcome]) => outcome),
       remove: (...ids) => command("EVAL", removeSeatsLua, 1, seatsKey, ...ids),
       /** What is left on each listed vacant seat, fullest first. */
       vacant: () =>
@@ -1023,23 +1028,60 @@ try {
     team.take("back-ann", start);
     assert.equal(team.left("back-ann", start), 250000);
   });
-  await check("a retried renewal keeps what a member has already used", () => {
+  await check("a repeated renewal gives nobody a second allowance", () => {
     const team = teamOf("renewal-retry");
-    team.renew("in_jan", start, january, ["retry-eve"]);
+    team.renew("in_jan", start, january, ["retry-ann", "retry-eve"]);
+    team.use("retry-ann", 400000, start);
     team.use("retry-eve", 400000, start);
-    // The Team's renewal is recorded, but Redis fails before Eve's allowance is
-    // reset. She sends a request before Stripe delivers the invoice again.
-    team.renew("in_feb", january, february);
+    assert.deepEqual(
+      team.renew("in_feb", january, february, ["retry-ann", "retry-eve"]),
+      [1, 1],
+    );
+
+    // Eve uses her seat up and leaves. Bob joins but has sent nothing yet when
+    // Stripe delivers the invoice again.
     const at = january + day;
-    team.take("retry-eve", at);
-    assert.equal(team.use("retry-eve", 100000, at), true);
-    team.renew("in_feb", january, february, ["retry-eve"]);
-    assert.equal(team.left("retry-eve", at), 300000);
+    team.use("retry-eve", 400000, at);
+    team.leave("retry-eve", at);
+    assert.deepEqual(
+      team.renew("in_feb", january, february, ["retry-ann", "retry-bob"]),
+      [2, 2],
+    );
+    assert.equal(team.left("retry-ann", at), seatPoints);
+    assert.deepEqual(team.vacant(), [0]);
+    assert.equal(team.next("retry-bob", at)[1], 0);
+    team.take("retry-bob", at);
+    assert.equal(team.use("retry-bob", 1, at), false);
+
+    // The failure notice that came before this payment may arrive late too.
+    const [late] = evalLua(holdLua, team.bucket("retry-bob"), [
+      seatPoints,
+      january - 1,
+      at,
+      35 * 86400,
+      "sub_team",
+      "in_feb",
+      seatPoints,
+    ]);
+    assert.equal(late, 0);
 
     // The next renewal still pays for a full month.
-    team.renew("in_mar", february, february + 31 * day, ["retry-eve"]);
-    assert.equal(team.left("retry-eve", february), seatPoints);
+    const members = ["retry-ann", "retry-bob"];
+    team.renew("in_mar", february, february + 31 * day, members);
+    for (const user of members)
+      assert.equal(team.left(user, february), seatPoints);
   });
+  await check(
+    "a repeated yearly renewal refills no seat already in use",
+    () => {
+      const team = teamOf("yearly-retry");
+      team.renew("in_year", start, 0, ["yearly-eve"]);
+      team.take("yearly-bob", start);
+      team.use("yearly-bob", 100000, start);
+      team.renew("in_year", start, 0, ["yearly-eve", "yearly-bob"]);
+      assert.equal(team.left("yearly-bob", start), 300000);
+    },
+  );
   await check("a member who comes back next month can use their seat", () => {
     const team = teamOf("next-month");
     team.renew("in_jan", start, january, ["month-eve", "month-old"]);
@@ -1087,6 +1129,26 @@ try {
     team.take("year-next", start + 92 * day);
     team.use("year-next", 400000, start + 92 * day);
     assert.equal(team.leave("year-next", start + 123 * day), 0);
+  });
+  await check("a yearly member keeps their seat while they are away", () => {
+    const team = teamOf("yearly-away");
+    const expiry = (user) => command("PTTL", team.bucket(user));
+    team.renew("in_year", start, 0, ["away-new", "away-eve"]);
+    // Neither may expire: a member without an allowance takes a vacant seat,
+    // which someone else may have used up.
+    assert.equal(expiry("away-new"), -1);
+    team.use("away-eve", 100000, start);
+    assert.equal(expiry("away-eve"), -1);
+    assert.equal(team.left("away-eve", start + 100 * day), seatPoints);
+
+    // Unused seats stay on the list for as long as an invitation may wait.
+    team.invite(["away-new", "away-eve"], start, 3);
+    assert.ok(command("TTL", "yearly-away:seats") > 365 * 86400);
+
+    // A departed member's allowance still goes away, also after a late run.
+    team.leave("away-eve", start + 100 * day);
+    team.use("away-eve", 1, start + 100 * day);
+    assert.ok(expiry("away-eve") > 0);
   });
   await check(
     "a refill after leaving adds nothing to the seat taken next",
@@ -1163,16 +1225,20 @@ try {
   });
   await check("a renewal empties the vacant seats once", () => {
     const team = teamOf("cycle");
+    const members = ["cycle-eve"];
     team.buy("in_1", 1, 100000, january);
-    assert.equal(team.renew("in_feb", january, february), 1);
+    assert.deepEqual(team.renew("in_feb", january, february, members), [1]);
     assert.deepEqual(team.vacant(), []);
 
     // Duplicate and older deliveries leave the new period's seats alone.
     team.buy("in_2", 1, 200000, february);
-    assert.equal(team.renew("in_feb", january, february), 2);
-    assert.equal(team.renew("in_jan", start, january), 0);
+    assert.deepEqual(team.renew("in_feb", january, february, members), [2]);
+    assert.deepEqual(team.renew("in_jan", start, january, members), [0]);
     assert.deepEqual(team.vacant(), [200000]);
-    assert.equal(team.renew("in_mar", february, february + 31 * day), 1);
+    assert.deepEqual(
+      team.renew("in_mar", february, february + 31 * day, members),
+      [1],
+    );
     assert.deepEqual(team.vacant(), []);
   });
   console.log(`${cases} real Redis ledger scenarios passed`);
