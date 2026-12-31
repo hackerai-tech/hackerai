@@ -67,6 +67,8 @@ it("delivers the buffered status event only after responding", async () => {
   // A status read emits fewer events than the batch threshold, so without
   // this flush a short-lived function would drop them.
   expect((await GET(request({}))).status).toBe(200);
+  // The status read checks the session's own organization, never the client's.
+  expect(recoveryView).toHaveBeenCalledWith("session-owner", "session-org");
   expect(phLogger.flush).not.toHaveBeenCalled();
   await Promise.all(mockAfterResponse.map((run) => run()));
   expect(phLogger.flush).toHaveBeenCalledTimes(1);
@@ -146,6 +148,7 @@ it("treats an uncertain dispatch as support-only and does not retry", async () =
 it("reopens a deferred warning without dispatching provider work", async () => {
   expect((await POST(request({ token, reopen: true }))).status).toBe(200);
   expect(reopenRecovery).toHaveBeenCalledWith("session-owner", token);
+  expect(recoveryView).toHaveBeenCalledWith("session-owner", "session-org");
   expect(confirmRecovery).not.toHaveBeenCalled();
   expect(tasks.trigger).not.toHaveBeenCalled();
 });
@@ -165,5 +168,6 @@ it("returns a fresh warning after dispatch failed before the worker claimed cons
   expect(
     await (await POST(request({ token, confirmed: true }))).json(),
   ).toEqual({ status: "offered", token: nextToken });
+  expect(recoveryView).toHaveBeenCalledWith("session-owner", "session-org");
   expect(tasks.trigger).toHaveBeenCalledTimes(1);
 });
