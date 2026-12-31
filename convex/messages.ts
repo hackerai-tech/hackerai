@@ -3314,8 +3314,23 @@ async function replaceEditedQuestion(
   }
 }
 
-/** The Ask handler has admitted this edit. Recheck the owner and the exact
- * saved turn here so a delayed request cannot erase a newer answer. */
+/**
+ * Every saved reply is one the user asked to replace. A listed reply may be
+ * missing: an answer stopped by the edit itself is discarded, never saved.
+ */
+const holdsOnlyListedReplies = (
+  chain: Doc<"messages">[],
+  listed: Set<string>,
+  userId: string,
+): boolean =>
+  chain.every(
+    (msg) =>
+      (msg.user_id === undefined || msg.user_id === userId) &&
+      (msg.role !== "assistant" || listed.has(msg.id)),
+  );
+
+/** The Ask handler has admitted this edit. Recheck the owner and the saved
+ * turn here so a delayed request cannot erase an answer the user has not seen. */
 export const editFreeAskForBackend = mutation({
   args: {
     serviceKey: v.string(),
@@ -3356,7 +3371,7 @@ export const editFreeAskForBackend = mutation({
           msg.id !== args.messageId ||
           msg.goal?.sent ||
           (msg.user_id && msg.user_id !== args.userId) ||
-          !oldChainMatches(chain, expected, args.userId) ||
+          !holdsOnlyListedReplies(chain, expected, args.userId) ||
           !args.fileIds.every((id) =>
             msg.file_ids?.some((fileId) => fileId === id),
           )
