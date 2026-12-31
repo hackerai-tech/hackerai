@@ -18,7 +18,12 @@ jest.mock("@/lib/posthog/server", () => ({
   phLogger: { event: jest.fn(), flush: jest.fn() },
 }));
 import { logger as triggerLogger } from "@trigger.dev/sdk";
-import { generateText, NoOutputGeneratedError, Output } from "ai";
+import {
+  generateText,
+  NoObjectGeneratedError,
+  NoOutputGeneratedError,
+  Output,
+} from "ai";
 import { MockLanguageModelV3 } from "ai/test";
 import { mockMutation, mockQuery } from "@/__mocks__/convex/browser";
 import { myProvider } from "@/lib/ai/providers";
@@ -294,6 +299,7 @@ it("reports a profile with no structured output and fails without saving it", as
   expect(fields).toEqual({
     diagnostic_version: 1,
     operation: "profile",
+    failure_type: "no_output",
     finish_reason: "length",
     input_tokens: 900,
     output_tokens: 6_000,
@@ -348,6 +354,116 @@ it("reports a synthesis with no structured output and keeps the run failed", asy
       error: "Analysis failed before a privacy-safe cohort report was produced",
     }),
   );
+});
+
+describe("structured output rejected inside generateText", () => {
+  // Nonempty text that fails parsing makes the SDK reject before a result
+  // exists, so result.output is never read.
+  const malformedJson = '{"summary":"syntheticModelCanary9d2b';
+
+  it("reports a malformed profile once and rethrows without saving or retrying", async () => {
+    mockQuery
+      .mockResolvedValueOnce([
+        { chatId: "chat-1", updatedAt: 1, mode: "ask", truncated: false },
+      ])
+      .mockResolvedValueOnce({
+        messages: [{ role: "user", text: "Synthetic question about a lab" }],
+        truncated: false,
+      });
+    const model = useNoOutputModel("length", malformedJson);
+
+    const error = await child
+      .run(workerPayload, { ctx: { ...ctx, attempt: { number: 2 } } })
+      .catch((thrown) => thrown);
+
+    expect(NoObjectGeneratedError.isInstance(error)).toBe(true);
+    await expect(
+      (generateText as jest.Mock).mock.results[0].value,
+    ).rejects.toBe(error);
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(myProvider.languageModel).toHaveBeenCalledTimes(1);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect((phLogger.event as jest.Mock).mock.calls).toEqual([
+      [
+        "user_research_structured_output_failed",
+        {
+          diagnostic_version: 1,
+          operation: "profile",
+          failure_type: "no_object",
+          finish_reason: "length",
+          input_tokens: 900,
+          output_tokens: 6_000,
+          total_tokens: 6_900,
+          reasoning_tokens: 6_000,
+          configured_model_key: "model-deepseek-v4.1-flash-1214-pro",
+          openrouter_generation_id: "gen-1731600000-Synthetic01",
+          trigger_run_id: "run_06gt0000000000000000000001",
+          trigger_attempt_number: 2,
+          trigger_deployment_version: "20261114.1",
+        },
+      ],
+    ]);
+    expect(phLogger.flush).toHaveBeenCalledTimes(1);
+  });
+
+  it("reports a malformed synthesis once and keeps the run failed", async () => {
+    child.batchTriggerAndWait.mockResolvedValue({
+      runs: [{ ok: true, output: { status: "completed" } }],
+    });
+    mockQuery.mockResolvedValue([
+      {
+        pseudonym: "U01",
+        profile,
+        coverage: {
+          chatsReviewed: 1,
+          messagesReviewed: 2,
+          askChats: 1,
+          agentChats: 0,
+        },
+      },
+    ]);
+    const model = useNoOutputModel("length", malformedJson);
+
+    await expect(parent.run(parentPayload, taskOptions)).rejects.toThrow(
+      "User research analysis failed",
+    );
+    expect(model.doGenerateCalls).toHaveLength(1);
+    expect(phLogger.event).toHaveBeenCalledTimes(1);
+    expect(phLogger.event).toHaveBeenCalledWith(
+      "user_research_structured_output_failed",
+      expect.objectContaining({
+        operation: "synthesis",
+        failure_type: "no_object",
+        finish_reason: "length",
+      }),
+    );
+    expect(
+      JSON.stringify((phLogger.event as jest.Mock).mock.calls),
+    ).not.toContain("syntheticModelCanary9d2b");
+    expect(mockMutation.mock.calls.at(-1)?.[1]).toEqual(
+      expect.objectContaining({
+        error:
+          "Analysis failed before a privacy-safe cohort report was produced",
+      }),
+    );
+  });
+
+  it("does not report a generation failure that is not a structured output error", async () => {
+    mockQuery
+      .mockResolvedValueOnce([
+        { chatId: "chat-1", updatedAt: 1, mode: "ask", truncated: false },
+      ])
+      .mockResolvedValueOnce({
+        messages: [{ role: "user", text: "Synthetic question about a lab" }],
+        truncated: false,
+      });
+    const original = new Error("synthetic provider failure");
+    (generateText as jest.Mock).mockRejectedValueOnce(original);
+
+    await expect(child.run(workerPayload, taskOptions)).rejects.toBe(original);
+    expect(phLogger.event).not.toHaveBeenCalled();
+    expect(phLogger.flush).not.toHaveBeenCalled();
+  });
 });
 
 describe("prompt privacy guard diagnostics", () => {
@@ -558,7 +674,7 @@ describe("model content-filter exclusions", () => {
   });
 
   it.each([
-    ["refusal text", "I can't help with that."],
+    ["refusal text", "I can't help with that.", "no_object"],
     [
       "schema-valid output",
       JSON.stringify({
@@ -567,10 +683,11 @@ describe("model content-filter exclusions", () => {
           { type: "bug_bounty_hunter", evidenceCount: 1, confidence: "low" },
         ],
       }),
+      "filtered_output",
     ],
   ])(
     "reports a filtered response with %s on the final attempt as an exclusion",
-    async (_label, responseText) => {
+    async (_label, responseText, failureType) => {
       mockProfileEvidence();
       useNoOutputModel("content-filter", responseText);
 
@@ -583,6 +700,14 @@ describe("model content-filter exclusions", () => {
         reason: "model_content_filter",
       });
       expect(mockMutation).not.toHaveBeenCalled();
+      expect(phLogger.event).toHaveBeenCalledTimes(1);
+      expect(phLogger.event).toHaveBeenCalledWith(
+        "user_research_structured_output_failed",
+        expect.objectContaining({
+          failure_type: failureType,
+          finish_reason: "content-filter",
+        }),
+      );
     },
   );
 
