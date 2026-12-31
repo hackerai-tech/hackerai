@@ -630,11 +630,20 @@ const checkAndInvalidateSummary = async (
       return;
     }
 
+    const preservedBlockStart = summary.summary_text.indexOf(
+      "<preserved_user_message>",
+    );
+    const preservedBlock =
+      preservedBlockStart >= 0
+        ? summary.summary_text.slice(preservedBlockStart)
+        : "";
     const shouldInvalidate = deletedMessages.some(
       (msg) =>
         msg.creationTime <= cutoffMessage._creationTime ||
         (retainedTailStartMessageId != null &&
-          msg.id === retainedTailStartMessageId),
+          msg.id === retainedTailStartMessageId) ||
+        (preservedBlock.length > 0 &&
+          preservedBlock.includes(`"messageId":${JSON.stringify(msg.id)}`)),
     );
 
     if (shouldInvalidate) {

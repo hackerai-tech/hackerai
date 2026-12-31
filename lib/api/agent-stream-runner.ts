@@ -3707,6 +3707,38 @@ export async function createAgentStream(
               });
               return changed ? { ...message, parts: nextParts } : message;
             };
+            const mergeSameIdMessage = (
+              prepared: UIMessage,
+              rawFull: UIMessage,
+            ): UIMessage => {
+              // Keep prepared attachment/document parts intact on `prepared`;
+              // prepend earlier parts dropped by retained-tail projection and
+              // restore text parts truncated with `[Earlier text shortened]`.
+              const droppedPrefixCount = Math.max(
+                0,
+                rawFull.parts.length - prepared.parts.length,
+              );
+              const prefixParts =
+                droppedPrefixCount > 0
+                  ? rawFull.parts.slice(0, droppedPrefixCount)
+                  : [];
+              const mergedTail = prepared.parts.map((part, idx) => {
+                const rawPart = rawFull.parts[droppedPrefixCount + idx];
+                if (
+                  part?.type === "text" &&
+                  rawPart?.type === "text" &&
+                  typeof (part as { text?: unknown }).text === "string" &&
+                  (part as { text: string }).text.includes(
+                    "[Earlier text shortened]",
+                  ) &&
+                  typeof (rawPart as { text?: unknown }).text === "string"
+                ) {
+                  return rawPart;
+                }
+                return part;
+              });
+              return { ...prepared, parts: [...prefixParts, ...mergedTail] };
+            };
             const mergePreSummarizationDropped = (
               base: UIMessage[],
             ): UIMessage[] => {
@@ -3715,8 +3747,8 @@ export async function createAgentStream(
                 normalizeDroppedMessageForSummary,
               );
               // When a retained-tail projection partially trimmed a message,
-              // prefer the full unprojected dropped copy for compaction while
-              // preserving any leading summary message in position 0.
+              // merge missing prefix/shortened text without discarding
+              // prepared attachment content on the live message.
               const fullById = new Map<string, UIMessage>();
               const baseIds = new Set(base.map((message) => message.id));
               const prefixOnly: UIMessage[] = [];
@@ -3730,7 +3762,12 @@ export async function createAgentStream(
               }
               const hydratedBase =
                 fullById.size > 0
-                  ? base.map((message) => fullById.get(message.id) ?? message)
+                  ? base.map((message) => {
+                      const rawFull = fullById.get(message.id);
+                      return rawFull
+                        ? mergeSameIdMessage(message, rawFull)
+                        : message;
+                    })
                   : base;
               if (prefixOnly.length === 0) return hydratedBase;
               if (

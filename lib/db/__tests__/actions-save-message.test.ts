@@ -5171,6 +5171,109 @@ describe("getMessagesByChatId", () => {
       "turn-1-user",
     ]);
   });
+
+  it("refreshes preserved user quotes when deferredAskEdit edits a quoted question", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const cutoffAssistant = {
+      id: "assistant-cutoff",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "earlier" }],
+    };
+    const editedUser = {
+      id: "user-edit-1",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "Test old-target.example.invalid" },
+      ],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        latest_summary_id: "summary-1",
+      })
+      .mockResolvedValueOnce({
+        id: "summary-1",
+        summary_text:
+          'Earlier summary\n<preserved_user_message>\n{"messageId":"user-edit-1","text":"Test old-target.example.invalid","truncated":false}\n</preserved_user_message>',
+        summary_up_to_message_id: "assistant-cutoff",
+      })
+      .mockResolvedValueOnce({
+        page: [editedUser, cutoffAssistant],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      deferredAskEdit: {
+        messageId: "user-edit-1",
+        newContent: "Test new-target.example.invalid",
+        fileIds: [],
+      },
+      mode: "ask",
+    });
+
+    const serialized = JSON.stringify(result.truncatedMessages);
+    expect(serialized).toContain("new-target.example.invalid");
+    expect(serialized).not.toContain("old-target.example.invalid");
+  });
+
+  it("refetches without summary during regenerate when summary projection omits the latest user question", async () => {
+    const { getMessagesByChatId, mockQuery } = await loadSaveMessageWithMocks();
+    const userQuestion = {
+      id: "user-cutoff",
+      role: "user" as const,
+      parts: [
+        { type: "text" as const, text: "Important question to regenerate" },
+      ],
+    };
+    const trailingAssistant = {
+      id: "asst-trailing",
+      role: "assistant" as const,
+      parts: [{ type: "text" as const, text: "Old reply" }],
+    };
+
+    mockQuery
+      .mockResolvedValueOnce({
+        id: "chat-1",
+        user_id: "user-1",
+        latest_summary_id: "summary-1",
+      })
+      .mockResolvedValueOnce({
+        id: "summary-1",
+        summary_text: "Legacy summary up to the question itself",
+        summary_up_to_message_id: "user-cutoff",
+      })
+      .mockResolvedValueOnce({
+        page: [trailingAssistant, userQuestion],
+        isDone: true,
+        continueCursor: "",
+      })
+      .mockResolvedValueOnce({
+        page: [trailingAssistant, userQuestion],
+        isDone: true,
+        continueCursor: "",
+      });
+
+    const result = await getMessagesByChatId({
+      chatId: "chat-1",
+      userId: "user-1",
+      subscription: "pro",
+      newMessages: [],
+      regenerate: true,
+      mode: "ask",
+    });
+
+    expect(result.truncatedMessages).toEqual([userQuestion]);
+    expect(JSON.stringify(result.truncatedMessages)).not.toContain(
+      "context_summary",
+    );
+  });
 });
 
 describe("deleteChatForBackend", () => {

@@ -377,4 +377,73 @@ describe("createAgentStream pre-summarization dropped prefix recovery", () => {
       },
     ]);
   });
+
+  it("preserves prepared attachment content when restoring a same-ID partially retained message", async () => {
+    const preparedPartial: UIMessage = {
+      id: "msg-shared",
+      role: "user",
+      parts: [
+        {
+          type: "text",
+          text: "Review this\n[Earlier text shortened]\nend",
+        },
+        {
+          type: "text",
+          text: "<documents>\nExtracted scope.txt contents\n</documents>",
+        },
+      ],
+    };
+    const rawFull: UIMessage = {
+      id: "msg-shared",
+      role: "user",
+      parts: [
+        { type: "text", text: "Earlier dropped prefix part" },
+        { type: "text", text: "Review this full unshortened prompt end" },
+        {
+          type: "file",
+          fileId: "file_99",
+          filename: "scope.txt",
+          mediaType: "text/plain",
+        } as any,
+      ],
+    };
+
+    mockRunSummarizationStep.mockResolvedValueOnce({
+      summarizationAttempted: true,
+      needsSummarization: false,
+    });
+
+    const state = initAgentStreamState([preparedPartial], {
+      usedTokens: 200_000,
+      maxTokens: 276_000,
+    });
+    state.sourceUiMessages = [preparedPartial];
+    state.preSummarizationDroppedMessages = [rawFull];
+
+    await createAgentStream("test-model", buildContext() as any, state);
+    const { prepareStep } = mockStreamText.mock.calls[0][0] as {
+      prepareStep: (args: {
+        messages: ModelMessage[];
+        steps: unknown[];
+      }) => Promise<unknown>;
+    };
+
+    await prepareStep({
+      messages: [{ role: "user", content: "Review this" }],
+      steps: [],
+    });
+
+    const call = mockRunSummarizationStep.mock.calls[0][0] as {
+      messages: UIMessage[];
+    };
+    expect(call.messages).toHaveLength(1);
+    expect(call.messages[0].parts).toEqual([
+      { type: "text", text: "Earlier dropped prefix part" },
+      { type: "text", text: "Review this full unshortened prompt end" },
+      {
+        type: "text",
+        text: "<documents>\nExtracted scope.txt contents\n</documents>",
+      },
+    ]);
+  });
 });

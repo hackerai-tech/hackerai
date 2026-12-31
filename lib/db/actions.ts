@@ -55,7 +55,10 @@ import type { UsageModelSelection } from "@/convex/lib/usageModelSelection";
 import { v4 as uuidv4 } from "uuid";
 import { buildTodoContext } from "@/lib/chat/todo-context";
 import { AGENT_RESUME_PREAMBLE } from "@/lib/chat/summarization/prompts";
-import { buildUserMessageContext } from "@/lib/chat/summarization/user-message-context";
+import {
+  appendUserMessageContext,
+  buildUserMessageContext,
+} from "@/lib/chat/summarization/user-message-context";
 import { buildRuntimeContext } from "@/lib/chat/summarization/runtime-context";
 import { hasVisibleAssistantContent } from "@/lib/chat/abort-persistence";
 import {
@@ -63,6 +66,7 @@ import {
   type SavedHistoryMessage,
 } from "@/lib/chat/stopped-request-note";
 import {
+  isRetainedTailProjection,
   projectMessagesToTokenBudget,
   projectRetainedTailFromMessages,
   type RetainedTailMetadata,
@@ -2625,16 +2629,35 @@ export async function getMessagesByChatId({
           // Create summary message, prepending resume preamble for agent modes
           const summaryPrefix =
             mode && isAgentMode(mode) ? AGENT_RESUME_PREAMBLE : "";
-          const summaryMessage: UIMessage = {
+          let summaryBodyText = summary.summary_text;
+          const buildSummaryUiMessage = (text: string): UIMessage => ({
             id: uuidv4(),
             role: "user",
             parts: [
               {
                 type: "text",
-                text: `${summaryPrefix}<context_summary>\n${summary.summary_text}\n</context_summary>${buildTodoContext(chat?.todos ?? [])}`,
+                text: `${summaryPrefix}<context_summary>\n${text}\n</context_summary>${buildTodoContext(chat?.todos ?? [])}`,
               },
             ],
-          };
+          });
+          let summaryMessage = buildSummaryUiMessage(summaryBodyText);
+          // Refresh any `<preserved_user_message>` quotes against the edited
+          // or regenerated history so obsolete text from an edited question
+          // cannot survive as an authoritative quote beside the edited turn.
+          if (
+            (regenerate || deferredAskEdit) &&
+            summaryBodyText.includes("<preserved_user_message>")
+          ) {
+            const refreshedQuotes = buildUserMessageContext([
+              summaryMessage,
+              ...availableChrono,
+            ]);
+            summaryBodyText = appendUserMessageContext(
+              summaryBodyText,
+              refreshedQuotes,
+            );
+            summaryMessage = buildSummaryUiMessage(summaryBodyText);
+          }
 
           // Re-truncate real messages to leave room for the summary message
           const maxTokens = getAgentHistoryBudget(
@@ -2714,13 +2737,14 @@ export async function getMessagesByChatId({
               }
               const fullFirstKept =
                 firstKeptIdx >= 0 ? projectedSource[firstKeptIdx] : undefined;
-              if (
-                fullFirstKept &&
-                fullFirstKept.parts.length >
-                  truncatedAfterCutoff[0].parts.length
-              ) {
-                // Include the full source copy of a partially projected head
-                // message so startup compaction sees its trimmed prefix too.
+              const firstKeptShortened =
+                fullFirstKept !== undefined &&
+                (isRetainedTailProjection(truncatedAfterCutoff[0]) ||
+                  fullFirstKept.parts.length >
+                    truncatedAfterCutoff[0].parts.length);
+              if (firstKeptShortened) {
+                // Include the full source copy of a partially projected or
+                // text-shortened head message so startup compaction sees it.
                 droppedAfterCutoff = [...droppedAfterCutoff, fullFirstKept];
               }
             }
@@ -2760,14 +2784,23 @@ export async function getMessagesByChatId({
           activeSummary && historyWindow.truncatedFromLoop
             ? buildSummaryProjection(activeSummary, historyWindow)
             : null;
+        const latestSavedUserId = [...historyWindow.lastCandidate]
+          .reverse()
+          .find((m) => m.role === "user")?.id;
         if (
           summaryProjection &&
           regenerate &&
-          shouldMergeClientMessagesForRegenerate &&
-          !summaryProjection.truncatedAfterCutoff.some((m) => m.role === "user")
+          ((latestSavedUserId &&
+            !summaryProjection.truncatedAfterCutoff.some(
+              (m) => m.id === latestSavedUserId,
+            )) ||
+            (shouldMergeClientMessagesForRegenerate &&
+              !summaryProjection.truncatedAfterCutoff.some(
+                (m) => m.role === "user",
+              )))
         ) {
-          // Preserve restageable local desktop attachments on the regenerated
-          // user turn if the summary cutoff consumed that user turn.
+          // During regeneration, never drop the latest saved user question (or
+          // its restageable local attachments) behind a summary cutoff or budget.
           activeSummary = null;
           summaryProjection = null;
           historyWindow = await fetchHistoryWindow(null);
