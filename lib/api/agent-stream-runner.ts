@@ -124,6 +124,7 @@ import {
   buildProviderOptions,
   buildSystemPrompt,
   applyPrepareStepReminders,
+  buildPostCompactionNotesReminder,
   runSummarizationStep,
   getFallbackSlugs,
   isXaiSafetyError,
@@ -1131,6 +1132,11 @@ export type AgentStreamContext = {
   chatId: string;
   fileTokens: Record<string, number>;
   noteInjectionOpts: NoteInjectionOpts;
+  /**
+   * Active saved-goal contract reminder to re-inject after context compaction
+   * so verification commands, constraints, and boundaries stay visible.
+   */
+  postCompactionGoalReminder?: string;
   systemPromptTokens: number;
   ctxSystemTokens: number;
   ctxMaxTokens: number;
@@ -3588,6 +3594,59 @@ export async function createAgentStream(
             (await getToolSchemaInputEstimate());
         }
 
+        const userMessagesContainText = (
+          candidateMessages: readonly ModelMessage[],
+          needle: string,
+        ): boolean =>
+          candidateMessages.some((msg) => {
+            if (msg.role !== "user") return false;
+            if (typeof msg.content === "string") {
+              return msg.content.includes(needle);
+            }
+            if (Array.isArray(msg.content)) {
+              return msg.content.some(
+                (part) =>
+                  part.type === "text" &&
+                  typeof part.text === "string" &&
+                  part.text.includes(needle),
+              );
+            }
+            return false;
+          });
+
+        const appendPostCompactionContextReminders = async (
+          baseMessages: ModelMessage[],
+        ): Promise<ModelMessage[]> => {
+          const additions: ModelMessage[] = [];
+          if (
+            ctx.noteInjectionOpts.shouldIncludeNotes &&
+            typeof buildPostCompactionNotesReminder === "function" &&
+            !userMessagesContainText(baseMessages, "<notes>")
+          ) {
+            const notesReminder = await buildPostCompactionNotesReminder(
+              ctx.noteInjectionOpts,
+            );
+            if (notesReminder) {
+              additions.push({ role: "user", content: notesReminder });
+            }
+          }
+          if (
+            ctx.postCompactionGoalReminder &&
+            !userMessagesContainText(
+              baseMessages,
+              "Current user-approved saved goal state",
+            )
+          ) {
+            additions.push({
+              role: "user",
+              content: `<system-reminder>\n${ctx.postCompactionGoalReminder}\n</system-reminder>`,
+            });
+          }
+          return additions.length > 0
+            ? [...baseMessages, ...additions]
+            : baseMessages;
+        };
+
         if (
           canSummarizeAgain() &&
           (shouldCheckDurableSummary || shouldCompactInRun)
@@ -3754,16 +3813,17 @@ export async function createAgentStream(
               state.postSummarizationContinuationActive = true;
               state.postSummarizationToolCallCount = 0;
               state.postSummarizationText = "";
-              summarizedModelMessages = [
-                ...summarizedModelMessages,
-                {
-                  role: "user",
-                  content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
-                },
-                ...(parentGate.reminder
-                  ? [{ role: "user" as const, content: parentGate.reminder }]
-                  : []),
-              ];
+              summarizedModelMessages =
+                await appendPostCompactionContextReminders([
+                  ...summarizedModelMessages,
+                  {
+                    role: "user",
+                    content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
+                  },
+                  ...(parentGate.reminder
+                    ? [{ role: "user" as const, content: parentGate.reminder }]
+                    : []),
+                ]);
               rollingContextCheckpoint = {
                 baseMessages: summarizedModelMessages,
                 rawMessageCursor: rawModelMessages.length,
@@ -4011,23 +4071,28 @@ export async function createAgentStream(
                     retained_model_tail_message_count: retainedModelTail.length,
                   }),
                 );
+                const nextBaseWithContext =
+                  await appendPostCompactionContextReminders(nextBaseMessages);
                 rollingContextCheckpoint = {
-                  baseMessages: nextBaseMessages,
+                  baseMessages: nextBaseWithContext,
                   rawMessageCursor: rawModelMessages.length,
                 };
                 modelPruneCheckpoint.prunedToolCallIds.clear();
                 modelPruneCheckpoint.elidedImageKeys.clear();
                 browserGuidanceAnchor = undefined;
                 extendedBrowserGuidanceAnchor = undefined;
-                saveProviderRecoveryContext(nextBaseMessages, rawModelMessages);
+                saveProviderRecoveryContext(
+                  nextBaseWithContext,
+                  rawModelMessages,
+                );
                 rollingModelMessages = withHandoffNotes(
-                  nextBaseMessages,
+                  nextBaseWithContext,
                   compactedMessageCount,
                 );
                 streamHasImageViewResults =
                   !ctx.auxiliaryVisionEnabled &&
                   limitModelImageToolResults(
-                    nextBaseMessages as Array<Record<string, unknown>>,
+                    nextBaseWithContext as Array<Record<string, unknown>>,
                   ).totalImageCount > 0;
                 routeModelName = resolveAgentModelAfterSummarization(
                   routeModelName,
@@ -4047,7 +4112,10 @@ export async function createAgentStream(
                 );
                 const continuationMessages = withRecoveryNudge(
                   withBrowserGuidance(
-                    withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                    withHandoffNotes(
+                      nextBaseWithContext,
+                      compactedMessageCount,
+                    ),
                   ),
                 );
                 const preparedMessages =
@@ -4066,7 +4134,7 @@ export async function createAgentStream(
                   source: "summarized_prepare_step",
                   messages: preparedMessages,
                   rawMessages: rawModelMessages,
-                  rollingMessages: nextBaseMessages,
+                  rollingMessages: nextBaseWithContext,
                   providerOptions,
                   activeTools,
                   system: continuationSystemPrompt,

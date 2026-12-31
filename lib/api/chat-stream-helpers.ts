@@ -1746,6 +1746,31 @@ export async function getAppendedNotesUpdate(
 }
 
 /**
+ * Loads the current notes block for re-injection after context compaction so
+ * saved preferences and target observations survive summary replacement.
+ * Fails open to undefined so a transient notes lookup error never aborts a run.
+ */
+export async function buildPostCompactionNotesReminder(
+  opts: NoteInjectionOpts,
+): Promise<string | undefined> {
+  if (!opts.shouldIncludeNotes) return undefined;
+  try {
+    const notes = await loadNotesSection(opts);
+    return notes
+      ? `<system-reminder>\n${notes}\n</system-reminder>`
+      : undefined;
+  } catch (error) {
+    logger.warn("Failed to re-inject notes after compaction", {
+      userId: opts.userId,
+      error: redactSensitiveErrorMessage(
+        error instanceof Error ? error.message : String(error),
+      ),
+    });
+    return undefined;
+  }
+}
+
+/**
  * Appends a <system-reminder> block to the last user message in a ModelMessage array.
  * Used in prepareStep to inject runtime reminders without mutating the original.
  */

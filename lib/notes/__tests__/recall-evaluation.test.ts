@@ -250,6 +250,35 @@ describe("Notes recall domain evaluation (context selection only)", () => {
       ],
       expected: ["beta-debug", "beta-scope", "pref-readonly"],
     },
+    {
+      scenario: "untargeted follow-up after naming a host",
+      messages: [
+        user("Retest https://shop.acme.example invoices", "earlier"),
+        { ...user("Done."), id: "reply", role: "assistant" as const },
+        user("test /admin next"),
+      ],
+      expected: ["pref-readonly", "shop-admin", "shop-idor", "shop-reset"],
+    },
+    {
+      scenario: "untargeted follow-up after switching hosts stays isolated",
+      messages: [
+        user("Retest https://shop.acme.example invoices", "t1"),
+        { ...user("Done."), id: "r1", role: "assistant" as const },
+        user("Now look at portal.beta.example instead", "t2"),
+        { ...user("Checking."), id: "r2", role: "assistant" as const },
+        user("continue"),
+      ],
+      expected: ["beta-debug", "beta-scope", "pref-readonly"],
+    },
+    {
+      scenario: "untargeted follow-up on a labeled engagement",
+      messages: [
+        user("Continue the Zulu Bank engagement", "t1"),
+        { ...user("Ready."), id: "r1", role: "assistant" as const },
+        user("test the login flow next"),
+      ],
+      expected: ["pref-readonly", "zulu-roe"],
+    },
   ])(
     "$scenario: injects exactly the applicable notes",
     async ({ messages, expected }) => {

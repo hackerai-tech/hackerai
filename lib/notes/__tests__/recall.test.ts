@@ -575,3 +575,37 @@ it("treats a latest attachment-only message as an empty task, not the previous o
     ] as never),
   ).toBe("");
 });
+
+it("inherits the active target context on untargeted follow-ups without crossing host switches or summaries", () => {
+  expect(
+    recall.getLatestUserTaskText([
+      { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
+      { role: "assistant", parts: [{ type: "text", text: "Done." }] },
+      {
+        role: "user",
+        parts: [{ type: "text", text: "Now test beta.example instead" }],
+      },
+      { role: "assistant", parts: [{ type: "text", text: "Found /login" }] },
+      { role: "user", parts: [{ type: "text", text: "test /admin next" }] },
+    ] as never),
+  ).toBe("test /admin next\nNow test beta.example instead");
+
+  // Skips synthetic context_summary messages and falls back to goalObjective.
+  expect(
+    recall.getLatestUserTaskText(
+      [
+        {
+          role: "user",
+          parts: [
+            {
+              type: "text",
+              text: "<context_summary>\nEarlier work on alpha.example\n</context_summary>",
+            },
+          ],
+        },
+        { role: "user", parts: [{ type: "text", text: "continue" }] },
+      ] as never,
+      { goalObjective: "Verify auth bypass on gamma.example" },
+    ),
+  ).toBe("continue\nVerify auth bypass on gamma.example");
+});

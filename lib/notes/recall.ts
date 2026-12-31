@@ -75,15 +75,39 @@ export type RecallCandidate = Awaited<
 const stripReminders = (text: string) =>
   text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ");
 
+const MAX_PRIOR_RECALL_USER_TURNS = 6;
+
+const extractPlainUserText = (message: Pick<UIMessage, "parts">): string =>
+  stripReminders(
+    (message.parts ?? [])
+      .flatMap((part) =>
+        part.type === "text" ? [(part as { text: string }).text] : [],
+      )
+      .join("\n"),
+  ).trim();
+
+const isSyntheticSummaryUserMessage = (text: string): boolean =>
+  text.includes("<context_summary>") && text.includes("</context_summary>");
+
 /**
  * The user's own latest request. Automatic continuations and injected
  * reminders are not tasks, and tool output never defines the target. A
  * latest message without text (e.g. attachments only) is an empty task; an
  * earlier request never stands in for it.
+ *
+ * When the latest request has text but does not name a target host/origin
+ * (for example, "continue" or "test /admin next"), inherit bounded context
+ * from recent prior real user messages up to and including the most recent
+ * target-bearing user turn (never crossing an earlier switched host), and
+ * fall back to `goalObjective` when no prior user turn names a target.
  */
 export function getLatestUserTaskText(
   messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
+  options?: { goalObjective?: string },
 ): string {
+  let latestIndex = -1;
+  let latestText = "";
+
   for (let i = messages.length - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role !== "user") continue;
@@ -92,17 +116,51 @@ export function getLatestUserTaskText(
         ?.isAutoContinue
     )
       continue;
-    return stripReminders(
-      (message.parts ?? [])
-        .flatMap((part) =>
-          part.type === "text" ? [(part as { text: string }).text] : [],
-        )
-        .join("\n"),
-    )
-      .trim()
-      .slice(0, TASK_TEXT_LIMIT);
+    latestIndex = i;
+    latestText = extractPlainUserText(message);
+    break;
   }
-  return "";
+
+  if (latestIndex < 0 || !latestText) return "";
+
+  // Explicit target in the latest turn always scopes recall strictly to that
+  // turn so switching hosts mid-chat never pulls in an earlier host's notes.
+  if (extractTaskTargets(latestText).length > 0) {
+    return latestText.slice(0, TASK_TEXT_LIMIT);
+  }
+
+  const contextParts: string[] = [latestText];
+  let priorTurnsIncluded = 0;
+  let inheritedTarget = false;
+
+  for (
+    let i = latestIndex - 1;
+    i >= 0 && priorTurnsIncluded < MAX_PRIOR_RECALL_USER_TURNS;
+    i--
+  ) {
+    const message = messages[i];
+    if (message.role !== "user") continue;
+    if (
+      (message.metadata as { isAutoContinue?: boolean } | undefined)
+        ?.isAutoContinue
+    )
+      continue;
+    const priorText = extractPlainUserText(message);
+    if (!priorText || isSyntheticSummaryUserMessage(priorText)) continue;
+    contextParts.push(priorText);
+    priorTurnsIncluded += 1;
+    if (extractTaskTargets(priorText).length > 0) {
+      inheritedTarget = true;
+      break;
+    }
+  }
+
+  const goalObjective = options?.goalObjective?.trim();
+  if (!inheritedTarget && goalObjective) {
+    contextParts.push(goalObjective);
+  }
+
+  return contextParts.join("\n").slice(0, TASK_TEXT_LIMIT);
 }
 
 const termsOf = (text: string) =>
