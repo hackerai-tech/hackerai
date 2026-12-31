@@ -4,6 +4,7 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { createRef, useLayoutEffect } from "react";
 import type { ReactNode } from "react";
@@ -46,6 +47,10 @@ jest.mock("../MessageErrorState", () => ({
   ),
 }));
 
+jest.mock("@/app/contexts/GlobalState", () => ({
+  useGlobalState: () => ({ subscription: "free" }),
+}));
+
 jest.mock("../MessageItem", () => ({
   MessageItem: ({
     canEdit,
@@ -81,6 +86,7 @@ jest.mock("../MessageItem", () => ({
     onFeedbackCancel: () => void;
   }) => {
     const { FinishReasonNotice } = jest.requireActual("../FinishReasonNotice");
+    const { MessageEditor } = jest.requireActual("../MessageEditor");
     const { FeedbackInput } = jest.requireActual("../FeedbackInput");
     return (
       <div
@@ -123,9 +129,14 @@ jest.mock("../MessageItem", () => ({
         {isEditing ? (
           <div data-testid="message-editor">
             Editing {message.id}
-            <button onClick={() => onSaveEdit("Revised goal", [])}>
-              Save edit
-            </button>
+            <MessageEditor
+              initialContent="Revised goal"
+              initialFiles={message.parts.filter(
+                (part) => part.type === "file",
+              )}
+              onSave={onSaveEdit}
+              onCancel={() => {}}
+            />
           </div>
         ) : canEdit ? (
           <button
@@ -466,11 +477,11 @@ describe("Messages virtualized row invalidation", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
     expect(screen.getByTestId("message-editor")).toBeInTheDocument();
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
     expect(screen.queryByTestId("message-editor")).not.toBeInTheDocument();
     expect(onEditMessage).toHaveBeenNthCalledWith(
@@ -509,7 +520,7 @@ describe("Messages virtualized row invalidation", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
 
     // The editor (and its buffer) stays mounted; no generic retry message.
@@ -518,6 +529,71 @@ describe("Messages virtualized row invalidation", () => {
     );
     expect(toastInfo).toHaveBeenCalledWith(message);
     expect(toastError).not.toHaveBeenCalled();
+    toastInfo.mockRestore();
+    toastError.mockRestore();
+  });
+
+  it("keeps the draft without a second notice when the edit was not admitted", async () => {
+    // The refusal is already shown in-thread (or by the handler's own toast).
+    const refused = new Error("Your edit was not sent.");
+    refused.name = "EditNotAdmittedError";
+    const onEditMessage = jest.fn().mockRejectedValue(refused);
+    const toastInfo = jest.spyOn(toast, "info");
+    const toastError = jest.spyOn(toast, "error");
+    render(
+      <DataStreamProvider>
+        <Messages
+          chatId="chat-1"
+          messages={
+            [
+              {
+                ...messages[0],
+                parts: [
+                  ...messages[0].parts,
+                  {
+                    type: "file",
+                    fileId: "file-1",
+                    name: "notes.txt",
+                    mediaType: "text/plain",
+                    url: "https://example.org/notes.txt",
+                  },
+                ],
+              },
+              messages[1],
+            ] as ChatMessage[]
+          }
+          setMessages={jest.fn()}
+          onRegenerate={jest.fn()}
+          onRetry={jest.fn()}
+          onEditMessage={onEditMessage}
+          status="ready"
+          error={null}
+          scrollRef={createRef<HTMLElement>()}
+          contentRef={createRef<HTMLElement>()}
+          isMobile
+        />
+      </DataStreamProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Edit message" }));
+    fireEvent.change(screen.getByRole("textbox"), {
+      target: { value: "My unsent question" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Remove notes.txt" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    });
+
+    expect(onEditMessage).toHaveBeenCalledWith(
+      "user-1",
+      "My unsent question",
+      [],
+    );
+    expect(screen.getByRole("textbox")).toHaveValue("My unsent question");
+    expect(
+      screen.queryByRole("button", { name: "Remove notes.txt" }),
+    ).not.toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+    expect(toastInfo).not.toHaveBeenCalled();
     toastInfo.mockRestore();
     toastError.mockRestore();
   });
@@ -595,10 +671,14 @@ describe("Messages virtualized row invalidation", () => {
     });
     expect(pinnedMessages()).toEqual(["user-1", "assistant-1"]);
 
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(
+      within(screen.getByTestId("message-assistant-1")).getByRole("button", {
+        name: "Cancel",
+      }),
+    );
     expect(pinnedMessages()).toEqual(["user-1"]);
     await act(async () => {
-      fireEvent.click(screen.getByRole("button", { name: "Save edit" }));
+      fireEvent.click(screen.getByRole("button", { name: "Save" }));
     });
     expect(pinnedMessages()).toBeUndefined();
   });

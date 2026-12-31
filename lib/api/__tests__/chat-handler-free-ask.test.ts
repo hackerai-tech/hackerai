@@ -81,7 +81,10 @@ const mockGetMessagesByChatId = jest.fn();
 const mockHandleInitialChat = jest.fn();
 const mockValidateRegenerateChain = jest.fn();
 const mockCommitRegenerateChain = jest.fn();
+const mockCommitEdit = jest.fn();
+const mockPrepareStream = jest.fn();
 jest.mock("@/lib/db/actions", () => ({
+  commitFreeAskEdit: (...args: unknown[]) => mockCommitEdit(...args),
   validateFreeAskRegenerateChain: (...args: unknown[]) =>
     mockValidateRegenerateChain(...args),
   commitFreeAskRegenerateChain: (...args: unknown[]) =>
@@ -92,7 +95,7 @@ jest.mock("@/lib/db/actions", () => ({
   handleInitialChatAndUserMessage: (...args: unknown[]) =>
     mockHandleInitialChat(...args),
   getNotes: jest.fn(async () => []),
-  prepareForNewStream: jest.fn(),
+  prepareForNewStream: (...args: unknown[]) => mockPrepareStream(...args),
   saveMessage: jest.fn(),
   updateChat: jest.fn(),
   updateChatTitle: jest.fn(),
@@ -540,5 +543,95 @@ describe("deferred free Ask regeneration", () => {
     expect(mockGetUserIDAndPro).not.toHaveBeenCalled();
     expect(mockValidateRegenerateChain).not.toHaveBeenCalled();
     expect(mockCommitRegenerateChain).not.toHaveBeenCalled();
+  });
+});
+
+describe("editing the latest Free Ask question", () => {
+  const edit = {
+    messageId: USER_MESSAGE.id,
+    newContent: "Revised question",
+    fileIds: [],
+    expectedAssistantIds: ["saved-answer"],
+  };
+  const body = { regenerate: true, messages: [], deferredAskEdit: edit };
+  beforeEach(arrangeAdmittedFreeAsk);
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it("refuses a daily-limit edit without committing the revision or starting a provider", async () => {
+    mockCheckRateLimit.mockRejectedValueOnce(
+      new ChatSDKError("rate_limit:chat", "Daily limit reached"),
+    );
+    expect((await send("ask", body)).status).toBe(429);
+    expect(mockHandleInitialChat).not.toHaveBeenCalled();
+    expect(mockPrepareStream).not.toHaveBeenCalled();
+    expect(mockCommitEdit).not.toHaveBeenCalled();
+    expect(mockCreateCancellationSubscriber).not.toHaveBeenCalled();
+    expect(mockReleaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not save the revision if stream setup fails after quota checks", async () => {
+    expect((await send("ask", body)).status).toBeGreaterThanOrEqual(400);
+    expect(callOrder).toEqual([
+      "quota",
+      "model_preparation",
+      "provider_boundary",
+    ]);
+    expect(mockCommitEdit).not.toHaveBeenCalled();
+  });
+
+  it("ends a stopped edit without starting a reply and releases the subscriber and lock", async () => {
+    const stop = jest.fn(async () => {});
+    mockCreateCancellationSubscriber.mockResolvedValueOnce({ stop });
+    mockCommitEdit.mockResolvedValueOnce(false);
+    const response = await send("ask", body);
+    expect(response.status).toBe(400);
+    expect((await response.json()).cause).toContain("Edit canceled");
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(mockReleaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it("commits only after preflight and cleans up the subscription on a raced edit", async () => {
+    const stop = jest.fn(async () => {});
+    mockCreateCancellationSubscriber.mockResolvedValueOnce({ stop });
+    mockCommitEdit.mockImplementationOnce(async () => {
+      callOrder.push("edit");
+      throw new ChatSDKError("bad_request:chat", "Chat changed.");
+    });
+    expect((await send("ask", body)).status).toBe(400);
+    expect(callOrder).toEqual(["quota", "model_preparation", "edit"]);
+    expect(mockGetMessagesByChatId).toHaveBeenCalledWith(
+      expect.objectContaining({ deferredAskEdit: edit }),
+    );
+    const [{ requestStartedAt }] = mockCreateCancellationSubscriber.mock
+      .calls[0] as [{ requestStartedAt: number }];
+    expect(requestStartedAt).toEqual(expect.any(Number));
+    expect(mockPrepareStream).toHaveBeenCalledWith({
+      chatId: CHAT_ID,
+      preserveCancellationSince: requestStartedAt,
+    });
+    expect(mockCommitEdit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        chatId: CHAT_ID,
+        userId: freeIdentity.userId,
+        edit,
+        requestStartedAt,
+      }),
+    );
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(mockReleaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { regenerate: false },
+    { messages: [USER_MESSAGE] },
+    { deferredRegenerateAssistantIds: ["another"] },
+    { deferredAskEdit: { ...edit, expectedAssistantIds: ["a", "a"] } },
+    { deferredAskEdit: { ...edit, messageId: "wrong-turn" } },
+  ])("rejects incompatible edit input %# without saving", async (override) => {
+    expect((await send("ask", { ...body, ...override })).status).toBe(400);
+    expect(mockCommitEdit).not.toHaveBeenCalled();
+    expect(mockCheckRateLimit).not.toHaveBeenCalled();
   });
 });

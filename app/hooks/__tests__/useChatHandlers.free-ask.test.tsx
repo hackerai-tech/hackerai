@@ -43,6 +43,7 @@ const savedTodos = [
     sourceMessageId: "assistant-1",
   },
 ];
+let mockTodos = savedTodos;
 let mockInput = "";
 let mockUploadedFiles: unknown[] = [];
 let mockSubscription = "free";
@@ -62,7 +63,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
     chatMode: "ask",
     clearInput: mockClearInput,
     clearUploadedFiles: mockClearUploadedFiles,
-    todos: savedTodos,
+    todos: mockTodos,
     setTodos: mockSetTodos,
     isUploadingFiles: false,
     subscription: mockSubscription,
@@ -357,7 +358,7 @@ describe("useChatHandlers Send now for a queued free Ask", () => {
   });
 });
 
-describe("useChatHandlers free Ask regeneration admission", () => {
+describe("useChatHandlers free Ask replacement admission", () => {
   const savedTranscript = [
     {
       id: "user-1",
@@ -394,7 +395,7 @@ describe("useChatHandlers free Ask regeneration admission", () => {
   } as ChatMessage;
 
   const renderRegeneration = (
-    regenerateAdmitted: RegenerateAdmitted,
+    regenerateAdmitted: RegenerateAdmitted | undefined,
     {
       persisted = true,
       chatId = "chat-1",
@@ -431,6 +432,7 @@ describe("useChatHandlers free Ask regeneration admission", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    mockTodos = savedTodos;
     mockSubscription = "free";
   });
 
@@ -682,14 +684,19 @@ describe("useChatHandlers free Ask regeneration admission", () => {
       errorToast.mockRestore();
     },
   );
-});
-
-describe("useChatHandlers free Ask history changes", () => {
-  const savedTranscript = [
+  const keptFile = {
+    type: "file",
+    mediaType: "text/plain",
+    filename: "scope.txt",
+    url: "",
+    fileId: "file-1",
+  };
+  const droppedFile = { ...keptFile, filename: "old.txt", fileId: "file-2" };
+  const editTranscript = [
     {
       id: "user-1",
       role: "user",
-      parts: [{ type: "text", text: "Explain SSRF" }],
+      parts: [{ type: "text", text: "Explain SSRF" }, keptFile, droppedFile],
     },
     {
       id: "assistant-1",
@@ -697,42 +704,236 @@ describe("useChatHandlers free Ask history changes", () => {
       parts: [{ type: "text", text: "Saved answer" }],
     },
   ] as ChatMessage[];
+  const renderEdit = (
+    regenerateAdmitted: RegenerateAdmitted | undefined,
+    messages: ChatMessage[] = editTranscript,
+  ) => renderRegeneration(regenerateAdmitted, { messages });
 
-  const renderReplacement = () => {
-    const regenerate = jest.fn(async () => undefined);
-    const hook = renderHook(() =>
-      useChatHandlers({
-        chatId: "chat-1",
-        messages: savedTranscript,
-        sendMessage: mockSendMessage,
-        stop: jest.fn(),
-        regenerate,
-        setMessages: jest.fn(),
-        isExistingChat: true,
-        isUserMessagePersisted: async () => true,
-        status: "ready",
-        isSendingNowRef: { current: false },
-        hasManuallyStoppedRef: { current: false },
-      }),
-    );
-    return { ...hook, regenerate };
+  const edit = (handlers: {
+    handleEditMessage: (
+      id: string,
+      text: string,
+      fileIds?: string[],
+    ) => Promise<void>;
+  }) => handlers.handleEditMessage("user-1", "Explain blind SSRF", ["file-1"]);
+
+  const expectNotAdmitted = async (editing: Promise<void>) => {
+    await expect(editing).rejects.toMatchObject({
+      name: "EditNotAdmittedError",
+    });
   };
 
-  beforeEach(() => {
-    jest.clearAllMocks();
-    mockSubscription = "free";
-  });
-
-  it("edits the latest free Ask message", async () => {
-    const { result, regenerate } = renderReplacement();
+  it("keeps the saved question, answer and draft when the daily limit refuses the edit", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      return "refused";
+    });
+    const { result, regenerate } = renderEdit(regenerateAdmitted);
 
     await act(async () => {
-      await result.current.handleEditMessage("user-1", "Revised question");
+      await expectNotAdmitted(edit(result.current));
     });
 
-    expect(mockMutation).toHaveBeenCalled();
-    expect(regenerate).toHaveBeenCalledWith({
-      body: expect.objectContaining({ regenerate: true }),
+    // Nothing destructive ran: no edit mutation and no ordinary regenerate.
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(regenerateAdmitted).toHaveBeenCalledTimes(1);
+    const { body } = regenerateAdmitted.mock.calls[0][0];
+    expect(body).toEqual({
+      mode: "ask",
+      messages: [],
+      regenerate: true,
+      agentRunRequestId: expect.any(String),
+      sandboxPreference: "e2b",
+      agentPermissionMode: "ask_approval",
+      selectedModel: "auto",
+      todos: [],
+      deferredAskEdit: {
+        messageId: "user-1",
+        newContent: "Explain blind SSRF",
+        fileIds: ["file-1"],
+        expectedAssistantIds: ["assistant-1"],
+      },
     });
+    expect(transcript).toEqual(editTranscript);
+    expect(mockSetTodos).not.toHaveBeenCalled();
+    // The limit error is shown in-thread; no second notice.
+    expect(errorToast).not.toHaveBeenCalled();
+    errorToast.mockRestore();
+  });
+
+  it("reports a Terms refusal once and keeps the saved pair", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      throw new Error("Accept the updated Terms to continue.");
+    });
+    const { result } = renderEdit(regenerateAdmitted);
+
+    await act(async () => {
+      await expectNotAdmitted(edit(result.current));
+    });
+
+    expect(transcript).toEqual(editTranscript);
+    expect(errorToast).toHaveBeenCalledTimes(1);
+    expect(errorToast).toHaveBeenCalledWith(
+      "Accept the updated Terms to continue.",
+    );
+    errorToast.mockRestore();
+  });
+
+  it("applies the revision at admission and keeps the new streamed answer", async () => {
+    const retained = {
+      ...savedTodos[0],
+      id: "earlier",
+      sourceMessageId: "earlier-answer",
+    };
+    mockTodos = [...savedTodos, retained];
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async ({ onAdmitted }) => {
+        sdkRemovesLastAssistant();
+        transcript = [...transcript, newAssistant];
+        // Nothing local changes before admission.
+        expect(transcript[0]).toBe(editTranscript[0]);
+        expect(mockSetTodos).not.toHaveBeenCalled();
+        onAdmitted?.();
+        return "admitted";
+      },
+    );
+    const { result } = renderEdit(regenerateAdmitted, [
+      ...editTranscript,
+      {
+        id: "continue-1",
+        role: "user",
+        metadata: { isAutoContinue: true },
+        parts: [{ type: "text", text: "continue" }],
+      },
+      {
+        id: "assistant-2",
+        role: "assistant",
+        parts: [{ type: "text", text: "Saved continuation" }],
+      },
+    ] as ChatMessage[]);
+
+    await act(async () => {
+      await edit(result.current);
+    });
+
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(
+      regenerateAdmitted.mock.calls[0][0].body.deferredAskEdit,
+    ).toMatchObject({ expectedAssistantIds: ["assistant-2", "assistant-1"] });
+    expect(transcript).toEqual([
+      {
+        ...editTranscript[0],
+        parts: [{ type: "text", text: "Explain blind SSRF" }, keptFile],
+      },
+      newAssistant,
+    ]);
+    expect(mockSetTodos).toHaveBeenCalledTimes(1);
+    expect(mockSetTodos).toHaveBeenCalledWith([retained]);
+    expect(regenerateAdmitted.mock.calls[0][0].body.todos).toEqual([retained]);
+  });
+
+  it("sends an empty expected chain for a question without a saved answer", async () => {
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async ({ onAdmitted }) => {
+        onAdmitted?.();
+        return "admitted";
+      },
+    );
+    const { result } = renderEdit(regenerateAdmitted, [editTranscript[0]]);
+
+    await act(async () => {
+      await edit(result.current);
+    });
+
+    expect(
+      regenerateAdmitted.mock.calls[0][0].body.deferredAskEdit,
+    ).toMatchObject({ expectedAssistantIds: [] });
+    expect(transcript[0].parts).toEqual([
+      { type: "text", text: "Explain blind SSRF" },
+      keptFile,
+    ]);
+  });
+
+  it("does not replay or restore an unknown outcome", async () => {
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      return "settled";
+    });
+    const { result, regenerate } = renderEdit(regenerateAdmitted);
+
+    await act(async () => {
+      await expectNotAdmitted(edit(result.current));
+    });
+
+    expect(regenerateAdmitted).toHaveBeenCalledTimes(1);
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(transcript).toEqual([editTranscript[0]]);
+  });
+
+  it("never overwrites a later revision of the question when refused", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const revisedUser = {
+      ...editTranscript[0],
+      parts: [{ type: "text", text: "A later revision" }],
+    } as ChatMessage;
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(async () => {
+      sdkRemovesLastAssistant();
+      transcript = [revisedUser];
+      throw new Error("Accept the updated Terms to continue.");
+    });
+    const { result } = renderEdit(regenerateAdmitted);
+
+    await act(async () => {
+      await expectNotAdmitted(edit(result.current));
+    });
+
+    expect(transcript).toEqual([revisedUser]);
+    errorToast.mockRestore();
+  });
+
+  it("does not revise or clean up a chat the user has left", async () => {
+    let settle!: (outcome: "admitted") => void;
+    let admit: (() => void) | undefined;
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      ({ onAdmitted }) =>
+        new Promise((resolve) => {
+          admit = onAdmitted;
+          settle = resolve;
+        }),
+    );
+    const { result, rerender, setMessages } = renderEdit(regenerateAdmitted);
+
+    let editing!: Promise<void>;
+    await act(async () => {
+      editing = edit(result.current);
+    });
+    rerender({ id: "chat-2" });
+    await act(async () => {
+      admit?.();
+      settle("admitted");
+      await editing;
+    });
+
+    expect(setMessages).not.toHaveBeenCalled();
+    expect(mockSetTodos).not.toHaveBeenCalled();
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
+  it("refuses rather than deleting when admission-aware delivery is unavailable", async () => {
+    const { result, setMessages, regenerate } = renderEdit(undefined);
+
+    await act(async () => {
+      await expect(edit(result.current)).rejects.toThrow();
+    });
+
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(regenerate).not.toHaveBeenCalled();
+    expect(setMessages).not.toHaveBeenCalled();
+    expect(mockSetTodos).not.toHaveBeenCalled();
   });
 });

@@ -5,6 +5,40 @@ import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
 const MAX_RESPONSE_ID_LENGTH = 128;
 const MAX_DEFERRED_REGENERATE_IDS = 256;
 
+export type DeferredAskEdit = {
+  messageId: string;
+  newContent: string;
+  fileIds: string[];
+  expectedAssistantIds: string[];
+};
+
+export function parseDeferredAskEdit(
+  value: unknown,
+): DeferredAskEdit | undefined {
+  if (value === undefined) return;
+  const { messageId, newContent, fileIds, expectedAssistantIds } = (value ??
+    {}) as Partial<DeferredAskEdit>;
+  const validId = (id: unknown): id is string =>
+    typeof id === "string" &&
+    id.trim().length > 0 &&
+    id.length <= MAX_RESPONSE_ID_LENGTH;
+  const validIds = (ids: unknown): ids is string[] =>
+    Array.isArray(ids) &&
+    ids.length <= MAX_DEFERRED_REGENERATE_IDS &&
+    ids.every(validId) &&
+    new Set(ids).size === ids.length;
+  if (
+    !validId(messageId) ||
+    typeof newContent !== "string" ||
+    !validIds(fileIds) ||
+    (!newContent.trim() && !fileIds.length) ||
+    !validIds(expectedAssistantIds)
+  ) {
+    throw new ChatSDKError("bad_request:api", "Invalid Ask edit.");
+  }
+  return { messageId, newContent, fileIds, expectedAssistantIds };
+}
+
 /**
  * Validates the optional `deferredRegenerateAssistantIds` request field: the
  * exact assistant chain a free Ask regeneration replaces, deleted by the

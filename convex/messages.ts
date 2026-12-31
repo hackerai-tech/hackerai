@@ -1994,7 +1994,7 @@ async function assertRegenerateChainAccess(
   ctx: QueryCtx | MutationCtx,
   chatId: string,
   userId: string,
-): Promise<void> {
+) {
   const chat = await loadOwnedChat(ctx, chatId, userId);
   if (
     chat.deletion_started_at !== undefined ||
@@ -2006,6 +2006,7 @@ async function assertRegenerateChainAccess(
     });
   }
   await assertUserCanAccessChatHistory(ctx, userId);
+  return chat;
 }
 
 /**
@@ -3209,6 +3210,162 @@ export const branchChat = mutation({
   },
 });
 
+/** Update the question and discard only its checked response in one transaction. */
+async function replaceEditedQuestion(
+  ctx: MutationCtx,
+  ownedChat: Doc<"chats">,
+  message: Doc<"messages">,
+  messages: Doc<"messages">[],
+  args: { newContent: string; fileIds?: string[]; todos?: RegenerateTodos },
+) {
+  // Determine which files to keep
+  const currentFileIds = message.file_ids || [];
+  let newFileIds: Id<"files">[] | undefined = undefined;
+  let filesToDelete: Id<"files">[] = [];
+
+  if (args.fileIds !== undefined) {
+    // Keep only the specified files
+    const keepSet = new Set(args.fileIds);
+    newFileIds = currentFileIds.filter((id) => keepSet.has(id as string));
+    filesToDelete = currentFileIds.filter((id) => !keepSet.has(id as string));
+  } else {
+    // Remove all files (existing behavior)
+    filesToDelete = currentFileIds;
+  }
+
+  await deleteMessageFiles(ctx, message, filesToDelete);
+
+  // Build new parts: text + remaining file parts
+  const newParts: any[] = [];
+  if (args.newContent.trim()) {
+    newParts.push({ type: "text", text: args.newContent });
+  }
+
+  // Keep file parts for remaining files
+  if (newFileIds && newFileIds.length > 0) {
+    const existingFileParts = message.parts.filter(
+      (part: any) =>
+        part.type === "file" &&
+        part.fileId &&
+        newFileIds!.some((id) => id === part.fileId),
+    );
+    newParts.push(...existingFileParts);
+  }
+
+  await invalidateModelHistory(ctx, message.chat_id);
+  await preserveBeforeOverwrite(
+    ctx.db,
+    "messages",
+    message,
+    "messages:regenerateWithNewContent",
+  );
+  await ctx.db.patch(message._id, {
+    parts:
+      newParts.length > 0
+        ? newParts
+        : [{ type: "text", text: args.newContent }],
+    content: args.newContent.trim() || undefined,
+    file_ids: newFileIds && newFileIds.length > 0 ? newFileIds : undefined,
+    user_stopped: undefined,
+    update_time: Date.now(),
+  });
+
+  // Check summary invalidation before deleting messages
+  await checkAndInvalidateSummary(ctx, message.chat_id, [
+    { id: message.id, creationTime: message._creationTime },
+    ...messages.map((m) => ({ id: m.id, creationTime: m._creationTime })),
+  ]);
+
+  for (const msg of messages) {
+    await deleteMessageFiles(ctx, msg);
+
+    if (msg.feedback_id) {
+      try {
+        await ctx.db.delete(msg.feedback_id);
+      } catch (error) {
+        console.error(`Failed to delete feedback ${msg.feedback_id}:`, error);
+      }
+    }
+
+    await deleteLoadedDocument(ctx.db, "messages", msg);
+  }
+
+  // Keep the persisted todo snapshot consistent with the messages removed
+  // above. In particular, stopping an Agent run persists its todos before
+  // an edit discards that response; without this write, the reactive chat
+  // query can restore those stale todos in the UI.
+  if (args.todos !== undefined) {
+    await ctx.db.patch(ownedChat._id, {
+      todos: args.todos,
+      update_time: Date.now(),
+    });
+  }
+}
+
+/** The Ask handler has admitted this edit. Recheck the owner and the exact
+ * saved turn here so a delayed request cannot erase a newer answer. */
+export const editFreeAskForBackend = mutation({
+  args: {
+    serviceKey: v.string(),
+    chatId: v.string(),
+    userId: v.string(),
+    requestStartedAt: v.number(),
+    messageId: v.string(),
+    newContent: v.string(),
+    fileIds: v.array(v.string()),
+    expectedAssistantIds: v.array(v.string()),
+    todos: regenerateTodosValidator,
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const ownedChat = await assertRegenerateChainAccess(
+      ctx,
+      args.chatId,
+      args.userId,
+    );
+    // The subscriber may still be reading the Stop. Check in the same
+    // transaction as the replacement so a concurrent Stop wins on retry.
+    if (
+      ownedChat.canceled_at !== undefined &&
+      ownedChat.canceled_at >= args.requestStartedAt
+    )
+      return false;
+    const expected = args.expectedAssistantIds.length
+      ? expectedRegenerateIds(args.expectedAssistantIds)
+      : new Set<string>();
+    const chain: Doc<"messages">[] = [];
+    for await (const msg of ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")) {
+      if (msg.role === "user" && !msg.is_hidden) {
+        if (
+          msg.id !== args.messageId ||
+          msg.goal?.sent ||
+          (msg.user_id && msg.user_id !== args.userId) ||
+          !oldChainMatches(chain, expected, args.userId) ||
+          !args.fileIds.every((id) =>
+            msg.file_ids?.some((fileId) => fileId === id),
+          )
+        )
+          break;
+        await replaceEditedQuestion(ctx, ownedChat, msg, chain.reverse(), args);
+        return true;
+      }
+      if (
+        chain.length >= MAX_REGENERATE_TAIL_RECORDS ||
+        (msg.role !== "assistant" && msg.role !== "user")
+      )
+        break;
+      chain.push(msg);
+    }
+    throw regenerateChainMismatch(
+      "This conversation changed before the edit was saved",
+    );
+  },
+});
+
 /**
  * Regenerate with new content by updating a message and deleting subsequent messages
  * Optionally keep specified files (pass fileIds to keep, undefined to remove all)
@@ -3366,94 +3523,7 @@ export const regenerateWithNewContent = mutation({
         throw new ConvexError("This message was not sent as a goal.");
       }
 
-      // Determine which files to keep
-      const currentFileIds = message.file_ids || [];
-      let newFileIds: Id<"files">[] | undefined = undefined;
-      let filesToDelete: Id<"files">[] = [];
-
-      if (args.fileIds !== undefined) {
-        // Keep only the specified files
-        const keepSet = new Set(args.fileIds);
-        newFileIds = currentFileIds.filter((id) => keepSet.has(id as string));
-        filesToDelete = currentFileIds.filter(
-          (id) => !keepSet.has(id as string),
-        );
-      } else {
-        // Remove all files (existing behavior)
-        filesToDelete = currentFileIds;
-      }
-
-      await deleteMessageFiles(ctx, message, filesToDelete);
-
-      // Build new parts: text + remaining file parts
-      const newParts: any[] = [];
-      if (args.newContent.trim()) {
-        newParts.push({ type: "text", text: args.newContent });
-      }
-
-      // Keep file parts for remaining files
-      if (newFileIds && newFileIds.length > 0) {
-        const existingFileParts = message.parts.filter(
-          (part: any) =>
-            part.type === "file" &&
-            part.fileId &&
-            newFileIds!.some((id) => id === part.fileId),
-        );
-        newParts.push(...existingFileParts);
-      }
-
-      await invalidateModelHistory(ctx, message.chat_id);
-      await preserveBeforeOverwrite(
-        ctx.db,
-        "messages",
-        message,
-        "messages:regenerateWithNewContent",
-      );
-      await ctx.db.patch(message._id, {
-        parts:
-          newParts.length > 0
-            ? newParts
-            : [{ type: "text", text: args.newContent }],
-        content: args.newContent.trim() || undefined,
-        file_ids: newFileIds && newFileIds.length > 0 ? newFileIds : undefined,
-        user_stopped: undefined,
-        update_time: Date.now(),
-      });
-
-      // Check summary invalidation before deleting messages
-      await checkAndInvalidateSummary(ctx, message.chat_id, [
-        { id: message.id, creationTime: message._creationTime },
-        ...messages.map((m) => ({ id: m.id, creationTime: m._creationTime })),
-      ]);
-
-      for (const msg of messages) {
-        await deleteMessageFiles(ctx, msg);
-
-        if (msg.feedback_id) {
-          try {
-            await ctx.db.delete(msg.feedback_id);
-          } catch (error) {
-            console.error(
-              `Failed to delete feedback ${msg.feedback_id}:`,
-              error,
-            );
-          }
-        }
-
-        await deleteLoadedDocument(ctx.db, "messages", msg);
-      }
-
-      // Keep the persisted todo snapshot consistent with the messages removed
-      // above. In particular, stopping an Agent run persists its todos before
-      // an edit discards that response; without this write, the reactive chat
-      // query can restore those stale todos in the UI.
-      if (args.todos !== undefined) {
-        await ctx.db.patch(ownedChat._id, {
-          todos: args.todos,
-          update_time: Date.now(),
-        });
-      }
-
+      await replaceEditedQuestion(ctx, ownedChat, message, messages, args);
       return editedGoalGeneration === undefined
         ? null
         : { goalGeneration: editedGoalGeneration };
