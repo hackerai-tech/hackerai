@@ -56,6 +56,10 @@ if not held then
     redis.call("HDEL", key, "debitCycleId")
     -- A new allowance cycle has no debt from prior tier transitions.
     redis.call("HSET", key, "tierChangeConsumedOffset", 0)
+    -- A member who left counts later usage from this full allowance.
+    if redis.call("HEXISTS", key, "vacatedPoints") == 1 then
+      redis.call("HSET", key, "vacatedPoints", allocation)
+    end
     reset = refilledAt + interval
   end
 end

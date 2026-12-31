@@ -59,6 +59,7 @@ import {
   RateLimitWarning,
   type RateLimitWarningData,
 } from "../RateLimitWarning";
+import type { MonthlyUsageProgressStore } from "@/lib/chat/monthly-usage-progress";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { toast } from "sonner";
 import {
@@ -161,6 +162,7 @@ interface ChatInputProps {
   contextMeter?: ContextMeterData;
   rateLimitWarning?: RateLimitWarningData;
   onDismissRateLimitWarning?: () => void;
+  monthlyUsageProgress?: MonthlyUsageProgressStore;
   placeholder?: string;
   autoFocus?: boolean;
   restoreDraftAttachments?: boolean;
@@ -366,6 +368,7 @@ const ChatInputContent = ({
   contextMeter,
   rateLimitWarning,
   onDismissRateLimitWarning,
+  monthlyUsageProgress,
   placeholder,
   autoFocus,
   restoreDraftAttachments = true,
@@ -1618,6 +1621,7 @@ const ChatInputContent = ({
             <RateLimitWarning
               data={rateLimitWarning}
               onDismiss={onDismissRateLimitWarning}
+              monthlyUsageProgress={monthlyUsageProgress}
               compact={todoPanelVisible}
             />
           )}

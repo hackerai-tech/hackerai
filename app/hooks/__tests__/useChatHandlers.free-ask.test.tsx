@@ -409,11 +409,16 @@ describe("useChatHandlers free Ask replacement admission", () => {
       },
     );
     const regenerate = jest.fn(async () => undefined);
+    type Props = {
+      id: string;
+      shown?: ChatMessage[];
+      status?: "ready" | "streaming";
+    };
     const hook = renderHook(
-      ({ id }) =>
+      ({ id, shown = messages, status = "ready" }: Props) =>
         useChatHandlers({
           chatId: id,
-          messages,
+          messages: shown,
           sendMessage: mockSendMessage,
           regenerateAdmitted,
           stop: jest.fn(),
@@ -421,11 +426,11 @@ describe("useChatHandlers free Ask replacement admission", () => {
           setMessages,
           isExistingChat: true,
           isUserMessagePersisted: async () => persisted,
-          status: "ready",
+          status,
           isSendingNowRef: { current: false },
           hasManuallyStoppedRef: { current: false },
         }),
-      { initialProps: { id: chatId } },
+      { initialProps: { id: chatId } as Props },
     );
     return { ...hook, setMessages, regenerate };
   };
@@ -834,6 +839,75 @@ describe("useChatHandlers free Ask replacement admission", () => {
     expect(mockSetTodos).toHaveBeenCalledTimes(1);
     expect(mockSetTodos).toHaveBeenCalledWith([retained]);
     expect(regenerateAdmitted.mock.calls[0][0].body.todos).toEqual([retained]);
+  });
+
+  it("replaces the saved answer too when an edit interrupts its rerun", async () => {
+    let stoppedBeforeEdit: unknown[][] = [];
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async ({ onAdmitted }) => {
+        stoppedBeforeEdit = [...mockMutation.mock.calls];
+        onAdmitted?.();
+        return "admitted";
+      },
+    );
+    const { result, rerender } = renderEdit(regenerateAdmitted);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+    // The old answer has left the page, but stays saved until the rerun is.
+    rerender({
+      id: "chat-1",
+      shown: [editTranscript[0], newAssistant],
+      status: "streaming",
+    });
+    await act(async () => {
+      await edit(result.current);
+    });
+
+    // The rerun is stopped, without saving it, before the edit is sent.
+    expect(stoppedBeforeEdit).toEqual([
+      [expect.objectContaining({ chatId: "chat-1", skipSave: true })],
+    ]);
+    expect(
+      regenerateAdmitted.mock.calls[1][0].body.deferredAskEdit,
+    ).toMatchObject({ expectedAssistantIds: ["assistant-new", "assistant-1"] });
+  });
+
+  it("refuses an edit that would replace too many answers before stopping the rerun", async () => {
+    const errorToast = jest.spyOn(toast, "error").mockReturnValue(0);
+    const regenerateAdmitted = jest.fn<RegenerateAdmitted>(
+      async ({ onAdmitted }) => {
+        onAdmitted?.();
+        return "admitted";
+      },
+    );
+    const longAnswer = Array.from({ length: 256 }, (_, index) => ({
+      id: `assistant-${index}`,
+      role: "assistant",
+      parts: [{ type: "text", text: `Part ${index}` }],
+    })) as ChatMessage[];
+    const { result, rerender } = renderEdit(regenerateAdmitted, [
+      editTranscript[0],
+      ...longAnswer,
+    ]);
+
+    await act(async () => {
+      await result.current.handleRegenerate();
+    });
+    rerender({
+      id: "chat-1",
+      shown: [editTranscript[0], newAssistant],
+      status: "streaming",
+    });
+    await act(async () => {
+      await expectNotAdmitted(edit(result.current));
+    });
+
+    expect(regenerateAdmitted).toHaveBeenCalledTimes(1);
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(errorToast).toHaveBeenCalledTimes(1);
+    errorToast.mockRestore();
   });
 
   it("sends an empty expected chain for a question without a saved answer", async () => {

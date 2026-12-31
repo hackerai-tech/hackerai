@@ -114,6 +114,7 @@ import {
   resolveAgentAbortSource,
   shutdownPostHog,
   type ChatLogger,
+  type DeferredAskEditRejection,
 } from "@/lib/api/chat-logger";
 import {
   createMidRunUsageSettler,
@@ -293,6 +294,7 @@ export const createChatHandler = () => {
 
     // Wide event logger for structured logging
     let chatLogger: ChatLogger | undefined;
+    let editRejection: DeferredAskEditRejection | undefined;
     let outerChatId: string | undefined;
     let posthog: ReturnType<typeof PostHogClient> = null;
     let releaseFreeRunLock: (() => Promise<void>) | undefined;
@@ -552,12 +554,14 @@ export const createChatHandler = () => {
 
       if (deferredAskEdit) {
         const question = fetched.truncatedMessages.at(-1);
-        if (
-          !chat ||
-          question?.role !== "user" ||
-          question.id !== deferredAskEdit.messageId ||
-          !question.parts.length
-        ) {
+        if (!chat) editRejection = "chat_missing";
+        else if (!question) editRejection = "question_missing";
+        else if (question.role !== "user") editRejection = "unexpected_role";
+        else if (question.id !== deferredAskEdit.messageId)
+          editRejection = "question_id_mismatch";
+        else if (!question.parts.length) editRejection = "empty_parts";
+
+        if (editRejection) {
           throw new ChatSDKError(
             "bad_request:chat",
             "This question changed. Reload and try again.",
@@ -1453,6 +1457,7 @@ export const createChatHandler = () => {
                   subscription,
                   {
                     extraUsageConfig,
+                    monthlyUsageProgress: isAgentMode(mode),
                   },
                 )
               : null;
@@ -3584,7 +3589,7 @@ export const createChatHandler = () => {
 
       // Handle ChatSDKErrors (including authentication errors)
       if (error instanceof ChatSDKError) {
-        chatLogger?.emitChatError(error);
+        chatLogger?.emitChatError(error, editRejection);
         return error.toResponse();
       }
 

@@ -1100,7 +1100,10 @@ describe("replacement request ownership across awaited work", () => {
     rerender({ sendDisabledReason: "Computer disconnected" });
     await act(async () => {
       releasePause();
-      await action;
+      await expect(action).rejects.toMatchObject({
+        name: "SendDisabledEditError",
+        message: "Computer disconnected",
+      });
     });
 
     expect(mockSetIsAutoResuming).not.toHaveBeenCalled();

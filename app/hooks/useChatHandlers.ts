@@ -368,6 +368,12 @@ export const useChatHandlers = ({
   const goalStateRef = useLatestRef(goalState);
   const recoveryPendingRef = useRef(false);
   const retryPendingRef = useRef(false);
+  // A Free Ask rerun leaves the old answer saved until the new one is, so an
+  // edit made while the new one streams has to replace both.
+  const answersBeingReplacedRef = useRef<{
+    questionId?: string;
+    ids: string[];
+  }>({ ids: [] });
   const currentChatIdRef = useLatestRef(chatId);
   // Ends with each chat visit, so returning to a chat cannot revive an action
   // that started during an earlier visit. Ownership changes during the commit,
@@ -2088,6 +2094,10 @@ export const useChatHandlers = ({
         body,
         onAdmitted: () => {
           if (currentChatIdRef.current !== chatId) return;
+          answersBeingReplacedRef.current = {
+            questionId: trimmedMessages.at(-1)?.id,
+            ids: getAutoContinueChainAssistantIds(snapshot),
+          };
           const currentTodos = todosRef.current;
           const nextTodos = cleanTodos(currentTodos);
           if (nextTodos !== currentTodos) setTodos(nextTodos);
@@ -2395,12 +2405,32 @@ export const useChatHandlers = ({
     return error;
   };
 
+  const answersToReplace = (questionId: string) => {
+    const { questionId: rerunQuestionId, ids } =
+      answersBeingReplacedRef.current;
+    return [
+      ...new Set([
+        ...getAutoContinueChainAssistantIds(messages),
+        ...(rerunQuestionId === questionId ? ids : []),
+      ]),
+    ];
+  };
+
+  const checkSendDisabledForEdit = () => {
+    const disabledReason = sendDisabledReasonRef.current;
+    if (disabledReason) {
+      const error = new Error(disabledReason);
+      error.name = "SendDisabledEditError";
+      throw error;
+    }
+  };
+
   const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
     remainingFileIds?: string[],
   ) => {
-    if (sendDisabledReasonRef.current) return;
+    checkSendDisabledForEdit();
     const action = captureReplacementAction();
     const lastUserMessageIndex = findLastUserMessageIndex(messages);
     if (
@@ -2429,9 +2459,7 @@ export const useChatHandlers = ({
     if (deferEdit) {
       if (!regenerateAdmitted)
         throw new Error("Free Ask edits need admission-aware delivery.");
-      if (
-        refuseUnboundedFreeAskRerun(getAutoContinueChainAssistantIds(messages))
-      )
+      if (refuseUnboundedFreeAskRerun(answersToReplace(messageId)))
         throw editNotAdmitted();
     }
     let stoppedGoalRun = false;
@@ -2444,7 +2472,8 @@ export const useChatHandlers = ({
       )
     ) {
       stoppedGoalRun = (await controlSavedGoal("pause")).stoppedRun;
-      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+      if (!action.ownsChat()) return;
+      checkSendDisabledForEdit();
       checkEditSession();
     }
     setIsAutoResuming(false);
@@ -2454,7 +2483,8 @@ export const useChatHandlers = ({
     if (!stoppedGoalRun && hasActiveRunToReplace()) {
       if (!(await stopActiveRunForReplacement("edit", action.ownsChat))) return;
     }
-    if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+    if (!action.ownsChat()) return;
+    checkSendDisabledForEdit();
     const agentRunRequestId = uuidv4();
 
     // Build updated parts: text + remaining file parts
@@ -2488,8 +2518,8 @@ export const useChatHandlers = ({
     });
 
     if (deferEdit) {
-      // The server applies the revision and replaces exactly this chain only
-      // at admission, so a refusal leaves the saved pair and the draft intact.
+      // The server applies the revision and replaces these answers only at
+      // admission, so a refusal leaves the saved pair and the draft intact.
       const discardedIds = messages
         .slice(lastUserMessageIndex + 1)
         .map((message) => message.id);
@@ -2509,7 +2539,7 @@ export const useChatHandlers = ({
             messageId,
             newContent,
             fileIds: remainingFileIds ?? [],
-            expectedAssistantIds: getAutoContinueChainAssistantIds(messages),
+            expectedAssistantIds: answersToReplace(messageId),
           },
         },
         {

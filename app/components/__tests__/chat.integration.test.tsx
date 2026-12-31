@@ -167,6 +167,12 @@ jest.mock("convex/react", () => {
     useQuery: (query: any, ...args: any[]) => {
       const { getFunctionName } = require("convex/server");
       if (getFunctionName(query) === "agentGoals:get") return mockSavedGoal;
+      if (
+        getFunctionName(query) === "extraUsage:getMaxModelExtraUsageEntitlement"
+      )
+        return args[0] === "skip"
+          ? undefined
+          : { extraUsageAvailable: false, hasBalance: false };
       if (getFunctionName(query) === "agentSteers:listPending")
         return args[0] === "skip" ? undefined : mockPendingSteers;
       if (getFunctionName(query) === "browserHandoffs:getForUser")
@@ -349,9 +355,23 @@ jest.mock("../ChatInput", () => ({
   ChatInput: (props: typeof mockChatInputProps) => {
     mockChatInputProps = props;
     const { onSubmit, goalPanel } = props;
+    const { RateLimitWarning } = require("../RateLimitWarning");
+    const {
+      BillingAvailabilityProvider,
+    } = require("@/app/contexts/BillingAvailability");
     return (
       <div data-testid="chat-input">
         ChatInput{goalPanel?.("attached")}
+        {props.rateLimitWarning && props.onDismissRateLimitWarning && (
+          // Without billing the banner has no purchase CTAs or impressions.
+          <BillingAvailabilityProvider billingEnabled={false}>
+            <RateLimitWarning
+              data={props.rateLimitWarning}
+              onDismiss={props.onDismissRateLimitWarning}
+              monthlyUsageProgress={props.monthlyUsageProgress}
+            />
+          </BillingAvailabilityProvider>
+        )}
         <textarea aria-label="Test draft" />
         <button onClick={() => onSubmit({ preventDefault: jest.fn() })}>
           Submit test message
@@ -5194,5 +5214,69 @@ describe("Chat Component Integration", () => {
     });
 
     // Mobile task navigation is covered by ChatLayout accessibility tests.
+  });
+
+  describe("monthly usage progress", () => {
+    it("keeps the shown monthly warning's amount current without re-rendering the chat or reviving it", () => {
+      mockDesktopState = { chatMode: "agent", subscription: "pro" };
+      render(
+        <TestWrapper>
+          <Chat autoResume={false} />
+        </TestWrapper>,
+      );
+      const onData = (part: unknown) =>
+        (
+          mockUseChat.mock.calls.at(-1)![0] as {
+            onData: (part: unknown) => void;
+          }
+        ).onData(part);
+      const resetTime = new Date(
+        Date.now() + 9 * 24 * 60 * 60_000,
+      ).toISOString();
+      const usage = (usedDollars: number) => ({
+        type: "data-monthly-usage-progress",
+        data: {
+          resetTime,
+          limitDollars: 60,
+          usedDollars,
+          remainingPercent: 16,
+        },
+      });
+      const warning = () => screen.queryByTestId("rate-limit-warning");
+
+      // Progress alone never opens a warning.
+      act(() => onData(usage(50.3)));
+      expect(warning()).not.toBeInTheDocument();
+
+      // The stream-start warning and the first step's update in one batch.
+      act(() => {
+        onData({
+          type: "data-rate-limit-warning",
+          data: {
+            warningType: "token-bucket",
+            bucketType: "monthly",
+            remainingPercent: 16,
+            resetTime,
+            subscription: "pro",
+            severity: "info",
+            usedDollars: 50.38,
+            limitDollars: 60,
+            capReason: "monthly_near_limit",
+          },
+        });
+        onData(usage(50.39));
+      });
+      expect(warning()).toHaveTextContent("You've used $50.39 of $60.00 (84%)");
+
+      const chatRenders = mockUseChat.mock.calls.length;
+      act(() => onData(usage(50.4)));
+      expect(warning()).toHaveTextContent("You've used $50.40 of $60.00 (84%)");
+      expect(mockUseChat.mock.calls.length).toBe(chatRenders);
+
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss warning" }));
+      expect(warning()).not.toBeInTheDocument();
+      act(() => onData(usage(50.41)));
+      expect(warning()).not.toBeInTheDocument();
+    });
   });
 });

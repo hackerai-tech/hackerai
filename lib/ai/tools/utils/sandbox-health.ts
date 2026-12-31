@@ -25,6 +25,12 @@ import {
   TimeoutError,
 } from "./e2b-errors";
 import { classifySandboxReadinessFailureSignal } from "./sandbox-readiness-failure";
+import {
+  notifyCloudHealthTempStorageObserver,
+  notifyCloudHealthWindowObserver,
+} from "@/lib/analytics/sandbox-resource-pressure";
+import type { CloudHealthSample } from "@/lib/sandbox/cloud-health";
+import { observeConnectedSandboxHealthSnapshot } from "@/lib/sandbox/cloud-health-telemetry";
 
 const sandboxHealthLogger = createRetryLogger("sandbox-health");
 
@@ -34,15 +40,134 @@ const FAILURE_METRICS_TIMEOUT_MS = 1000;
 const HEALTH_PROBE_REQUEST_TIMEOUT_MS = 5_000;
 export const SANDBOX_READINESS_CACHE_TTL_MS = 60_000;
 export const SANDBOX_METRICS_SAMPLE_INTERVAL_MS = 60_000;
+export const ACTIVE_COMMAND_HEALTH_SAMPLE_INTERVAL_MS = 20_000;
 
 const lastReadyAt = new WeakMap<object, number>();
 const lastMetricsSampledAt = new WeakMap<object, number>();
 const metricsRefreshInFlight = new WeakMap<object, Promise<void>>();
 
 /** Record that an E2B sandbox just proved responsive to command execution. */
-export function markSandboxReady(sandbox: AnySandbox): void {
+export function markSandboxReady(
+  sandbox: AnySandbox,
+  onResourceMetrics?: SandboxResourceMetricsObserver,
+): void {
   if (!isE2BSandbox(sandbox)) return;
   lastReadyAt.set(sandbox, Date.now());
+  // Keep mount and sanitized process snapshots fresh during long-running Cloud
+  // tasks without waking paused sandboxes or blocking command execution.
+  void observeConnectedSandboxHealthSnapshot(sandbox, {
+    ...(onResourceMetrics && {
+      onObserved: ({ tempStorage, observedAtMs }) => {
+        notifyCloudHealthTempStorageObserver(
+          onResourceMetrics,
+          tempStorage,
+          observedAtMs,
+        );
+      },
+    }),
+  });
+}
+
+/**
+ * Periodically sample mount telemetry, sanitized processes, and E2B metrics
+ * while a foreground Cloud command is actively running on an already-connected
+ * sandbox, then capture a post-command snapshot so finished processes clear
+ * immediately and mid-command pressure is never missed by the panel or
+ * experiment analytics.
+ */
+export async function withConnectedSandboxHealthMonitoring<T>(
+  sandbox: AnySandbox,
+  options: {
+    onResourceMetrics?: SandboxResourceMetricsObserver;
+    signal?: AbortSignal;
+    intervalMs?: number;
+  },
+  operation: () => Promise<T>,
+): Promise<T> {
+  if (!isE2BSandbox(sandbox)) {
+    return operation();
+  }
+
+  const intervalMs =
+    options.intervalMs ?? ACTIVE_COMMAND_HEALTH_SAMPLE_INTERVAL_MS;
+  const startedAtMs = Date.now();
+  const onObserved = options.onResourceMetrics
+    ? ({
+        tempStorage,
+        observedAtMs,
+      }: {
+        tempStorage: Parameters<typeof notifyCloudHealthTempStorageObserver>[1];
+        observedAtMs: number;
+      }) => {
+        notifyCloudHealthTempStorageObserver(
+          options.onResourceMetrics,
+          tempStorage,
+          observedAtMs,
+        );
+      }
+    : undefined;
+
+  const sampleOnce = () => {
+    if (options.signal?.aborted) return;
+    void observeConnectedSandboxHealthSnapshot(sandbox, {
+      force: true,
+      onObserved,
+    });
+    if (options.onResourceMetrics) {
+      void checkSandboxMetricsWithTimeout(
+        sandbox,
+        FAILURE_METRICS_TIMEOUT_MS,
+        options.signal,
+      )
+        .then((metrics) => {
+          if (metrics) {
+            lastMetricsSampledAt.set(sandbox, Date.now());
+            reportMetricsSample(metrics, options.onResourceMetrics);
+          }
+        })
+        .catch(() => {
+          // Periodic metrics sampling must never disrupt command execution.
+        });
+    }
+  };
+
+  const timer = setInterval(sampleOnce, intervalMs);
+  if (typeof timer.unref === "function") {
+    timer.unref();
+  }
+
+  try {
+    return await operation();
+  } finally {
+    clearInterval(timer);
+    if (!options.signal?.aborted) {
+      // Refresh immediately after command exit (queuing after any in-flight
+      // periodic probe settles) so finished processes do not linger and final
+      // temp-storage state is observed promptly.
+      void observeConnectedSandboxHealthSnapshot(sandbox, {
+        force: true,
+        afterSettled: true,
+        signal: options.signal,
+        onObserved,
+      });
+      if (options.onResourceMetrics && Date.now() - startedAtMs >= 5_000) {
+        void checkSandboxMetricsWithTimeout(
+          sandbox,
+          FAILURE_METRICS_TIMEOUT_MS,
+          options.signal,
+        )
+          .then((metrics) => {
+            if (metrics) {
+              lastMetricsSampledAt.set(sandbox, Date.now());
+              reportMetricsSample(metrics, options.onResourceMetrics);
+            }
+          })
+          .catch(() => {
+            // Post-command metrics sampling must never disrupt command exit.
+          });
+      }
+    }
+  }
 }
 
 /** Clear cached readiness and metrics timestamps after failure or client reset. */
@@ -64,7 +189,13 @@ export function isSandboxRecentlyReady(sandbox: AnySandbox): boolean {
 }
 
 function reportMetricsSample(
-  metrics: (SandboxResourceMetrics & { warning: string | null }) | null,
+  metrics:
+    | (SandboxResourceMetrics & {
+        warning: string | null;
+        windowSamples?: CloudHealthSample[];
+        sandboxId?: string;
+      })
+    | null,
   onResourceMetrics?: SandboxResourceMetricsObserver,
 ): void {
   if (metrics) {
@@ -73,6 +204,13 @@ function reportMetricsSample(
       source: "pre_command_health_check",
       metrics: stripWarning(metrics)!,
     });
+    if (metrics.windowSamples && metrics.windowSamples.length > 0) {
+      notifyCloudHealthWindowObserver(
+        onResourceMetrics,
+        metrics.windowSamples,
+        metrics.sandboxId,
+      );
+    }
   }
   if (metrics?.warning) {
     console.warn(
@@ -116,7 +254,14 @@ function sampleMetricsInBackground(
 async function checkSandboxMetrics(
   sandbox: AnySandbox,
   options?: { requestTimeoutMs?: number; signal?: AbortSignal },
-): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
+): Promise<
+  | (SandboxResourceMetrics & {
+      warning: string | null;
+      windowSamples?: CloudHealthSample[];
+      sandboxId?: string;
+    })
+  | null
+> {
   if (!isE2BSandbox(sandbox)) return null;
 
   try {
@@ -155,12 +300,32 @@ async function checkSandboxMetrics(
       );
     }
 
+    const windowSamples: CloudHealthSample[] = metrics
+      .map((sample) => {
+        const ts =
+          sample.timestamp instanceof Date
+            ? Date.prototype.getTime.call(sample.timestamp)
+            : NaN;
+        return {
+          timestampMs: ts,
+          cpuUsedPct: sample.cpuUsedPct,
+          cpuCount: Number.isFinite(sample.cpuCount) ? sample.cpuCount : null,
+          memUsedBytes: sample.memUsed,
+          memTotalBytes: sample.memTotal,
+          diskUsedBytes: sample.diskUsed,
+          diskTotalBytes: sample.diskTotal,
+        };
+      })
+      .filter((sample) => Number.isFinite(sample.timestampMs));
+
     return {
       cpuPct,
       memPct,
       diskPct,
       ...(Number.isSafeInteger(sampleAgeMs) && { sampleAgeMs }),
       warning: warnings.length > 0 ? warnings.join(", ") : null,
+      windowSamples,
+      sandboxId: sandbox.sandboxId,
     };
   } catch {
     // Metrics API failure shouldn't block health checks
@@ -200,7 +365,14 @@ async function checkSandboxMetricsWithTimeout(
   sandbox: AnySandbox,
   timeoutMs: number,
   signal?: AbortSignal,
-): Promise<(SandboxResourceMetrics & { warning: string | null }) | null> {
+): Promise<
+  | (SandboxResourceMetrics & {
+      warning: string | null;
+      windowSamples?: CloudHealthSample[];
+      sandboxId?: string;
+    })
+  | null
+> {
   if (!isE2BSandbox(sandbox) || signal?.aborted) return null;
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -471,7 +643,7 @@ export async function waitForSandboxReady(
         signal,
       },
     );
-    markSandboxReady(sandbox);
+    markSandboxReady(sandbox, onResourceMetrics);
   } catch (error) {
     invalidateSandboxReadiness(sandbox);
     const wasAborted =

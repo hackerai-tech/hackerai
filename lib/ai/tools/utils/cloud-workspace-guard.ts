@@ -140,6 +140,9 @@ export const recoveryResultKeyFor = (userId: string) =>
   `cloud_workspace_recovery_result:v1:${userId}`;
 export const cloudResumeFailureKey = (userId: string) =>
   `cloud_resume_failures:v1:${userId}`;
+/** Exists while a workspace is being deleted. A switch must not select it. */
+export const cloudWorkspaceDeletionKey = (userId: string, sandboxId: string) =>
+  `cloud_workspace_deletion:v1:${userId}:${sandboxId}`;
 const ACTIVITY_TTL_SECONDS = 15 * 60;
 const e2bUsers = new WeakMap<Sandbox, string>();
 

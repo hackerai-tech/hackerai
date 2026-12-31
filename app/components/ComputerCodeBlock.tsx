@@ -38,7 +38,7 @@ export const ComputerCodeBlock = ({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(codeContent.trim());
+      await navigator.clipboard.writeText(codeContent.trimEnd());
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
     } catch (error) {

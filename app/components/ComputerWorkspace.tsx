@@ -81,6 +81,10 @@ import {
   recordDesktopAction,
   useDesktopWorkflow,
 } from "@/app/contexts/DesktopWorkflow";
+import {
+  CloudSandboxHealthButton,
+  CloudSandboxHealthNotice,
+} from "./CloudSandboxHealth";
 
 // Below Tailwind `sm`, previews replace the tab strip with back navigation.
 const PHONE_QUERY = "(width < 40rem)";
@@ -852,6 +856,10 @@ export function ComputerWorkspace({
     if (!overlay && openerRef.current?.isConnected)
       openerRef.current.focus({ preventScroll: true });
   };
+  const revealChat = () => {
+    if (overlay) closePanel();
+    else setExpanded(false);
+  };
 
   return (
     <div
@@ -1137,6 +1145,11 @@ export function ComputerWorkspace({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+          <CloudSandboxHealthButton
+            phone={phone}
+            open={open}
+            onRevealChat={revealChat}
+          />
           {!overlay && (
             <button
               ref={expandButton}
@@ -1155,6 +1168,13 @@ export function ComputerWorkspace({
             {overlay ? <X size={20} /> : <PanelRight size={16} />}
           </button>
         </div>
+        {/* The chat shows this warning unless Computer is covering it. */}
+        {open && (overlay || fullscreen) && (
+          <CloudSandboxHealthNotice
+            placement="computer"
+            onRevealChat={revealChat}
+          />
+        )}
         <div className="min-h-0 flex-1 p-2 sm:p-3">
           <div
             role="tabpanel"

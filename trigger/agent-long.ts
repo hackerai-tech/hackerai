@@ -127,6 +127,12 @@ import { recordGroupedSpikeAlert } from "@/lib/observability/grouped-spike-alert
 import { systemPrompt } from "@/lib/system-prompt";
 import { prepareAgentResumeMessages } from "./agent-resume-messages";
 import { createTools } from "@/lib/ai/tools";
+import { CLOUD_SANDBOX_HEALTH_FLAG } from "@/lib/sandbox/cloud-health";
+import {
+  createCloudHealthExperimentTracker,
+  type CloudHealthExperimentTracker,
+  type CloudHealthTaskOutcome,
+} from "@/lib/analytics/sandbox-resource-pressure";
 import { observeCloudTaskCompletedForBackupExperiment } from "@/lib/cloud-backups/cleanup";
 import { scheduleAutomaticCloudWorkspaceBackupIfEligible } from "@/lib/cloud-backups/dispatch";
 import {
@@ -279,6 +285,7 @@ import {
 } from "@/lib/api/agent-endpoints";
 import {
   phLogger,
+  getPostHogBooleanFlagDecisionForUser,
   getPostHogBooleanFlagDecisionsForUser,
 } from "@/lib/posthog/server";
 import {
@@ -2137,6 +2144,8 @@ export const agentLongTask = task({
     let cleanupBrowserSessions = async () => {};
     const approvalSessionWaits = createAgentApprovalSessionWaits();
     let approvalSessionClosed = false;
+    let cloudHealthExperiment: CloudHealthExperimentTracker | undefined;
+    let cloudHealthRunErrored = false;
     let cloudBackupRunErrored = false;
     let cloudBackupRunComplete = false;
     let cloudBackupUsedSandboxId: string | null = null;
@@ -2194,6 +2203,7 @@ export const agentLongTask = task({
       resumeTrigger,
       getFailureSignalContext: (error) =>
         agentFailureSignalContext(error, triggerSignal, userStopSignal.signal),
+      getCompactionRunId: () => terminalAgentState?.compactionRunId,
       setRunMetadata: (key, value) => {
         metadata.set(key, value);
       },
@@ -3775,6 +3785,26 @@ export const agentLongTask = task({
                 cloudSandboxSelectionReason: cloudSandboxSelection.reason,
                 triggerRegion,
                 environment: ctx.environment.type,
+                ...(((sandboxPreference ?? "e2b") === "e2b" ||
+                  sandboxPreference === "cloud") &&
+                  subscription !== "free" && {
+                    cloudHealthExperiment: (cloudHealthExperiment =
+                      createCloudHealthExperimentTracker({
+                        userId,
+                        taskId: ctx.run.id,
+                        flagDecision: await resolveAgentRunFlag({
+                          signal: userStopSignal.signal,
+                          loadDecision: () =>
+                            getPostHogBooleanFlagDecisionForUser(
+                              CLOUD_SANDBOX_HEALTH_FLAG,
+                              userId,
+                              undefined,
+                              { sendFeatureFlagEvents: false },
+                            ),
+                        }),
+                        subscription,
+                      })),
+                  }),
                 findingRetestToolsEnabled: await findingRetestAssignment,
                 notesRelevantRecallEnabled: await notesRecallAssignment,
                 findingHuntToolsEnabled: await findingHuntAssignment,
@@ -4255,6 +4285,7 @@ export const agentLongTask = task({
                   subscription,
                   {
                     extraUsageConfig,
+                    monthlyUsageProgress: true,
                     ...(payload.scheduledRun && {
                       agentRunSpendCap: {
                         capDollars: payload.scheduledRun.capDollars,
@@ -7614,6 +7645,7 @@ export const agentLongTask = task({
         await usageRefundTracker.refund().catch(() => {});
       }
       if (error instanceof ChatSDKError) {
+        cloudHealthRunErrored = true;
         cloudBackupRunErrored = true;
         const alreadyEmittedFromStream =
           streamPiped && isSandboxUploadError(error);
@@ -7621,6 +7653,7 @@ export const agentLongTask = task({
           chatLogger?.emitChatError(error);
         }
       } else {
+        cloudHealthRunErrored = true;
         cloudBackupRunErrored = true;
         chatLogger?.emitUnexpectedError(error);
       }
@@ -7755,6 +7788,30 @@ export const agentLongTask = task({
         !cloudBackupRunErrored &&
         !goalFailed &&
         !getTerminalProviderStreamError(terminalAgentState);
+      if (cloudHealthExperiment) {
+        const isCanceled =
+          triggerSignal.aborted ||
+          cancellationReporting.canceling ||
+          (userStopSignal.signal.aborted &&
+            !terminalAgentState?.stoppedDueToElapsedTimeout &&
+            !terminalAgentState?.stoppedDueToBudgetExhaustion &&
+            !terminalAgentState?.stoppedDueToAgentRunSpendCap);
+        const taskOutcome: CloudHealthTaskOutcome = isCanceled
+          ? "canceled"
+          : terminalAgentState?.stoppedDueToBudgetExhaustion ||
+              terminalAgentState?.stoppedDueToAgentRunSpendCap
+            ? "budget_exhausted"
+            : terminalAgentState?.stoppedDueToElapsedTimeout
+              ? "timeout"
+              : cloudHealthRunErrored ||
+                  goalFailed ||
+                  Boolean(getTerminalProviderStreamError(terminalAgentState))
+                ? "failed"
+                : "completed";
+        await cloudHealthExperiment
+          .complete(taskOutcome)
+          .catch(() => undefined);
+      }
       endLocalConnectionWatch();
       triggerSignal.removeEventListener("abort", forwardTriggerAbort);
       stopSignal.dispose();

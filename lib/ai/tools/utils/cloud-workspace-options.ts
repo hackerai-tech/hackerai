@@ -5,6 +5,7 @@ import { reconcileActiveAgentRuns } from "@/lib/api/agent-run-reconciliation";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   activityKeyFor,
+  cloudWorkspaceDeletionKey,
   cloudWorkspaceRegionKey,
   cloudWorkspaceSelectionHistoryKey,
   cloudWorkspaceStateKey,
@@ -221,6 +222,7 @@ export async function chooseWorkspace(
       return true
     end
     for i=3,6 do if redis.call('EXISTS',KEYS[i]) == 1 then return 0 end end
+    if redis.call('EXISTS',KEYS[8]) == 1 then return 0 end
     if (redis.call('GET',KEYS[1]) or '') ~= ARGV[1] then return 0 end
     local raw = redis.call('GET',KEYS[2])
     if ARGV[2] == '' then
@@ -234,7 +236,11 @@ export async function chooseWorkspace(
     redis.call('SET',KEYS[1],ARGV[3])
     redis.call('SET',KEYS[2],ARGV[4])
     return 1`,
-    [...keys, cloudWorkspaceSelectionHistoryKey(userId)],
+    [
+      ...keys,
+      cloudWorkspaceSelectionHistoryKey(userId),
+      cloudWorkspaceDeletionKey(userId, choice.id),
+    ],
     [
       saved ?? "",
       existing === null ? "" : JSON.stringify(existing),

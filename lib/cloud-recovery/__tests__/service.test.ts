@@ -327,13 +327,15 @@ it("one failed acquisition is a normal retry, not recovery", async () => {
   expect(Sandbox.getInfo).not.toHaveBeenCalled();
 });
 it("offers only after server-owned identity, idle and provider checks", async () => {
-  expect(await recoveryView("owner")).toEqual({
+  expect(await recoveryView("owner", "org-owner")).toEqual({
     status: "offered",
     token,
     reference: "CR-7ad19af5",
   });
   expect(offerConsent).toHaveBeenCalledWith("owner", target);
   expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
+  // Only a renewal after a pre-reboot failure looks up the current plan.
+  expect(getCurrentAgentEntitlementContext).not.toHaveBeenCalled();
 });
 describe.each([false, true])(
   "provider status reads with existing offer=%s",
@@ -968,6 +970,53 @@ it.each(["reboot", "capability", "preservation", "private-stage"])(
   },
 );
 
+it.each([
+  ["inventory", "probe_write", true],
+  ["inventory", "probe_read", true],
+  ["inventory", "probe_mismatch", true],
+  ["inventory", "readiness", true],
+  ["inventory", "listing", true],
+  ["inventory", "inventory_bound", true],
+  ["inventory", "metadata", true],
+  ["inventory", "runtime_diagnostics", true],
+  ["inventory", "claim_record", true],
+  ["inventory", "private-step", false],
+  ["inventory", { path: "private-path" }, false],
+  ["inventory", undefined, false],
+  ["backup", "listing", false],
+])(
+  "reports only an allowlisted inventory step (%s, %s)",
+  async (stage, inventoryStep, reported) => {
+    jest
+      .mocked(readConsent)
+      .mockResolvedValue({ ...consent, status: "confirmed" });
+    jest.mocked(recoverE2BDiskOnly).mockRejectedValueOnce(
+      new DiskRecoveryError(stage, "private-provider-message", {
+        inventoryStep,
+        sandboxId: "private-workspace",
+      }),
+    );
+    await expect(
+      executeCustomerRecovery("owner", token, "us-east-1"),
+    ).rejects.toThrow("support reconciliation");
+    expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+      [
+        "cloud_workspace_customer_recovery_completed",
+        {
+          userId: "owner",
+          outcome: "support_required",
+          recovery_failure_reason: "other",
+          recovery_stage: "disk_recovery",
+          recovery_reason: "operation_failed",
+          disk_recovery_stage: stage,
+          ...(reported && { disk_recovery_inventory_step: inventoryStep }),
+        },
+      ],
+    ]);
+    expect(recoverE2BDiskOnly).toHaveBeenCalledTimes(1);
+  },
+);
+
 it.each(["disabled", "lookup-error", "wrong-region"])(
   "settles confirmed consent when dispatch is %s, before provider work",
   async (condition) => {
@@ -1026,20 +1075,86 @@ describe("fresh consent after a verified pre-reboot failure", () => {
     });
   });
   it("offers a new approval without dispatching recovery or reusing the old token", async () => {
-    const view = await recoveryView("owner");
+    const view = await recoveryView("owner", "org-owner");
     expect(view).toMatchObject({
       status: "offered",
       token: "6ad19af5-4d14-4d4b-aab7-90734610a6da",
+    });
+    expect(getCurrentAgentEntitlementContext).toHaveBeenCalledWith({
+      userId: "owner",
+      organizationId: "org-owner",
     });
     expect(retryPreflightConsent).toHaveBeenCalledWith("owner", failed, target);
     expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
     expect(await confirmRecovery("owner", token, true, "org-owner")).toBeNull();
     expect(decideConsent).not.toHaveBeenCalled();
   });
+  // The worker refuses a Free organization at execution, so renewing approval
+  // for it would loop: approve, fail before reboot, and be asked again.
+  it.each([
+    [
+      "is Free",
+      "org-owner",
+      () => Promise.resolve({ subscription: "free" as const }),
+    ],
+    ["cannot be resolved", "org-owner", () => Promise.reject(new Error("x"))],
+    [
+      "is missing",
+      undefined,
+      () => Promise.resolve({ subscription: "pro" as const }),
+    ],
+  ] as const)(
+    "does not renew approval when the session organization %s",
+    async (_case, organizationId, lookup) => {
+      jest.mocked(getCurrentAgentEntitlementContext).mockImplementation(lookup);
+      expect(await recoveryView("owner", organizationId)).toEqual({
+        status: "support",
+        reference: "CR-7ad19af5",
+      });
+      // A lookup without the organization could resolve a different plan.
+      if (!organizationId)
+        expect(getCurrentAgentEntitlementContext).not.toHaveBeenCalled();
+      expect(retryPreflightConsent).not.toHaveBeenCalled();
+      expect(decideConsent).not.toHaveBeenCalled();
+      expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
+      expect(phLogger.event).toHaveBeenCalledWith(
+        "cloud_workspace_recovery_view_resolved",
+        expect.objectContaining({
+          recovery_view_status: "support",
+          recovery_view_reason: "ineligible",
+          recovery_eligibility_stage: "entitlement",
+        }),
+      );
+    },
+  );
+  it("renews approval once the current session organization is paid again", async () => {
+    jest
+      .mocked(getCurrentAgentEntitlementContext)
+      .mockImplementation(async ({ organizationId }) => ({
+        subscription: organizationId === "org-paid" ? "pro" : "free",
+      }));
+    expect(await recoveryView("owner", "org-owner")).toMatchObject({
+      status: "support",
+    });
+    expect(retryPreflightConsent).not.toHaveBeenCalled();
+    expect(await recoveryView("owner", "org-paid")).toMatchObject({
+      status: "offered",
+      token: "6ad19af5-4d14-4d4b-aab7-90734610a6da",
+    });
+    expect(getCurrentAgentEntitlementContext).toHaveBeenLastCalledWith({
+      userId: "owner",
+      organizationId: "org-paid",
+    });
+    expect(retryPreflightConsent).toHaveBeenCalledTimes(1);
+    expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
+  });
   it("waits for idle work before renewing approval", async () => {
     exists.mockResolvedValue(1);
-    expect(await recoveryView("owner")).toMatchObject({ status: "waiting" });
+    expect(await recoveryView("owner", "org-owner")).toMatchObject({
+      status: "waiting",
+    });
     expect(retryPreflightConsent).not.toHaveBeenCalled();
+    expect(getCurrentAgentEntitlementContext).not.toHaveBeenCalled();
   });
   it("requires current failure evidence and never fabricates a new failure timestamp", async () => {
     jest.mocked(readFailures).mockResolvedValue(null);
@@ -1062,7 +1177,9 @@ describe("fresh consent after a verified pre-reboot failure", () => {
   });
   it("does not offer approval after a concurrent recovery claim wins", async () => {
     jest.mocked(retryPreflightConsent).mockResolvedValue(null);
-    expect(await recoveryView("owner")).toMatchObject({ status: "waiting" });
+    expect(await recoveryView("owner", "org-owner")).toMatchObject({
+      status: "waiting",
+    });
     expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
   });
 });
@@ -1137,7 +1254,12 @@ it("automatically reoffers an expired unclaimed dispatch after fresh checks with
     ...consent,
     token: "6ad19af5-4d14-4d4b-aab7-90734610a6da",
   });
-  expect((await recoveryView("owner")).status).toBe("offered");
+  expect((await recoveryView("owner", "org-owner")).status).toBe("offered");
+  // The reconciled read keeps the session's organization for the paid check.
+  expect(getCurrentAgentEntitlementContext).toHaveBeenCalledWith({
+    userId: "owner",
+    organizationId: "org-owner",
+  });
   expect(failConsent).toHaveBeenCalledWith("owner", token, expect.any(Number));
   expect(recoverE2BDiskOnly).not.toHaveBeenCalled();
   expect(decideConsent).not.toHaveBeenCalled();

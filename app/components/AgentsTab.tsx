@@ -2,6 +2,7 @@
 
 import { useId } from "react";
 import { CloudNetworkSettings } from "./CloudNetworkSettings";
+import { CloudSandboxHealthSettings } from "./CloudSandboxHealth";
 import { CloudWorkspaceSizeSetting } from "./CloudWorkspaceSizeSetting";
 import { CloudWorkspaceBackupsSection } from "./CloudWorkspaceBackupsSection";
 import { FindingAutoCheckSetting } from "./FindingAutoCheckSetting";
@@ -96,6 +97,8 @@ const AgentsTab = () => {
       <DesktopManualResumeSetting />
 
       {subscription !== "free" && <CloudWorkspaceSizeSetting />}
+
+      {subscription !== "free" && <CloudSandboxHealthSettings />}
 
       {subscription !== "free" && <CloudWorkspaceBackupsSection />}
 

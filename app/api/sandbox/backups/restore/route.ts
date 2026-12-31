@@ -101,7 +101,14 @@ export async function POST(request: NextRequest) {
     flushPostHogBestEffort();
     if (error instanceof ChatSDKError) return error.toResponse();
     if (error instanceof BackupRestoreError) {
-      return json({ error: error.message, reason: error.reason }, error.status);
+      return json(
+        {
+          error: error.message,
+          reason: error.reason,
+          ...(error.copies ? { copies: error.copies } : {}),
+        },
+        error.status,
+      );
     }
     return json(
       {
