@@ -2,8 +2,8 @@
 
 import { useEffect, useId, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
-import { usePostHog } from "posthog-js/react";
 import { toast } from "sonner";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { api } from "@/convex/_generated/api";
 import {
   Select,
@@ -33,14 +33,14 @@ export function CloudWorkspaceSizeSetting() {
   const saved = useQuery(api.userCustomization.getCloudWorkspaceSize);
   const save = useMutation(api.userCustomization.setCloudWorkspaceSize);
   const [pending, setPending] = useState<CloudWorkspaceSize | null>(null);
-  const posthog = usePostHog();
   const titleId = useId();
   const descriptionId = useId();
   const shown = Boolean(saved);
 
   useEffect(() => {
-    if (shown) posthog?.capture("cloud_workspace_size_settings_viewed");
-  }, [shown, posthog]);
+    if (shown)
+      captureAuthenticatedEvent("cloud_workspace_size_settings_viewed");
+  }, [shown]);
 
   // Hidden while loading and when signed out.
   if (!saved) return null;
@@ -50,7 +50,7 @@ export function CloudWorkspaceSizeSetting() {
     setPending(value);
     try {
       await save({ size: value });
-      posthog?.capture("cloud_workspace_size_changed", {
+      captureAuthenticatedEvent("cloud_workspace_size_changed", {
         from_size: saved.size,
         to_size: value,
       });

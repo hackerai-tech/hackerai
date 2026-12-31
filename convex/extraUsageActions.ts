@@ -5,7 +5,7 @@ import { runWalletSettlement, linkWalletReload } from "./lib/settlementAction";
 import { action, type ActionCtx } from "./lib/serviceFunctions";
 import { api, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import type { FunctionReturnType } from "convex/server";
+import type { FunctionReturnType, UserIdentity } from "convex/server";
 import { v, type Infer } from "convex/values";
 import Stripe from "stripe";
 import { WorkOS } from "@workos-inc/node";
@@ -118,6 +118,34 @@ function isAllowedApplicationOrigin(url: URL): boolean {
   return allowedOrigins.has(url.origin);
 }
 
+/** True when the customer pays for a Pro, Pro Plus or Ultra plan now. */
+async function hasActivePersonalPlan(customerId: string): Promise<boolean> {
+  const subscriptions = await getStripe().subscriptions.list({
+    customer: customerId,
+    status: "active",
+    limit: 100,
+  });
+  return subscriptions.data.some((subscription) =>
+    subscription.items.data.some((item) => {
+      // Lookup keys move to new prices; existing Pro subscribers retain these IDs.
+      if (
+        item.price.id === GRANDFATHERED_PRO_MONTHLY_PRICE_ID ||
+        item.price.id === GRANDFATHERED_PRO_YEARLY_PRICE_ID ||
+        includedUsagePointsForStripePrice(item.price.id) !== undefined
+      )
+        return true;
+      const tier = planLookupKeyToTier(item.price.lookup_key ?? undefined);
+      return tier === "pro" || tier === "pro-plus" || tier === "ultra";
+    }),
+  );
+}
+
+/**
+ * The Stripe customer that pays for someone's personal credits. A signed-in
+ * request names its organization, and only that one can pay. Without one, as in
+ * a top-up during a run, someone who manages several organizations pays from
+ * the one with their personal plan, never from a Team's account.
+ */
 async function getStripeCustomerId(
   userId: string,
   organizationId?: string,
@@ -129,26 +157,32 @@ async function getStripeCustomerId(
     ...(organizationId && { organizationId }),
     statuses: ["active"],
   });
-
-  if (!memberships.data || memberships.data.length === 0) {
-    return null;
-  }
-
-  const billingMembership = memberships.data.find(
+  const billingMemberships = memberships.data.filter(
     (membership) =>
       (!organizationId || membership.organizationId === organizationId) &&
       canManageOrganizationBilling(membership),
   );
-  if (!billingMembership) {
-    return null;
+
+  for (const membership of billingMemberships) {
+    const { stripeCustomerId } = await workos.organizations.getOrganization(
+      membership.organizationId,
+    );
+    if (
+      stripeCustomerId &&
+      (billingMemberships.length === 1 ||
+        (await hasActivePersonalPlan(stripeCustomerId)))
+    ) {
+      return stripeCustomerId;
+    }
   }
-
-  const organization = await workos.organizations.getOrganization(
-    billingMembership.organizationId,
-  );
-
-  return organization.stripeCustomerId || null;
+  return null;
 }
+
+/** WorkOS access tokens bind the active organization in the signed org_id claim. */
+const activeOrganizationId = (identity: UserIdentity): string | undefined =>
+  typeof identity.org_id === "string" && identity.org_id
+    ? identity.org_id
+    : undefined;
 
 async function getStripePaymentMethod(customerId: string): Promise<{
   hasPaymentMethod: boolean;
@@ -840,7 +874,10 @@ export const getPaymentStatus = action({
     }
 
     try {
-      const stripeCustomerId = await getStripeCustomerId(identity.subject);
+      const stripeCustomerId = await getStripeCustomerId(
+        identity.subject,
+        activeOrganizationId(identity),
+      );
       if (!stripeCustomerId) {
         return {
           hasPaymentMethod: false,
@@ -991,12 +1028,8 @@ export const createPurchaseSession = action({
     }
 
     try {
-      // WorkOS access tokens bind the active organization in the signed org_id claim.
-      const activeOrganizationId =
-        typeof identity.org_id === "string" && identity.org_id
-          ? identity.org_id
-          : undefined;
-      if (bundle && !activeOrganizationId) {
+      const organizationId = activeOrganizationId(identity);
+      if (bundle && !organizationId) {
         return {
           url: null,
           error: "Select your personal organization before buying a bundle",
@@ -1004,7 +1037,7 @@ export const createPurchaseSession = action({
       }
       const stripeCustomerId = await getStripeCustomerId(
         identity.subject,
-        bundle ? activeOrganizationId : undefined,
+        organizationId,
       );
       if (!stripeCustomerId) {
         return {
@@ -1015,28 +1048,7 @@ export const createPurchaseSession = action({
 
       const stripe = getStripe();
       if (bundle) {
-        const subscriptions = await stripe.subscriptions.list({
-          customer: stripeCustomerId,
-          status: "active",
-          limit: 100,
-        });
-        if (
-          !subscriptions.data.some((subscription) =>
-            subscription.items.data.some((item) => {
-              // Lookup keys move to new prices; existing Pro subscribers retain these IDs.
-              if (
-                item.price.id === GRANDFATHERED_PRO_MONTHLY_PRICE_ID ||
-                item.price.id === GRANDFATHERED_PRO_YEARLY_PRICE_ID ||
-                includedUsagePointsForStripePrice(item.price.id) !== undefined
-              )
-                return true;
-              const tier = planLookupKeyToTier(
-                item.price.lookup_key ?? undefined,
-              );
-              return tier === "pro" || tier === "pro-plus" || tier === "ultra";
-            }),
-          )
-        )
+        if (!(await hasActivePersonalPlan(stripeCustomerId)))
           return {
             url: null,
             error: "An active paid subscription is required",
@@ -1172,7 +1184,10 @@ export const createBillingPortalSession = action({
     }
 
     try {
-      const stripeCustomerId = await getStripeCustomerId(identity.subject);
+      const stripeCustomerId = await getStripeCustomerId(
+        identity.subject,
+        activeOrganizationId(identity),
+      );
       if (!stripeCustomerId) {
         return { url: null, error: "No billing account found" };
       }

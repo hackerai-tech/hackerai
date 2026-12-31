@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useState, type FC, type MouseEvent } from "react";
 import { usePathname } from "next/navigation";
 import { useFindingReports } from "@/app/hooks/useFindingReports";
+import { canUseSchedules } from "@/lib/schedules/plan-access";
 import { Button } from "@/components/ui/button";
 import {
   PanelLeft,
@@ -98,8 +99,19 @@ const SidebarHeaderContentImpl: FC<SidebarHeaderContentImplProps> = ({
     useGlobalStateCoreCompat();
   const { closeSidebar } = useSidebarActionsCompat();
 
-  const { data: reportSchedules } = useFindingReports();
-  const showSchedules = reportSchedules?.visible === true;
+  // Paid users unconditionally have Schedules access (canUseSchedules); avoid
+  // fetching /api/schedules on every mount and window focus in the global
+  // sidebar. Free users probe once per session for legacy schedules only.
+  const hasPaidSchedulesAccess =
+    !isCheckingProPlan && canUseSchedules(subscription);
+  const { data: reportSchedules } = useFindingReports({
+    enabled: !isCheckingProPlan && !hasPaidSchedulesAccess,
+    revalidateOnFocus: false,
+    revalidateOnReconnect: false,
+    revalidateIfStale: false,
+  });
+  const showSchedules =
+    hasPaidSchedulesAccess || reportSchedules?.visible === true;
 
   // Search dialog state
   const [isSearchOpen, setIsSearchOpen] = useState(false);

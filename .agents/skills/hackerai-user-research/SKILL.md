@@ -7,7 +7,7 @@ description: Run privacy-safe HackerAI customer research from an authorized PM q
 
 Turn a research question and 1-20 internal user IDs into restricted per-user
 profiles and an aggregated cohort report. The deployed task samples messages,
-redacts sensitive data, and uses Grok 4.6 with low reasoning.
+redacts sensitive data, and uses DeepSeek V4.1 Flash with low reasoning.
 
 Read [references/privacy-policy.md](references/privacy-policy.md) and
 [references/pm-runbook.md](references/pm-runbook.md) before running the task.
@@ -193,8 +193,8 @@ payload. `userIds` must be the internal Convex/WorkOS user IDs.
   remain in any group. A failed run may return a closed `reason`:
   `no_analyzable_profiles`, `comparison_group_below_minimum` or
   `synthesis_blocked_by_content_filter`. Report it as given; content-filter
-  exclusions count toward the group minimum. Grok 4.6 receives only pseudonyms and sanitized group
-  labels, never the internal ID-to-group mapping.
+  exclusions count toward the group minimum. The model receives only pseudonyms
+  and sanitized group labels, never the internal ID-to-group mapping.
 - Say `unknown` when the evidence does not establish context. Never infer a
   company or occupation from an email address.
 - A failed or partial run is not permission to inspect messages manually. Fix

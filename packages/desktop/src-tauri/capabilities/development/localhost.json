@@ -1,0 +1,21 @@
+{
+  "$schema": "https://schema.tauri.app/config/2/capability",
+  "identifier": "development",
+  "description": "Same access for a locally served site. Debug builds only; see build.rs",
+  "windows": ["main"],
+  "remote": {
+    "urls": ["http://localhost:*"]
+  },
+  "permissions": [
+    "core:default",
+    "allow-desktop-command-bridge",
+    "allow-agent-input-notifications",
+    "allow-keep-awake-setting",
+    "allow-task-windows",
+    "process:default",
+    "updater:default",
+    "deep-link:default",
+    "dialog:default",
+    "opener:default"
+  ]
+}

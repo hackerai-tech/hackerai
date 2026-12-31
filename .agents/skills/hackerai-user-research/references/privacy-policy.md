@@ -36,9 +36,9 @@ Linear status or comments. A Linear issue is optional tracking metadata only.
 
 Raw message excerpts exist only in the analysis worker's memory and model
 request. Model calls require an OpenRouter zero-data-retention route and fail
-closed if no eligible Grok 4.6 endpoint is available. Convex stores the run
-audit, structured per-user profiles keyed by internal user ID, and the aggregate
-report. Account deletion removes that user's stored profile and run-membership
+closed if no eligible DeepSeek V4.1 Flash endpoint is available. Convex stores
+the run audit, structured per-user profiles keyed by internal user ID, and the
+aggregate report. Account deletion removes that user's stored profile and run-membership
 linkage; runs and sanitized reports are retained, including reports based on
 one user. Raw evidence and restricted profile records are never returned in
 these reports.

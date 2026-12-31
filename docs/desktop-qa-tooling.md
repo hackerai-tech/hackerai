@@ -340,19 +340,10 @@ values or credentials are copied between worktrees or environments.
 
 ## Validation
 
-Use `pnpm test:changed` for local iteration and commit checks. Jest runs only
-tests related to uncommitted changes, in one process; the small Node tooling
-suites run separately because Jest does not discover them. Staged, unstaged and
-untracked files are included. This avoids repeating the full application suite
-for a tooling or documentation correction. The hook still runs staged
-lint/format checks and type checking. CI continues to run every test with
-coverage and normal timeouts.
-
-Changed-test selection cannot prove configuration changes or dynamic import
-relationships. Run an explicit affected suite when needed and wait for full CI
-before considering the PR ready. `pnpm test` remains available for an intentional
-local full run. Avoid overlapping tests with builds, and investigate contention
-instead of increasing test timeouts or retrying the full suite repeatedly.
+Follow the [local testing and CI guidance](../AGENTS.md#preview-first-validation-and-shared-host-resources).
+Use `pnpm test:changed` while iterating and wait for required PR checks.
+Avoid overlapping tests with builds. Investigate contention instead of
+increasing test timeouts or repeatedly running the full suite.
 
 Run `corepack pnpm test:desktop-qa` for containment/hash checks, environment and
 credential rejection, bounded health probes, output privacy, process ownership,

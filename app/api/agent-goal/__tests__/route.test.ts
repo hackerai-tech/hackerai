@@ -44,7 +44,7 @@ jest.mock("@/lib/db/convex-client", () => ({
   getConvexClient: jest.fn(() => ({ mutation: mockMutation })),
 }));
 jest.mock("@/lib/db/actions", () => ({
-  getChatById: (...args: unknown[]) => mockChat(...args),
+  getChatStatusForBackend: (...args: unknown[]) => mockChat(...args),
   setActiveTriggerRun: (...args: unknown[]) => mockSetActive(...args),
 }));
 jest.mock("@/lib/api/agent-approval-session", () => ({

@@ -942,7 +942,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
           ? undefined
           : { contentVisibility: "auto", containIntrinsicSize: "auto 36px" }
       }
-      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} transition-colors duration-150 motion-reduce:transition-none hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
+      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} transition-colors duration-150 motion-reduce:transition-none hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring ${
         isCurrentlyActive
           ? "bg-sidebar-accent text-sidebar-accent-foreground"
           : ""
@@ -1084,7 +1084,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
               <Button
                 variant="ghost"
                 size="sm"
-                className="size-8 p-0 hover:bg-sidebar-accent"
+                className="size-8 p-0 hover:bg-sidebar-accent focus-visible:ring-2"
                 tabIndex={showActions ? 0 : -1}
                 onClick={(e) => {
                   e.stopPropagation();

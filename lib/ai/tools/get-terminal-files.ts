@@ -94,6 +94,10 @@ export const createGetTerminalFiles = (context: ToolContext) => {
       let storageLimitExceededCount = 0;
       let desktopStopUnconfirmedMetadataCount = 0;
       let desktopStopUnconfirmedTransferCount = 0;
+      // Both stay inside the "unknown" phase count. They record when the signal
+      // was observed, not that cancellation caused a caught failure.
+      let abortObservedSkippedCount = 0;
+      let abortObservedCaughtFailureCount = 0;
       let foregroundCommandsWaited = 0;
       const observedSandboxTypes = new Set<
         "cloud" | "desktop" | "remote-connection"
@@ -234,6 +238,13 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               desktopStopUnconfirmedMetadataCount,
             desktop_stop_unconfirmed_transfer_count_v1:
               desktopStopUnconfirmedTransferCount,
+            ...(abortObservedSkippedCount > 0 && {
+              abort_observed_skipped_file_count: abortObservedSkippedCount,
+            }),
+            ...(abortObservedCaughtFailureCount > 0 && {
+              abort_observed_caught_failure_file_count:
+                abortObservedCaughtFailureCount,
+            }),
             relay_recovery_attempted: relayRecoveryAttempted,
             relay_recovery_succeeded: relayRecoverySucceeded,
             sandbox_type: sandboxManager.getSandboxInfo()?.type ?? "unknown",
@@ -421,6 +432,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           if (abortSignal?.aborted) {
             const remainingFiles = files.slice(i);
             countFailure("unknown", remainingFiles.length);
+            abortObservedSkippedCount = remainingFiles.length;
             blockedFiles.push(
               ...remainingFiles.map((path) => ({
                 path,
@@ -462,6 +474,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
           let fileProcessed = false;
           let lastError: Error | string = "";
           let lastFailurePhase: FailurePhase = "unknown";
+          let lastFailureAbortObserved = false;
           let lastTransferFailureReason: TransferFailureReason = "unknown";
           let lastMetadataFailureReason: MetadataFailureReason = "unclassified";
 
@@ -554,7 +567,8 @@ export const createGetTerminalFiles = (context: ToolContext) => {
               timeUpload(false);
               lastError = e instanceof Error ? e : String(e);
               // Upload observers update the phase across async callbacks.
-              lastFailurePhase = abortSignal?.aborted
+              lastFailureAbortObserved = abortSignal?.aborted ?? false;
+              lastFailurePhase = lastFailureAbortObserved
                 ? "unknown"
                 : (currentPhase as FailurePhase);
               lastMetadataFailureReason = currentMetadataFailureReason;
@@ -605,6 +619,7 @@ export const createGetTerminalFiles = (context: ToolContext) => {
             // Count the terminal outcome once per requested file, after all
             // candidate paths/recovery. Successful alternate paths add no failure.
             countFailure(lastFailurePhase);
+            if (lastFailureAbortObserved) abortObservedCaughtFailureCount++;
             countMetadataFailure(lastFailurePhase, lastMetadataFailureReason);
             if (lastFailurePhase === "transfer") {
               // Match the terminal phase count, not candidate paths or retries.

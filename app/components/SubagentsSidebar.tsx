@@ -48,9 +48,9 @@ import { captureAuthenticatedEvent } from "@/lib/analytics/client";
 import { hasOpenShortcutOverlay } from "@/lib/keyboard-shortcuts";
 import {
   SUBAGENT_ACTIVE_STATUSES,
-  type SubagentProfile,
   type SubagentStatus,
-} from "@/lib/ai/subagents/contracts";
+} from "@/lib/ai/subagents/status-constants";
+import type { SubagentProfile } from "@/lib/ai/subagents/contracts";
 import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import { extractMessageText } from "@/lib/utils/message-utils";
 import { extractSidebarContentFromMessage } from "@/lib/utils/sidebar-utils";

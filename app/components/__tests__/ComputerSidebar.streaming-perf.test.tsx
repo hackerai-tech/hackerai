@@ -30,10 +30,15 @@ jest.mock("@/lib/workspace-preview/chat-files", () => {
 });
 jest.mock("next/dynamic", () => ({
   __esModule: true,
-  default: () =>
-    function MockDynamic() {
+  default: (loader?: () => Promise<unknown>) => {
+    const source = loader?.toString() ?? "";
+    if (source.includes("AgentBrowserPreview")) {
+      return require("../AgentBrowserPreview").AgentBrowserPreview;
+    }
+    return function MockDynamic() {
       return <div data-testid="dynamic-component" />;
-    },
+    };
+  },
 }));
 jest.mock("next/image", () => ({
   __esModule: true,

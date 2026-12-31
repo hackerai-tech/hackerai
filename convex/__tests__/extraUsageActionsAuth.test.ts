@@ -55,6 +55,7 @@ const mockCheckoutSessionCreate = jest.fn();
 const mockBillingPortalSessionCreate = jest.fn();
 const mockCustomerRetrieve = jest.fn();
 const mockSubscriptionsList = jest.fn();
+const mockPaymentMethodRetrieve = jest.fn();
 const mockInvoicesCreate = jest.fn();
 const mockInvoicesRetrieve = jest.fn();
 const mockInvoiceItemsCreate = jest.fn();
@@ -79,6 +80,9 @@ jest.mock("stripe", () => {
     },
     subscriptions: {
       list: mockSubscriptionsList,
+    },
+    paymentMethods: {
+      retrieve: mockPaymentMethodRetrieve,
     },
     invoices: {
       create: mockInvoicesCreate,
@@ -265,6 +269,51 @@ function makeAutoReloadMutationMock({
     deductCalls++;
     return deductCalls === 1 ? initialDeduct : finalDeduct;
   });
+}
+
+/** An admin of a Team, listed first, who also has a personal organization. */
+function arrangeTeamAndPersonalOrganizations({
+  personalCustomer = "cus_personal",
+  personalPlan = "pro-monthly-plan",
+}: { personalCustomer?: string; personalPlan?: string } = {}) {
+  const customers: Record<string, string | undefined> = {
+    org_team: "cus_team",
+    org_personal: personalCustomer || undefined,
+  };
+  const plans: Record<string, string> = {
+    cus_team: "team-monthly-plan",
+    cus_personal: personalPlan,
+  };
+  mockListOrganizationMemberships.mockImplementation((async ({
+    organizationId,
+  }: {
+    organizationId?: string;
+  }) => ({
+    data: Object.keys(customers)
+      .filter((id) => !organizationId || id === organizationId)
+      .map((id) => ({
+        organizationId: id,
+        status: "active",
+        role: { slug: "admin" },
+      })),
+  })) as never);
+  mockGetOrganization.mockImplementation((async (id: string) => ({
+    stripeCustomerId: customers[id],
+  })) as never);
+  mockSubscriptionsList.mockImplementation((async ({
+    customer,
+  }: {
+    customer: string;
+  }) => ({
+    data: plans[customer]
+      ? [
+          {
+            default_payment_method: `pm_${customer}`,
+            items: { data: [{ price: { lookup_key: plans[customer] } }] },
+          },
+        ]
+      : [],
+  })) as never);
 }
 
 describe("extraUsageActions billing authorization", () => {
@@ -574,6 +623,41 @@ describe("extraUsageActions billing authorization", () => {
     expect(result).toEqual({
       url: null,
       error: expect.stringContaining("team admin"),
+    });
+    expect(mockCheckoutSessionCreate).not.toHaveBeenCalled();
+  });
+
+  it("bills the personal account of someone who also manages a Team", async () => {
+    arrangeTeamAndPersonalOrganizations();
+    mockPaymentMethodRetrieve.mockImplementation((async (id: string) => ({
+      card: { last4: id === "pm_cus_personal" ? "1111" : "9999" },
+    })) as never);
+    const ctx = makeCtx("user_admin", "org_personal");
+
+    await callCreatePurchaseSession(ctx);
+    await callCreateBillingPortalSession(ctx);
+    const { getPaymentStatus } = await import("../extraUsageActions");
+    const paymentStatus = await (getPaymentStatus as any).handler(ctx, {});
+
+    expect(mockCheckoutSessionCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_personal" }),
+    );
+    expect(mockBillingPortalSessionCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ customer: "cus_personal" }),
+    );
+    expect(paymentStatus).toMatchObject({ paymentMethodLast4: "1111" });
+  });
+
+  it("never falls back to the Team's account for a personal purchase", async () => {
+    arrangeTeamAndPersonalOrganizations({ personalCustomer: "" });
+
+    const result = await callCreatePurchaseSession(
+      makeCtx("user_admin", "org_personal"),
+    );
+
+    expect(result).toEqual({
+      url: null,
+      error: "No Stripe customer found. Please subscribe first.",
     });
     expect(mockCheckoutSessionCreate).not.toHaveBeenCalled();
   });
@@ -1112,6 +1196,59 @@ describe("deductWithAutoReload", () => {
       autoReloadResult: { success: true, chargedAmountDollars: 11.5 },
     });
   });
+
+  it.each([
+    { personalPlan: "pro-monthly-plan", charged: ["cus_personal"] },
+    // Without a personal plan, nothing shows which account should pay.
+    { personalPlan: "", charged: [] },
+  ])(
+    "never tops up a personal balance from a Team's account (personal plan: '$personalPlan')",
+    async ({ personalPlan, charged }) => {
+      arrangeTeamAndPersonalOrganizations({ personalPlan });
+      const insufficient = {
+        success: false,
+        newBalancePoints: 0,
+        newBalanceDollars: 0,
+        insufficientFunds: true,
+        monthlyCapExceeded: false,
+      };
+      const ctx: any = {
+        runQuery: jest.fn(async () => ({
+          balanceDollars: 0,
+          balancePoints: 0,
+          enabled: true,
+          autoReloadEnabled: true,
+          autoReloadThresholdDollars: 5,
+          autoReloadThresholdPoints: 50_000,
+          autoReloadAmountDollars: 15,
+          monthlyRemainingDollars: 100,
+        })),
+        runMutation: makeAutoReloadMutationMock({
+          amountDollars: 15,
+          initialDeduct: insufficient,
+          finalDeduct: {
+            ...insufficient,
+            success: true,
+            insufficientFunds: false,
+          },
+        }),
+      };
+
+      const result = await callDeductWithAutoReload(ctx, {
+        userId: "user_admin",
+        amountPoints: 10_000,
+      });
+
+      expect(
+        mockInvoicesCreate.mock.calls.map(
+          ([invoice]) => (invoice as { customer: string }).customer,
+        ),
+      ).toEqual(charged);
+      expect(result.autoReloadResult).toMatchObject({
+        success: charged.length > 0,
+      });
+    },
+  );
 
   it("uses the minimum charge when a request is underfunded by less than one dollar", async () => {
     mockListOrganizationMemberships.mockResolvedValue({

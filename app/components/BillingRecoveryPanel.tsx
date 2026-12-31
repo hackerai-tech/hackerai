@@ -33,6 +33,7 @@ import { formatPlanPrice } from "@/lib/billing/plan-price";
 import { recoveryProperties } from "@/lib/billing/recovery-analytics";
 import { openRenewalSwitch } from "@/lib/billing/renewal-switch-dialog";
 import { reloadWithEntitlementRefresh } from "@/lib/auth/entitlement-refresh-navigation";
+import { cn } from "@/lib/utils";
 import recoverCanceledRenewal from "@/lib/actions/recover-canceled-renewal";
 import type { SubscriptionTier } from "@/types";
 
@@ -558,8 +559,14 @@ export function BillingRecoveryPanel({
               </span>
             )}
           </p>
-          {/* Two actions wrap rather than overflow on the narrowest phones. */}
-          <div className="flex flex-wrap items-center gap-1.5 @xl:row-span-2 @xl:flex-nowrap">
+          {/* Two actions wrap rather than overflow on the narrowest phones.
+              Without the switch link, a second row would push the text up. */}
+          <div
+            className={cn(
+              "flex flex-wrap items-center gap-1.5 @xl:flex-nowrap",
+              renewalSwitch && "@xl:row-span-2",
+            )}
+          >
             <Button
               size="sm"
               className="h-8 shrink-0 px-3.5 text-[13px] @xl:h-7 @xl:px-3 @xl:text-xs"
@@ -638,7 +645,7 @@ export function BillingRecoveryPanel({
       <div className="flex items-start gap-3">
         <AlertTriangle
           aria-hidden="true"
-          className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400"
+          className="h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400"
         />
         <div className="min-w-0 space-y-2">
           <h3 className="font-semibold text-foreground">

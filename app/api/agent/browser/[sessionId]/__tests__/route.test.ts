@@ -1399,6 +1399,58 @@ const multiHeldContext: Partial<BrowserCaptureFailureContext> = {
   capture_multiheld_preconnect_overlap_v1: "some",
 };
 
+it("keeps the mixed count only in space left after overlap and stdin evidence", async () => {
+  const query = "deferOpen=1&deferWait=1";
+  const context = {
+    ...multiHeldContext,
+    capture_active_other_command_v1: "eval_stdin",
+    capture_multiheld_preconnect_kept_v1: 2,
+  } as const;
+  const fields = await failedOpenGet(context, query);
+  expect(fields).toMatchObject({
+    capture_multiheld_preconnect_kept_v1: 2,
+    capture_multiheld_preconnect_overlap_v1: "some",
+    capture_active_other_command_v1: "eval_stdin",
+  });
+  jest.mocked(phLogger.info).mockClear();
+  const full = await failedOpenGet(
+    {
+      ...Object.fromEntries(
+        Array.from({ length: 73 - Object.keys(fields).length }, (_, i) => [
+          "extra_" + i,
+          i,
+        ]),
+      ),
+      ...context,
+    },
+    query,
+  );
+  expect(Object.keys(full)).toHaveLength(72);
+  expect(full.capture_active_other_command_v1).toBe("eval_stdin");
+  expect(full.capture_multiheld_preconnect_overlap_v1).toBe("some");
+  expect(full).not.toHaveProperty("capture_multiheld_preconnect_kept_v1");
+});
+
+it.each<Record<string, unknown>>([
+  { capture_multiheld_preconnect_kept_v1: 0 },
+  { capture_multiheld_preconnect_kept_v1: 1.5 },
+  { capture_multiheld_preconnect_kept_v1: "1" },
+  { capture_multiheld_preconnect_kept_v1: 3 },
+  { capture_daemon_socket_held_count: 2 },
+  { capture_multiheld_preconnect_overlap_v1: "all" },
+  { capture_daemon_socket_pending_count: 1 },
+])("omits inconsistent kept evidence %j", async (override) => {
+  const fields = await failedOpenGet(
+    {
+      ...multiHeldContext,
+      capture_multiheld_preconnect_kept_v1: 1,
+      ...override,
+    } as Partial<BrowserCaptureFailureContext>,
+    "",
+  );
+  expect(fields).not.toHaveProperty("capture_multiheld_preconnect_kept_v1");
+});
+
 it("keeps eval --stdin only in a spare slot after negotiated overlap and write progress", async () => {
   const query = "deferOpen=1&deferWait=1";
   const context = {

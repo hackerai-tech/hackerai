@@ -9,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { savedDollarsText } from "./saved-dollars";
 
 type AdjustSpendingLimitDialogProps = {
   open: boolean;
@@ -30,7 +31,7 @@ const AdjustSpendingLimitDialogContent = ({
 }: ContentProps) => {
   // Initialize state directly from props - component remounts when dialog opens
   const [inputValue, setInputValue] = useState<string>(
-    currentLimitDollars === null ? "20" : String(currentLimitDollars),
+    currentLimitDollars === null ? "20" : savedDollarsText(currentLimitDollars),
   );
 
   const handleSetLimit = async () => {

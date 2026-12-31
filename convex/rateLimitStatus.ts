@@ -11,6 +11,7 @@ import {
 } from "../lib/rate-limit/token-bucket";
 import type { SubscriptionTier } from "../types";
 import { limitPaidBucket } from "../lib/rate-limit/paid-bucket";
+import { nextTeamSeat } from "../lib/rate-limit/team-seats";
 
 // Cache dynamic imports to avoid re-importing on every action call
 let _cachedModules: { Redis: any } | null = null;
@@ -116,15 +117,20 @@ export const getAgentRateLimitStatus = action({
       });
 
       const monthlyStorageKey = getMonthlyBucketKey(userId, subscription);
-      const monthlyResult = await limitPaidBucket(
-        redis,
-        monthlyStorageKey,
-        monthlyLimit,
-        0,
-        Date.now(),
-        false,
-        getMaxMonthlyCredits(subscription),
-      );
+      const orgId = identity.org_id;
+      const monthlyResult =
+        (subscription === "team" && typeof orgId === "string"
+          ? await nextTeamSeat(userId, orgId)
+          : null) ??
+        (await limitPaidBucket(
+          redis,
+          monthlyStorageKey,
+          monthlyLimit,
+          0,
+          Date.now(),
+          false,
+          getMaxMonthlyCredits(subscription),
+        ));
       const cycleAllocation = monthlyResult.limit;
       const monthlyRemaining = Math.min(
         Math.max(0, monthlyResult.remaining),

@@ -763,7 +763,7 @@ describe("Agent run association recovery", () => {
     // Verified by a later independent read, not a replayed write.
     expect(fixture.paths().slice(-2)).toEqual([
       "chats:replaceActiveTriggerRun",
-      "chats:getChatById",
+      "chats:getChatStatusForBackend",
     ]);
     expect(mockCancelRun).not.toHaveBeenCalled();
     expect(mockCloseSession).not.toHaveBeenCalled();
@@ -814,7 +814,7 @@ describe("Agent run association recovery", () => {
     );
     expect(fixture.paths().slice(-3)).toEqual([
       "agentGoals:associateStartedRun",
-      "chats:getChatById",
+      "chats:getChatStatusForBackend",
       "agentGoals:getForBackend",
     ]);
     expect(fixture.chats.get("chat-goal")?.active_trigger_run_id).toBe(runId);

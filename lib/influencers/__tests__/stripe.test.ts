@@ -134,6 +134,17 @@ describe("Stripe commission reconciliation", () => {
       reviewReason: "unsupported_invoice_lines",
     });
   });
+  it("keeps the plan interval when a Team renewal lists a reduced seat credit", async () => {
+    const f = fixture();
+    f.invoice.lines.data.push({
+      metadata: { type: "seat_usage_adjustment" },
+      parent: { invoice_item_details: { subscription: "sub_one" } },
+      pricing: { price_details: { price: "price_one_off" } },
+    });
+    const reconciled = await f.run();
+    expect(reconciled).toMatchObject({ interval: "month", eligible: true });
+    expect(reconciled.reviewReason).toBeUndefined();
+  });
   it("does not treat out-of-band payments as verified cash", async () => {
     const f = fixture();
     f.stripe.invoicePayments.list.mockImplementation(() => pages([]));

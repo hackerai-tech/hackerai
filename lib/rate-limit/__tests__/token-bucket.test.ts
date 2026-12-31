@@ -1,3 +1,4 @@
+import { isFreeQuotaSubjectRateLimitKey } from "../key-cleanup";
 import { describe, it, expect } from "@jest/globals";
 import {
   extraUsageDollarsToPoints,
@@ -330,6 +331,14 @@ describe("token-bucket", () => {
 
       expect(getCycleExpireSeconds(periodEnd, now)).toBe(32 * 24 * 60 * 60);
     });
+  });
+
+  it("matches a retired Ask counter only for the exact quota subject during cleanup", () => {
+    const subject = "free_quota:v2:synthetic";
+    const key = `free_agent_activation:v1:${subject}`;
+    expect(isFreeQuotaSubjectRateLimitKey(key, subject)).toBe(true);
+    expect(isFreeQuotaSubjectRateLimitKey(key, subject + "_other")).toBe(false);
+    expect(isFreeQuotaSubjectRateLimitKey(key + "_other", subject)).toBe(false);
   });
 
   describe("isUserRateLimitKey", () => {

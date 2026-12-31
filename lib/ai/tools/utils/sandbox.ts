@@ -14,6 +14,10 @@ import {
   recordResumeFailure,
   clearResumeFailures,
 } from "@/lib/cloud-recovery/store";
+import {
+  observeQualifyingResumeFailureForBackupExperiment,
+  observeResumeTimeoutForBackupExperiment,
+} from "@/lib/cloud-backups/cleanup";
 import { readNetworkSettings } from "@/lib/cloud-network/service";
 import { DEFAULT_NETWORK_POLICY } from "@/lib/cloud-network/policy";
 import {
@@ -652,36 +656,57 @@ export const ensureSandboxConnection = async (
           ? ((error as { statusCode?: number; status?: number }).statusCode ??
             (error as { status?: number }).status)
           : undefined;
-      await recordResumeFailure({
-        userId: userID,
-        ...recordedTarget,
-        region: options.triggerRegion,
-        acquisitionId: options.acquisitionId,
-        observedAt: failureObservedAt,
-        // A canceled connect never reaches here as the refusal: the retry
-        // helper replaces its rejection with the abort reason.
-        ...(memoryRestoreRefused
-          ? { reason: "guest_agent_unresponsive" as const, uncertain: false }
-          : {
-              uncertain:
-                signal?.aborted === true ||
-                !status ||
-                ![400, 422].includes(status),
-            }),
-        // E2B reports its own gateway timeout as SandboxError, not TimeoutError.
-        // This is still uncertain: only the consent-gated customer path may
-        // reconcile exact paused identity after the complete idle window.
-        // Other provider failures and cancellation remain support-only.
-        timeoutOnly:
-          phase === "connect" &&
-          (signal?.aborted
-            ? signal.reason instanceof CloudAcquisitionTimeoutError &&
-              signal.reason.acquisitionStage === "connect"
-            : unwrapE2BUnreachableError(error) instanceof TimeoutError
-              ? !isE2BSandboxUnavailableError(error)
-              : connectGatewayTimeout !== undefined &&
-                error === connectGatewayTimeout),
-      }).catch(() => {});
+      const timeoutOnly =
+        phase === "connect" &&
+        (signal?.aborted
+          ? signal.reason instanceof CloudAcquisitionTimeoutError &&
+            signal.reason.acquisitionStage === "connect"
+          : unwrapE2BUnreachableError(error) instanceof TimeoutError
+            ? !isE2BSandboxUnavailableError(error)
+            : connectGatewayTimeout !== undefined &&
+              error === connectGatewayTimeout);
+      const backupExperimentObservation = memoryRestoreRefused
+        ? observeQualifyingResumeFailureForBackupExperiment({
+            userId: userID,
+            sandboxId: recordedTarget.sandboxId,
+            region: options.triggerRegion,
+            failureReason: "guest_agent_unresponsive",
+            nowMs: failureObservedAt,
+          })
+        : timeoutOnly
+          ? observeResumeTimeoutForBackupExperiment({
+              userId: userID,
+              sandboxId: recordedTarget.sandboxId,
+              region: options.triggerRegion,
+              acquisitionId: options.acquisitionId,
+              nowMs: failureObservedAt,
+            })
+          : Promise.resolve();
+      await Promise.all([
+        backupExperimentObservation.catch(() => {}),
+        recordResumeFailure({
+          userId: userID,
+          ...recordedTarget,
+          region: options.triggerRegion,
+          acquisitionId: options.acquisitionId,
+          observedAt: failureObservedAt,
+          // A canceled connect never reaches here as the refusal: the retry
+          // helper replaces its rejection with the abort reason.
+          ...(memoryRestoreRefused
+            ? { reason: "guest_agent_unresponsive" as const, uncertain: false }
+            : {
+                uncertain:
+                  signal?.aborted === true ||
+                  !status ||
+                  ![400, 422].includes(status),
+              }),
+          // E2B reports its own gateway timeout as SandboxError, not TimeoutError.
+          // This is still uncertain: only the consent-gated customer path may
+          // reconcile exact paused identity after the complete idle window.
+          // Other provider failures and cancellation remain support-only.
+          timeoutOnly,
+        }).catch(() => {}),
+      ]);
     }
     // The refusal arrived inside the deadline. Recording it must not turn it
     // into a timeout, which would cool down and send another restore request.

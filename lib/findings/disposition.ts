@@ -2,7 +2,7 @@ import {
   FINDING_CLOSURE_REASON_LABELS,
   type FindingClosureReason,
   type FindingStatus,
-} from "./lifecycle";
+} from "./lifecycle-constants";
 
 /**
  * The saved decision shown beside a finding: an explicit closure with its

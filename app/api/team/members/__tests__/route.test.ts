@@ -12,6 +12,9 @@ const mockGetInvitation = jest.fn();
 const mockRevokeInvitation = jest.fn();
 const mockListSubscriptions = jest.fn();
 const mockRetrievePrice = jest.fn();
+const mockVacateTeamSeat = jest.fn();
+const mockAcquireTeamLock = jest.fn();
+const mockReleaseTeamLock = jest.fn();
 
 // Jest maps @workos-inc/node to an app mock; use the installed SDK paginator so
 // fixtures follow its real page traversal (and its `limit` short-circuit).
@@ -88,9 +91,16 @@ jest.mock("../../../stripe", () => ({
 }));
 
 jest.mock("@/lib/rate-limit", () => ({
-  getTeamMemberConsumed: jest.fn(),
-  addOrgRemovedUsage: jest.fn(),
+  vacateTeamSeat: mockVacateTeamSeat,
 }));
+
+jest.mock("@/lib/billing/team-invitation-lock", () => {
+  class TeamInvitationLockUnavailableError extends Error {}
+  return {
+    acquireTeamInvitationLock: mockAcquireTeamLock,
+    TeamInvitationLockUnavailableError,
+  };
+});
 
 function makeRequest(id = "membership_or_invitation_id") {
   return { url: `https://hackerai.example/api/team/members?id=${id}` } as any;
@@ -195,6 +205,11 @@ describe("GET /api/team/members", () => {
 describe("DELETE /api/team/members", () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    mockAcquireTeamLock.mockResolvedValue({
+      release: mockReleaseTeamLock,
+    } as never);
+    mockReleaseTeamLock.mockResolvedValue(undefined as never);
+    mockVacateTeamSeat.mockResolvedValue(undefined as never);
     mockRequireTeamOrg.mockResolvedValue({
       ok: true,
       userId: "user_admin",
@@ -347,6 +362,66 @@ describe("DELETE /api/team/members", () => {
     } finally {
       errorSpy.mockRestore();
     }
+  });
+
+  describe("vacated seat", () => {
+    let steps: string[];
+
+    beforeEach(() => {
+      steps = [];
+      const record = (step: string) => async () => {
+        steps.push(step);
+      };
+      mockGetOrganizationMembership.mockResolvedValue(
+        membership("user_a", "member") as never,
+      );
+      mockListOrganizationMemberships.mockImplementation(
+        workosList([
+          [membership("user_admin", "admin"), membership("user_a", "member")],
+        ]) as never,
+      );
+      mockDeleteOrganizationMembership.mockImplementation(record("remove"));
+      mockVacateTeamSeat.mockImplementation(record("vacate"));
+      mockReleaseTeamLock.mockImplementation(record("release"));
+    });
+
+    afterEach(() => {
+      mockDeleteOrganizationMembership.mockReset();
+    });
+
+    it("vacates the departed member's seat before a seat change can run", async () => {
+      const { DELETE } = await import("../route");
+      const response = await DELETE(makeRequest("membership_user_a"));
+
+      expect(response.status).toBe(200);
+      expect(mockVacateTeamSeat).toHaveBeenCalledWith("org_team", "user_a");
+      expect(steps).toEqual(["remove", "vacate", "release"]);
+    });
+
+    it("keeps the member while another team change is in progress", async () => {
+      mockAcquireTeamLock.mockResolvedValue(null as never);
+
+      const { DELETE } = await import("../route");
+      const response = await DELETE(makeRequest("membership_user_a"));
+
+      expect(response.status).toBe(409);
+      expect(steps).toEqual([]);
+    });
+
+    it("still removes access when the lock service is down", async () => {
+      const { TeamInvitationLockUnavailableError } = jest.requireMock(
+        "@/lib/billing/team-invitation-lock",
+      ) as { TeamInvitationLockUnavailableError: new () => Error };
+      mockAcquireTeamLock.mockRejectedValue(
+        new TeamInvitationLockUnavailableError() as never,
+      );
+
+      const { DELETE } = await import("../route");
+      const response = await DELETE(makeRequest("membership_user_a"));
+
+      expect(response.status).toBe(200);
+      expect(steps).toEqual(["remove", "vacate"]);
+    });
   });
 
   describe("last-admin protection", () => {

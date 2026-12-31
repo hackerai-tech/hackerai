@@ -11,7 +11,7 @@ import {
   restoreAnnualAllowanceSchedule,
   stashTierChangeBucketState,
   applyProratedTierChangeBucket,
-  clearOrgRemovedUsage,
+  startTeamSeatCycle,
 } from "@/lib/rate-limit";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -23,8 +23,16 @@ import {
   customerBalanceCoveredRenewal,
   getInvoicePaidBucketResetMode,
   replacedSubscriptionPeriodFromUpdateInvoice,
-  type SubscriptionInvoiceLineFacts,
 } from "@/lib/billing/subscription-invoice-reset";
+import { isSeatUsageAdjustmentLine } from "@/lib/billing/seat-reduction-credit";
+import {
+  invoiceLineFacts,
+  invoiceLineIsProration,
+  invoiceLineItems,
+  invoiceLinePriceId,
+  invoiceLineSubscriptionId,
+} from "@/lib/billing/invoice-lines";
+import { recordAddedTeamSeats } from "@/lib/billing/added-team-seats";
 import {
   priceBillingInterval,
   subscriptionMrrDollars,
@@ -156,71 +164,6 @@ function stripeEventOccurredAtMs(event: Stripe.Event): number {
     : Date.now();
 }
 
-/** Return every invoice line, following Stripe pagination when necessary. */
-async function invoiceLineItems(
-  invoice: Stripe.Invoice,
-): Promise<Stripe.InvoiceLineItem[]> {
-  let lines = invoice.lines?.data ?? [];
-  if (invoice.lines?.has_more) {
-    lines = [];
-    for await (const line of stripe.invoices.listLineItems(invoice.id, {
-      limit: 100,
-    })) {
-      lines.push(line);
-    }
-  }
-  return lines;
-}
-
-function invoiceLineSubscriptionId(
-  line: Stripe.InvoiceLineItem,
-): string | undefined {
-  return (
-    stripeObjectId(line.subscription) ??
-    line.parent?.subscription_item_details?.subscription ??
-    line.parent?.invoice_item_details?.subscription ??
-    undefined
-  );
-}
-
-function invoiceLinePriceId(line: Stripe.InvoiceLineItem): string | undefined {
-  return (
-    stripeObjectId(line.pricing?.price_details?.price) ??
-    stripeObjectId(
-      (
-        line as Stripe.InvoiceLineItem & {
-          price?: string | Stripe.Price | null;
-        }
-      ).price,
-    ) ??
-    undefined
-  );
-}
-
-function invoiceLineIsProration(line: Stripe.InvoiceLineItem): boolean {
-  return (
-    line.parent?.subscription_item_details?.proration === true ||
-    line.parent?.invoice_item_details?.proration === true
-  );
-}
-
-function invoiceLineFacts(
-  line: Stripe.InvoiceLineItem,
-): SubscriptionInvoiceLineFacts {
-  return {
-    subscriptionId: invoiceLineSubscriptionId(line),
-    priceId: invoiceLinePriceId(line),
-    proration: invoiceLineIsProration(line),
-    amount: line.amount,
-    ...(typeof line.quantity === "number" && { quantity: line.quantity }),
-    periodStartSeconds: line.period?.start,
-    periodEndSeconds: line.period?.end,
-    creditedInvoiceId:
-      line.parent?.subscription_item_details?.proration_details?.credited_items
-        ?.invoice ?? undefined,
-  };
-}
-
 /** Return immutable billing details recorded on a subscription invoice line. */
 async function invoiceSubscriptionBillingDetails(
   invoice: Stripe.Invoice,
@@ -236,7 +179,9 @@ async function invoiceSubscriptionBillingDetails(
 > {
   const lines = await invoiceLineItems(invoice);
   const candidates = lines.filter(
-    (line) => invoiceLineSubscriptionId(line) === subscriptionId,
+    (line) =>
+      invoiceLineSubscriptionId(line) === subscriptionId &&
+      !isSeatUsageAdjustmentLine(line),
   );
 
   const recurringLine = candidates.find(
@@ -276,7 +221,10 @@ async function subscriptionRefundPriceId(
   targetLineCount: number;
 }> {
   const billableLines = (await invoiceLineItems(invoice)).filter(
-    (line) => line.amount > 0 && invoiceLinePriceId(line),
+    (line) =>
+      line.amount > 0 &&
+      invoiceLinePriceId(line) &&
+      !isSeatUsageAdjustmentLine(line),
   );
   const targetLines = billableLines.filter(
     (line) => invoiceLineSubscriptionId(line) === subscriptionId,
@@ -1628,6 +1576,17 @@ async function handleInvoicePaid(
     }
   }
 
+  // Seats stay bought when another change has already replaced this invoice as
+  // the latest one.
+  if (
+    tier === "team" &&
+    orgId &&
+    isEntitledSubscription &&
+    resetMode.mode === "subscription_update_proration"
+  ) {
+    await recordAddedTeamSeats(invoice, subscription, orgId, userIds);
+  }
+
   if (!isEntitledSubscription || !isCurrentInvoice) {
     await recordInvoluntaryChurnEvent({
       stripeEventId,
@@ -1842,16 +1801,20 @@ async function handleInvoicePaid(
   const paidTransitionAtMs = invoice.status_transitions?.paid_at
     ? invoice.status_transitions.paid_at * 1000
     : eventOccurredAtMs;
-  // Clear prior-cycle team seat debt atomically before resetting member
-  // buckets. If this step fails and Stripe retries, no member has received
-  // new-cycle credits yet; once it commits, the persisted invoice marker
-  // ensures retries or concurrent deliveries never clear new-cycle debt.
+  // Forget the seats vacated last cycle before resetting member buckets. If
+  // this step fails and Stripe retries, no member has received new-cycle
+  // credits yet; once it commits, the persisted invoice marker ensures retries
+  // or concurrent deliveries never forget seats vacated in the new cycle.
   if (tier === "team" && orgId) {
-    await clearOrgRemovedUsage(orgId, {
-      subscriptionId,
-      invoiceId: invoice.id,
-      occurredAtMs: paidTransitionAtMs,
-    });
+    await startTeamSeatCycle(
+      orgId,
+      {
+        subscriptionId,
+        invoiceId: invoice.id,
+        occurredAtMs: paidTransitionAtMs,
+      },
+      usagePeriodEnd,
+    );
   }
   const resetResults = await Promise.all(
     userIds.map((uid) =>

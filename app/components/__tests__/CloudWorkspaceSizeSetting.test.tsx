@@ -6,8 +6,9 @@ jest.mock("sonner", () => ({
   toast: { success: jest.fn(), error: jest.fn() },
 }));
 const capture = jest.fn();
-const posthog = { capture };
-jest.mock("posthog-js/react", () => ({ usePostHog: () => posthog }));
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: (...args: unknown[]) => capture(...args),
+}));
 const save = jest.fn();
 const useQuery = jest.fn();
 jest.mock("convex/react", () => ({

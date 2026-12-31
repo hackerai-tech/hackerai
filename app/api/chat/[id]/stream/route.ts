@@ -3,7 +3,7 @@ import { createUIMessageStream, JsonToSseTransformStream } from "ai";
 import { ChatSDKError } from "@/lib/errors";
 import type { ChatMessage } from "@/types/chat";
 import { getStreamContext } from "@/lib/api/chat-handler";
-import { getChatById } from "@/lib/db/actions";
+import { getChatStatusForBackend } from "@/lib/db/actions";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
 import {
@@ -41,10 +41,10 @@ export async function GET(
   }
   const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
 
-  // Load chat and enforce ownership
-  let chat: any | null = null;
+  // Load projected chat status and enforce ownership
+  let chat: Awaited<ReturnType<typeof getChatStatusForBackend>> = null;
   try {
-    chat = await getChatById({ id: chatId });
+    chat = await getChatStatusForBackend({ id: chatId });
   } catch (error) {
     if (error instanceof ChatSDKError) return error.toResponse();
     throw error;

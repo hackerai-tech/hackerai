@@ -67,7 +67,7 @@ describe("prepareOutgoingChatRequestBody", () => {
     ]);
   });
 
-  it("preserves todos only when deferredRegenerateAssistantIds is present", () => {
+  it("preserves cleaned todos for deferred regeneration and edits but not ordinary sends", () => {
     const todos = [
       { id: "t1", content: "Keep for deferred free-Ask", status: "pending" },
     ];
@@ -84,6 +84,31 @@ describe("prepareOutgoingChatRequestBody", () => {
     });
     expect(deferredBody.todos).toEqual(todos);
     expect(deferredBody.messages).toEqual([]);
+
+    const edit = {
+      messageId: "user-1",
+      newContent: "Revision",
+      fileIds: [],
+      expectedAssistantIds: ["assistant-1"],
+    };
+    const editBody = prepareOutgoingChatRequestBody({
+      chatId: "chat-1",
+      lastMessage: [],
+      body: {
+        mode: "ask",
+        messages: [],
+        regenerate: true,
+        deferredAskEdit: edit,
+        todos,
+      },
+    });
+    expect(editBody).toMatchObject({
+      todos,
+      messages: [],
+      deferredAskEdit: edit,
+    });
+
+    expect(editBody).not.toHaveProperty("deferredRegenerateAssistantIds");
 
     const normalBody = prepareOutgoingChatRequestBody({
       chatId: "chat-1",

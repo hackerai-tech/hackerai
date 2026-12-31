@@ -1663,6 +1663,10 @@ export type BrowserCaptureFailureContext = FrameCaptureDiagnostic & {
   // request acceptance or a cause. Absent is unmeasured (older helper, any unverified
   // sample or record, contradictory code, budget, cap or any other stage, count or exit).
   capture_multiheld_preconnect_overlap_v1?: "none" | "some" | "all";
+  // Only beside "some" above with three or four held: how many of those held connections
+  // the pre-connect sample also held, from one to one fewer than held. The same sampled
+  // overlap, with the same limits. Absent is unmeasured (older helper, malformed or budget).
+  capture_multiheld_preconnect_kept_v1?: number;
   capture_close_receipt_version?: 1;
   capture_close_receipt_status?:
     "unavailable" | "not_observed" | "unreadable" | "recorded";
@@ -2310,6 +2314,7 @@ export async function captureBrowserFrame(
         | "capture_completed_open_preconnect_held_v1"
         | "capture_live_other_preconnect_held_v1"
         | "capture_multiheld_preconnect_overlap_v1"
+        | "capture_multiheld_preconnect_kept_v1"
         | "capture_close_receipt_version"
         | "capture_close_receipt_status"
         | "capture_close_phase"
@@ -2827,6 +2832,18 @@ export async function captureBrowserFrame(
                   precondition.capture_multiheld_preconnect_overlap_v1 = (
                     ["none", "some", "all"] as const
                   )[multiHeldOverlap - 1];
+                // Beside two held, "some" already means exactly one.
+                const multiHeldKept = parsed?.mk;
+                if (
+                  precondition.capture_multiheld_preconnect_overlap_v1 ===
+                    "some" &&
+                  queue[2] >= 3 &&
+                  Number.isInteger(multiHeldKept) &&
+                  multiHeldKept >= 1 &&
+                  multiHeldKept < queue[2]
+                )
+                  precondition.capture_multiheld_preconnect_kept_v1 =
+                    multiHeldKept;
               }
               // Only this request's own OPEN opt-in, at its status lookup's delivered
               // exit3 (never an SDK wait origin), beside the same published records the

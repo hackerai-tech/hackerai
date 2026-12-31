@@ -1201,4 +1201,75 @@ describe("editing unread steers and queued messages", () => {
     ]);
     expect(owner.rows.queued_messages[0].edit_id).toBeUndefined();
   });
+
+  it("peekPendingForBackend and claimForBackend skip reading chats when no pending steers exist", async () => {
+    const f = fixture();
+    const queriedTables: string[] = [];
+    const origQuery = f.ctx.db.query;
+    f.ctx.db.query = (table: string) => {
+      queriedTables.push(table);
+      return origQuery(table);
+    };
+
+    const peekHandler = (
+      steers.peekPendingForBackend as unknown as {
+        handler: (
+          ctx: unknown,
+          args: unknown,
+        ) => Promise<{
+          steers: Array<{ id: string; text: string; createdAt?: number }>;
+          needsClaim: boolean;
+        }>;
+      }
+    ).handler;
+    const claimHandler = (
+      steers.claimForBackend as unknown as {
+        handler: (
+          ctx: unknown,
+          args: unknown,
+        ) => Promise<Array<{ id: string; text: string; createdAt?: number }>>;
+      }
+    ).handler;
+
+    const baseArgs = {
+      serviceKey: "service-key",
+      userId: "owner",
+      chatId: "chat",
+      runId: "run-1",
+    };
+
+    // Empty run: 0 chats reads for both peek and claim
+    await expect(peekHandler(f.ctx, baseArgs)).resolves.toEqual({
+      steers: [],
+      needsClaim: false,
+    });
+    await expect(claimHandler(f.ctx, baseArgs)).resolves.toEqual([]);
+    expect(queriedTables).toEqual(["agent_steers", "agent_steers"]);
+
+    // With an unclaimed steer: peek reports needsClaim=true, claim stamps it,
+    // and subsequent peek reports needsClaim=false.
+    f.rows.agent_steers.push({
+      _id: "steer-row-1",
+      id: "s-1",
+      chat_id: "chat",
+      user_id: "owner",
+      run_id: "run-1",
+      text: "pivot to api",
+      created_at: 100,
+    });
+    queriedTables.length = 0;
+    await expect(peekHandler(f.ctx, baseArgs)).resolves.toEqual({
+      steers: [{ id: "s-1", text: "pivot to api", createdAt: 100 }],
+      needsClaim: true,
+    });
+    expect(queriedTables).toEqual(["agent_steers", "chats"]);
+
+    await expect(claimHandler(f.ctx, baseArgs)).resolves.toEqual([
+      { id: "s-1", text: "pivot to api", createdAt: 100 },
+    ]);
+    await expect(peekHandler(f.ctx, baseArgs)).resolves.toEqual({
+      steers: [{ id: "s-1", text: "pivot to api", createdAt: 100 }],
+      needsClaim: false,
+    });
+  });
 });

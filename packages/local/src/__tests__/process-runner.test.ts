@@ -8,7 +8,8 @@ jest.mock(
   { virtual: true },
 );
 
-import { ProcessRunner } from "../process-runner";
+import { ProcessRunner, splitPtyOutput } from "../process-runner";
+import { fragmentCentrifugoMessage } from "../centrifugo-transport";
 
 type ExitListener = (event: { exitCode?: number }) => void;
 
@@ -133,7 +134,7 @@ describe("ProcessRunner", () => {
     runner.run("second", "echo second");
     first.__data("a");
     second.__data("b");
-    const largeChunk = "x".repeat(32 * 1024);
+    const largeChunk = "x".repeat(16 * 1024);
     jest.advanceTimersByTime(8);
     first.__data(largeChunk);
     expect(onData).toHaveBeenCalledWith("first", "a" + largeChunk);
@@ -148,6 +149,27 @@ describe("ProcessRunner", () => {
     first.__exit();
     second.__exit();
     runner.dispose();
+  });
+
+  it("splits oversized ASCII, ANSI, and emoji PTY bursts into direct unfragmented Centrifugo frames", () => {
+    const asciiBurst = "A".repeat(64 * 1024);
+    const ansiBurst = "\x1b[31mERROR\x1b[0m ".repeat(2_000);
+    const emojiBurst = "🔐".repeat(12_000);
+
+    for (const burst of [asciiBurst, ansiBurst, emojiBurst]) {
+      const chunks = splitPtyOutput(burst);
+      expect(chunks.length).toBeGreaterThan(1);
+      expect(chunks.join("")).toBe(burst);
+      for (const chunk of chunks) {
+        const frames = fragmentCentrifugoMessage({
+          type: "pty_data",
+          sessionId: "00000000-0000-4000-8000-000000000000",
+          data: chunk,
+        });
+        expect(frames).toHaveLength(1);
+        expect(frames[0].type).toBe("pty_data");
+      }
+    }
   });
 
   it("delivers the final buffered output before exit and cancels its timer", () => {

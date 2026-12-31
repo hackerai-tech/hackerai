@@ -59,6 +59,15 @@ shorten the redundant procedural instruction and point to the supported entry
 point. Preserve authorization and environment boundaries, and retain any
 temporary workaround until its replacement is effective.
 
+For an authorized comparison of instruction variants, define pass criteria
+on synthetic tasks before running them. Change only the wording under review.
+Keep the base commit, model, effort, tools, permissions and safety rules fixed.
+Run each case at least four times per variant. Score outputs without seeing
+which variant produced them. Report errors separately and keep held-out cases
+for the final check. The repository's
+[agent tooling eval](../../../evals/agent-tooling/README.md) uses Claude Code.
+Limit conclusions to the setup tested.
+
 For an audit-only request, report prioritized candidates with source pointers,
 existing enforcement, the proposed owner/mechanism, and the evidence needed.
 Keep the findings in the task or PR rather than a permanent skill backlog.

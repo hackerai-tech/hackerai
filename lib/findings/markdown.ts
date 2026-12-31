@@ -1,4 +1,4 @@
-import { findingEvidenceLabel } from "./evidence-status";
+import { findingEvidenceLabel } from "./evidence-status-constants";
 import { findingStatusLabel, getFindingDisposition } from "./disposition";
 import {
   FINDING_CHECK_LABELS,
@@ -6,7 +6,7 @@ import {
   hasFindingCheckResult,
   type FindingCheckView,
 } from "./independent-check";
-import { FINDING_CLOSURE_REASON_LABELS } from "./lifecycle";
+import { FINDING_CLOSURE_REASON_LABELS } from "./lifecycle-constants";
 import type { FindingDetailRecord } from "@/types/finding";
 
 /** Longest run of backticks. A loop, not a spread, so huge input is safe. */

@@ -203,3 +203,53 @@ describe("TeamExtraUsageSection Desktop checkout", () => {
     expect(await screen.findByText("$40.00")).toBeInTheDocument();
   });
 });
+
+it("reopens a member's saved limit unchanged", async () => {
+  // The switch in the member form measures itself; jsdom has no observer.
+  global.ResizeObserver = class {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  };
+  const user = userEvent.setup();
+  const fetchMock = jest.fn(async () => ({
+    ok: true,
+    json: async () => ({
+      pool: {
+        enabled: true,
+        balanceDollars: 5,
+        autoReloadEnabled: false,
+        monthlySpentDollars: 0,
+      },
+      members: [
+        {
+          userId: "user_1",
+          email: "member@example.com",
+          firstName: "Sam",
+          lastName: "",
+          role: "member",
+          // How a saved $25 reads back from whole points.
+          monthlyLimitDollars: 24.9999,
+          monthlySpentDollars: 0,
+          disabled: false,
+        },
+      ],
+    }),
+  }));
+  global.fetch = fetchMock as unknown as typeof fetch;
+
+  render(<TeamExtraUsageSection />);
+  await user.click(
+    await screen.findByRole("button", { name: "Edit limits for Sam" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Save" }));
+
+  await waitFor(() =>
+    expect(fetchMock).toHaveBeenCalledWith(
+      "/api/team/extra-usage/members/user_1",
+      expect.objectContaining({
+        body: JSON.stringify({ monthlyLimitDollars: 25, disabled: false }),
+      }),
+    ),
+  );
+});

@@ -1,8 +1,9 @@
 "use client";
 
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 import Link from "next/link";
 import { useQueries } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { CopyCheck, ShieldAlert } from "lucide-react";
 import { api } from "@/convex/_generated/api";
 import type { ChatStatus, SidebarFinding } from "@/types/chat";
@@ -41,6 +42,10 @@ type FindingOutput = {
   seen_count?: number;
 };
 
+type FindingCardSummaryRecord = NonNullable<
+  FunctionReturnType<typeof api.findings.getFindingCardSummary>
+>;
+
 export const SavedFindingCard = ({
   output,
   toolCallId,
@@ -57,20 +62,38 @@ export const SavedFindingCard = ({
     >;
   toolCallId: string;
 }) => {
+  // Deploy-skew guard: fall back to full `getFinding` if the web bundle
+  // reaches an older Convex backend before `getFindingCardSummary` deploys.
+  const [fallbackToFull, setFallbackToFull] = useState(false);
   const queries = useMemo(
     () => ({
       finding: {
-        query: api.findings.getFinding,
+        query: fallbackToFull
+          ? api.findings.getFinding
+          : api.findings.getFindingCardSummary,
         args: { findingId: output.finding_id },
       },
     }),
-    [output.finding_id],
+    [output.finding_id, fallbackToFull],
   );
   const { finding: result } = useQueries(queries) as {
-    finding?: FindingDetailRecord | null | Error;
+    finding?: FindingCardSummaryRecord | FindingDetailRecord | null | Error;
   };
-  const queryFailed = result instanceof Error;
-  const finding = queryFailed ? undefined : result;
+  // Deploy-skew / rollback guard: Convex Production redacts missing function
+  // errors to `[Request ID: ...] Server Error`, so fall back once to full
+  // `getFinding` on any summary query Error; if that also fails, surface the
+  // existing error alert.
+  const shouldFallbackToFull = !fallbackToFull && result instanceof Error;
+  if (shouldFallbackToFull) {
+    setFallbackToFull(true);
+  }
+  const queryFailed = result instanceof Error && !shouldFallbackToFull;
+  const finding = result instanceof Error ? undefined : result;
+  const hasEvidenceWarning = finding
+    ? "has_evidence_warning" in finding
+      ? finding.has_evidence_warning
+      : Boolean(finding.evidence_verification?.warning)
+    : Boolean(output.warning);
 
   const content = useMemo<SidebarFinding>(
     () => ({
@@ -143,7 +166,7 @@ export const SavedFindingCard = ({
           Saved report temporarily unavailable. Open the report to retry.
         </p>
       )}
-      {(finding ? finding.evidence_verification?.warning : output.warning) && (
+      {hasEvidenceWarning && (
         <p role="note" className="text-xs text-amber-600 dark:text-amber-400">
           Evidence verification incomplete. Open the report for details.
         </p>

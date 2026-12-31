@@ -1357,6 +1357,43 @@ export const getFinding = query({
   },
 });
 
+/**
+ * Projected single-finding subscription for inline chat transcript cards
+ * (`SavedFindingCard`). Omits full report prose, evidence, PoC code, and
+ * correction history (~8-60 KB -> ~400-600 B) and avoids chat-title lookup
+ * and non-card reactive updates.
+ */
+export const getFindingCardSummary = query({
+  args: { findingId: v.string() },
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return null;
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
+
+    const finding = await getFindingByPublicId(ctx, args.findingId);
+    if (!finding || finding.user_id !== identity.subject) return null;
+
+    const disposition = getFindingDisposition(finding);
+    return {
+      finding_id: finding.finding_id,
+      title: finding.title,
+      target: finding.target,
+      ...(finding.endpoint ? { endpoint: finding.endpoint } : {}),
+      severity: finding.severity,
+      cvss_score: finding.cvss_score,
+      status: finding.status ?? ("active" as const),
+      ...(finding.seen_count !== undefined
+        ? { seen_count: finding.seen_count }
+        : {}),
+      ...(finding.evidence_status
+        ? { evidence_status: finding.evidence_status }
+        : {}),
+      ...(disposition ? { disposition } : {}),
+      has_evidence_warning: Boolean(finding.evidence_verification?.warning),
+    };
+  },
+});
+
 export const listFindingOccurrences = query({
   args: { findingId: v.string() },
   returns: v.array(
