@@ -35,6 +35,7 @@ import {
   formatBytes,
   formatUptime,
   formatUsage,
+  nominalMemoryBytes,
   type CloudHealthResource,
   type CloudHealthSeverity,
   type CloudHealthSnapshot,
@@ -296,7 +297,7 @@ function Details({
           side="bottom"
           aria-describedby={undefined}
           onCloseAutoFocus={onCloseAutoFocus}
-          className="max-h-[85dvh] gap-0 overflow-y-auto rounded-t-[28px] border-black/8 bg-popover px-5 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] dark:border-border"
+          className="max-h-[85dvh] gap-0 overflow-y-auto rounded-t-[28px] border-black/8 bg-popover px-5 pt-5 pb-[max(1.5rem,env(safe-area-inset-bottom))] dark:border-border [&>button]:top-2.5 [&>button]:right-0.5 [&>button]:flex [&>button]:size-11 [&>button]:items-center [&>button]:justify-center"
         >
           <div className="flex items-baseline justify-between gap-3 pr-8">
             <SheetTitle className="text-base leading-6">
@@ -514,7 +515,7 @@ function resourceReadings({ metrics }: CloudHealthSnapshot): Reading[] {
       "Memory",
       metrics.memoryUsedPct,
       metrics.memoryUsedBytes,
-      metrics.memoryTotalBytes,
+      nominalMemoryBytes(metrics.memoryTotalBytes),
     ],
     [
       "disk",

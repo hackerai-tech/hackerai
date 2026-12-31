@@ -383,6 +383,9 @@ describe("Cloud workspace health", () => {
     const user = setup();
     serve({
       cpuPct: 68,
+      // What a 4 GB workspace reports: the system keeps the rest.
+      memoryPct: 42,
+      memoryTotalBytes: 3.8 * GIB,
       shmPct: 91,
       items: [
         process(1, "python3", 4, 128),

@@ -426,6 +426,13 @@ export function formatUsage(
   return { used: used.endsWith(unit) ? used.slice(0, -3) : used, total };
 }
 
+/** The size a workspace is sold as: a 4 GB one reports 3.8 GB to its programs. */
+export function nominalMemoryBytes(totalBytes: number | null): number | null {
+  return totalBytes === null
+    ? null
+    : Math.max(1, Math.round(totalBytes / GIB)) * GIB;
+}
+
 export function formatUptime(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
   if (minutes < 1) return "Just started";
