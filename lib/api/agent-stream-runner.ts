@@ -3405,6 +3405,7 @@ export async function createAgentStream(
               ctx.userId,
               compactionRunId,
               promptVariant,
+              ctx.triggerRunId,
             );
             if (promptVariant) {
               exposePreparedPrompt(ctx.userId, promptVariant, compactionRunId);
