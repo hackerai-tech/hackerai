@@ -721,6 +721,11 @@ try {
     },
   );
   const seatPoints = 400000;
+  // The production lifetime, so a seat list that expires within a year is caught.
+  const seatTtl = seatSource
+    .match(/SEAT_STATE_TTL_SECONDS = ([\d* ]+);/)[1]
+    .split("*")
+    .reduce((product, factor) => product * Number(factor), 1);
   const teamOf = (name) => {
     const seatsKey = `${name}:seats`;
     const cycleKey = `${name}:cycle`;
@@ -739,7 +744,7 @@ try {
         30 * day,
         take,
         paidSeats,
-        35 * 86400,
+        seatTtl,
       );
     const open = () => command("HGETALL", seatsKey);
     return {
@@ -755,6 +760,10 @@ try {
           30 * day,
           at,
           points,
+          0,
+          "",
+          seatPoints,
+          1,
         ])[0] === 1,
       /** Reserve usage for a run and return the cycle its refund needs. */
       debit: (user, points, at) =>
@@ -779,7 +788,7 @@ try {
           seatPoints,
           at,
           30 * day,
-          35 * 86400,
+          seatTtl,
           `seat:${Math.random()}`,
         ),
       buy: (invoice, seats, allocationPoints, periodEnd, yearly = false) =>
@@ -790,7 +799,7 @@ try {
           seatsKey,
           cycleKey,
           `${name}:added:${invoice}`,
-          35 * 86400,
+          seatTtl,
           yearly ? 0 : periodEnd,
           JSON.stringify({
             allocationPoints,
@@ -1120,6 +1129,26 @@ try {
     team.take("year-next", start + 92 * day);
     team.use("year-next", 400000, start + 92 * day);
     assert.equal(team.leave("year-next", start + 123 * day), 0);
+  });
+  await check("a yearly member keeps their seat while they are away", () => {
+    const team = teamOf("yearly-away");
+    const expiry = (user) => command("PTTL", team.bucket(user));
+    team.renew("in_year", start, 0, ["away-new", "away-eve"]);
+    // Neither may expire: a member without an allowance takes a vacant seat,
+    // which someone else may have used up.
+    assert.equal(expiry("away-new"), -1);
+    team.use("away-eve", 100000, start);
+    assert.equal(expiry("away-eve"), -1);
+    assert.equal(team.left("away-eve", start + 100 * day), seatPoints);
+
+    // Unused seats stay on the list for as long as an invitation may wait.
+    team.invite(["away-new", "away-eve"], start, 3);
+    assert.ok(command("TTL", "yearly-away:seats") > 365 * 86400);
+
+    // A departed member's allowance still goes away, also after a late run.
+    team.leave("away-eve", start + 100 * day);
+    team.use("away-eve", 1, start + 100 * day);
+    assert.ok(expiry("away-eve") > 0);
   });
   await check(
     "a refill after leaving adds nothing to the seat taken next",

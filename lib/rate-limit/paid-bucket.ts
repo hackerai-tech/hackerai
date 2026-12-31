@@ -8,7 +8,10 @@ const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
  * buckets retain their existing 30-day allowance schedule. A scheduled
  * nextCycleAllocation (e.g. after a monthly-to-annual change) replaces the
  * allocation only at such a timer refill. Final settlement may explicitly
- * consume up to the remaining balance and receive the exact debit. */
+ * consume up to the remaining balance and receive the exact debit.
+ *
+ * A Team member's bucket is their claim on a paid seat, so it must outlast any
+ * time away: without it they would be given a vacant seat, which may be used. */
 export const PAID_BUCKET_LIMIT_SCRIPT = `
 local key = KEYS[1]
 local defaultAllocation = tonumber(ARGV[1])
@@ -17,6 +20,7 @@ local now = tonumber(ARGV[3])
 local debit = tonumber(ARGV[4])
 local allowPartial = ARGV[5] == "1"
 local tierMax = tonumber(ARGV[7]) or defaultAllocation
+local holdsSeat = ARGV[8] == "1" and redis.call("HEXISTS", key, "vacatedAtMs") == 0
 if tierMax < defaultAllocation then tierMax = defaultAllocation end
 -- Read-only balance checks must not materialize a missing bucket hash.
 if debit == 0 and redis.call("EXISTS", key) == 0 then
@@ -71,9 +75,9 @@ if success or allowPartial then
   tokens = tokens - deducted
 end
 redis.call("HSET", key, "tokens", tokens, "refilledAt", refilledAt)
-if held or periodEnd then
+if held or periodEnd or holdsSeat then
   -- Expiry must not erase a payment hold or let an unpaid monthly cycle
-  -- initialize itself at full capacity after inactivity.
+  -- initialize itself at full capacity after inactivity, or give up a seat.
   redis.call("PERSIST", key)
 else
   redis.call("PEXPIRE", key, math.max(1, reset - now + interval))
@@ -109,7 +113,7 @@ export async function limitPaidBucket(
   const effectiveTierMax = Math.max(defaultAllocation, tierMax);
   const [success, remaining, reset, limit, deducted, cycleId] =
     await redis.eval<
-      [number, number, number, number, number?, string?, number?],
+      [number, number, number, number, number?, string?, number?, number?],
       [number, number, number, number, number?, string?]
     >(
       PAID_BUCKET_LIMIT_SCRIPT,
@@ -122,6 +126,7 @@ export async function limitPaidBucket(
         allowPartial ? 1 : 0,
         debit > 0 ? crypto.randomUUID() : "",
         effectiveTierMax,
+        storageKey.endsWith(":team") ? 1 : 0,
       ],
     );
   return {

@@ -30,8 +30,11 @@ import type {
 import { MONTHLY_CREDITS } from "./usage-pricing";
 
 const USAGE_CYCLE_MS = 30 * 24 * 60 * 60 * 1000;
-/** Outlasts any monthly period, after which a renewal has cleared the list. */
-const SEAT_STATE_TTL_SECONDS = 35 * 24 * 60 * 60;
+/**
+ * Outlasts any billing period, yearly included, after which a renewal has
+ * cleared the list. If it expired earlier, a used seat could go before a full one.
+ */
+const SEAT_STATE_TTL_SECONDS = 400 * 24 * 60 * 60;
 
 /** Included usage one full-price seat receives per usage cycle, in points. */
 export const TEAM_SEAT_POINTS = MONTHLY_CREDITS["team"] ?? 0;
@@ -501,7 +504,12 @@ redis.call(
   "billingPeriodEndMs", periodEndMs
 )
 redis.call("PERSIST", cycleKey)
-for i = 3, #KEYS do results[i - 2] = resetPaidBucket(KEYS[i]) end
+for i = 3, #KEYS do
+  local result = resetPaidBucket(KEYS[i])
+  -- A yearly member who has not started yet must not lose their seat.
+  if result[1] == 1 then redis.call("PERSIST", KEYS[i]) end
+  results[i - 2] = result
+end
 return results
 `;
 
