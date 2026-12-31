@@ -36,7 +36,7 @@ export const CodeActionButtons: React.FC<CodeActionButtonsProps> = ({
 
   const handleCopy = async () => {
     try {
-      await navigator.clipboard.writeText(content.trim());
+      await navigator.clipboard.writeText(content.trimEnd());
       setCopied(true);
       setTimeout(() => setCopied(false), 2000);
       if (variant === "sidebar") {

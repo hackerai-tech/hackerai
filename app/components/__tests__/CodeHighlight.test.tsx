@@ -193,6 +193,32 @@ describe("CodeHighlight", () => {
     expect(block).not.toHaveClass("overflow-hidden");
   });
 
+  it("copies a block with the indentation of its first line", async () => {
+    mockInlineCode = false;
+    const writeText = jest.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+    render(
+      <CodeHighlight
+        className="language-python"
+        node={{ type: "element", tagName: "code" } as any}
+      >
+        {"    def run(self):\n        return True\n"}
+      </CodeHighlight>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+
+    expect(
+      await screen.findByRole("button", { name: "Copied!" }),
+    ).toBeInTheDocument();
+    expect(writeText).toHaveBeenCalledWith(
+      "    def run(self):\n        return True",
+    );
+  });
+
   it("falls back to plain code for unmapped languages without invoking Shiki", () => {
     mockInlineCode = false;
     const code = "custom-dsl-token = 123";
