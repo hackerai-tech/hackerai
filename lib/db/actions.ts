@@ -55,7 +55,10 @@ import type { UsageModelSelection } from "@/convex/lib/usageModelSelection";
 import { v4 as uuidv4 } from "uuid";
 import { buildTodoContext } from "@/lib/chat/todo-context";
 import { AGENT_RESUME_PREAMBLE } from "@/lib/chat/summarization/prompts";
-import { buildUserMessageContext } from "@/lib/chat/summarization/user-message-context";
+import {
+  appendUserMessageContext,
+  buildUserMessageContext,
+} from "@/lib/chat/summarization/user-message-context";
 import { buildRuntimeContext } from "@/lib/chat/summarization/runtime-context";
 import { hasVisibleAssistantContent } from "@/lib/chat/abort-persistence";
 import {
@@ -63,6 +66,7 @@ import {
   type SavedHistoryMessage,
 } from "@/lib/chat/stopped-request-note";
 import {
+  isRetainedTailProjection,
   projectMessagesToTokenBudget,
   projectRetainedTailFromMessages,
   type RetainedTailMetadata,
@@ -1328,9 +1332,8 @@ export async function commitFreeAskRegenerateChain({
         expectedAssistantIds,
         replacementAssistantId,
         ...(supersededAssistantId !== undefined && { supersededAssistantId }),
-        // Same intent as the client regenerate path: the replaced answer
-        // must not survive in a summary of the conversation.
-        resetSummary: true,
+        // Let Convex invalidate or fall back only when a summary overlaps the
+        // replaced chain, preserving valid pre-cutoff summaries.
         ...(todos !== undefined && { todos }),
       },
     );
@@ -2218,11 +2221,11 @@ export async function getMessagesByChatId({
     // Only fetch existing messages if chat exists
     if (!isNewChat) {
       try {
-        // Fetch latest summary only if chat has a summary ID
-        const latestSummary =
-          !regenerate && chat?.latest_summary_id
-            ? await getLatestSummary({ chatId })
-            : null;
+        // Fetch latest summary when present (including regenerate, where valid
+        // pre-cutoff summaries are preserved unless they overlap the replaced turn).
+        const latestSummary = chat?.latest_summary_id
+          ? await getLatestSummary({ chatId })
+          : null;
 
         // Adaptive paginated backfill: keep page 1 at 24 messages for typical
         // chats, then ramp subsequent pages (64, 96) within bounded message,
@@ -2232,90 +2235,21 @@ export async function getMessagesByChatId({
         const MAX_HISTORY_MESSAGES = 400;
         const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 
-        // One budget for the complete history read, not a fresh budget per page.
-        const retryBudget = { used: 0 };
-        const messagePartsTokenCache = new WeakMap<
-          UIMessage["parts"],
-          number
-        >();
-        let cursor: string | null = null;
-        let pagesFetched = 0;
-        let totalFetchedBytes = 0;
-        let savedDesc: SavedHistoryMessage[] = [];
-        let fetchedDesc: UIMessage[] = [];
-        let truncatedFromLoop: UIMessage[] | null = null;
-        let fileTokensFromLoop: Record<Id<"files">, number> = {};
-        let emptyProjectionDiagnostics:
-          Record<string, number | string> | undefined;
-        const skipFileTokens = mode === "agent";
-
-        while (pagesFetched < MAX_PAGES) {
-          const remainingMessages = MAX_HISTORY_MESSAGES - savedDesc.length;
-          if (remainingMessages <= 0) break;
-          const desiredPageSize =
-            HISTORY_BACKFILL_PAGE_SIZES[
-              Math.min(pagesFetched, HISTORY_BACKFILL_PAGE_SIZES.length - 1)
-            ];
-          // Request up to remainingMessages + 1 so an exact cap-length chat
-          // observes EOF (isDone=true) while any older row proves truncation.
-          const numItems = Math.min(desiredPageSize, remainingMessages + 1);
-          const pageResult: {
-            page: SavedHistoryMessage[];
-            abliterationHistory?: AbliterationHistoryEntry[];
-            fileTokens?: Array<{
-              fileId: Id<"files">;
-              tokenSize: number;
-            }>;
-            isDone: boolean;
-            continueCursor: string | null;
-          } = await getMessagesPageForBackendWithRetry({
-            chatId,
-            userId,
-            paginationOpts: { numItems, cursor },
-            stopAtMessageId: latestSummary?.summary_up_to_message_id,
-            mode,
-            regenerate: !!regenerate,
-            newMessagesCount: newMessages.length,
-            retryBudget,
-          });
-          const {
-            page,
-            fileTokens: pageFileTokens = [],
-            isDone,
-            continueCursor: nextCursor,
-          } = pageResult;
-
-          const hitMessageCap = page.length > remainingMessages;
-          const pageForSaved = hitMessageCap
-            ? page.slice(0, remainingMessages)
-            : page;
-          totalFetchedBytes += utf8ByteLength(JSON.stringify(pageForSaved));
-
-          // Keep provenance outside model messages and token/summary projection.
-          // Regeneration may replace an answer, so it never inherits history.
-          if (!regenerate)
-            abliterationHistory.push(...(pageResult.abliterationHistory ?? []));
-          savedDesc = savedDesc.concat(pageForSaved);
-          const savedChrono = [...savedDesc].reverse();
-          fetchedDesc = noteStoppedRequests(
-            savedChrono,
-            !regenerate &&
-              appendNewClientMessages(savedChrono).length > savedChrono.length,
-          ).reverse();
-          pagesFetched++;
-
-          if (!skipFileTokens) {
-            for (const { fileId, tokenSize } of pageFileTokens) {
-              fileTokensFromLoop[fileId] = tokenSize;
-            }
-          }
-
-          const existingChrono = [...fetchedDesc].reverse();
+        const prepareChronologicalCandidate = (
+          savedMessagesDesc: UIMessage[],
+        ): {
+          candidate: UIMessage[];
+          strippedTrailingAssistantIds: Set<string>;
+        } => {
+          const existingChrono = [...savedMessagesDesc].reverse();
+          const strippedTrailingAssistantIds = new Set<string>();
           // The answer being replaced must not consume the regeneration budget
           // or hide the saved user turn when its deletion has not propagated.
           if (regenerate) {
-            while (existingChrono.at(-1)?.role === "assistant")
-              existingChrono.pop();
+            while (existingChrono.at(-1)?.role === "assistant") {
+              const popped = existingChrono.pop();
+              if (popped) strippedTrailingAssistantIds.add(popped.id);
+            }
           }
           // Budget and moderate the revision without writing it. Only use file
           // parts that survived the owned-file filter on the saved question.
@@ -2342,156 +2276,545 @@ export async function getMessagesByChatId({
               ],
             };
           }
-          const candidate = regenerate
-            ? mergeRestageableClientMessages(existingChrono)
-            : appendNewClientMessages(existingChrono);
+          return {
+            candidate: regenerate
+              ? mergeRestageableClientMessages(existingChrono)
+              : appendNewClientMessages(existingChrono),
+            strippedTrailingAssistantIds,
+          };
+        };
 
-          // Incrementally fetch file tokens only for new file IDs not yet cached
-          if (!skipFileTokens) {
-            const allFileIds = extractAllFileIdsFromMessages(candidate);
-            const uncachedIds = allFileIds.filter(
-              (id) => !(id in fileTokensFromLoop),
+        type HistoryWindowResult = {
+          fetchedDesc: UIMessage[];
+          truncatedFromLoop: UIMessage[] | null;
+          fileTokensFromLoop: Record<Id<"files">, number>;
+          pagesFetched: number;
+          emptyProjectionDiagnostics:
+            Record<string, number | string> | undefined;
+          historyTruncated: boolean;
+          abliterationHistory: AbliterationHistoryEntry[];
+          strippedTrailingAssistantIds: Set<string>;
+          lastCandidate: UIMessage[];
+          preSummarizationDroppedMessages: UIMessage[];
+          reachedEndOfChat: boolean;
+        };
+
+        const fetchHistoryWindow = async (
+          activeSummary: typeof latestSummary,
+        ): Promise<HistoryWindowResult> => {
+          // One budget for the complete history read, not a fresh budget per page.
+          const retryBudget = { used: 0 };
+          const messagePartsTokenCache = new WeakMap<
+            UIMessage["parts"],
+            number
+          >();
+          let cursor: string | null = null;
+          let pagesFetched = 0;
+          let totalFetchedBytes = 0;
+          let savedDesc: SavedHistoryMessage[] = [];
+          let fetchedDesc: UIMessage[] = [];
+          let truncatedFromLoop: UIMessage[] | null = null;
+          const fileTokensFromLoop: Record<Id<"files">, number> = {};
+          let emptyProjectionDiagnostics:
+            Record<string, number | string> | undefined;
+          let loopHistoryTruncated = false;
+          const loopAbliterationHistory: AbliterationHistoryEntry[] = [];
+          let strippedTrailingAssistantIds = new Set<string>();
+          let lastCandidate: UIMessage[] = [];
+          let preSummarizationDroppedMessages: UIMessage[] = [];
+          let reachedEndOfChat = false;
+          const skipFileTokens = mode === "agent";
+
+          while (pagesFetched < MAX_PAGES) {
+            const remainingMessages = MAX_HISTORY_MESSAGES - savedDesc.length;
+            if (remainingMessages <= 0) break;
+            const desiredPageSize =
+              HISTORY_BACKFILL_PAGE_SIZES[
+                Math.min(pagesFetched, HISTORY_BACKFILL_PAGE_SIZES.length - 1)
+              ];
+            // Request up to remainingMessages + 1 so an exact cap-length chat
+            // observes EOF (isDone=true) while any older row proves truncation.
+            const numItems = Math.min(desiredPageSize, remainingMessages + 1);
+            const pageResult: {
+              page: SavedHistoryMessage[];
+              abliterationHistory?: AbliterationHistoryEntry[];
+              fileTokens?: Array<{
+                fileId: Id<"files">;
+                tokenSize: number;
+              }>;
+              isDone: boolean;
+              continueCursor: string | null;
+            } = await getMessagesPageForBackendWithRetry({
+              chatId,
+              userId,
+              paginationOpts: { numItems, cursor },
+              stopAtMessageId: activeSummary?.summary_up_to_message_id,
+              mode,
+              regenerate: !!regenerate,
+              newMessagesCount: newMessages.length,
+              retryBudget,
+            });
+            const {
+              page,
+              fileTokens: pageFileTokens = [],
+              isDone,
+              continueCursor: nextCursor,
+            } = pageResult;
+
+            const hitMessageCap = page.length > remainingMessages;
+            const pageForSaved = hitMessageCap
+              ? page.slice(0, remainingMessages)
+              : page;
+            totalFetchedBytes += utf8ByteLength(JSON.stringify(pageForSaved));
+
+            // Keep provenance outside model messages and token/summary projection.
+            // Regeneration may replace an answer, so it never inherits history.
+            if (!regenerate)
+              loopAbliterationHistory.push(
+                ...(pageResult.abliterationHistory ?? []),
+              );
+            savedDesc = savedDesc.concat(pageForSaved);
+            const savedChrono = [...savedDesc].reverse();
+            fetchedDesc = noteStoppedRequests(
+              savedChrono,
+              !regenerate &&
+                appendNewClientMessages(savedChrono).length >
+                  savedChrono.length,
+            ).reverse();
+            pagesFetched++;
+
+            if (!skipFileTokens) {
+              for (const { fileId, tokenSize } of pageFileTokens) {
+                fileTokensFromLoop[fileId] = tokenSize;
+              }
+            }
+
+            const prepared = prepareChronologicalCandidate(fetchedDesc);
+            const candidate = prepared.candidate;
+            strippedTrailingAssistantIds =
+              prepared.strippedTrailingAssistantIds;
+            lastCandidate = candidate;
+
+            // Incrementally fetch file tokens only for new file IDs not yet cached
+            if (!skipFileTokens) {
+              const allFileIds = extractAllFileIdsFromMessages(candidate);
+              const uncachedIds = allFileIds.filter(
+                (id) => !(id in fileTokensFromLoop),
+              );
+              if (uncachedIds.length > 0) {
+                const newTokens = await getFileTokensByIds(uncachedIds, userId);
+                Object.assign(fileTokensFromLoop, newTokens);
+              }
+            }
+
+            const maxTokens = getAgentHistoryBudget(
+              subscription,
+              mode,
+              agentContextPolicy,
             );
-            if (uncachedIds.length > 0) {
-              const newTokens = await getFileTokensByIds(uncachedIds, userId);
-              Object.assign(fileTokensFromLoop, newTokens);
+            let truncatedMessages = truncateMessagesToTokenLimitCached(
+              candidate,
+              fileTokensFromLoop,
+              maxTokens,
+              messagePartsTokenCache,
+              skipFileTokens,
+              ({ budgetTokens, newestMessageTokens }) => {
+                const newest = candidate[candidate.length - 1];
+                const counts = { text: 0, tool: 0, file: 0, other: 0 };
+                // Stored parts are untyped; only fixed categories reach logs.
+                for (const part of newest.parts) {
+                  if (part.type === "text") counts.text++;
+                  else if (part.type === "file") counts.file++;
+                  else if (
+                    part.type === "dynamic-tool" ||
+                    (typeof part.type === "string" &&
+                      part.type.startsWith("tool-"))
+                  )
+                    counts.tool++;
+                  else counts.other++;
+                }
+                const role = newest.role;
+                emptyProjectionDiagnostics = {
+                  projection_budget_tokens: budgetTokens,
+                  projection_blocked_message_tokens: newestMessageTokens,
+                  projection_blocked_message_role:
+                    role === "user" || role === "assistant" || role === "system"
+                      ? role
+                      : "other",
+                  projection_blocked_message_part_count: newest.parts.length,
+                  projection_blocked_text_part_count: counts.text,
+                  projection_blocked_tool_part_count: counts.tool,
+                  projection_blocked_file_part_count: counts.file,
+                  projection_blocked_other_part_count: counts.other,
+                };
+              },
+            );
+
+            let hitBudget = truncatedMessages.length < candidate.length;
+            let usedBoundedTailRecovery = false;
+            if (
+              truncatedMessages.length === 0 &&
+              mode === "agent" &&
+              !regenerate &&
+              !activeSummary &&
+              candidate.at(-1)?.role === "assistant"
+            ) {
+              const userContext = buildUserMessageContext(candidate);
+              if (userContext) {
+                const notice: UIMessage = {
+                  id: uuidv4(),
+                  role: "user",
+                  parts: [
+                    {
+                      type: "text",
+                      text:
+                        "<context_summary>\nOnly a bounded tail of saved history is included. Earlier instructions and operation outcomes may be missing. Retrieve the original conversation or saved transcript before resolving missing scope or permissions, or repeating an operation whose outcome is not retained.\n</context_summary>" +
+                        userContext +
+                        buildRuntimeContext(candidate) +
+                        buildTodoContext(chat?.todos ?? []),
+                    },
+                  ],
+                };
+                const noticeTokens = countMessagesTokens([notice]);
+                // Repair before counting: interrupted-tool error parts can be
+                // larger than their stored incomplete representation.
+                const projectable = candidate.map((message) =>
+                  message.role === "assistant"
+                    ? {
+                        ...message,
+                        parts: fixIncompleteMessageParts(message.parts),
+                      }
+                    : message,
+                );
+                const tail = projectMessagesToTokenBudget(projectable, {
+                  budgetTokens: maxTokens - noticeTokens,
+                  fileTokens: fileTokensFromLoop,
+                  preserveStepStarts: true,
+                });
+                if (hasVisibleAssistantContent(tail)) {
+                  truncatedMessages = [notice, ...tail];
+                  usedBoundedTailRecovery = true;
+                  try {
+                    console.info(
+                      JSON.stringify({
+                        level: "info",
+                        event: "chat_history_projection_bounded_tail",
+                        service: "chat-handler",
+                        timestamp: new Date().toISOString(),
+                        chat_id: chatId,
+                        user_id: userId,
+                        mode,
+                        pages_fetched: pagesFetched,
+                        projected_messages_count: truncatedMessages.length,
+                        projection_notice_tokens: noticeTokens,
+                        ...emptyProjectionDiagnostics,
+                      }),
+                    );
+                  } catch {
+                    // Optional diagnostics cannot discard usable context.
+                  }
+                }
+              } else {
+                // An assistant-only page cannot establish user scope. Keep
+                // backfilling within the existing page cap before giving up.
+                hitBudget = false;
+              }
+            }
+            const reachedMessageCap =
+              hitMessageCap || savedDesc.length >= MAX_HISTORY_MESSAGES;
+            const hitByteCap = totalFetchedBytes >= MAX_HISTORY_BYTES;
+            const reachedLimit =
+              isDone ||
+              reachedMessageCap ||
+              hitByteCap ||
+              pagesFetched >= MAX_PAGES;
+
+            if (hitBudget || reachedLimit) {
+              if (hitBudget || hitMessageCap || !isDone)
+                loopHistoryTruncated = true;
+              if (
+                hitBudget &&
+                !usedBoundedTailRecovery &&
+                truncatedMessages.length > 0 &&
+                candidate.length > truncatedMessages.length
+              ) {
+                preSummarizationDroppedMessages = candidate.slice(
+                  0,
+                  candidate.length - truncatedMessages.length,
+                );
+              }
+              reachedEndOfChat = isDone && !hitMessageCap;
+              truncatedFromLoop = truncatedMessages;
+              break;
+            }
+
+            cursor = nextCursor || null;
+            if (!cursor) {
+              // No more pages
+              if (!isDone) loopHistoryTruncated = true;
+              reachedEndOfChat = isDone;
+              truncatedFromLoop = truncatedMessages;
+              break;
             }
           }
 
+          return {
+            fetchedDesc,
+            truncatedFromLoop,
+            fileTokensFromLoop,
+            pagesFetched,
+            emptyProjectionDiagnostics,
+            historyTruncated: loopHistoryTruncated,
+            abliterationHistory: loopAbliterationHistory,
+            strippedTrailingAssistantIds,
+            lastCandidate,
+            preSummarizationDroppedMessages,
+            reachedEndOfChat,
+          };
+        };
+
+        const summaryTouchesReplacedTurn = (
+          summary: NonNullable<typeof latestSummary>,
+          window: HistoryWindowResult,
+        ): boolean => {
+          const summaryUpToId = summary.summary_up_to_message_id;
+          const retainedStartId = summary.retained_tail?.start_message_id;
+          if (
+            deferredAskEdit &&
+            (summaryUpToId === deferredAskEdit.messageId ||
+              retainedStartId === deferredAskEdit.messageId)
+          ) {
+            return true;
+          }
+          if (!regenerate) return false;
+          if (
+            window.strippedTrailingAssistantIds.has(summaryUpToId) ||
+            (retainedStartId != null &&
+              window.strippedTrailingAssistantIds.has(retainedStartId))
+          ) {
+            return true;
+          }
+          const savedChrono = [...window.fetchedDesc].reverse();
+          if (
+            window.reachedEndOfChat &&
+            !savedChrono.some((m) => m.id === summaryUpToId)
+          ) {
+            return true;
+          }
+          if (window.lastCandidate.length === 0) {
+            return true;
+          }
+          return false;
+        };
+
+        let activeSummary = latestSummary;
+        let historyWindow = await fetchHistoryWindow(activeSummary);
+        if (
+          activeSummary &&
+          summaryTouchesReplacedTurn(activeSummary, historyWindow)
+        ) {
+          activeSummary = null;
+          historyWindow = await fetchHistoryWindow(null);
+        }
+
+        const buildSummaryProjection = (
+          summary: NonNullable<typeof latestSummary>,
+          window: HistoryWindowResult,
+        ) => {
+          const summaryUpToId = summary.summary_up_to_message_id;
+          const availableChrono = prepareChronologicalCandidate(
+            window.fetchedDesc,
+          ).candidate;
+
+          // Create summary message, prepending resume preamble for agent modes
+          const summaryPrefix =
+            mode && isAgentMode(mode) ? AGENT_RESUME_PREAMBLE : "";
+          let summaryBodyText = summary.summary_text;
+          const buildSummaryUiMessage = (text: string): UIMessage => ({
+            id: uuidv4(),
+            role: "user",
+            parts: [
+              {
+                type: "text",
+                text: `${summaryPrefix}<context_summary>\n${text}\n</context_summary>${buildTodoContext(chat?.todos ?? [])}`,
+              },
+            ],
+          });
+          let summaryMessage = buildSummaryUiMessage(summaryBodyText);
+          // Refresh any `<preserved_user_message>` quotes against the edited
+          // or regenerated history so obsolete text from an edited question
+          // cannot survive as an authoritative quote beside the edited turn.
+          if (
+            (regenerate || deferredAskEdit) &&
+            summaryBodyText.includes("<preserved_user_message>")
+          ) {
+            const refreshedQuotes = buildUserMessageContext([
+              summaryMessage,
+              ...availableChrono,
+            ]);
+            summaryBodyText = appendUserMessageContext(
+              summaryBodyText,
+              refreshedQuotes,
+            );
+            summaryMessage = buildSummaryUiMessage(summaryBodyText);
+          }
+
+          // Re-truncate real messages to leave room for the summary message
           const maxTokens = getAgentHistoryBudget(
             subscription,
             mode,
             agentContextPolicy,
           );
-          let truncatedMessages = truncateMessagesToTokenLimitCached(
-            candidate,
-            fileTokensFromLoop,
-            maxTokens,
-            messagePartsTokenCache,
-            skipFileTokens,
-            ({ budgetTokens, newestMessageTokens }) => {
-              const newest = candidate[candidate.length - 1];
-              const counts = { text: 0, tool: 0, file: 0, other: 0 };
-              // Stored parts are untyped; only fixed categories reach logs.
-              for (const part of newest.parts) {
-                if (part.type === "text") counts.text++;
-                else if (part.type === "file") counts.file++;
-                else if (
-                  part.type === "dynamic-tool" ||
-                  (typeof part.type === "string" &&
-                    part.type.startsWith("tool-"))
-                )
-                  counts.tool++;
-                else counts.other++;
-              }
-              const role = newest.role;
-              emptyProjectionDiagnostics = {
-                projection_budget_tokens: budgetTokens,
-                projection_blocked_message_tokens: newestMessageTokens,
-                projection_blocked_message_role:
-                  role === "user" || role === "assistant" || role === "system"
-                    ? role
-                    : "other",
-                projection_blocked_message_part_count: newest.parts.length,
-                projection_blocked_text_part_count: counts.text,
-                projection_blocked_tool_part_count: counts.tool,
-                projection_blocked_file_part_count: counts.file,
-                projection_blocked_other_part_count: counts.other,
-              };
-            },
+          const summaryTokens = countMessagesTokens(
+            [summaryMessage],
+            window.fileTokensFromLoop,
           );
+          const budgetForMessages = maxTokens - summaryTokens;
+          const retainedTail = summary.retained_tail as
+            RetainedTailMetadata | undefined;
+          let truncatedAfterCutoff: UIMessage[] = [];
+          let droppedAfterCutoff: UIMessage[] = [];
 
-          let hitBudget = truncatedMessages.length < candidate.length;
-          if (
-            truncatedMessages.length === 0 &&
-            mode === "agent" &&
-            !regenerate &&
-            !latestSummary &&
-            candidate.at(-1)?.role === "assistant"
-          ) {
-            const userContext = buildUserMessageContext(candidate);
-            if (userContext) {
-              const notice: UIMessage = {
-                id: uuidv4(),
-                role: "user",
-                parts: [
-                  {
-                    type: "text",
-                    text:
-                      "<context_summary>\nOnly a bounded tail of saved history is included. Earlier instructions and operation outcomes may be missing. Retrieve the original conversation or saved transcript before resolving missing scope or permissions, or repeating an operation whose outcome is not retained.\n</context_summary>" +
-                      userContext +
-                      buildRuntimeContext(candidate) +
-                      buildTodoContext(chat?.todos ?? []),
-                  },
-                ],
-              };
-              const noticeTokens = countMessagesTokens([notice]);
-              // Repair before counting: interrupted-tool error parts can be
-              // larger than their stored incomplete representation.
-              const projectable = candidate.map((message) =>
-                message.role === "assistant"
-                  ? {
-                      ...message,
-                      parts: fixIncompleteMessageParts(message.parts),
-                    }
-                  : message,
-              );
-              const tail = projectMessagesToTokenBudget(projectable, {
-                budgetTokens: maxTokens - noticeTokens,
-                fileTokens: fileTokensFromLoop,
+          if (budgetForMessages > 0 && retainedTail) {
+            truncatedAfterCutoff = projectRetainedTailFromMessages(
+              availableChrono,
+              retainedTail,
+              {
+                budgetTokens: budgetForMessages,
+                fileTokens: window.fileTokensFromLoop,
                 preserveStepStarts: true,
-              });
-              if (hasVisibleAssistantContent(tail)) {
-                truncatedMessages = [notice, ...tail];
-                try {
-                  console.info(
-                    JSON.stringify({
-                      level: "info",
-                      event: "chat_history_projection_bounded_tail",
-                      service: "chat-handler",
-                      timestamp: new Date().toISOString(),
-                      chat_id: chatId,
-                      user_id: userId,
-                      mode,
-                      pages_fetched: pagesFetched,
-                      projected_messages_count: truncatedMessages.length,
-                      projection_notice_tokens: noticeTokens,
-                      ...emptyProjectionDiagnostics,
-                    }),
-                  );
-                } catch {
-                  // Optional diagnostics cannot discard usable context.
-                }
+              },
+            );
+
+            let projectedSource: UIMessage[] = [];
+            if (truncatedAfterCutoff.length > 0) {
+              const startIndex = availableChrono.findIndex(
+                (m) => m.id === retainedTail.start_message_id,
+              );
+              if (startIndex >= 0) {
+                const firstMessage = availableChrono[startIndex];
+                const startPartIndex = Math.max(
+                  0,
+                  Math.min(
+                    retainedTail.start_part_index,
+                    firstMessage.parts.length,
+                  ),
+                );
+                projectedSource = [
+                  {
+                    ...firstMessage,
+                    parts: firstMessage.parts.slice(startPartIndex),
+                  },
+                  ...availableChrono.slice(startIndex + 1),
+                ].filter((m) => m.parts.length > 0);
               }
             } else {
-              // An assistant-only page cannot establish user scope. Keep
-              // backfilling within the existing page cap before giving up.
-              hitBudget = false;
+              const cutoffIndex = availableChrono.findIndex(
+                (m) => m.id === summaryUpToId,
+              );
+              const messagesAfterCutoff =
+                cutoffIndex >= 0
+                  ? availableChrono.slice(cutoffIndex + 1)
+                  : availableChrono;
+              projectedSource = messagesAfterCutoff;
+              truncatedAfterCutoff = projectMessagesToTokenBudget(
+                messagesAfterCutoff,
+                {
+                  budgetTokens: budgetForMessages,
+                  fileTokens: window.fileTokensFromLoop,
+                  preserveStepStarts: true,
+                },
+              );
+            }
+
+            if (truncatedAfterCutoff.length > 0 && projectedSource.length > 0) {
+              const firstKeptId = truncatedAfterCutoff[0].id;
+              const firstKeptIdx = projectedSource.findIndex(
+                (m) => m.id === firstKeptId,
+              );
+              if (firstKeptIdx > 0) {
+                droppedAfterCutoff = projectedSource.slice(0, firstKeptIdx);
+              }
+              const fullFirstKept =
+                firstKeptIdx >= 0 ? projectedSource[firstKeptIdx] : undefined;
+              const firstKeptShortened =
+                fullFirstKept !== undefined &&
+                (isRetainedTailProjection(truncatedAfterCutoff[0]) ||
+                  fullFirstKept.parts.length >
+                    truncatedAfterCutoff[0].parts.length);
+              if (firstKeptShortened) {
+                // Include the full source copy of a partially projected or
+                // text-shortened head message so startup compaction sees it.
+                droppedAfterCutoff = [...droppedAfterCutoff, fullFirstKept];
+              }
+            }
+          } else if (budgetForMessages > 0) {
+            // Legacy summaries only have a whole-message cutoff.
+            const cutoffIndex = availableChrono.findIndex(
+              (m) => m.id === summaryUpToId,
+            );
+            const messagesAfterCutoff =
+              cutoffIndex >= 0
+                ? availableChrono.slice(cutoffIndex + 1)
+                : availableChrono;
+            truncatedAfterCutoff = truncateMessagesToTokenLimit(
+              messagesAfterCutoff,
+              window.fileTokensFromLoop,
+              budgetForMessages,
+            );
+            if (
+              truncatedAfterCutoff.length > 0 &&
+              messagesAfterCutoff.length > truncatedAfterCutoff.length
+            ) {
+              droppedAfterCutoff = messagesAfterCutoff.slice(
+                0,
+                messagesAfterCutoff.length - truncatedAfterCutoff.length,
+              );
             }
           }
-          const reachedMessageCap =
-            hitMessageCap || savedDesc.length >= MAX_HISTORY_MESSAGES;
-          const hitByteCap = totalFetchedBytes >= MAX_HISTORY_BYTES;
-          const reachedLimit =
-            isDone ||
-            reachedMessageCap ||
-            hitByteCap ||
-            pagesFetched >= MAX_PAGES;
 
-          if (hitBudget || reachedLimit) {
-            if (hitBudget || hitMessageCap || !isDone) historyTruncated = true;
-            truncatedFromLoop = truncatedMessages;
-            break;
-          }
+          return {
+            summaryMessage,
+            truncatedAfterCutoff,
+            droppedAfterCutoff,
+          };
+        };
 
-          cursor = nextCursor || null;
-          if (!cursor) {
-            // No more pages
-            if (!isDone) historyTruncated = true;
-            truncatedFromLoop = truncatedMessages;
-            break;
-          }
+        let summaryProjection =
+          activeSummary && historyWindow.truncatedFromLoop
+            ? buildSummaryProjection(activeSummary, historyWindow)
+            : null;
+        const latestSavedUserId = [...historyWindow.lastCandidate]
+          .reverse()
+          .find((m) => m.role === "user")?.id;
+        if (
+          summaryProjection &&
+          regenerate &&
+          ((latestSavedUserId &&
+            !summaryProjection.truncatedAfterCutoff.some(
+              (m) => m.id === latestSavedUserId,
+            )) ||
+            (shouldMergeClientMessagesForRegenerate &&
+              !summaryProjection.truncatedAfterCutoff.some(
+                (m) => m.role === "user",
+              )))
+        ) {
+          // During regeneration, never drop the latest saved user question (or
+          // its restageable local attachments) behind a summary cutoff or budget.
+          activeSummary = null;
+          summaryProjection = null;
+          historyWindow = await fetchHistoryWindow(null);
         }
+
+        const {
+          fetchedDesc,
+          fileTokensFromLoop,
+          pagesFetched,
+          emptyProjectionDiagnostics,
+        } = historyWindow;
+        let truncatedFromLoop = historyWindow.truncatedFromLoop;
+        historyTruncated = historyWindow.historyTruncated;
+        abliterationHistory.push(...historyWindow.abliterationHistory);
 
         const projectedMessageCountBeforeRegenerate =
           truncatedFromLoop?.length ?? 0;
@@ -2521,95 +2844,21 @@ export async function getMessagesByChatId({
           const savedHistory = includeUnprojectedSavedMessages
             ? { unprojectedSavedMessages: [...fetchedDesc].reverse() }
             : {};
-          // Apply summary if it exists, except during regeneration where the
-          // deleted assistant response must not leak back into the new run.
-          if (latestSummary && !regenerate) {
-            const summaryUpToId = latestSummary.summary_up_to_message_id;
-            const availableChrono = appendNewClientMessages(
-              [...fetchedDesc].reverse(),
-            );
-
-            // Create summary message, prepending resume preamble for agent modes
-            const summaryPrefix =
-              mode && isAgentMode(mode) ? AGENT_RESUME_PREAMBLE : "";
-            const summaryMessage: UIMessage = {
-              id: uuidv4(),
-              role: "user",
-              parts: [
-                {
-                  type: "text",
-                  text: `${summaryPrefix}<context_summary>\n${latestSummary.summary_text}\n</context_summary>${buildTodoContext(chat?.todos ?? [])}`,
-                },
-              ],
-            };
-
-            // Re-truncate real messages to leave room for the summary message
-            const maxTokens = getAgentHistoryBudget(
-              subscription,
-              mode,
-              agentContextPolicy,
-            );
-            const summaryTokens = countMessagesTokens(
-              [summaryMessage],
-              fileTokensFromLoop,
-            );
-            const budgetForMessages = maxTokens - summaryTokens;
-            const retainedTail = latestSummary.retained_tail as
-              RetainedTailMetadata | undefined;
-            let truncatedAfterCutoff: UIMessage[] = [];
-
-            if (budgetForMessages > 0 && retainedTail) {
-              truncatedAfterCutoff = projectRetainedTailFromMessages(
-                availableChrono,
-                retainedTail,
-                {
-                  budgetTokens: budgetForMessages,
-                  fileTokens: fileTokensFromLoop,
-                  preserveStepStarts: true,
-                },
-              );
-
-              if (truncatedAfterCutoff.length === 0) {
-                const cutoffIndex = availableChrono.findIndex(
-                  (m) => m.id === summaryUpToId,
-                );
-                const messagesAfterCutoff =
-                  cutoffIndex >= 0
-                    ? availableChrono.slice(cutoffIndex + 1)
-                    : availableChrono;
-                truncatedAfterCutoff = projectMessagesToTokenBudget(
-                  messagesAfterCutoff,
-                  {
-                    budgetTokens: budgetForMessages,
-                    fileTokens: fileTokensFromLoop,
-                    preserveStepStarts: true,
-                  },
-                );
-              }
-            } else if (budgetForMessages > 0) {
-              // Legacy summaries only have a whole-message cutoff.
-              const cutoffIndex = truncatedFromLoop.findIndex(
-                (m) => m.id === summaryUpToId,
-              );
-              const messagesAfterCutoff =
-                cutoffIndex >= 0
-                  ? truncatedFromLoop.slice(cutoffIndex + 1)
-                  : truncatedFromLoop;
-              truncatedAfterCutoff = truncateMessagesToTokenLimit(
-                messagesAfterCutoff,
-                fileTokensFromLoop,
-                budgetForMessages,
-              );
-            }
-
+          if (activeSummary && summaryProjection) {
             const truncatedWithSummary: UIMessage[] = [
-              summaryMessage,
-              ...truncatedAfterCutoff,
+              summaryProjection.summaryMessage,
+              ...summaryProjection.truncatedAfterCutoff,
             ];
 
             return {
               truncatedMessages: truncatedWithSummary,
               historyTruncated: true,
+              ...(summaryProjection.droppedAfterCutoff.length > 0
+                ? {
+                    preSummarizationDroppedMessages:
+                      summaryProjection.droppedAfterCutoff,
+                  }
+                : {}),
               ...savedHistory,
               chat,
               isNewChat,
@@ -2662,6 +2911,12 @@ export async function getMessagesByChatId({
           return {
             truncatedMessages: truncatedFromLoop,
             historyTruncated,
+            ...(historyWindow.preSummarizationDroppedMessages.length > 0
+              ? {
+                  preSummarizationDroppedMessages:
+                    historyWindow.preSummarizationDroppedMessages,
+                }
+              : {}),
             ...savedHistory,
             chat,
             isNewChat,
@@ -2794,10 +3049,19 @@ export async function getMessagesByChatId({
     );
   }
 
+  const preSummarizationDroppedMessages =
+    truncatedMessages.length > 0 &&
+    truncatedMessages.length < allMessages.length
+      ? allMessages.slice(0, allMessages.length - truncatedMessages.length)
+      : undefined;
+
   return {
     truncatedMessages,
     historyTruncated:
       historyTruncated || truncatedMessages.length < allMessages.length,
+    ...(preSummarizationDroppedMessages?.length
+      ? { preSummarizationDroppedMessages }
+      : {}),
     chat,
     isNewChat,
     fileTokens,
