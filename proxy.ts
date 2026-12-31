@@ -37,6 +37,7 @@ const AUTHKIT_BYPASS_PATHS = new Set([
   "/api/email/unsubscribe",
   "/api/desktop/authorized-operation",
   "/api/extra-usage/webhook",
+  "/api/team/extra-usage/webhook",
   "/api/fraud/webhook",
   "/api/subscription/webhook",
   "/api/influencers/webhook",
