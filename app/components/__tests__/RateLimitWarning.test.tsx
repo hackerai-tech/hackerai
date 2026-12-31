@@ -12,8 +12,9 @@ jest.mock("../BlockedChatBillingRecovery", () => ({
 }));
 import "@testing-library/jest-dom";
 import { describe, expect, it, jest, beforeEach } from "@jest/globals";
-import { render, screen } from "@testing-library/react";
+import { act, render, screen } from "@testing-library/react";
 import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
+import { createMonthlyUsageProgressStore } from "@/lib/chat/monthly-usage-progress";
 import { setMockQueryResult } from "@/__mocks__/convex-react";
 
 const monthlyWarning = {
@@ -81,6 +82,47 @@ describe("RateLimitWarning", () => {
       expect(captureUpgradeCtaImpression).not.toHaveBeenCalled();
     },
   );
+
+  it("shows the latest Agent usage for the warning the chat tracks", () => {
+    const store = createMonthlyUsageProgressStore();
+    const warning = {
+      ...monthlyWarning,
+      usedDollars: 50.38,
+      remainingPercent: 16,
+    };
+    store.track(warning);
+    const { rerender } = render(
+      <RateLimitWarning
+        data={warning}
+        onDismiss={jest.fn()}
+        monthlyUsageProgress={store}
+      />,
+    );
+    expect(screen.getByText(/used \$50\.38 of \$60\.00 \(84%\)/)).toBeVisible();
+
+    act(() =>
+      store.apply({
+        resetTime: warning.resetTime.toISOString(),
+        limitDollars: 60,
+        usedDollars: 51.4,
+        remainingPercent: 14,
+      }),
+    );
+    expect(screen.getByText(/used \$51\.40 of \$60\.00 \(86%\)/)).toBeVisible();
+    expect(captureAddCreditCtaImpression).toHaveBeenCalledTimes(1);
+    expect(captureUpgradeCtaImpression).toHaveBeenCalledTimes(1);
+
+    // A warning the chat has not tracked keeps its own amount.
+    const next = { ...warning, usedDollars: 54, remainingPercent: 10 };
+    rerender(
+      <RateLimitWarning
+        data={next}
+        onDismiss={jest.fn()}
+        monthlyUsageProgress={store}
+      />,
+    );
+    expect(screen.getByText(/used \$54\.00 of \$60\.00 \(90%\)/)).toBeVisible();
+  });
 
   it("waits for the wallet query without flashing a purchase CTA", () => {
     setMockQueryResult(undefined);

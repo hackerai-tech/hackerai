@@ -1,6 +1,6 @@
 import { BlockedChatBillingRecovery } from "./BlockedChatBillingRecovery";
 import { X } from "lucide-react";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useQuery } from "convex/react";
 import { api } from "@/convex/_generated/api";
 import { Button } from "@/components/ui/button";
@@ -11,6 +11,7 @@ import type { ChatMode, SubscriptionTier } from "@/types";
 import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import type { LimitCapReason } from "@/lib/limit-pressure";
 import type { AgentRunSpendCapBasis } from "@/lib/chat/agent-run-spend-cap";
+import type { MonthlyUsageProgressStore } from "@/lib/chat/monthly-usage-progress";
 import {
   SPENDING_LIMIT_EXPLANATION,
   getExtraUsageLimitCta,
@@ -87,6 +88,8 @@ interface RateLimitWarningProps {
   onDismiss: () => void;
   compact?: boolean;
 }
+
+const subscribeToNothing = () => () => {};
 
 const formatTimeUntil = (resetTime: Date): string => {
   const now = new Date();
@@ -288,19 +291,30 @@ const getUpgradeCtaText = (
 
 const WARNING_STYLES = "bg-input-chat border-black/8 dark:border-border";
 
-export const RateLimitWarning = (props: RateLimitWarningProps) => {
+export const RateLimitWarning = ({
+  monthlyUsageProgress,
+  ...props
+}: RateLimitWarningProps & {
+  /** The chat's latest amount for this warning while an Agent runs. */
+  monthlyUsageProgress?: MonthlyUsageProgressStore;
+}) => {
+  const data = useSyncExternalStore(
+    monthlyUsageProgress?.subscribe ?? subscribeToNothing,
+    () => monthlyUsageProgress?.resolve(props.data) ?? props.data,
+    () => props.data,
+  );
   // Billing recovery needs billing; without it, show the limit notice itself.
   const billingEnabled = useBillingEnabled();
   const isBlocked =
     billingEnabled &&
-    props.data.warningType === "token-bucket" &&
-    props.data.remainingPercent === 0;
+    data.warningType === "token-bucket" &&
+    data.remainingPercent === 0;
   return isBlocked ? (
     <BlockedChatBillingRecovery>
-      <RateLimitWarningContent {...props} />
+      <RateLimitWarningContent {...props} data={data} />
     </BlockedChatBillingRecovery>
   ) : (
-    <RateLimitWarningContent {...props} />
+    <RateLimitWarningContent {...props} data={data} />
   );
 };
 

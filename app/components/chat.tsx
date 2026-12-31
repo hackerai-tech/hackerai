@@ -199,6 +199,10 @@ import {
 } from "@/lib/utils/computer-sidebar-tab-cache";
 import { useMarkSidebarTaskVisited } from "@/app/hooks/useMarkSidebarTaskVisited";
 import { parseRateLimitWarning } from "@/lib/utils/parse-rate-limit-warning";
+import {
+  MONTHLY_USAGE_PROGRESS_PART_TYPE,
+  createMonthlyUsageProgressStore,
+} from "@/lib/chat/monthly-usage-progress";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { finalizeNewChatRoute, getRouteChatIdFromPathname } from "./chat-route";
 import { ChatPerformanceTracker } from "@/lib/analytics/chat-performance";
@@ -767,6 +771,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   );
   const { uploadStatus, summarizationStatus, rateLimitWarning } =
     streamingState;
+  // Outside React state so a usage update re-renders only the warning.
+  const [monthlyUsageProgress] = useState(createMonthlyUsageProgressStore);
 
   const {
     chatMode,
@@ -1618,6 +1624,11 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
       // A context snapshot replaces itself in its response's parts. It is
       // display diagnostics, neither Agent progress nor shared stream data.
       if (dataPart.type === CONTEXT_USAGE_PART_TYPE) return;
+      // Updates the amount in a shown warning only; see the store.
+      if (dataPart.type === MONTHLY_USAGE_PROGRESS_PART_TYPE) {
+        monthlyUsageProgress.apply(dataPart.data);
+        return;
+      }
       agentLongHasVisibleProgressRef.current = true;
       if (shouldAppendToSharedDataStream(dataPart.type)) {
         appendDataPart({ ...dataPart, __chatId: chatId });
@@ -1690,6 +1701,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
             hasUserDismissed: hasUserDismissedWarningRef.current,
           });
           if (parsed) {
+            monthlyUsageProgress.track(parsed);
             dispatchStreaming({
               type: "SET_RATE_LIMIT_WARNING",
               payload: parsed,
@@ -2566,7 +2578,8 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
     clearDataStream();
     setIsAutoResuming(false);
     dispatchStreaming({ type: "RESET_ON_CHAT_CHANGE" });
-  }, [chatId, clearDataStream, setIsAutoResuming]);
+    monthlyUsageProgress.track(null);
+  }, [chatId, clearDataStream, monthlyUsageProgress, setIsAutoResuming]);
 
   useEffect(() => {
     return () => {
@@ -3705,8 +3718,9 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
   // Rate limit warning dismiss handler
   const handleDismissRateLimitWarning = useCallback(() => {
     dispatchStreaming({ type: "SET_RATE_LIMIT_WARNING", payload: null });
+    monthlyUsageProgress.track(null);
     setHasUserDismissedRateLimitWarning(true);
-  }, [setHasUserDismissedRateLimitWarning]);
+  }, [monthlyUsageProgress, setHasUserDismissedRateLimitWarning]);
 
   // Branch chat handler
   const branchChatMutation = useMutation(api.messages.branchChat);
@@ -4363,6 +4377,7 @@ const ChatContent = ({ autoResume }: { autoResume: boolean }) => {
                       rateLimitWarning ? rateLimitWarning : undefined
                     }
                     onDismissRateLimitWarning={handleDismissRateLimitWarning}
+                    monthlyUsageProgress={monthlyUsageProgress}
                     storedApprovalRequest={storedAgentApprovalRequest}
                     pendingUserWait={pendingUserWait}
                     pendingGoalQuestions={

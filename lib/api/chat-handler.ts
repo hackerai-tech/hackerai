@@ -1457,6 +1457,7 @@ export const createChatHandler = () => {
                   subscription,
                   {
                     extraUsageConfig,
+                    monthlyUsageProgress: isAgentMode(mode),
                   },
                 )
               : null;
