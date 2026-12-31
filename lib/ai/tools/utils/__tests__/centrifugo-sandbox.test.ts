@@ -9796,7 +9796,7 @@ describe("CentrifugoSandbox", () => {
       expect(mockSubscriptions).toHaveLength(2);
     });
 
-    it("marks a write as unconfirmed only once it was sent and never answered", async () => {
+    it("marks a file change as unconfirmed only once it was sent and never answered", async () => {
       const sandbox = createDesktopSandbox();
       const failureOf = (request: Promise<unknown>) =>
         request.then(
@@ -9808,21 +9808,29 @@ describe("CentrifugoSandbox", () => {
       await jest.advanceTimersByTimeAsync(130_000);
       expect(await neverSent).toMatchObject({ changeUnconfirmed: false });
 
-      const unanswered = failureOf(sandbox.files.write("C:\\repo\\a.txt", "a"));
-      await jest.advanceTimersByTimeAsync(0);
-      mockSubscriptions[1].emit("subscribed");
-      await jest.advanceTimersByTimeAsync(130_000);
-      expect(mockSubscriptions[1].publish).toHaveBeenCalledTimes(1);
-      expect(await unanswered).toMatchObject({ changeUnconfirmed: true });
+      for (const change of ["write", "append", "remove"] as const) {
+        const unanswered = failureOf(
+          change === "remove"
+            ? sandbox.files.remove("C:\\repo\\a.txt")
+            : sandbox.files[change]("C:\\repo\\a.txt", "a"),
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        const subscription = mockSubscriptions.at(-1)!;
+        subscription.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(130_000);
+        expect(subscription.publish).toHaveBeenCalledTimes(1);
+        expect(await unanswered).toMatchObject({ changeUnconfirmed: true });
+      }
 
       // Reading changes nothing, so it is always safe to repeat.
       const unansweredRead = failureOf(
         sandbox.files.readText("C:\\repo\\a.txt"),
       );
       await jest.advanceTimersByTimeAsync(0);
-      mockSubscriptions[2].emit("subscribed");
+      const readSubscription = mockSubscriptions.at(-1)!;
+      readSubscription.emit("subscribed");
       await jest.advanceTimersByTimeAsync(130_000);
-      expect(mockSubscriptions[2].publish).toHaveBeenCalledTimes(1);
+      expect(readSubscription.publish).toHaveBeenCalledTimes(1);
       expect(await unansweredRead).toMatchObject({ changeUnconfirmed: false });
     });
 

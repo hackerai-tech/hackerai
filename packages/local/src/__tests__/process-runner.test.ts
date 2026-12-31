@@ -196,6 +196,7 @@ describe("ProcessRunner", () => {
     for (let index = 0; index < 132; index++) proc.__data(burst);
     resume();
 
+    expect(sends.length).toBeGreaterThan(256);
     expect(bytes).toBeGreaterThan(RELAY_QUEUE_MAX_BYTES * 0.9);
     expect(bytes).toBeLessThan(RELAY_QUEUE_MAX_BYTES);
     const results = await Promise.allSettled(sends);

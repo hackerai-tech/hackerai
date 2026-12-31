@@ -552,48 +552,68 @@ describe("dedicated file_write executor", () => {
     expect(commandRun).not.toHaveBeenCalled();
   });
 
-  test("asks for a read before repeating an append whose reply was lost", async () => {
-    const { sandbox } = makeNativeDesktopSandbox();
-    const lostReply = new LocalFileRequestError(
-      "timeout",
-      "Desktop file request timed out after 120000ms",
-    );
-    lostReply.changeUnconfirmed = true;
-    sandbox.files.append.mockRejectedValue(lostReply);
-    sandbox.files.write.mockRejectedValue(lostReply);
-    const input = {
-      action: "append",
-      path: "C:\\repo\\output.txt",
-      text: "one more line",
-    };
-    const output = await runTool(createFileWrite(makeContext(sandbox)), input);
-    expect(output).toEqual({
-      error: expect.stringContaining("Read it before you try again"),
-      executionOutcome: "unknown",
-    });
-    // An automatic continuation could append the same line a second time.
-    expect(
-      prepareAgentFinishContinuation(
-        [
-          {
-            id: "answer",
-            role: "assistant",
-            parts: [
-              {
-                type: "tool-file_write",
-                toolCallId: "call-1",
-                state: "output-available",
-                input,
-                output,
-              },
-              { type: "step-start" },
-            ],
-          },
-        ],
-        "stop",
-      ),
-    ).toBeUndefined();
-  });
+  // A small file is read and rewritten; a large one is appended to directly.
+  test.each([
+    { sizeBytes: 18, sent: "write" as const, unused: "append" as const },
+    {
+      sizeBytes: 2 * 1024 * 1024,
+      sent: "append" as const,
+      unused: "write" as const,
+    },
+  ])(
+    "asks for a read before repeating a lost $sent of an append",
+    async ({ sizeBytes, sent, unused }) => {
+      const { sandbox } = makeNativeDesktopSandbox();
+      sandbox.files.stat.mockResolvedValue({
+        kind: "file",
+        path: "C:\\repo\\output.txt",
+        sizeBytes,
+      });
+      const lostReply = new LocalFileRequestError(
+        "timeout",
+        "Desktop file request timed out after 120000ms",
+      );
+      lostReply.changeUnconfirmed = true;
+      sandbox.files[sent].mockRejectedValue(lostReply);
+      const input = {
+        action: "append",
+        path: "C:\\repo\\output.txt",
+        text: "one more line",
+      };
+      const output = await runTool(
+        createFileWrite(makeContext(sandbox)),
+        input,
+      );
+      expect(output).toEqual({
+        error: expect.stringContaining("Read it before you try again"),
+        executionOutcome: "unknown",
+      });
+      expect(sandbox.files[sent]).toHaveBeenCalledTimes(1);
+      expect(sandbox.files[unused]).not.toHaveBeenCalled();
+      // An automatic continuation could append the same line a second time.
+      expect(
+        prepareAgentFinishContinuation(
+          [
+            {
+              id: "answer",
+              role: "assistant",
+              parts: [
+                {
+                  type: "tool-file_write",
+                  toolCallId: "call-1",
+                  state: "output-available",
+                  input,
+                  output,
+                },
+                { type: "step-start" },
+              ],
+            },
+          ],
+          "stop",
+        ),
+      ).toBeUndefined();
+    },
+  );
 
   test("returns an unknown outcome with rewrite guidance for an interrupted chunked write", async () => {
     const { sandbox, commandRun } = makeNativeDesktopSandbox();
