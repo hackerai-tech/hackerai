@@ -4209,6 +4209,7 @@ export const agentLongTask = task({
               injectNotesIntoMessages(finalMessages, {
                 ...noteInjectionOpts,
                 preloadedRecall,
+                hasNotesTools: notesEnabled,
               }),
             ]);
             // Keep system prompt immutable across goal continuation runs so

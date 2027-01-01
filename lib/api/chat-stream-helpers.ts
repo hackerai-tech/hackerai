@@ -1577,6 +1577,10 @@ async function loadNotesSection(opts: NoteInjectionOpts): Promise<string> {
   return generateNotesSection(await getNotes({ ...opts, throwOnError: true }));
 }
 
+// Without this, a failed lookup looks the same as having no saved notes.
+const NOTES_LOOKUP_FAILED =
+  "Saved notes could not be loaded for this task. Use list_notes before you rely on the user's preferences or earlier observations.";
+
 /**
  * Fetches user notes and injects them into messages via <system-reminder>.
  * Returns the (possibly updated) messages array.
@@ -1592,6 +1596,8 @@ export async function injectNotesIntoMessages(
     preloadedNotes?: Promise<Awaited<ReturnType<typeof getNotes>>>;
     /** The same for relevant recall, from `preloadRelevantNotesSection`. */
     preloadedRecall?: Promise<RelevantNotesSection | undefined>;
+    /** The model can look notes up itself, so tell it when loading failed. */
+    hasNotesTools?: boolean;
   },
 ): Promise<UIMessage[]> {
   if (!opts.shouldIncludeNotes) return messages;
@@ -1613,6 +1619,7 @@ export async function injectNotesIntoMessages(
           getNotes({
             userId: opts.userId,
             subscription: opts.subscription,
+            throwOnError: true,
           })),
       );
     }
@@ -1626,7 +1633,9 @@ export async function injectNotesIntoMessages(
         error instanceof Error ? error.message : String(error),
       ),
     });
-    return messages;
+    return opts.hasNotesTools
+      ? appendSystemReminderToLastUserMessage(messages, NOTES_LOOKUP_FAILED)
+      : messages;
   }
 }
 
