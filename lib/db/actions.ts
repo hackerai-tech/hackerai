@@ -40,6 +40,7 @@ import {
 } from "@/lib/token-utils";
 import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 import { compactMessageForStorage } from "@/lib/chat/compaction/prune-tool-outputs";
+import { isUserWordsPart } from "@/lib/chat/compaction/storage-compaction";
 import type {
   AgentToolApprovalPendingRequest,
   SubscriptionTier,
@@ -71,7 +72,6 @@ import {
   projectRetainedTailFromMessages,
   type RetainedTailMetadata,
 } from "@/lib/chat/summarization/retained-tail";
-import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import { isAgentMode } from "@/lib/utils/mode-helpers";
 import { hasRestageableLocalDesktopAttachments } from "@/lib/utils/local-attachment-messages";
 import type { ChatMode } from "@/types/chat";
@@ -3150,11 +3150,7 @@ export async function getAuthorizationHistory({
         message.role === "assistant"
           ? {
               ...message,
-              // The only parts of an answer that the user wrote.
-              parts: message.parts.filter(
-                (part) =>
-                  isAgentSteerPart(part) || part.type === "tool-wait_for_user",
-              ),
+              parts: message.parts.filter(isUserWordsPart),
             }
           : message,
       ),

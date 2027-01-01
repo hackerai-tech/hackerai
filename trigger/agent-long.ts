@@ -6488,6 +6488,9 @@ export const agentLongTask = task({
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
+                        // The reset clears it, but it belongs to the response
+                        // saved below, not to the next one.
+                        const preservedCheckpoint = state.latestInRunCompaction;
                         resetAgentStreamStateForRetry(state);
                         if (finishContinuation) {
                           state.finalMessages = [
@@ -6605,6 +6608,7 @@ export const agentLongTask = task({
                             providerDisconnectContinuation ??
                             refusalContinuation)!.messages) {
                             if (message.role !== "assistant") continue;
+                            let preservedParts: UIMessage["parts"] | undefined;
                             await saveMessage({
                               chatId,
                               userId,
@@ -6624,7 +6628,30 @@ export const agentLongTask = task({
                               generationStartedAt: streamStartTime,
                               generationTimeMs:
                                 fallbackStartTime - streamStartTime,
+                              onPersistedParts: (parts) => {
+                                preservedParts = parts;
+                              },
                             });
+                            if (preservedCheckpoint && preservedParts) {
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: message.id,
+                                // Only this copy marks the checkpoint's place.
+                                rawParts:
+                                  summarizationTracker.processMessageForSave(
+                                    message,
+                                  ).parts,
+                                savedParts: preservedParts,
+                                checkpoint: preservedCheckpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundRunWork,
+                              });
+                            }
                           }
                         }
                         abliteratedTelemetry?.setMessageId(retryMessageId);
@@ -6838,6 +6865,10 @@ export const agentLongTask = task({
                                   : "provider_disconnect_continuation",
                                 finalRetryModel,
                               );
+                              // As above: it belongs to the response saved
+                              // below, and the reset clears it.
+                              const preservedCheckpoint =
+                                state.latestInRunCompaction;
                               // A refused Bedrock leg follows the refusal
                               // billing policy: only its own model usage is
                               // discarded. Earlier legs and disconnects stay
@@ -6859,6 +6890,8 @@ export const agentLongTask = task({
                                 .map((file) => file.fileId);
                               for (const message of nextContinuation.messages) {
                                 if (message.role !== "assistant") continue;
+                                let preservedParts:
+                                  UIMessage["parts"] | undefined;
                                 await saveMessage({
                                   chatId,
                                   userId,
@@ -6875,7 +6908,30 @@ export const agentLongTask = task({
                                   generationStartedAt: fallbackStartTime,
                                   generationTimeMs:
                                     finalRetryStartTime - fallbackStartTime,
+                                  onPersistedParts: (parts) => {
+                                    preservedParts = parts;
+                                  },
                                 });
+                                if (preservedCheckpoint && preservedParts) {
+                                  await persistLatestInRunCompactionAfterSave({
+                                    chatId,
+                                    savedMessageId: message.id,
+                                    rawParts:
+                                      summarizationTracker.processMessageForSave(
+                                        message,
+                                      ).parts,
+                                    savedParts: preservedParts,
+                                    checkpoint: preservedCheckpoint,
+                                    maxTokens:
+                                      ctxMaxTokens ||
+                                      getMaxTokensForSubscription(
+                                        subscription,
+                                        { mode },
+                                      ),
+                                    registerBackgroundWork:
+                                      registerBackgroundRunWork,
+                                  });
+                                }
                               }
                               preFallbackCacheRead =
                                 usageTracker.cacheReadTokens;

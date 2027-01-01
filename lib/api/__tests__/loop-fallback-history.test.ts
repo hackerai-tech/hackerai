@@ -166,6 +166,7 @@ it.each([
       providerDisconnectContinuation: undefined,
       refusalContinuation: undefined,
       retryMessageId: "replacement",
+      preservedCheckpoint: undefined,
       markLoopRecoveryCheckpoint,
       messages: completed,
       finishedMessages: completed,

@@ -71,6 +71,10 @@ import {
   findingCheckUserScope,
 } from "@/lib/ai/tools/finding-check";
 import { extractAgentAutoReviewAuthorizationContext } from "@/lib/chat/agent-auto-review";
+import {
+  compactMessageForStorage,
+  estimateSerializedSizeBytes,
+} from "@/lib/chat/compaction/storage-compaction";
 import { persistLatestInRunCompactionAfterSave } from "@/lib/chat/summarization/in-run-persistence";
 import { getAuthorizationHistory, getMessagesByChatId } from "../actions";
 
@@ -82,29 +86,37 @@ const user = (id: string, value: string): UIMessage => ({
   parts: [text(value)],
 });
 /** A long answer whose run saved a checkpoint halfway through. */
-const answer = {
-  id: "answer-1",
-  role: "assistant",
-  parts: [
-    { type: "step-start" },
-    text("AGENT early work"),
-    {
-      type: "data-agent-steer",
-      id: "steer-1",
-      data: { id: "steer-1", text: "Skip /exports too" },
-    },
-    {
-      type: "tool-wait_for_user",
-      toolCallId: "wait-1",
-      state: "output-available",
-      input: {},
-      output: { reply: "Use the staging account" },
-    },
-    { type: "data-summarization", id: "summarization-status-1", data: {} },
-    { type: "step-start" },
-    text("AGENT final answer"),
-  ],
-} as unknown as UIMessage;
+const answerWith = (steer: string, reply: string) =>
+  ({
+    id: "answer-1",
+    role: "assistant",
+    parts: [
+      { type: "step-start" },
+      text("AGENT early work"),
+      {
+        type: "data-agent-steer",
+        id: "steer-1",
+        data: { id: "steer-1", text: steer },
+      },
+      {
+        type: "tool-wait_for_user",
+        toolCallId: "wait-1",
+        state: "output-available",
+        input: {},
+        output: { reply },
+      },
+      { type: "data-summarization", id: "summarization-status-1", data: {} },
+      { type: "step-start" },
+      text("AGENT final answer"),
+    ],
+  }) as unknown as UIMessage;
+const answer = answerWith("Skip /exports too", "Use the staging account");
+
+/** What storage keeps of an answer that is `overBytes` over its size limit. */
+const storedOver = (message: UIMessage, overBytes: number) =>
+  compactMessageForStorage(message, {
+    softLimitBytes: estimateSerializedSizeBytes(message.parts) - overBytes,
+  }).message;
 
 const saveCheckpoint = () =>
   persistLatestInRunCompactionAfterSave({
@@ -161,27 +173,32 @@ beforeEach(async () => {
 });
 afterEach(() => jest.restoreAllMocks());
 
-it("keeps the user's own messages for Approve for me and finding checks after a checkpoint is saved", async () => {
-  const turn = await loadNextTurn();
-  // The model resumes from the checkpoint, without the first request.
-  expect(JSON.stringify(turn.modelHistory)).toContain("AGENT checkpoint");
-  expect(JSON.stringify(turn.modelHistory)).not.toContain(SCOPE);
+it.each([true, false])(
+  "gives Approve for me and finding checks everything the user wrote, in order (checkpoint saved: %s)",
+  async (checkpointSaved) => {
+    if (!checkpointSaved) mockChat.summary = null;
+    const turn = await loadNextTurn();
+    // The model resumes from the checkpoint, without the first request.
+    expect(JSON.stringify(turn.modelHistory).includes(SCOPE)).toBe(
+      !checkpointSaved,
+    );
 
-  expect(turn.autoReview.complete).toBe(true);
-  expect(turn.autoReview.text).toContain(SCOPE);
-  expect(turn.autoReview.text).toContain("Now test /profile");
-  expect(turn.autoReview.text).not.toContain("AGENT");
-
-  for (const words of [
-    SCOPE,
-    "Skip /exports too",
-    "Use the staging account",
-    "Now test /profile",
-  ])
-    expect(turn.checkScope).toContain(words);
-  expect(turn.checkScope).not.toContain("AGENT");
-  expect(turn.currentRequest).toBe("Now test /profile");
-});
+    const written = [
+      SCOPE,
+      "Skip /exports too",
+      "Use the staging account",
+      "Now test /profile",
+    ];
+    for (const scope of [turn.autoReview.text, turn.checkScope!]) {
+      const positions = written.map((words) => scope.indexOf(words));
+      expect(positions).not.toContain(-1);
+      expect(positions).toEqual([...positions].sort((a, b) => a - b));
+      expect(scope).not.toContain("AGENT");
+    }
+    expect(turn.autoReview.complete).toBe(true);
+    expect(turn.currentRequest).toBe("Now test /profile");
+  },
+);
 
 it.each<[string, () => void]>([
   [
@@ -190,6 +207,32 @@ it.each<[string, () => void]>([
       mockChat.messages.unshift(
         ...Array.from({ length: 400 }, (_, n) => user(`old-${n}`, `old ${n}`)),
       );
+    },
+  ],
+  [
+    "storage shortened an instruction sent while the Agent worked",
+    () => {
+      mockChat.messages[1] = storedOver(
+        answerWith(`${"a".repeat(2_000)} Skip /exports`, "Yes"),
+        200,
+      );
+    },
+  ],
+  [
+    "storage shortened a reply to the Agent",
+    () => {
+      mockChat.messages[1] = storedOver(
+        answerWith("Yes", `${"a".repeat(2_000)} Skip /exports`),
+        200,
+      );
+    },
+  ],
+  [
+    "storage dropped the instructions with the oldest part of the answer",
+    () => {
+      mockChat.messages[1] = storedOver(answer, 420);
+      // The loss stays known when the same answer is saved again.
+      mockChat.messages[1] = storedOver(mockChat.messages[1], 60);
     },
   ],
   [

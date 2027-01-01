@@ -2355,6 +2355,9 @@ export const createChatHandler = () => {
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
+                        // The reset clears it, but it belongs to the response
+                        // saved below, not to the next one.
+                        const preservedCheckpoint = state.latestInRunCompaction;
                         resetAgentStreamStateForRetry(state);
                         if (loopContinuation) {
                           state.finalMessages = [
@@ -2383,30 +2386,52 @@ export const createChatHandler = () => {
                             .map((file) => file.fileId);
                           for (const message of loopContinuation.messages) {
                             if (message.role !== "assistant") continue;
+                            const processed =
+                              summarizationTracker.processMessageForSave(
+                                message.id === loopRecoverySourceMessageId
+                                  ? markLoopRecoveryCheckpoint(
+                                      message,
+                                      retryMessageId,
+                                    )
+                                  : message,
+                              );
+                            let preservedParts:
+                              typeof processed.parts | undefined;
                             await observeFinish(
                               "save_message",
                               () =>
                                 saveMessage({
                                   chatId,
                                   userId,
-                                  message:
-                                    summarizationTracker.processMessageForSave(
-                                      message.id === loopRecoverySourceMessageId
-                                        ? markLoopRecoveryCheckpoint(
-                                            message,
-                                            retryMessageId,
-                                          )
-                                        : message,
-                                    ),
+                                  message: processed,
                                   extraFileIds: preservedFileIds,
                                   model: configuredModelId,
                                   mode,
                                   generationStartedAt: streamStartTime,
                                   generationTimeMs:
                                     fallbackStartTime - streamStartTime,
+                                  onPersistedParts: (parts) => {
+                                    preservedParts = parts;
+                                  },
                                 }),
                               "provider_retry",
                             );
+                            if (preservedCheckpoint && preservedParts) {
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processed.id,
+                                rawParts: processed.parts,
+                                savedParts: preservedParts,
+                                checkpoint: preservedCheckpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundStreamWork,
+                              });
+                            }
                           }
                         } else if (
                           emptyResponseContinuation ||
