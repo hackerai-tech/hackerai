@@ -194,6 +194,40 @@ export function checkpointNativeFilesystemErrorContext(
   return result;
 }
 
+/**
+ * Split the shared timeout category using only the relay adapter's typed fields.
+ * "publication_started" means the adapter began publishing the change, not that
+ * the client received or applied it. Chunked writes are wrapped, so they carry
+ * no phase: one chunk's state does not describe the whole write.
+ */
+export function checkpointLocalFileTimeoutContext(error: unknown): {
+  local_file_timeout_phase_v1?: `${"readiness" | "request"}_${
+    "before_publication" | "publication_started"}`;
+} {
+  try {
+    if (!(error instanceof LocalFileRequestError)) return {};
+    // Data descriptors avoid invoking error accessors for optional diagnostics.
+    const failure = Object.getOwnPropertyDescriptor(error, "failure")?.value;
+    const started = Object.getOwnPropertyDescriptor(
+      error,
+      "changeUnconfirmed",
+    )?.value;
+    if (
+      (failure !== "timeout" && failure !== "readiness_timeout") ||
+      typeof started !== "boolean"
+    )
+      return {};
+    const kind = failure === "readiness_timeout" ? "readiness" : "request";
+    return {
+      local_file_timeout_phase_v1: started
+        ? `${kind}_publication_started`
+        : `${kind}_before_publication`,
+    };
+  } catch {
+    return {}; // Optional context cannot invalidate the existing fields.
+  }
+}
+
 export type PrivateArtifactWritePhase = "prepare" | "append" | "commit";
 const PRIVATE_ARTIFACT_PREPARE_STEPS = [
   "root_validate",
