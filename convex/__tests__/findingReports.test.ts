@@ -573,6 +573,9 @@ describe("scheduled Agent tasks", () => {
       );
     expect(task.prompt).toBe("Check api.example.com");
 
+    // The same save sent again, after its response was lost, is accepted.
+    await edit("Check api.example.com");
+
     // A tab opened before this check sends no starting version.
     await edit("Check www.example.com", null);
     expect(task.prompt).toBe("Check www.example.com");

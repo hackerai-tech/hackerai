@@ -432,8 +432,14 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(mockMutation.mock.calls[0][1]).toMatchObject({ id: "task-1", base });
 
     mockMutation.mockClear();
-    const response = await post({ ...saveTask, id: "task-1", base: {} });
-    expect(response.status).toBe(400);
+    for (const malformed of [{}, { ...base, prompt: 123 }]) {
+      const response = await post({
+        ...saveTask,
+        id: "task-1",
+        base: malformed,
+      });
+      expect(response.status).toBe(400);
+    }
     expect(mockMutation).not.toHaveBeenCalled();
 
     await post(saveTask);

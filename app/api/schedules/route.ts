@@ -506,10 +506,9 @@ async function handlePost(
       let base: (typeof definition & { prompt?: string }) | undefined;
       if (id && body.base) {
         try {
-          base = {
-            ...validateSchedule(body.base),
-            prompt: body.base.prompt,
-          };
+          const { prompt } = body.base;
+          if (prompt !== undefined && typeof prompt !== "string") throw prompt;
+          base = { ...validateSchedule(body.base), prompt };
         } catch {
           return refuse("Check your schedule.", 400, "invalid");
         }
