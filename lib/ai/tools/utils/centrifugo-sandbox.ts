@@ -400,13 +400,16 @@ interface FileProbeSenderState {
   dispatchEntered: boolean;
   publicationStarted: boolean;
   startedAt?: number;
-  responseWaitStart?: "lt_1s" | "lt_2s" | "gte_2s";
+  operationReadyStart?: FileProbeElapsed;
+  responseWaitStart?: FileProbeElapsed;
   responseWaitTransport?: "operation_channel" | "shared_connection";
   /** Set only by the deadline's own abort, just before cleanup unsubscribes. */
+  operationReadySubscription?: ReplySubscriptionState;
   responseWaitSubscription?: ReplySubscriptionState;
   frozen: boolean;
 }
 
+type FileProbeElapsed = "lt_1s" | "lt_2s" | "gte_2s";
 type ReplySubscriptionState = "subscribed" | "subscribing" | "unsubscribed";
 
 /** This server's local view only; it says nothing about the Desktop receiver. */
@@ -434,24 +437,27 @@ function fileProbeTime(): number | undefined {
   }
 }
 
+function fileProbeElapsed(
+  startedAt: number | undefined,
+): FileProbeElapsed | undefined {
+  const now = fileProbeTime();
+  if (startedAt === undefined || now === undefined || now < startedAt)
+    return undefined;
+  const elapsed = now - startedAt;
+  return elapsed < 1000 ? "lt_1s" : elapsed < 2000 ? "lt_2s" : "gte_2s";
+}
+
 function noteFileProbe(
   probe: FileProbeSenderState | undefined,
   update: Partial<Omit<FileProbeSenderState, "frozen">>,
 ): void {
   if (!probe || probe.frozen) return;
-  if (
-    update.responseWaitTransport === "operation_channel" &&
-    probe.startedAt !== undefined
-  ) {
-    // How much of the shared three-second deadline elapsed before the sender
-    // began waiting for a reply? This says nothing about native execution.
-    const now = fileProbeTime();
-    if (now !== undefined && now >= probe.startedAt) {
-      const elapsed = now - probe.startedAt;
-      probe.responseWaitStart =
-        elapsed < 1000 ? "lt_1s" : elapsed < 2000 ? "lt_2s" : "gte_2s";
-    }
-  }
+  // How much of the shared three-second deadline elapsed before the sender
+  // began this wait? This says nothing about native receipt or execution.
+  if (update.phase === "operation_ready")
+    probe.operationReadyStart = fileProbeElapsed(probe.startedAt);
+  if (update.responseWaitTransport === "operation_channel")
+    probe.responseWaitStart = fileProbeElapsed(probe.startedAt);
   Object.assign(probe, update);
 }
 
@@ -1286,6 +1292,17 @@ export class CentrifugoSandbox extends EventEmitter {
                         sender.responseWaitSubscription,
                     }),
                   }),
+                // Sender budget used before this wait, and its own reply
+                // subscription at expiry. Neither proves native receipt.
+                ...(sender.phase === "operation_ready" && {
+                  ...(sender.operationReadyStart && {
+                    sender_operation_ready_start_v1: sender.operationReadyStart,
+                  }),
+                  ...(sender.operationReadySubscription && {
+                    sender_operation_ready_subscription_v1:
+                      sender.operationReadySubscription,
+                  }),
+                }),
                 // The sender did not see readiness. The request UUID digest
                 // lets operators join this to an exact receiver receipt.
                 ...(sender.phase === "operation_ready" &&
@@ -1513,8 +1530,14 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
 
       const onAbort = () => {
         // The probe froze in this same tick; fail() unsubscribes next.
-        if (probe && isolated && !settled && probe.phase === "response_wait")
-          probe.responseWaitSubscription = replySubscriptionState(subscription);
+        if (probe && isolated && !settled) {
+          if (probe.phase === "operation_ready")
+            probe.operationReadySubscription =
+              replySubscriptionState(subscription);
+          else if (probe.phase === "response_wait")
+            probe.responseWaitSubscription =
+              replySubscriptionState(subscription);
+        }
         fail(
           new LocalFileRequestError("aborted", "Desktop file request aborted"),
         );
