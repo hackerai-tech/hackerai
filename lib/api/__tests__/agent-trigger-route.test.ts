@@ -253,6 +253,30 @@ const {
 } =
   require("../agent-trigger-route") as typeof import("../agent-trigger-route");
 
+// The exact fields, so request content, identifiers or error details cannot
+// join the warning unnoticed. Returning each call also catches a duplicate.
+const expectStartBadRequestWarning = (
+  warn: { mock: { calls: unknown[][] } },
+  endpoint: string,
+  fields: { stage: string; guard?: string },
+) =>
+  expect(
+    warn.mock.calls
+      .map(([line]) => JSON.parse(line as string))
+      .filter(({ event }) => event !== "agent_start_slow_request"),
+  ).toEqual([
+    {
+      timestamp: expect.any(String),
+      level: "warn",
+      event: "agent_start_bad_request",
+      service: "hackerai-web",
+      environment: expect.any(String),
+      endpoint,
+      http_status: 400,
+      ...fields,
+    },
+  ]);
+
 describe("web request correlation at Agent dispatch", () => {
   const { idempotencyKeys, sessions } = require("@trigger.dev/sdk");
   const { getChatById, getUserCustomization } = require("@/lib/db/actions");
@@ -421,6 +445,105 @@ describe("web request correlation at Agent dispatch", () => {
     },
   );
 
+  it.each<[string, string, string, () => unknown]>([
+    [
+      "invalid_json",
+      "Invalid JSON body",
+      "/api/agent",
+      () => {
+        throw new SyntaxError("private-canary");
+      },
+    ],
+    ["invalid_json", "Invalid JSON body", "/api/agent-long", () => null],
+    [
+      "chat_id",
+      "chatId required",
+      "/api/agent",
+      () => ({ messages: ["private-canary"] }),
+    ],
+    [
+      "messages",
+      "messages must be an array",
+      "/api/agent",
+      () => ({ messages: "private-canary" }),
+    ],
+    [
+      "messages",
+      "Each message must include a parts array",
+      "/api/agent",
+      () => ({ messages: [{ id: "private-canary", role: "user" }] }),
+    ],
+    [
+      "messages",
+      "Each message must include an id",
+      "/api/agent",
+      () => ({ messages: [{ role: "user", parts: ["private-canary"] }] }),
+    ],
+    [
+      "messages",
+      "Each message role must be user or assistant",
+      "/api/agent-long",
+      () => ({
+        messages: [{ id: "message-1", role: "private-canary", parts: [] }],
+      }),
+    ],
+    [
+      "agent_run_request_id",
+      "Invalid Agent run request ID",
+      "/api/agent",
+      () => ({ messages: [], agentRunRequestId: "private canary" }),
+    ],
+    [
+      "local_auto_continue",
+      "Invalid automatic continuation",
+      "/api/agent",
+      () => ({
+        messages: [],
+        localAutoContinue: { stoppedRunId: "private-canary" },
+      }),
+    ],
+    [
+      "goal",
+      "Invalid goal request",
+      "/api/agent",
+      () => ({ messages: [], goal: { action: "private-canary" } }),
+    ],
+    [
+      "saved_logins",
+      "Invalid saved logins",
+      "/api/agent-long",
+      () => ({ messages: [], savedLoginIds: "private-canary" }),
+    ],
+  ])(
+    "names the %s guard once without changing its refusal (%s)",
+    async (guard, text, endpoint, readBody) => {
+      // A failing sink still records the attempted line.
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {
+        throw new Error("log sink unavailable");
+      });
+      const response = await createAgentTriggerPost({
+        endpoint: endpoint as any,
+      })({
+        headers: new Headers({ "x-vercel-id": requestId }),
+        json: async () => {
+          const body = readBody() as Record<string, unknown> | null;
+          return guard === "chat_id" || !body
+            ? body
+            : { chatId: "private-canary", ...body };
+        },
+      } as any);
+
+      expect(response.status).toBe(400);
+      expect(await response.json()).toBe(text);
+      expect([...response.headers]).toEqual([]);
+      expectStartBadRequestWarning(warn, endpoint, {
+        stage: "parse_request",
+        guard,
+      });
+      expect(mockGetUserIDAndPro).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([
     ["/api/agent", undefined],
     ["/api/agent", null],
@@ -560,7 +683,9 @@ describe("web request correlation at Agent dispatch", () => {
         expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
         expect(mockTriggerTask).not.toHaveBeenCalled();
         expect(sessions.start).not.toHaveBeenCalled();
-        expect(warn).not.toHaveBeenCalled();
+        expectStartBadRequestWarning(warn, endpoint, {
+          stage: "parse_request",
+        });
         expect(error).not.toHaveBeenCalled();
       },
     );
@@ -1701,10 +1826,19 @@ describe("web request correlation at Agent dispatch", () => {
       mockResolveWorkspaceRegion.mockRejectedValue(
         new CloudWorkspaceSelectionRequiredError(),
       );
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {
+        throw new Error("log sink unavailable");
+      });
+      const toResponse = jest.spyOn(ChatSDKError.prototype, "toResponse");
       const response = await start(endpoint, "full_access", requestId, {
         sandboxPreference: "e2b",
       });
       expect(response.status).toBe(400);
+      // The typed error's own Response is returned even if logging fails.
+      expect(response).toBe(toResponse.mock.results[0].value);
+      expectStartBadRequestWarning(warn, endpoint, {
+        stage: "workspace_routing",
+      });
       expect(await response.json()).toMatchObject({
         metadata: { cloud_workspace_region_selection_required: true },
       });
@@ -2995,7 +3129,11 @@ describe("Agent trigger route lifecycle", () => {
       expect((await response).status).toBe(400);
       expect(jest.getTimerCount()).toBe(0);
       await jest.advanceTimersByTimeAsync(10_000);
-      expect(warn).toHaveBeenCalledTimes(1);
+      // The slow warning above, then only the returned 400's own warning.
+      expect(warn).toHaveBeenCalledTimes(2);
+      expectStartBadRequestWarning(warn, "/api/agent", {
+        stage: "parse_request",
+      });
       expect(warn.mock.calls[0][0]).not.toContain("private request content");
     } finally {
       warn.mockRestore();
@@ -5036,9 +5174,12 @@ describe("goal reservations on oversized dispatch", () => {
     )(
       "returns 409 for a refused goal %s from %s before saving, releasing or dispatching",
       async (_, endpoint, { goal, data, call, cause }) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
         mockGoalMutation.mockRejectedValueOnce(new ConvexError(data));
         const response = await send(endpoint, goal);
         expect(response.status).toBe(409);
+        // A bad_request code with another status is not a returned 400.
+        expect(warn).not.toHaveBeenCalled();
         expect(await response.json()).toEqual({
           code: "bad_request:api",
           message:

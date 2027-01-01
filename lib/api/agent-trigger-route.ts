@@ -355,9 +355,45 @@ export const getAgentApprovalTriggerTags = (
   triggerTags: readonly string[],
 ): string[] => triggerTags.slice(0, AGENT_APPROVAL_TRIGGER_TAG_LIMIT);
 
+/** The parser check that returned a 400; never what the client sent. */
+type AgentTriggerRequestGuard =
+  | "invalid_json"
+  | "chat_id"
+  | "messages"
+  | "agent_run_request_id"
+  | "local_auto_continue"
+  | "goal"
+  | "saved_logins";
+
 type AgentTriggerRequestParseResult =
   | { ok: true; body: AgentTriggerRequestBody }
-  | { ok: false; response: NextResponse };
+  | { ok: false; guard: AgentTriggerRequestGuard; response: NextResponse };
+
+/** A receipt for a returned 400; never the request, error or identifiers. */
+const logAgentStartBadRequest = (
+  endpoint: AgentApiEndpoint,
+  stage: string,
+  guard?: AgentTriggerRequestGuard,
+) => {
+  try {
+    console.warn(
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        level: "warn",
+        event: "agent_start_bad_request",
+        service: "hackerai-web",
+        environment:
+          process.env.VERCEL_ENV ?? process.env.NODE_ENV ?? "unknown",
+        endpoint,
+        http_status: 400,
+        stage,
+        ...(guard ? { guard } : {}),
+      }),
+    );
+  } catch {
+    // Optional diagnostics must not change the returned 400.
+  }
+};
 
 const parseAgentTriggerRequestBody = async (
   req: NextRequest,
@@ -368,6 +404,7 @@ const parseAgentTriggerRequestBody = async (
   } catch {
     return {
       ok: false,
+      guard: "invalid_json",
       response: new NextResponse("Invalid JSON body", { status: 400 }),
     };
   }
@@ -375,6 +412,7 @@ const parseAgentTriggerRequestBody = async (
   if (typeof rawBody !== "object" || rawBody === null) {
     return {
       ok: false,
+      guard: "invalid_json",
       response: new NextResponse("Invalid JSON body", { status: 400 }),
     };
   }
@@ -385,12 +423,14 @@ const parseAgentTriggerRequestBody = async (
   if (typeof body.chatId !== "string" || body.chatId.length === 0) {
     return {
       ok: false,
+      guard: "chat_id",
       response: new NextResponse("chatId required", { status: 400 }),
     };
   }
   if (!Array.isArray(body.messages)) {
     return {
       ok: false,
+      guard: "messages",
       response: new NextResponse("messages must be an array", { status: 400 }),
     };
   }
@@ -404,6 +444,7 @@ const parseAgentTriggerRequestBody = async (
   ) {
     return {
       ok: false,
+      guard: "messages",
       response: new NextResponse("Each message must include a parts array", {
         status: 400,
       }),
@@ -418,6 +459,7 @@ const parseAgentTriggerRequestBody = async (
   ) {
     return {
       ok: false,
+      guard: "messages",
       response: new NextResponse("Each message must include an id", {
         status: 400,
       }),
@@ -434,6 +476,7 @@ const parseAgentTriggerRequestBody = async (
   ) {
     return {
       ok: false,
+      guard: "messages",
       response: new NextResponse(
         "Each message role must be user or assistant",
         { status: 400 },
@@ -468,6 +511,7 @@ const parseAgentTriggerRequestBody = async (
   ) {
     return {
       ok: false,
+      guard: "agent_run_request_id",
       response: new NextResponse("Invalid Agent run request ID", {
         status: 400,
       }),
@@ -487,6 +531,7 @@ const parseAgentTriggerRequestBody = async (
   ) {
     return {
       ok: false,
+      guard: "local_auto_continue",
       response: new NextResponse("Invalid automatic continuation", {
         status: 400,
       }),
@@ -496,6 +541,7 @@ const parseAgentTriggerRequestBody = async (
   if (body.goal !== undefined && !validGoalRequest(body.goal)) {
     return {
       ok: false,
+      guard: "goal",
       response: new NextResponse("Invalid goal request", { status: 400 }),
     };
   }
@@ -509,6 +555,7 @@ const parseAgentTriggerRequestBody = async (
   ) {
     return {
       ok: false,
+      guard: "saved_logins",
       response: new NextResponse("Invalid saved logins", { status: 400 }),
     };
   }
@@ -604,6 +651,7 @@ export const createAgentTriggerPost = ({
     let freeSandboxPreference: FreeSandboxPreference | undefined;
     let goalReconciliationStep: GoalReconciliationStep | undefined;
     let runFinalizationStep: AgentRunFinalizationStep | undefined;
+    let emptyPromptLogged = false;
     const diagnosticContext: {
       requestId?: string;
       userId?: string;
@@ -669,7 +717,10 @@ export const createAgentTriggerPost = ({
     };
     try {
       const parsedBody = await parseAgentTriggerRequestBody(req);
-      if (!parsedBody.ok) return parsedBody.response;
+      if (!parsedBody.ok) {
+        logAgentStartBadRequest(endpoint, stage, parsedBody.guard);
+        return parsedBody.response;
+      }
       const analyticsRequestContext = readAnalyticsRequestContext(req.headers);
 
       const {
@@ -873,6 +924,7 @@ export const createAgentTriggerPost = ({
             subscription,
           }),
         );
+        emptyPromptLogged = true;
         return new ChatSDKError(
           "bad_request:api",
           "No message content was found for this request. Please send a new message and try again.",
@@ -1770,7 +1822,7 @@ export const createAgentTriggerPost = ({
       // dispatch would fence out the run the chat can still reconnect to.
       if (isAgentRunAssociationUnconfirmed(error)) reservedGoal = undefined;
       await releaseReservedGoal();
-      return handleAgentRouteError({
+      const response = handleAgentRouteError({
         error,
         endpoint,
         action: "start",
@@ -1784,6 +1836,9 @@ export const createAgentTriggerPost = ({
           goalReconciliationStep,
         },
       });
+      if (response.status === 400 && !emptyPromptLogged)
+        logAgentStartBadRequest(endpoint, stage);
+      return response;
     } finally {
       clearInterval(slowRequestInterval);
     }
