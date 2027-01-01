@@ -161,6 +161,42 @@ it("flushes each start batch once and every outcome promptly", () => {
   ]);
 });
 
+it.each(["concise", undefined] as const)(
+  "joins a start to its Trigger run beside the compaction ID (variant %s)",
+  (variant) => {
+    const triggerRunId = "run_cm4x7k2p90001v8l3q5w9z6bt";
+    reportPreparedCompactionStart("sample", "run", variant, triggerRunId);
+    expect(capture.mock.calls).toEqual([
+      [
+        "agent_prepared_compaction_started",
+        {
+          userId: "sample",
+          compaction_run_id: "run",
+          trigger_run_id: triggerRunId,
+          ...(variant && { prepared_prompt_variant: variant }),
+          $process_person_profile: false,
+        },
+        { flush: !variant },
+      ],
+    ]);
+  },
+);
+
+it.each([
+  undefined,
+  "",
+  "PRIVATE_RUN_CANARY",
+  { toString: () => "run_cm4x7k2p90001v8l3q5w9z6bt" } as unknown as string,
+  "run_tooshort",
+  `run_${"a".repeat(33)}`,
+  "run_cm4x7k2p90001v8l3q5w9z6bt private",
+])("starts without a Trigger run ID when it is %p", (triggerRunId) => {
+  reportPreparedCompactionStart("sample", "run", undefined, triggerRunId);
+  expect(capture).toHaveBeenCalledTimes(1);
+  expect(capture.mock.calls[0][1]).toMatchObject({ compaction_run_id: "run" });
+  expect(capture.mock.calls[0][1]).not.toHaveProperty("trigger_run_id");
+});
+
 it("reports a provider timeout source only on a confirmed deadline", () => {
   reportPreparedCompaction({
     ...opportunity,

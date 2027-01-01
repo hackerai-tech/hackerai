@@ -12,15 +12,8 @@ import {
   findCheckoutAuthRecovery,
   type CheckoutAuthRecovery,
 } from "../lib/billing/checkout-auth-recovery";
-import {
-  CHECKOUT_AUTH_RECOVERY_FLAG,
-  checkoutAuthExposure,
-} from "../lib/experiments/checkout-auth-recovery";
 import { internalAction } from "./lib/serviceFunctions";
-import {
-  buildCheckoutAuthImmediateEmail,
-  buildCheckoutRecoveryEmail,
-} from "../lib/checkout-recovery-mail";
+import { buildCheckoutAuthImmediateEmail } from "../lib/checkout-recovery-mail";
 import {
   lifecycleEmailStripe,
   lookupLifecycleEmail,
@@ -28,8 +21,6 @@ import {
 } from "../lib/lifecycle-email-lookups";
 import { sendNotice } from "../lib/notify-mail";
 import {
-  CHECKOUT_RECOVERY_EMAIL_EXPOSURE,
-  CHECKOUT_RECOVERY_EMAIL_FLAG,
   CHECKOUT_RECOVERY_EMAIL_OUTCOME,
   checkoutRecoveryAnalytics,
   type CheckoutRecoveryVariant,
@@ -135,10 +126,6 @@ export const deliver = internalAction({
     const claimedAt = Date.now();
 
     const analytics = checkoutRecoveryAnalytics();
-    // The expiry reminder's experiment arm. Unset for an early reminder.
-    let variant: CheckoutRecoveryVariant | undefined = claim.early
-      ? undefined
-      : claim.variant;
     let outcome: LifecycleEmailOutcome | null = await checkCustomer(
       claim.customerId,
     );
@@ -148,10 +135,9 @@ export const deliver = internalAction({
       if ("email" in lookup) email = lookup.email;
       else outcome = lookup;
     }
-    const timing = claim.early ? "immediate" : "expired";
     let immediateVariant: CheckoutRecoveryVariant | undefined;
     let earlyAmount: number | undefined;
-    if (!outcome && claim.early) {
+    if (!outcome) {
       const arm = await analytics?.assign(
         claim.userId,
         CHECKOUT_AUTH_IMMEDIATE_FLAG,
@@ -193,66 +179,6 @@ export const deliver = internalAction({
         }
       }
     }
-    // The expiry reminder is eligible from here on. The flag is its kill
-    // switch, so every attempt checks it; a retry keeps its first arm and is
-    // not exposed again. The early reminder has its own flag, assigned above
-    // and exposed by the webhook, so it never enters this experiment.
-    if (!outcome && !claim.early) {
-      const assignment = analytics
-        ? await analytics.assign(claim.userId)
-        : "off";
-      if (assignment === "off")
-        outcome = {
-          status: "canceled",
-          error: analytics ? "experiment_off" : "experiment_not_configured",
-        };
-      else if (assignment === "unavailable")
-        outcome = { status: "retry", error: "experiment_unavailable" };
-      else if (!variant) {
-        variant = assignment;
-        analytics?.capture(claim.userId, CHECKOUT_RECOVERY_EMAIL_EXPOSURE, {
-          [`$feature/${CHECKOUT_RECOVERY_EMAIL_FLAG}`]: variant,
-          variant,
-          requested_plan: claim.requestedPlan,
-          reminder_timing: timing,
-        });
-      }
-    }
-    // Only personalize a reminder the independent email experiment would
-    // already send. Recheck the exact expired session even on a delivery retry.
-    let authVariant: CheckoutRecoveryVariant | undefined;
-    let verificationAmountCents: number | undefined;
-    if (
-      !outcome &&
-      !claim.early &&
-      variant === "test" &&
-      analytics &&
-      Date.now() - claimedAt < SEND_DEADLINE_MS
-    ) {
-      const arm = await analytics.assign(
-        claim.userId,
-        CHECKOUT_AUTH_RECOVERY_FLAG,
-      );
-      if (arm === "control" || arm === "test") {
-        const recovery = await findCheckoutAuthRecovery(
-          lifecycleEmailStripe(),
-          {
-            userId: claim.userId,
-            customerId: claim.customerId,
-            expectedSessionId: claim.sessionId,
-          },
-        ).catch(() => null);
-        if (
-          recovery?.status === "expired" &&
-          recovery.plan === claim.requestedPlan
-        ) {
-          authVariant = arm;
-          if (arm === "test") verificationAmountCents = recovery.amountCents;
-        }
-      }
-    }
-    if (!outcome && variant === "control")
-      outcome = { status: "canceled", error: "holdout" };
     if (!outcome && Date.now() - claimedAt > SEND_DEADLINE_MS)
       outcome = { status: "retry", error: "lookup_slow" };
     if (!outcome) {
@@ -262,45 +188,24 @@ export const deliver = internalAction({
       );
       if (blocker) outcome = { status: "canceled", error: blocker };
     }
-    if (
-      !outcome &&
-      claim.early &&
-      (Date.now() > claim.early.sendBy || !earlyAmount)
-    )
-      outcome = { status: "canceled", error: "stale" };
     if (!outcome) {
-      outcome = await sendNotice(
-        email!,
-        earlyAmount
-          ? buildCheckoutAuthImmediateEmail({
-              appUrl: claim.appUrl,
-              requestedPlan: claim.requestedPlan,
-              unsubscribeToken: claim.unsubscribeToken,
-              amountCents: earlyAmount,
-            })
-          : buildCheckoutRecoveryEmail({
-              appUrl: claim.appUrl,
-              requestedPlan: claim.requestedPlan,
-              unsubscribeToken: claim.unsubscribeToken,
-              verificationAmountCents,
-            }),
-      );
-      if (authVariant && outcome.status === "sent") {
-        analytics?.capture(
-          claim.userId,
-          "checkout_auth_recovery_exposure",
-          checkoutAuthExposure(
-            authVariant,
-            "reminder",
-            claim.requestedPlan,
-            "expired",
-          ),
+      if (Date.now() > claim.early.sendBy || !earlyAmount) {
+        outcome = { status: "canceled", error: "stale" };
+      } else {
+        outcome = await sendNotice(
+          email!,
+          buildCheckoutAuthImmediateEmail({
+            appUrl: claim.appUrl,
+            requestedPlan: claim.requestedPlan,
+            unsubscribeToken: claim.unsubscribeToken,
+            amountCents: earlyAmount,
+          }),
         );
+        // Cloudflare may have accepted a message before answering 5xx. Record it
+        // as uncertain so the reminder is never sent twice; 409/429 still retry.
+        if (outcome.status === "retry" && /^http_5/.test(outcome.error ?? ""))
+          outcome = { status: "uncertain", error: outcome.error };
       }
-      // Cloudflare may have accepted a message before answering 5xx. Record it
-      // as uncertain so the reminder is never sent twice; 409/429 still retry.
-      if (outcome.status === "retry" && /^http_5/.test(outcome.error ?? ""))
-        outcome = { status: "uncertain", error: outcome.error };
     }
 
     await ctx.runMutation(internal.checkoutRecovery.finish, {
@@ -308,18 +213,15 @@ export const deliver = internalAction({
       attempt: claim.attempt,
       status: outcome.status,
       error: outcome.error,
-      variant,
     });
     const properties = {
       recovery_id: recoveryId,
       attempt: claim.attempt,
       requested_plan: claim.requestedPlan,
       outcome: outcome.status,
-      checkout_auth_variant: authVariant,
       checkout_auth_immediate_variant: immediateVariant,
-      reminder_timing: timing,
+      reminder_timing: "immediate",
       error: outcome.error,
-      variant,
     };
     analytics?.capture(
       claim.userId,

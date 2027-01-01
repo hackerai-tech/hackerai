@@ -40,6 +40,8 @@ jest.mock("../_generated/api", () => ({
     fileStorage: {
       saveFileToDb: "internal.fileStorage.saveFileToDb",
       getFileByS3Key: "internal.fileStorage.getFileByS3Key",
+      getPendingUpload: "internal.fileStorage.getPendingUpload",
+      discardPendingUpload: "internal.fileStorage.discardPendingUpload",
     },
     s3Cleanup: {
       deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
@@ -232,13 +234,15 @@ describe("fileActions saveFile upload policy", () => {
       data: expect.objectContaining({ code: "FILE_SIZE_EXCEEDED" }),
     });
 
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      "internal.s3Cleanup.deleteS3ObjectAction",
-      { s3Key: "users/user123/large.bin" },
+    expect(ctx.runMutation).toHaveBeenCalledWith(
+      "internal.fileStorage.discardPendingUpload",
+      { s3Key: "users/user123/large.bin", userId: "user123" },
     );
     expect(global.fetch).not.toHaveBeenCalled();
-    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.runMutation).not.toHaveBeenCalledWith(
+      "internal.fileStorage.saveFileToDb",
+      expect.anything(),
+    );
   });
 
   it("cleans up S3 when final reservation mutation detects a size mismatch", async () => {
@@ -264,15 +268,14 @@ describe("fileActions saveFile upload policy", () => {
       data: expect.objectContaining({ code: "FILE_SIZE_MISMATCH" }),
     });
 
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      "internal.s3Cleanup.deleteS3ObjectAction",
-      { s3Key: "users/user123/notes.txt" },
+    expect(ctx.runMutation).toHaveBeenCalledWith(
+      "internal.fileStorage.discardPendingUpload",
+      { s3Key: "users/user123/notes.txt", userId: "user123" },
     );
     expect(global.fetch).not.toHaveBeenCalled();
     expect(ctx.runQuery).toHaveBeenCalledWith(
-      "internal.fileStorage.getFileByS3Key",
-      { s3Key: "users/user123/notes.txt" },
+      "internal.fileStorage.getPendingUpload",
+      { s3Key: "users/user123/notes.txt", userId: "user123" },
     );
     expect(ctx.runMutation).toHaveBeenCalledWith(
       "internal.fileStorage.saveFileToDb",
@@ -330,15 +333,14 @@ describe("fileActions saveFile upload policy", () => {
       data: expect.objectContaining({ code: "MISSING_UPLOAD_RESERVATION" }),
     });
 
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      "internal.s3Cleanup.deleteS3ObjectAction",
-      { s3Key: "users/user123/orphan.txt" },
+    expect(ctx.runMutation).toHaveBeenCalledWith(
+      "internal.fileStorage.discardPendingUpload",
+      { s3Key: "users/user123/orphan.txt", userId: "user123" },
     );
     expect(global.fetch).not.toHaveBeenCalled();
     expect(ctx.runQuery).toHaveBeenCalledWith(
-      "internal.fileStorage.getFileByS3Key",
-      { s3Key: "users/user123/orphan.txt" },
+      "internal.fileStorage.getPendingUpload",
+      { s3Key: "users/user123/orphan.txt", userId: "user123" },
     );
     expect(ctx.runMutation).toHaveBeenCalledWith(
       "internal.fileStorage.saveFileToDb",
@@ -385,7 +387,10 @@ describe("fileActions saveFile upload policy", () => {
     });
 
     expect(global.fetch).not.toHaveBeenCalled();
-    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.runMutation).not.toHaveBeenCalledWith(
+      "internal.fileStorage.saveFileToDb",
+      expect.anything(),
+    );
   });
 
   it("rejects invalid Ask image uploads declared with a media-type alias", async () => {
@@ -411,7 +416,10 @@ describe("fileActions saveFile upload policy", () => {
     });
 
     expect(global.fetch).toHaveBeenCalledWith("https://s3.example/download");
-    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.runMutation).not.toHaveBeenCalledWith(
+      "internal.fileStorage.saveFileToDb",
+      expect.anything(),
+    );
   });
 
   const fetchReturningBytes = (bytes: Uint8Array) =>
@@ -467,7 +475,10 @@ describe("fileActions saveFile upload policy", () => {
       data: expect.objectContaining({ code: "INVALID_IMAGE_BYTES" }),
     });
 
-    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.runMutation).not.toHaveBeenCalledWith(
+      "internal.fileStorage.saveFileToDb",
+      expect.anything(),
+    );
   });
 
   it("accepts oversized Agent files as sandbox-only metadata without parsing", async () => {
@@ -644,7 +655,10 @@ describe("fileActions saveFile upload policy", () => {
     });
 
     expect(global.fetch).not.toHaveBeenCalled();
-    expect(ctx.runMutation).not.toHaveBeenCalled();
+    expect(ctx.runMutation).not.toHaveBeenCalledWith(
+      "internal.fileStorage.saveFileToDb",
+      expect.anything(),
+    );
   });
 });
 

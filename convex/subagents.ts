@@ -29,8 +29,10 @@ import { FINDING_VALIDATION_MAX_COST_DOLLARS } from "../lib/ai/subagents/finding
 import { findingCheckOriginValidator } from "./findingIndependentCheckValidators";
 import {
   admitFindingCheck,
+  readCheckOfRun,
   settleFindingCheck,
 } from "./findingIndependentChecks";
+import { findingCheckVerdict } from "../lib/ai/subagents/finding-check-outcome";
 
 const statusValidator = v.union(
   v.literal("queued"),
@@ -225,8 +227,12 @@ const endRun = async (
     status: "completed" | "failed" | "canceled" | "timed_out";
   },
 ): Promise<void> => {
-  await ctx.db.patch(row._id, end);
-  await settleFindingCheck(ctx, row, end);
+  const check = await settleFindingCheck(ctx, row, end);
+  await ctx.db.patch(row._id, {
+    ...end,
+    // The run shows the verdict that counts, as the finding does.
+    ...(check && { verdict: findingCheckVerdict(check.status) }),
+  });
 };
 const deletionCancellationResultValidator = v.object({
   triggerRunIds: v.array(v.string()),
@@ -1060,6 +1066,7 @@ export const claimNextTerminalForParentBackend = mutation({
     }
     return {
       terminal: terminal ? omitSubagentAutoReviewContext(terminal) : null,
+      findingCheck: terminal && (await readCheckOfRun(ctx, terminal)),
       active: active.map(omitSubagentAutoReviewContext),
       unmatchedTargetAgentIds,
       pendingDeliveryCount: unconsumedTerminalRows.length,

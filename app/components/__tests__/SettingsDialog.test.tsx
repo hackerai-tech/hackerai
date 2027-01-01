@@ -37,6 +37,18 @@ jest.mock("../AgentsTab", () => ({
   AgentsTab: () => <div>Agents content</div>,
 }));
 
+jest.mock("../UsageTab", () => ({
+  UsageTab: () => <div>Usage content</div>,
+}));
+
+jest.mock("../ExtraUsageSection", () => ({
+  ExtraUsageSection: () => <div>Personal extra usage content</div>,
+}));
+
+jest.mock("../TeamExtraUsageSection", () => ({
+  TeamExtraUsageSection: () => <div>Team extra usage content</div>,
+}));
+
 jest.mock("../AccountTab", () => ({
   AccountTab: ({ teamAdminOverride }: { teamAdminOverride?: boolean }) => (
     <div data-testid="account-tab-admin">{String(teamAdminOverride)}</div>
@@ -125,6 +137,32 @@ describe("SettingsDialog", () => {
     expect(screen.getByTestId("settings-tab-extra-usage")).toBeVisible();
     expect(fetchMock).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["team", "member", "Usage content"],
+    ["team", "admin", "Team extra usage content"],
+    ["pro", undefined, "Personal extra usage content"],
+  ] as const)(
+    "opens an Extra Usage request for a %s %s on: %s",
+    async (subscription, role, content) => {
+      mockSubscription = subscription;
+      mockAuth = { user: { id: "user_1" }, organizationId: "org_1", role };
+      fetchMock.mockResolvedValue({
+        ok: true,
+        json: async () => ({ isAdmin: role === "admin" }),
+      });
+
+      render(
+        <SettingsDialog
+          open
+          onOpenChange={jest.fn()}
+          initialTab="Extra Usage"
+        />,
+      );
+
+      expect(await screen.findByText(content)).toBeVisible();
+    },
+  );
 
   it("lazily loads non-default tabs when selected", async () => {
     const user = userEvent.setup();

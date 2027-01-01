@@ -2,7 +2,10 @@
 
 import type Stripe from "stripe";
 import { checkoutRecoveryRequest } from "../checkout-recovery";
-import { buildCheckoutRecoveryEmail } from "../../checkout-recovery-mail";
+import {
+  buildCheckoutAuthImmediateEmail,
+  checkoutRecoveryResumeUrl,
+} from "../../checkout-recovery-mail";
 
 const EXPIRES_AT = 1_790_000_000;
 const expired = (overrides: Partial<Stripe.Checkout.Session> = {}) =>
@@ -29,7 +32,7 @@ const expired = (overrides: Partial<Stripe.Checkout.Session> = {}) =>
   }) as Stripe.Checkout.Session;
 
 describe("checkoutRecoveryRequest", () => {
-  it("links the reminder to the deployment that created the session", () => {
+  it("identifies the expired checkout and its original consent", () => {
     expect(checkoutRecoveryRequest(expired(), EXPIRES_AT)).toEqual({
       sessionId: "cs_test_1",
       userId: "user_1",
@@ -89,17 +92,18 @@ describe("checkoutRecoveryRequest", () => {
   });
 });
 
-it("sends Team buyers back to seat selection without unsafe local unsubscribe headers", () => {
-  const message = buildCheckoutRecoveryEmail({
+it("keeps the billing interval in old Team checkout links", () => {
+  expect(
+    checkoutRecoveryResumeUrl("https://example.test", "team-yearly-plan"),
+  ).toContain("&selectedPlan=yearly#team-pricing-seat-selection");
+});
+
+it("omits one-click unsubscribe headers for insecure local URLs", () => {
+  const message = buildCheckoutAuthImmediateEmail({
     appUrl: "http://localhost:3000",
-    requestedPlan: "team-yearly-plan",
+    requestedPlan: "pro-monthly-plan",
+    amountCents: 2900,
     unsubscribeToken: "a".repeat(64),
   });
-  expect(message.subject).toBe("Finish upgrading to HackerAI Team");
-  // Signed-out buyers keep the yearly interval through sign-in.
-  expect(message.text).toContain(
-    "&selectedPlan=yearly#team-pricing-seat-selection",
-  );
-  // Cloudflare rejects a non-HTTPS List-Unsubscribe and the whole email with it.
   expect(message.headers).toBeUndefined();
 });

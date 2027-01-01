@@ -37,10 +37,8 @@ jest.mock("../_generated/api", () => ({
   internal: {
     fileStorage: {
       saveFileToDb: "internal.fileStorage.saveFileToDb",
-      getFileByS3Key: "internal.fileStorage.getFileByS3Key",
-    },
-    s3Cleanup: {
-      deleteS3ObjectAction: "internal.s3Cleanup.deleteS3ObjectAction",
+      getPendingUpload: "internal.fileStorage.getPendingUpload",
+      discardPendingUpload: "internal.fileStorage.discardPendingUpload",
     },
   },
 }));
@@ -271,12 +269,12 @@ it("stops an Ask DOCX over the aggregate expanded-byte budget before rewriting i
     });
     expect(pause).toHaveBeenCalledTimes(1);
     expect(rewrite).not.toHaveBeenCalled();
-    expect(ctx.runMutation).not.toHaveBeenCalled();
-    expect(ctx.scheduler.runAfter).toHaveBeenCalledWith(
-      0,
-      "internal.s3Cleanup.deleteS3ObjectAction",
-      { s3Key: "users/user123/glossary.docx" },
-    );
+    expect(ctx.runMutation.mock.calls).toEqual([
+      [
+        "internal.fileStorage.discardPendingUpload",
+        { s3Key: "users/user123/glossary.docx", userId: "user123" },
+      ],
+    ]);
   } finally {
     load.mockRestore();
     read.mockRestore();

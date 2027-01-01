@@ -9,6 +9,7 @@ import { useHasAuthenticatedBefore } from "@/app/hooks/useHasAuthenticatedBefore
 import { ChatRoutePresentationProvider } from "@/app/contexts/ChatRoutePresentationContext";
 import { useGlobalState } from "@/app/contexts/GlobalState";
 import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
+import { usePricingDialog } from "@/app/hooks/usePricingDialog";
 import { useTermsAcceptance } from "@/app/hooks/useTermsAcceptance";
 
 const fullWidthShell = (
@@ -20,7 +21,7 @@ const fullWidthShell = (
   </div>
 );
 
-// Keep the authenticated chat sidebar/shell and team pricing modal out of
+// Keep the authenticated chat sidebar/shell and pricing modals out of
 // unauthenticated / bundles while preserving the hasAuthHint returning-user shell.
 const ChatLayout = dynamic(
   () =>
@@ -43,13 +44,41 @@ const TermsAcceptanceGate = dynamic(
   { loading: () => fullWidthShell },
 );
 
+const PricingDialog = dynamic(() => import("@/app/components/PricingDialog"), {
+  ssr: false,
+});
+
 const TeamPricingDialog = dynamic(
   () => import("@/app/components/TeamPricingDialog"),
   { ssr: false },
 );
 
 /**
- * Shared layout for / and /c/[id]. Renders the Chat Sidebar only when authenticated
+ * Opens plans from the #pricing hash that every upgrade button sets. It mounts
+ * with the signed-in shell, so all routes here share one dialog and a view is
+ * recorded only once the dialog can show.
+ */
+function ChatPricingDialog() {
+  const { subscription } = useGlobalState();
+  const { showPricing, handleClosePricing, pricingContext } =
+    usePricingDialog(subscription);
+  const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
+  if (showPricing && !hasOpenedPricing) {
+    setHasOpenedPricing(true);
+  }
+
+  if (!hasOpenedPricing) return null;
+  return (
+    <PricingDialog
+      isOpen={showPricing}
+      onClose={handleClosePricing}
+      context={pricingContext}
+    />
+  );
+}
+
+/**
+ * Shared layout for every (chat) route. Renders the Chat Sidebar only when authenticated
  * so it stays mounted across navigations within the group. Returning users keep
  * the shell mounted during brief auth refreshes so active streams and
  * computer-sidebar state do not flash away.
@@ -108,6 +137,7 @@ export default function ChatRouteLayout({
       <div className="h-dvh min-h-0 flex flex-col bg-background overflow-hidden">
         <ChatRoutePresentationProvider>
           <ChatLayout persistChatRoute>{children}</ChatLayout>
+          {billingEnabled && <ChatPricingDialog />}
           {billingEnabled && hasOpenedTeamPricing && (
             <TeamPricingDialog
               isOpen={teamPricingDialogOpen}

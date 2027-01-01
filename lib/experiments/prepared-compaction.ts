@@ -65,17 +65,25 @@ export function exposePreparedPrompt(
   );
 }
 
-/** An assigned start is flushed by the exposure that immediately follows it. */
+/**
+ * An assigned start is flushed by the exposure that immediately follows it.
+ * The Trigger run ID identifies the worker even if no terminal is ever sent.
+ */
 export function reportPreparedCompactionStart(
   userId: string,
   runId: string,
   promptVariant?: PreparedPromptVariant,
+  triggerRunId?: string,
 ) {
   phLogger.event(
     "agent_prepared_compaction_started",
     {
       userId,
       compaction_run_id: runId,
+      ...(typeof triggerRunId === "string" &&
+        /^run_[a-z0-9]{20,32}$/.test(triggerRunId) && {
+          trigger_run_id: triggerRunId,
+        }),
       ...(promptVariant && { prepared_prompt_variant: promptVariant }),
       $process_person_profile: false,
     },

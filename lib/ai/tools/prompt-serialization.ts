@@ -18,7 +18,7 @@ const createTextOutput = (value: string) => ({
   value,
 });
 
-const createPureFileModelOutput = ({ output }: ToolModelOutputArgs) => {
+export const createPureFileModelOutput = ({ output }: ToolModelOutputArgs) => {
   if (typeof output === "string") {
     return createTextOutput(output);
   }

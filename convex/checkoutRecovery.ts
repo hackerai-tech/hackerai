@@ -16,20 +16,8 @@ import {
 import { validateServiceKey } from "./lib/utils";
 import { notifyMailConfigured } from "../lib/notify-mail";
 
-/**
- * Abandoned-checkout reminders. The subscription webhook queues one row per
- * expired, unpaid subscription Checkout Session. Delivery is at most one
- * reminder per user per window. A lifecycle unsubscribe or a recorded
- * promotions decline on any checkout blocks reminders for that account.
- * The delivery action also checks Stripe for an existing subscription.
- *
- * The webhook may also queue an early reminder (`earlyAuth`) right after a
- * bank verification failure on a still-open session. It shares the session
- * and account dedupe: whatever its outcome may have sent blocks the expiry
- * reminder for that session, and one that sent nothing leaves the expiry
- * reminder unchanged.
- */
-
+// Only a verification failure on an open checkout can queue mail. Expiry
+// still cancels pending work and records account-wide promotions declines.
 export const CHECKOUT_RECOVERY_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 // An early reminder goes out this long after the failure, or not at all once
 // the deadline passes, including on a retry.
@@ -41,13 +29,10 @@ const MAX_ATTEMPTS = 4;
 // Longer than the Stripe, WorkOS and send timeouts together.
 const SEND_LEASE_MS = 120_000;
 
-// Retries normally finish within about 21 minutes. A reminder still unsent
-// after a day is stale and is canceled at claim, so every delivery (and any
-// lease expiry) lands within a day and a few minutes of enqueue, and the
-// lookback below sees every row that can still hold the window.
-const MAX_DELIVERY_DELAY_MS = 24 * 60 * 60 * 1000;
+// Historical expiry reminders could send a day after enqueue. Include that
+// delay and the send lease when looking up the last 30 days of deliveries.
 const WINDOW_LOOKBACK_MS =
-  CHECKOUT_RECOVERY_WINDOW_MS + 2 * MAX_DELIVERY_DELAY_MS;
+  CHECKOUT_RECOVERY_WINDOW_MS + 2 * 24 * 60 * 60 * 1000;
 
 /** True while this row blocks another reminder to the same user. */
 function holdsWindow(row: Doc<"checkout_recovery_emails">, now: number) {
@@ -103,7 +88,7 @@ export const enqueue = mutation({
         return { queued: false, reason: "early_stale" };
     }
     // Record a decline even without mail, so it applies once mail is set up.
-    if (!declined && !notifyMailConfigured())
+    if (earlyAuth && !notifyMailConfigured())
       return { queued: false, reason: "not_configured" };
     // A delayed webhook must not recreate rows for a deleted account.
     if (await isAccountBeingDeleted(ctx, args.userId))
@@ -115,29 +100,23 @@ export const enqueue = mutation({
         q.eq("stripe_checkout_session_id", args.sessionId),
       )
       .collect();
-    // A decline at expiry also applies to an early reminder already sent.
-    if (declined)
-      for (const row of sessionRows)
-        if (row.promotions_consent !== "opt_out")
+    if (!earlyAuth) {
+      // Preserve sent/uncertain history and old unsubscribe tokens. A decline
+      // without a matching row must still be stored, even with mail disabled.
+      for (const row of sessionRows) {
+        if (declined && row.promotions_consent !== "opt_out")
           await ctx.db.patch(row._id, { promotions_consent: "opt_out" });
-    // One reminder per session. Only an early reminder that has not been
-    // sent and never will leaves room for the expiry reminder.
-    if (earlyAuth && sessionRows.length > 0)
-      return { queued: false, reason: "duplicate_session" };
-    let duplicate = false;
-    for (const row of sessionRows) {
-      if (!row.early_auth || row.status === "sending") duplicate = true;
-      else if (row.status === "pending")
-        // An early reminder needs an open session; it can never send now.
-        await ctx.db.patch(row._id, {
-          status: "canceled",
-          error: declined ? "consent_declined" : "checkout_expired",
-          updated_at: now,
-        });
-      else if (row.status !== "canceled" && row.status !== "failed")
-        duplicate = true; // sent or uncertain
+        if (row.status === "pending")
+          await ctx.db.patch(row._id, {
+            status: "canceled",
+            error: declined ? "consent_declined" : "checkout_expired",
+            updated_at: now,
+          });
+      }
+      if (!declined) return { queued: false, reason: "checkout_expired" };
     }
-    if (duplicate) return { queued: false, reason: "duplicate_session" };
+    if (sessionRows.length > 0)
+      return { queued: false, reason: "duplicate_session" };
 
     let skipReason: string | undefined = declined
       ? "consent_declined"
@@ -177,12 +156,10 @@ export const enqueue = mutation({
       created_at: now,
       updated_at: now,
     });
-    if (skipReason) return { queued: false, reason: skipReason };
+    if (!earlyAuth || skipReason) return { queued: false, reason: skipReason };
 
     await ctx.scheduler.runAfter(
-      earlyAuth
-        ? Math.max(0, earlyAuth.failedAt + EARLY_SEND_DELAY_MS - now)
-        : 0,
+      Math.max(0, earlyAuth.failedAt + EARLY_SEND_DELAY_MS - now),
       internal.checkoutRecoveryActions.deliver,
       { recoveryId: id },
     );
@@ -202,11 +179,7 @@ export const claim = internalMutation({
       appUrl: v.string(),
       unsubscribeToken: v.string(),
       attempt: v.number(),
-      variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
-      // Early reminder only: the attempt digest and the latest send time.
-      early: v.optional(
-        v.object({ paymentAttemptSha256: v.string(), sendBy: v.number() }),
-      ),
+      early: v.object({ paymentAttemptSha256: v.string(), sendBy: v.number() }),
     }),
   ),
   handler: async (ctx, { recoveryId }) => {
@@ -220,9 +193,9 @@ export const claim = internalMutation({
       });
       return null;
     };
-    const sendBy = row.early_auth
-      ? row.early_auth.failed_at + EARLY_SEND_DEADLINE_MS
-      : row.created_at + MAX_DELIVERY_DELAY_MS;
+    // A scheduled action or retry from before retirement can still wake up.
+    if (!row.early_auth) return cancel("checkout_expired");
+    const sendBy = row.early_auth.failed_at + EARLY_SEND_DEADLINE_MS;
     if (Date.now() > sendBy) return cancel("stale");
     // The user may unsubscribe, decline promotions on another checkout, be
     // suspended or start account deletion while a retry waits.
@@ -249,15 +222,10 @@ export const claim = internalMutation({
       appUrl: row.app_url,
       unsubscribeToken: row.unsubscribe_token,
       attempt,
-      variant: row.variant,
-      ...(row.early_auth
-        ? {
-            early: {
-              paymentAttemptSha256: row.early_auth.payment_attempt_sha256,
-              sendBy,
-            },
-          }
-        : {}),
+      early: {
+        paymentAttemptSha256: row.early_auth.payment_attempt_sha256,
+        sendBy,
+      },
     };
   },
 });
@@ -285,6 +253,7 @@ export const finish = internalMutation({
       v.literal("canceled"),
     ),
     error: v.optional(v.string()),
+    // Accept a final receipt from a delivery claimed before deployment.
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
   },
   returns: v.null(),
@@ -298,8 +267,8 @@ export const finish = internalMutation({
       status === "retry" &&
       attempt < MAX_ATTEMPTS &&
       // An early reminder never retries past its deadline.
-      (!row.early_auth ||
-        now + retryDelay < row.early_auth.failed_at + EARLY_SEND_DEADLINE_MS);
+      row.early_auth &&
+      now + retryDelay < row.early_auth.failed_at + EARLY_SEND_DEADLINE_MS;
     await ctx.db.patch(recoveryId, {
       status: retry ? "pending" : status === "retry" ? "failed" : status,
       error,

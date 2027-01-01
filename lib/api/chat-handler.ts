@@ -807,16 +807,21 @@ export const createChatHandler = () => {
       let requestHasImages =
         countFileAttachments(fetched.truncatedMessages).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const findingWorkflowToolsRelevant =
-        isAgentMode(mode) &&
-        shouldExposeFindingWorkflowTools(processedMessages);
-      const findingRetestAssignment = findingWorkflowToolsRelevant
-        ? isFindingRetestsEnabled(userId)
+      // Ask never receives retest or hunt tools.
+      const findingWorkflowToolsRelevant = isAgentMode(mode)
+        ? shouldExposeFindingWorkflowTools({
+            messages: processedMessages,
+            userId,
+            chatId,
+            isNewChat,
+          })
         : Promise.resolve(false);
-      // Ask never receives hunt tools.
-      const findingHuntAssignment = findingWorkflowToolsRelevant
-        ? isFindingHuntsEnabled(userId)
-        : Promise.resolve(false);
+      const findingRetestAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingRetestsEnabled(userId),
+      );
+      const findingHuntAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingHuntsEnabled(userId),
+      );
       // Ask never receives the bug bounty report tool.
       const findingBountyReportAssignment = isAgentMode(mode)
         ? isFindingBountyReportEnabled(userId)
@@ -1423,6 +1428,14 @@ export const createChatHandler = () => {
             );
 
             state.sourceUiMessages = processedMessages;
+            if (fetched.preSummarizationDroppedMessages?.length) {
+              state.preSummarizationDroppedMessages =
+                subscription === "free"
+                  ? stripImageAttachments(
+                      fetched.preSummarizationDroppedMessages,
+                    )
+                  : fetched.preSummarizationDroppedMessages;
+            }
 
             // Mid-stream budget enforcement. Paid users use their subscription
             // bucket; free users use an internal monthly cost cap.

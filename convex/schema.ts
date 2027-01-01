@@ -2042,8 +2042,8 @@ export default defineSchema({
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
 
-  // One reminder per expired, unpaid subscription Checkout Session; skipped
-  // sessions keep a canceled row with the reason. See checkoutRecovery.ts.
+  // Verification reminders, promotions declines and historical expiry mail.
+  // Keep previous deliveries for cooldown and unsubscribe lookups.
   checkout_recovery_emails: defineTable({
     user_id: v.string(),
     stripe_checkout_session_id: v.string(),
@@ -2056,7 +2056,7 @@ export default defineSchema({
     promotions_consent: v.optional(
       v.union(v.literal("opt_in"), v.literal("opt_out")),
     ),
-    // Holdout arm, set once when an eligible reminder is assigned.
+    // Historical expiry reminder assignment.
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
     // Set only on a reminder queued while the session was still open, after
     // a bank verification failure: when it failed and a SHA-256 digest of

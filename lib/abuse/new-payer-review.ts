@@ -411,6 +411,60 @@ export const newPayerReviewCoverageLabel = (
       ? "complete"
       : "partial";
 
+/**
+ * What was left out between the account's eligible messages and the review
+ * prompt, for analytics only; it never affects a label or action. Ordered
+ * least to most uncertain, and the last one that applies is reported:
+ * - `assistant_only`: every user message is whole; assistant text is not.
+ * - `user_clipped`: a user message was cut short, none is known missing.
+ * - `user_omitted`: a user message was left out of the prompt or read.
+ * - `incomplete_read`: the read hit a limit or needed deleted copies, so
+ *   user messages may be missing unseen.
+ * - `unknown`: the deployment did not say what its read left out.
+ */
+export const NEW_PAYER_REVIEW_CONTEXTS = [
+  "complete",
+  "assistant_only",
+  "user_clipped",
+  "user_omitted",
+  "incomplete_read",
+  "unknown",
+] as const;
+export type NewPayerReviewContext = (typeof NEW_PAYER_REVIEW_CONTEXTS)[number];
+
+/** What framing left out. It never cuts a user message, only drops it. */
+export function reviewPromptContext(
+  messages: readonly ReviewMessage[],
+  framed: Pick<
+    FramedReviewMessages,
+    "messagesIncluded" | "includedRoles" | "budgetReached"
+  >,
+): NewPayerReviewContext {
+  const users = messages.filter(({ role }) => role === "user").length;
+  if (framed.includedRoles.filter((role) => role === "user").length < users)
+    return "user_omitted";
+  return framed.budgetReached || framed.messagesIncluded < messages.length
+    ? "assistant_only"
+    : "complete";
+}
+
+/**
+ * The one context a review reports, from the backend read and the prompt
+ * framing. A read context that is missing, unrecognized or contradicts
+ * `readTruncated` is `unknown`.
+ */
+export function newPayerReviewContext(args: {
+  read: string | undefined;
+  readTruncated: boolean;
+  prompt: NewPayerReviewContext;
+}): NewPayerReviewContext {
+  const read = NEW_PAYER_REVIEW_CONTEXTS.find((known) => known === args.read);
+  if (!read || (read === "complete") === args.readTruncated) return "unknown";
+  const rank = (context: NewPayerReviewContext) =>
+    NEW_PAYER_REVIEW_CONTEXTS.indexOf(context);
+  return rank(read) > rank(args.prompt) ? read : args.prompt;
+}
+
 const SHADOW_CATEGORY_SET: ReadonlySet<NewPayerAbuseCategory> = new Set(
   NEW_PAYER_SHADOW_CATEGORIES,
 );
@@ -546,6 +600,8 @@ export async function reviewNewPayer(args: {
   messagesIncluded: number;
   /** The prompt budget dropped later messages or shortened assistant ones. */
   promptBudgetReached: boolean;
+  /** What the prompt left out of `messages`; see newPayerReviewContext. */
+  promptContext: NewPayerReviewContext;
   /**
    * In memory only: the distinct shadow categories behind a `would_flag`
    * disposition, never recorded. Empty for every other outcome.
@@ -563,12 +619,20 @@ export async function reviewNewPayer(args: {
 }> {
   const { prompt, messagesIncluded, includedRoles, budgetReached } =
     buildNewPayerReviewPrompt(args.messages);
+  const framing = {
+    messagesIncluded,
+    promptBudgetReached: budgetReached,
+    promptContext: reviewPromptContext(args.messages, {
+      messagesIncluded,
+      includedRoles,
+      budgetReached,
+    }),
+  };
   const unlabeled = (
     status: Exclude<NewPayerReviewResult["status"], "labeled">,
   ) => ({
     result: { status },
-    messagesIncluded,
-    promptBudgetReached: budgetReached,
+    ...framing,
     flaggedCategories: [],
     coverage: "none" as const,
     facts: null,
@@ -631,8 +695,7 @@ export async function reviewNewPayer(args: {
       ...review,
       shadowDisposition: shadow.disposition,
     },
-    messagesIncluded,
-    promptBudgetReached: budgetReached,
+    ...framing,
     ...(shadow.supported.length
       ? {
           flagEvidence: shadow.supported.map(

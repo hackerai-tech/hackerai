@@ -105,6 +105,89 @@ describe("rolling agent model context", () => {
       isRollingCompactionEffective(previous, [user("y".repeat(950))]),
     ).toBe(false);
   });
+
+  it("counts URL-referenced images and PDFs when judging compaction effectiveness", () => {
+    const screenshotTurn: ModelMessage = {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "snap-1",
+          toolName: "browser_screenshot",
+          output: {
+            type: "content",
+            value: Array.from({ length: 6 }, (_, i) => ({
+              type: "image-url" as const,
+              url: `https://files.example.test/s${i}.png`,
+            })),
+          },
+        },
+      ],
+    };
+    const pdfUserTurn: ModelMessage = {
+      role: "user",
+      content: [
+        { type: "text", text: "Review these reports" },
+        {
+          type: "file",
+          data: new URL("https://files.example.test/report-1.pdf"),
+          mediaType: "application/pdf",
+        },
+        {
+          type: "file",
+          data: new URL("https://files.example.test/report-2.pdf"),
+          mediaType: "application/pdf",
+        },
+      ],
+    };
+    // JSON bytes of the summary exceed the short URL payloads, yet dropping
+    // 6 images + 2 PDFs removes ~17,000 media-equivalent tokens.
+    const summaryMessages = [
+      user(
+        "<context_summary>\n" +
+          "Detailed findings extracted from screenshots and PDFs. ".repeat(40) +
+          "\n</context_summary>",
+      ),
+    ];
+
+    expect(
+      isRollingCompactionEffective(
+        [pdfUserTurn, screenshotTurn],
+        summaryMessages,
+      ),
+    ).toBe(true);
+
+    // Keeping all the same media parts while adding summary prose is still ineffective.
+    expect(
+      isRollingCompactionEffective(
+        [pdfUserTurn, screenshotTurn],
+        [...summaryMessages, pdfUserTurn, screenshotTurn],
+      ),
+    ).toBe(false);
+  });
+
+  it("does not miscount tool-call JSON arguments shaped like file objects as media attachments", () => {
+    const toolCallWithFileArg: ModelMessage = {
+      role: "assistant",
+      content: [
+        {
+          type: "tool-call",
+          toolCallId: "call-1",
+          toolName: "inspect_schema",
+          input: {
+            type: "file",
+            data: "small-field",
+            mediaType: "application/pdf",
+          },
+        },
+      ],
+    };
+    const bloatedSummary = [user("summary text ".repeat(300))];
+
+    expect(
+      isRollingCompactionEffective([toolCallWithFileArg], bloatedSummary),
+    ).toBe(false);
+  });
 });
 
 describe("RollingCompactionAttempts", () => {
