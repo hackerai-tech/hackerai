@@ -6366,7 +6366,15 @@ export const agentLongTask = task({
                                           mode,
                                           blockedProviderModel,
                                           fallbackModel,
-                                          { subscription },
+                                          {
+                                            subscription,
+                                            hasImageInputs:
+                                              requestHasImages ||
+                                              hasImageAttachmentForRecovery ||
+                                              uiMessagesContainImageViewResult(
+                                                normalizedFinishedMessages,
+                                              ),
+                                          },
                                         )
                                       : fallbackModel;
                         const retryModelSlug =

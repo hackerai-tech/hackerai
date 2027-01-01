@@ -2176,7 +2176,15 @@ export const createChatHandler = () => {
                                     mode,
                                     blockedProviderModel,
                                     fallbackModel,
-                                    { subscription },
+                                    {
+                                      subscription,
+                                      hasImageInputs:
+                                        requestHasImages ||
+                                        hasImageAttachmentForRecovery ||
+                                        uiMessagesContainImageViewResult(
+                                          messages,
+                                        ),
+                                    },
                                   )
                                 : fallbackModel;
                       const retryModelSlug =
