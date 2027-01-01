@@ -3611,11 +3611,8 @@ async function handleSubscriptionWebhook(
     );
   }
 
-  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
-  // event never touches the shared fulfillment idempotency record. Queue
-  // before the analytics branch below, which also handles expired sessions
-  // and returns; a Stripe retry after either failure is deduplicated by
-  // session ID.
+  // Cancel pending reminders and retain promotions declines before analytics
+  // returns. Both operations are idempotent on Stripe redelivery.
   if (event.type === "checkout.session.expired") {
     diagnostic.phase = "checkout_recovery";
     const request = checkoutRecoveryRequest(
@@ -3628,19 +3625,18 @@ async function handleSubscriptionWebhook(
           api.checkoutRecovery.enqueue,
           { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
         );
-        phLogger.info("checkout_recovery_email_queued", {
+        phLogger.info("checkout_expiry_processed", {
           stripe_event_id: event.id,
           requested_plan: request.requestedPlan,
-          queued: result.queued,
           reason: result.reason,
         });
       } catch {
-        phLogger.warn("checkout_recovery_email_queue_failed", {
+        phLogger.warn("checkout_expiry_processing_failed", {
           stripe_event_id: event.id,
         });
         after(() => phLogger.flush());
         return NextResponse.json(
-          { error: "Failed to queue checkout recovery" },
+          { error: "Failed to process checkout expiry" },
           { status: 500 },
         );
       }

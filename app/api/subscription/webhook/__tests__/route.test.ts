@@ -777,7 +777,7 @@ describe("POST /api/subscription/webhook", () => {
     );
   });
 
-  it("queues a checkout reminder and records analytics for an expired subscription checkout", async () => {
+  it("passes on a promotions decline and records analytics for an expired checkout", async () => {
     const expiredEvent = {
       id: "evt_checkout_expired",
       type: "checkout.session.expired",
@@ -793,7 +793,7 @@ describe("POST /api/subscription/webhook", () => {
           success_url: "https://app.example.test/?checkout=success",
           created: 1_789_900_000,
           expires_at: 1_790_000_000,
-          consent: null,
+          consent: { promotions: "opt_out" },
           consent_collection: { promotions: "auto" },
           livemode: false,
           metadata: {
@@ -805,7 +805,10 @@ describe("POST /api/subscription/webhook", () => {
       },
     };
     mockConstructEvent.mockReturnValue(expiredEvent);
-    mockConvexMutation.mockResolvedValueOnce({ queued: true });
+    mockConvexMutation.mockResolvedValueOnce({
+      queued: false,
+      reason: "consent_declined",
+    });
 
     const { POST } = await import("../route");
     expect((await POST(makeWebhookRequest())).status).toBe(200);
@@ -815,6 +818,7 @@ describe("POST /api/subscription/webhook", () => {
       expect.objectContaining({
         sessionId: "cs_expired",
         userId: "user_expired",
+        promotionsConsent: "opt_out",
         customerId: "cus_expired",
         requestedPlan: "pro-monthly-plan",
         appUrl: "https://app.example.test",
@@ -825,7 +829,7 @@ describe("POST /api/subscription/webhook", () => {
       expect.objectContaining({ userId: "user_expired" }),
     );
 
-    // A failed enqueue asks Stripe to retry instead of dropping the reminder.
+    // Ask Stripe to retry rather than lose the decline.
     mockConvexMutation.mockReset();
     mockConvexMutation.mockRejectedValueOnce(new Error("convex down"));
     expect((await POST(makeWebhookRequest())).status).toBe(500);
