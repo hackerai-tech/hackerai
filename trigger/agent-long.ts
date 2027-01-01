@@ -31,7 +31,11 @@ import { judgeGoalCompletion, retainGoalRunMessages } from "@/lib/goals/judge";
 import type { GoalJudgment } from "@/lib/goals/contracts";
 import { api as goalApi } from "@/convex/_generated/api";
 import { getConvexClient as goalConvex } from "@/lib/db/convex-client";
-import { createRunSteerInbox } from "@/lib/chat/agent-steer-backend";
+import type { AgentSteer } from "@/lib/chat/agent-steer";
+import {
+  createRunSteerInbox,
+  readOpenRunSteers,
+} from "@/lib/chat/agent-steer-backend";
 import {
   getGoal,
   goalServiceKey,
@@ -3558,11 +3562,32 @@ export const agentLongTask = task({
               return getAgentApprovalSandboxIdentity(sandbox);
             };
             const authorizationHistory = await authorizationHistoryPromise;
-            const autoReviewAuthorizationContext =
-              extractAgentAutoReviewAuthorizationContext(
+            // The history, then what the user added during this run, including
+            // a follow-up the Agent has not read yet.
+            const readAutoReviewAuthorizationContext = async () => {
+              let unread: AgentSteer[] = [];
+              let unreadable = false;
+              try {
+                const [sent] = await Promise.all([
+                  readOpenRunSteers({ userId, chatId, runId: ctx.run.id }),
+                  readBrowserHandoffNotes(),
+                ]);
+                const read = new Set(
+                  steerInbox.delivered().map(({ id }) => id),
+                );
+                unread = sent.filter(({ id }) => !read.has(id));
+              } catch {
+                unreadable = true;
+              }
+              return extractAgentAutoReviewAuthorizationContext(
                 authorizationHistory.messages,
-                { historyTruncated: authorizationHistory.historyTruncated },
+                {
+                  historyTruncated:
+                    authorizationHistory.historyTruncated || unreadable,
+                  followUps: orderedUserFollowUps(unread),
+                },
               );
+            };
             const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode,
               approvalSessionId,
@@ -3601,7 +3626,7 @@ export const agentLongTask = task({
               revalidateAfterSuspend: revalidateAfterApprovalSuspend,
               revalidateAfterAutoReview,
               autoReviewAssignment,
-              autoReviewAuthorizationContext,
+              readAutoReviewAuthorizationContext,
               autoReviewConversationContext:
                 extractAgentAutoReviewConversationContext(
                   messagesForProcessing,
@@ -3653,7 +3678,8 @@ export const agentLongTask = task({
             const requestHostCommandApproval = keepFreeRunLock(
               approvalRequesters.requestHostCommandApproval,
             );
-            // What the user adds during this run can narrow a check's scope.
+            // What the user adds during this run can narrow a check's scope or
+            // what an approval review may approve.
             const runScopeUpdates: Array<{
               text: string;
               orderTime: number;
@@ -3678,16 +3704,26 @@ export const agentLongTask = task({
                 id: string;
                 text: string;
                 createdAt?: number;
+                isStatus?: boolean;
               }>,
             ) => {
               for (const note of notes) {
-                if (seenHandoffNoteIds.has(note.id)) continue;
+                if (note.isStatus || seenHandoffNoteIds.has(note.id)) continue;
                 seenHandoffNoteIds.add(note.id);
                 recordRunScopeUpdate(note.text, note.createdAt);
               }
             };
-            const orderedUserFollowUps = (): string[] =>
-              [...runScopeUpdates]
+            const orderedUserFollowUps = (
+              unread: AgentSteer[] = [],
+            ): string[] =>
+              [
+                ...runScopeUpdates,
+                ...unread.map(({ text, createdAt }, index) => ({
+                  text,
+                  orderTime: createdAt ?? Date.now(),
+                  seq: runScopeUpdateSeq + index,
+                })),
+              ]
                 .sort((a, b) => a.orderTime - b.orderTime || a.seq - b.seq)
                 .map((update) => update.text);
             const delegationConfig = (): SubagentToolsRuntimeConfig & {
@@ -3719,7 +3755,7 @@ export const agentLongTask = task({
                 triggerRegion,
                 approvalSessionId,
                 autoReviewAssignment,
-                autoReviewAuthorizationContext,
+                readAutoReviewAuthorizationContext,
                 autoReviewConversationContext:
                   extractAgentAutoReviewConversationContext(
                     messagesForProcessing,

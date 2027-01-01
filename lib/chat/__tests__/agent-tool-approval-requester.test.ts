@@ -202,7 +202,10 @@ const buildRequester = ({
     resolveSandboxIdentity: async () => "e2b",
     revalidateAfterSuspend,
     revalidateAfterAutoReview: jest.fn(async () => undefined),
-    autoReviewAuthorizationContext: { text: "", complete: true },
+    readAutoReviewAuthorizationContext: async () => ({
+      text: "",
+      complete: true,
+    }),
     autoReviewConversationContext: { text: "", complete: true },
     onAutoReviewCircuitBreaker: jest.fn(),
     onPostWaitAuthorizationDenied,
@@ -1277,6 +1280,75 @@ describe("buildAgentToolApprovalRequester Auto review verdicts", () => {
     expect(slotClaims()).toBe(0);
   });
 
+  const scope = "Test app.example.test.";
+  const narrowed = `${scope} Leave /admin alone.`;
+
+  it("reviews each action with what the user has written by then", async () => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    let text = scope;
+    const { requester } = buildRequester({
+      ...autoReview,
+      readAutoReviewAuthorizationContext: async () => ({
+        text,
+        complete: true,
+      }),
+    });
+
+    await requester(request);
+    text = narrowed;
+    await requester({ ...request, toolCallId: "tool-call-2" });
+
+    expect(
+      mockReviewAgentToolAction.mock.calls.map(
+        ([review]) => review.authorizationContext.text,
+      ),
+    ).toEqual([scope, narrowed]);
+  });
+
+  it.each([
+    [
+      "the user wrote something during the review",
+      { text: narrowed, complete: true },
+      "missing_context",
+    ],
+    [
+      "new messages cannot be read after the review",
+      { text: scope, complete: false },
+      "context_truncated",
+    ],
+  ])("asks the user when %s", async (_name, afterReview, failureClass) => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    const { requester } = buildRequester({
+      ...autoReview,
+      readAutoReviewAuthorizationContext: jest
+        .fn<Promise<{ text: string; complete: boolean }>, []>()
+        .mockResolvedValueOnce({ text: scope, complete: true })
+        .mockResolvedValue(afterReview),
+    });
+
+    const result = track(requester(request));
+    await flush();
+    expect(result.settled).toBe(false);
+    expect(mockSetActiveAgentApprovalPending).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pending: true,
+        request: expect.objectContaining({
+          autoReview: expect.objectContaining({
+            verdict: "ask_user",
+            failureClass,
+          }),
+        }),
+      }),
+    );
+
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "deny"),
+    });
+    await flush();
+    expect(result.value).toMatchObject({ approved: false });
+  });
+
   it("withholds an approval when the sandbox changed during review", async () => {
     mockReviewAgentToolAction.mockResolvedValue(approval);
     const { requester } = buildRequester({
@@ -1388,7 +1460,10 @@ describe("host command guard approvals", () => {
     resolveSandboxIdentity: async () => "e2b",
     revalidateAfterSuspend: jest.fn(async () => undefined),
     revalidateAfterAutoReview: jest.fn(async () => undefined),
-    autoReviewAuthorizationContext: { text: "", complete: true },
+    readAutoReviewAuthorizationContext: async () => ({
+      text: "",
+      complete: true,
+    }),
     autoReviewConversationContext: { text: "", complete: true },
     onAutoReviewCircuitBreaker: jest.fn(),
     onPostWaitAuthorizationDenied: jest.fn(),

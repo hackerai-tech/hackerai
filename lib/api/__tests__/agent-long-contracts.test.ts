@@ -2923,7 +2923,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /historyTruncated:\s*authorizationHistory\.historyTruncated/,
     );
     expect(
-      taskSrc.match(/^\s*autoReviewAuthorizationContext,$/gm),
+      taskSrc.match(/^\s*readAutoReviewAuthorizationContext,$/gm),
     ).toHaveLength(2);
   });
 

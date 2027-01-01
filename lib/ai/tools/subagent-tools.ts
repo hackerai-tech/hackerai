@@ -104,7 +104,8 @@ export type SubagentToolsRuntimeConfig = {
   triggerRegion?: TriggerRunRegion;
   approvalSessionId?: string;
   autoReviewAssignment?: AgentAutoReviewAssignment;
-  autoReviewAuthorizationContext?: AgentAutoReviewAuthorizationContext;
+  /** Read as each child starts, so it includes what the user added mid-run. */
+  readAutoReviewAuthorizationContext?: () => Promise<AgentAutoReviewAuthorizationContext>;
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
 };
 
@@ -411,7 +412,8 @@ export const createDelegateTaskTool = (
         permissionMode: config.permissionMode,
         approvalSessionId: config.approvalSessionId,
         autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
-        autoReviewAuthorizationContext: config.autoReviewAuthorizationContext,
+        autoReviewAuthorizationContext:
+          await config.readAutoReviewAuthorizationContext?.(),
         autoReviewConversationContext: config.autoReviewConversationContext,
         capabilityBundles: parsed.capabilities,
         taskComplexity: parsed.complexity,

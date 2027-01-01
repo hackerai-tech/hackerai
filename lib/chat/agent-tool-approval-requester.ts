@@ -43,6 +43,7 @@ import {
   AgentAutoReviewDenialTracker,
   reviewAgentToolAction,
   shouldAutoReviewAgentToolAction,
+  type AgentAutoReviewAuthorizationContext,
   type AgentAutoReviewDecision,
 } from "@/lib/chat/agent-auto-review";
 
@@ -256,7 +257,7 @@ export const buildAgentToolApprovalRequester = ({
   revalidateAfterSuspend,
   revalidateAfterAutoReview,
   autoReviewAssignment,
-  autoReviewAuthorizationContext,
+  readAutoReviewAuthorizationContext,
   autoReviewConversationContext,
   onAutoReviewCost,
   onAutoReviewCircuitBreaker,
@@ -301,7 +302,11 @@ export const buildAgentToolApprovalRequester = ({
     toolCallId: string;
   }) => Promise<void>;
   autoReviewAssignment?: AgentAutoReviewAssignment;
-  autoReviewAuthorizationContext: { text: string; complete: boolean };
+  /**
+   * The user's words as of now. Read for each review and again before its
+   * approval counts. Incomplete, never a throw, when they cannot be read.
+   */
+  readAutoReviewAuthorizationContext: () => Promise<AgentAutoReviewAuthorizationContext>;
   autoReviewConversationContext: { text: string; complete: boolean };
   onAutoReviewCost?: (costDollars: number) => void;
   onAutoReviewCircuitBreaker: () => void;
@@ -640,10 +645,12 @@ export const buildAgentToolApprovalRequester = ({
         });
         activeRuntimeBudget.pause();
         let decision: AgentAutoReviewDecision;
+        let authorizationContext: AgentAutoReviewAuthorizationContext;
         try {
+          authorizationContext = await readAutoReviewAuthorizationContext();
           decision = await reviewAgentToolAction({
             request,
-            authorizationContext: autoReviewAuthorizationContext,
+            authorizationContext,
             conversationContext: autoReviewConversationContext,
             signal,
             prefixBoundaryNonce: autoReviewPrefixBoundaryNonce,
@@ -766,18 +773,47 @@ export const buildAgentToolApprovalRequester = ({
                     "The selected sandbox changed during automatic review. The operation was not run. Retry it in the current sandbox.",
                 };
               }
-              metadata
-                .set("approvalStatus", "auto_review_approved")
-                .set("approvalToolName", request.toolName)
-                .set("approvalOperation", request.operation);
-              denialTracker.record("approve");
-              completeAutoReviewLifecycle("approved");
-              return {
-                approved: true,
-                approvalId,
-                sandboxIdentity,
-                approvalSource: "auto_review",
+              const currentContext = await readAutoReviewAuthorizationContext();
+              if (
+                currentContext.complete &&
+                currentContext.text === authorizationContext.text
+              ) {
+                metadata
+                  .set("approvalStatus", "auto_review_approved")
+                  .set("approvalToolName", request.toolName)
+                  .set("approvalOperation", request.operation);
+                denialTracker.record("approve");
+                completeAutoReviewLifecycle("approved");
+                return {
+                  approved: true,
+                  approvalId,
+                  sandboxIdentity,
+                  approvalSource: "auto_review",
+                };
+              }
+              const failureClass = currentContext.complete
+                ? "missing_context"
+                : "context_truncated";
+              autoReviewDecision = {
+                ...decision,
+                verdict: "ask_user",
+                riskCategory: "unknown",
+                rationale: currentContext.complete
+                  ? "A new message arrived during the review, so the user must decide."
+                  : "HackerAI could not check for new messages, so the user must decide.",
+                source: "failure",
+                failureClass,
+                rolloutPhase: autoReviewRolloutPhase,
               };
+              phLogger.event("agent_auto_review_revalidation", {
+                userId,
+                rollout_phase: autoReviewRolloutPhase,
+                verdict: "ask_user",
+                risk_category: "unknown",
+                failure_class: failureClass,
+                outcome: "require_user",
+                surface: reviewSurface,
+              });
             }
           }
           // A reviewer denial means the action is not safe to approve
