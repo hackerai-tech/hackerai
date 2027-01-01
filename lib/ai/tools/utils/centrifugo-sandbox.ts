@@ -88,6 +88,7 @@ import {
   type FileListResultMessage,
 } from "@/lib/centrifugo/types";
 import { presenceHasConnectionId } from "@/lib/centrifugo/presence";
+import { CentrifugoServerApiError } from "@/lib/centrifugo/server-api";
 import {
   estimateRelayPayloadBytes,
   recordRelayReceivedBytes,
@@ -127,6 +128,7 @@ import {
   LocalCommandRelayUnsubscribedError,
   LocalCommandDispatchError,
   type LocalFileDispatchWait,
+  type LocalFilePublishUncertainty,
   LocalFileRequestError,
   NativePathResolutionError,
   type NativePathResolutionFailure,
@@ -1502,6 +1504,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       let uncertainReadiness = false;
       // Observation only, read if the deadline expires on a published change.
       let dispatchWait: LocalFileDispatchWait = "dispatch_pending";
+      let publishUncertainty: LocalFilePublishUncertainty | undefined;
       let receivedPayloadBytesEstimate = 0;
       let unmatchedPayloadBytesEstimate = 0;
       let trafficMetricRecorded = false;
@@ -1553,8 +1556,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         error.changeUnconfirmed =
           requestPublicationStarted && FILE_CHANGE_REQUESTS.has(input.type);
         // Only the request deadline fails with "timeout".
-        if (error.changeUnconfirmed && error.failure === "timeout")
+        if (error.changeUnconfirmed && error.failure === "timeout") {
           error.dispatchWait = dispatchWait;
+          error.publishUncertainty = publishUncertainty;
+        }
         cleanup();
         reject(error);
       };
@@ -1760,7 +1765,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               uncertainReadiness =
                 error instanceof RelayOperationReadinessTimeout;
               // A readiness timeout already has its own failure kind.
-              if (!uncertainReadiness) dispatchWait = "publish_unacknowledged";
+              if (!uncertainReadiness) {
+                dispatchWait = "publish_unacknowledged";
+                publishUncertainty =
+                  error instanceof CentrifugoServerApiError
+                    ? error.uncertainStage
+                    : "non_server_api";
+              }
               return;
             }
             fail(
