@@ -197,6 +197,7 @@ import { phLogger } from "@/lib/posthog/server";
 import {
   ptySessionManager,
   type PtyCloseWaitPhase,
+  type PtyRecordDrainCounts,
 } from "@/lib/ai/tools/utils/pty-session-manager";
 import {
   extractErrorDetails,
@@ -760,6 +761,7 @@ export const subagentTask = task({
     let hardCapLifecyclePhase: "runtime" | "cleanup" = "runtime";
     let hardCapCleanupStep: string | undefined;
     let ptyCloseWaitPhase: PtyCloseWaitPhase | undefined;
+    let readPtyRecordDrain: (() => PtyRecordDrainCounts) | undefined;
     // Labels the generation loop's pending outer await for the cap snapshot.
     let generationWaitPhase: SubagentGenerationWaitPhase | undefined;
     readHardCapState = () => {
@@ -771,6 +773,7 @@ export const subagentTask = task({
         resultAccepted: resultValue !== undefined,
         cleanupStep: hardCapCleanupStep,
         ptyCloseWaitPhase,
+        readPtyRecordDrain,
         activeBudgetFiredAtMs,
         activeBudgetFiredStage,
         activeElapsedMs: activeRuntimeBudget.getElapsedTimeMs(),
@@ -2904,8 +2907,9 @@ export const subagentTask = task({
         hardCapCleanupStep = "pty_sessions";
         await ptySessionManager
           .closeAll(row.subagent_id, {
-            onWait: (phase) => {
+            onWait: (phase, readRecordDrain) => {
               ptyCloseWaitPhase = phase;
+              readPtyRecordDrain = readRecordDrain;
             },
           })
           .catch(() => undefined);
