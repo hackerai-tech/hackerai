@@ -368,10 +368,18 @@ describe("terminal record work at response shutdown", () => {
     ]);
   });
 
+  type BlockedSave = {
+    status: string;
+    finish: (path?: string | null) => void;
+    fail: () => void;
+  };
+
   /** A running command with one blocked save, opened 5 s before shutdown. */
-  const closeDuringSave = async () => {
-    const manager = new PtySessionManager();
-    const saves: Array<{ status: string; finish: () => void }> = [];
+  const closeDuringSave = async ({
+    manager = new PtySessionManager(),
+    finishSaveBeforeDrain = false,
+  } = {}) => {
+    const saves: BlockedSave[] = [];
     const handle = createCommandSessionHandle({
       kill: async () => {
         handle.resolveExit(130);
@@ -388,12 +396,14 @@ describe("terminal record work at response shutdown", () => {
       executionRecord: {
         sandboxInstance: "qa",
         artifactPaths: [],
-        save: async ({ status }) => {
-          const receipt = deferred();
-          saves.push({ status, finish: receipt.resolve });
-          await receipt.promise;
-          return "/qa/record.json";
-        },
+        save: ({ status }) =>
+          new Promise<string | null>((resolve, reject) => {
+            saves.push({
+              status,
+              finish: (path = "/qa/record.json") => resolve(path),
+              fail: () => reject(new Error("save failed")),
+            });
+          }),
         prune: async () => {},
         checkpointOnStart: false,
       },
@@ -413,8 +423,9 @@ describe("terminal record work at response shutdown", () => {
         drain.closed = true;
       });
     // Closing the session waits 2 s for the save, then the drain begins.
+    if (finishSaveBeforeDrain) setTimeout(() => saves[0].finish(), 1_000);
     await jest.advanceTimersByTimeAsync(10_000);
-    return { manager, saves, drain, shutdown };
+    return { manager, session, saves, drain, shutdown };
   };
 
   it("resets the save age when a queued final write starts during the drain", async () => {
@@ -442,11 +453,101 @@ describe("terminal record work at response shutdown", () => {
       openSavesWithQueuedCheckpoint: 0,
       oldestOpenSaveAgeMs: 3_000,
       drainElapsedMs: 11_000,
+      // The first save took 15 s, of which the drain saw only the last 8 s.
+      precedingSaveDrainOverlapMs: 8_000,
+      precedingSaveOutcome: "acknowledged",
     });
 
     saves[1].finish();
     await shutdown;
     expect(drain.read?.()).toEqual({ pendingCheckpoints: 0, pendingPrunes: 0 });
+  });
+
+  const expectNoPrecedingSave = (counts: PtyRecordDrainCounts | undefined) => {
+    expect(counts).not.toHaveProperty("precedingSaveDrainOverlapMs");
+    expect(counts).not.toHaveProperty("precedingSaveOutcome");
+  };
+
+  it.each([
+    ["unacknowledged", (save: BlockedSave) => save.finish(null)],
+    ["thrown", (save: BlockedSave) => save.fail()],
+  ] as const)(
+    "describes only the latest settled save, here %s, before the one still open",
+    async (outcome, settle) => {
+      const { manager, session, saves, drain, shutdown } =
+        await closeDuringSave();
+      saves[0].finish();
+      await jest.advanceTimersByTimeAsync(3_000);
+      void manager.checkpoint(session);
+      settle(saves[1]);
+      await jest.advanceTimersByTimeAsync(1_000);
+
+      expect(saves).toHaveLength(3);
+      // The second save both opened and settled during the drain.
+      expect(drain.read?.()).toMatchObject({
+        openSaves: 1,
+        oldestOpenSaveAgeMs: 1_000,
+        drainElapsedMs: 12_000,
+        precedingSaveDrainOverlapMs: 3_000,
+        precedingSaveOutcome: outcome,
+      });
+
+      manager.stopWaitingForRecords("drain");
+      expect(drain.read?.()).toMatchObject({ openSaves: 0 });
+      expectNoPrecedingSave(drain.read?.());
+      saves[2].finish();
+      await shutdown;
+    },
+  );
+
+  it("omits a preceding save that settled before the drain began", async () => {
+    const { saves, drain, shutdown } = await closeDuringSave({
+      finishSaveBeforeDrain: true,
+    });
+
+    expect(saves.map((save) => save.status)).toEqual(["running", "stopped"]);
+    expect(drain.read?.()).toMatchObject({
+      openSaves: 1,
+      oldestOpenSaveAgeMs: 9_000,
+      drainElapsedMs: 8_000,
+    });
+    expectNoPrecedingSave(drain.read?.());
+    saves[1].finish();
+    await shutdown;
+  });
+
+  it("omits the preceding save while another command's save is open too, and never reports it for that command", async () => {
+    const closeBesideAnotherSave = async () => {
+      const manager = new PtySessionManager();
+      const other = await finishBlockedCommand(manager);
+      const run = await closeDuringSave({ manager });
+      run.saves[0].finish();
+      await jest.advanceTimersByTimeAsync(3_000);
+      expect(run.drain.read?.()).toMatchObject({ openSaves: 2 });
+      expectNoPrecedingSave(run.drain.read?.());
+      return { ...run, other };
+    };
+
+    const sameWork = await closeBesideAnotherSave();
+    sameWork.other.save.resolve();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(sameWork.drain.read?.()).toMatchObject({
+      openSaves: 1,
+      precedingSaveDrainOverlapMs: 8_000,
+      precedingSaveOutcome: "acknowledged",
+    });
+    sameWork.saves[1].finish();
+    sameWork.other.prune.resolve();
+    await sameWork.shutdown;
+
+    const unrelated = await closeBesideAnotherSave();
+    unrelated.saves[1].finish();
+    await jest.advanceTimersByTimeAsync(0);
+    expect(unrelated.drain.read?.()).toMatchObject({ openSaves: 1 });
+    expectNoPrecedingSave(unrelated.drain.read?.());
+    unrelated.other.save.resolve();
+    unrelated.other.prune.resolve();
+    await unrelated.shutdown;
   });
 
   it("stops reporting an open save once its computer is gone and the drain ends", async () => {

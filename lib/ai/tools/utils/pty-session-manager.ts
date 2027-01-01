@@ -145,6 +145,9 @@ export interface CreateSessionOpts {
 export type PtyCloseWaitPhase =
   "pending_creations" | "session_close" | "record_drain";
 
+/** How a save call settled: with a path, with null, or by throwing. */
+export type PtyRecordSaveOutcome = "acknowledged" | "unacknowledged" | "thrown";
+
 /** Operations one closeAll's record drain still waits for. Content-free. */
 export type PtyRecordDrainCounts = {
   pendingCheckpoints: number;
@@ -161,6 +164,13 @@ export type PtyRecordDrainCounts = {
   oldestOpenSaveAgeMs?: number;
   /** Absent once the drain is over. */
   drainElapsedMs?: number;
+  /**
+   * The part of this drain taken by the save right before the open one, on the
+   * same record. Both fields are absent unless exactly one save is open and
+   * the one before it settled during this drain.
+   */
+  precedingSaveDrainOverlapMs?: number;
+  precedingSaveOutcome?: PtyRecordSaveOutcome;
 };
 
 /** Stop came before the request was sent, so nothing ran. */
@@ -181,6 +191,12 @@ type RecordWork = {
   dirty: boolean;
   /** Monotonic start of the save call now open; a session has at most one. */
   saveStartedAt?: number;
+  /** Latest settled save, on the same clock. Diagnostics only. */
+  settledSave?: {
+    startedAt: number;
+    settledAt: number;
+    outcome: PtyRecordSaveOutcome;
+  };
   /** Aborted once the computer is gone: these writes can only time out. */
   computerGone: AbortController;
   /** The removed command whose last save is still open, for a later read. */
@@ -767,6 +783,7 @@ export class PtySessionManager {
       let openSaves = 0;
       let openSavesWithQueuedCheckpoint = 0;
       let oldestSaveStartedAt = Infinity;
+      let precedingSave: RecordWork["settledSave"];
       for (const work of draining) {
         if (work.computerGone.signal.aborted) continue;
         pendingCheckpoints += work.checkpoints.size;
@@ -775,6 +792,7 @@ export class PtySessionManager {
         openSaves += 1;
         if (work.dirty) openSavesWithQueuedCheckpoint += 1;
         oldestSaveStartedAt = Math.min(oldestSaveStartedAt, work.saveStartedAt);
+        precedingSave = work.settledSave;
       }
       return {
         pendingCheckpoints,
@@ -785,6 +803,17 @@ export class PtySessionManager {
           ? { oldestOpenSaveAgeMs: now - oldestSaveStartedAt }
           : {}),
         drainElapsedMs: now - drainStartedAt,
+        // With several open saves it would be unclear which one this precedes.
+        ...(openSaves === 1 &&
+        precedingSave &&
+        precedingSave.settledAt > drainStartedAt
+          ? {
+              precedingSaveDrainOverlapMs:
+                precedingSave.settledAt -
+                Math.max(precedingSave.startedAt, drainStartedAt),
+              precedingSaveOutcome: precedingSave.outcome,
+            }
+          : {}),
       };
     });
     try {
@@ -911,11 +940,19 @@ export class PtySessionManager {
           record.updatedAt = Date.now();
           session.recordPersistenceStatus = "pending";
           let path: string | null;
-          work.saveStartedAt = performance.now();
+          const startedAt = performance.now();
+          let outcome: PtyRecordSaveOutcome = "thrown";
+          work.saveStartedAt = startedAt;
           try {
             path = await internal.executionRecord!.save(record);
+            outcome = path ? "acknowledged" : "unacknowledged";
           } finally {
             work.saveStartedAt = undefined;
+            work.settledSave = {
+              startedAt,
+              settledAt: performance.now(),
+              outcome,
+            };
           }
           session.recordPersistenceStatus = path ? "saved" : "failed";
           if (!path)

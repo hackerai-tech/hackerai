@@ -10,6 +10,7 @@
 import type {
   PtyCloseWaitPhase,
   PtyRecordDrainCounts,
+  PtyRecordSaveOutcome,
 } from "@/lib/ai/tools/utils/pty-session-manager";
 
 /** Emit this long before the compute cap so the log can export before kill. */
@@ -72,6 +73,14 @@ const PTY_CLOSE_WAIT_PHASES: ReadonlySet<string> = new Set(
   } satisfies Record<PtyCloseWaitPhase, true>),
 );
 
+const PTY_RECORD_SAVE_OUTCOMES: ReadonlySet<string> = new Set(
+  Object.keys({
+    acknowledged: true,
+    unacknowledged: true,
+    thrown: true,
+  } satisfies Record<PtyRecordSaveOutcome, true>),
+);
+
 // Closed label sets shared with the subagent memory checkpoints.
 export {
   RUNTIME_STAGES as SUBAGENT_RUNTIME_STAGES,
@@ -120,10 +129,10 @@ const boundedCount = (value: number) =>
     ? Math.min(10_000, Math.max(0, Math.trunc(value)))
     : null;
 
-const optionalField = (
+const optionalField = <T extends number | string>(
   name: string,
-  value: number | undefined,
-  bound: (value: number) => number | null,
+  value: T | undefined,
+  bound: (value: T) => number | string | null,
 ) => (value === undefined ? {} : { [name]: bound(value) });
 
 /** What the record drain waits for now. A failed read only omits the fields. */
@@ -149,6 +158,16 @@ const recordDrainFields = (read: (() => PtyRecordDrainCounts) | undefined) => {
         "pty_record_drain_elapsed_ms",
         counts.drainElapsedMs,
         boundedMs,
+      ),
+      ...optionalField(
+        "pty_record_preceding_save_drain_overlap_ms",
+        counts.precedingSaveDrainOverlapMs,
+        boundedMs,
+      ),
+      ...optionalField(
+        "pty_record_preceding_save_outcome",
+        counts.precedingSaveOutcome,
+        (outcome) => closed(outcome, PTY_RECORD_SAVE_OUTCOMES),
       ),
     };
   } catch {
