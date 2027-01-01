@@ -796,6 +796,115 @@ describe("POST /api/subscription-details", () => {
     },
   );
 
+  const currentPeriod = {
+    current_period_start: 1_800_000_000,
+    current_period_end: 1_802_592_000,
+  };
+  const stalePeriod = {
+    current_period_start: 1_700_000_000,
+    current_period_end: 1_702_592_000,
+  };
+
+  it.each([
+    {
+      scenario: "from the item when the subscription has none",
+      itemPeriod: currentPeriod,
+      subscriptionFields: {},
+      interval: "month",
+      nextInvoiceDate: 1_802_592_000,
+    },
+    {
+      scenario: "from the item over a different subscription period",
+      itemPeriod: currentPeriod,
+      subscriptionFields: stalePeriod,
+      interval: "month",
+      nextInvoiceDate: 1_802_592_000,
+    },
+    {
+      scenario: "from the subscription when the item has none",
+      itemPeriod: {},
+      subscriptionFields: currentPeriod,
+      interval: "month",
+      nextInvoiceDate: 1_802_592_000,
+    },
+    {
+      scenario: "without a next invoice date when annual restarts the cycle",
+      itemPeriod: currentPeriod,
+      subscriptionFields: {},
+      interval: "year",
+      nextInvoiceDate: null,
+    },
+    {
+      scenario: "without a next invoice date when it cancels at period end",
+      itemPeriod: currentPeriod,
+      subscriptionFields: { cancel_at_period_end: true },
+      interval: "month",
+      nextInvoiceDate: null,
+    },
+    {
+      scenario: "without a next invoice date when it has a cancellation date",
+      itemPeriod: currentPeriod,
+      subscriptionFields: { cancel_at: 1_802_592_000 },
+      interval: "month",
+      nextInvoiceDate: null,
+    },
+  ])(
+    "returns the current period $scenario",
+    async ({ itemPeriod, subscriptionFields, interval, nextInvoiceDate }) => {
+      mockListPrices.mockResolvedValueOnce({
+        data: [
+          {
+            id: "price_target",
+            unit_amount: 6000,
+            recurring: { interval, interval_count: 1 },
+            currency: "usd",
+          },
+        ],
+      } as never);
+      mockListSubscriptions.mockResolvedValueOnce({
+        data: [
+          {
+            id: "sub_123",
+            status: "active",
+            metadata: {},
+            default_payment_method: null,
+            items: {
+              data: [
+                {
+                  id: "si_123",
+                  price: {
+                    id: "price_pro",
+                    lookup_key: "pro-monthly-plan",
+                    recurring: { interval: "month", interval_count: 1 },
+                  },
+                  ...itemPeriod,
+                },
+              ],
+            },
+            ...subscriptionFields,
+          },
+        ],
+      } as never);
+      mockCreatePreview.mockResolvedValueOnce({
+        amount_due: 1750,
+        lines: { data: [{ amount: 3000 }, { amount: -1250 }] },
+      } as never);
+
+      const { POST } = await import("../route");
+      const response = await POST(
+        makeRequest({ plan: `pro-plus-${interval}ly-plan` }),
+      );
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        currentPeriodStart: 1_800_000_000,
+        currentPeriodEnd: 1_802_592_000,
+        nextInvoiceDate,
+        nextInvoiceAmount: 60,
+      });
+    },
+  );
+
   it("persists subscription-change attribution in metadata and analytics", async () => {
     arrangeProToUltraChange();
 

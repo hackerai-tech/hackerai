@@ -443,6 +443,7 @@ describe("fileStorage - Aggregate Integration", () => {
         size: 1024,
         file_token_size: 0,
         is_attached: false,
+        upload_reservation_id: "reservation-1",
       };
       const unique = jest.fn<any>().mockResolvedValue(reservedFile);
       const mockCtx: any = {
@@ -451,6 +452,7 @@ describe("fileStorage - Aggregate Integration", () => {
             withIndex: jest.fn<any>().mockReturnValue({ unique }),
           }),
           patch: jest.fn<any>().mockResolvedValue(undefined),
+          delete: jest.fn<any>().mockResolvedValue(undefined),
           insert: jest.fn<any>(),
         },
       };

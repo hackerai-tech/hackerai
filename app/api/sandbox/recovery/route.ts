@@ -32,13 +32,13 @@ async function owner(request: NextRequest) {
   return { userId, organizationId };
 }
 /** Reads the status and delivers its analytics event after the response. */
-async function currentView(userId: string) {
+async function currentView(userId: string, organizationId: string | undefined) {
   try {
     after(() => phLogger.flush());
   } catch {
     // Analytics delivery must never fail a status read.
   }
-  return recoveryView(userId);
+  return recoveryView(userId, organizationId);
 }
 function json(body: unknown, status = 200) {
   return NextResponse.json(body, {
@@ -58,7 +58,8 @@ function failure(error: unknown) {
 }
 export const GET = withServiceQueryRecovery(async (request: NextRequest) => {
   try {
-    return json(await currentView((await owner(request)).userId));
+    const { userId, organizationId } = await owner(request);
+    return json(await currentView(userId, organizationId));
   } catch (error) {
     return failure(error);
   }
@@ -73,7 +74,7 @@ export async function POST(request: NextRequest) {
       return json({ error: "Invalid recovery confirmation" }, 400);
     if ("reopen" in parsed.data) {
       await reopenRecovery(userId, parsed.data.token);
-      return json(await currentView(userId));
+      return json(await currentView(userId, organizationId));
     }
     const consent = await confirmRecovery(
       userId,
@@ -98,10 +99,10 @@ export async function POST(request: NextRequest) {
         await failConsent(userId, consent.token).catch(() => {});
         // Atomic settlement revokes an unclaimed token even if dispatch was
         // accepted. Only the resulting verified state may offer fresh approval.
-        return json(await currentView(userId), 202);
+        return json(await currentView(userId, organizationId), 202);
       }
     }
-    return json(await currentView(userId), 202);
+    return json(await currentView(userId, organizationId), 202);
   } catch (error) {
     return failure(error);
   }

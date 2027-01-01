@@ -66,6 +66,10 @@ import {
 } from "./e2b-lease";
 import { guardWorkspaceTempStorage } from "./e2b-temp-storage-guard";
 import {
+  observeConnectedSandboxHealthSnapshot,
+  recordWorkspaceCreatedAt,
+} from "@/lib/sandbox/cloud-health-telemetry";
+import {
   connectAtWorkspaceSize,
   createAtWorkspaceSize,
   resolveCloudWorkspaceSize,
@@ -350,6 +354,7 @@ export const ensureSandboxConnection = async (
       markE2BSandboxLeaseFresh(sandbox);
       trackWorkspaceSize(userID, sandbox, sizing);
       void guardWorkspaceTempStorage(userID, sandbox);
+      observeConnectedSandboxHealthSnapshot(sandbox);
       setSandbox(sandbox);
       reportBoot("reuse_existing", 0);
       return { sandbox };
@@ -514,6 +519,7 @@ export const ensureSandboxConnection = async (
         trackWorkspaceSize(userID, sandbox, sizing);
         // Existing workspaces may predate the image's disk-backed /tmp.
         void guardWorkspaceTempStorage(userID, sandbox);
+        observeConnectedSandboxHealthSnapshot(sandbox);
         setSandbox(sandbox);
         reportBoot("reuse_existing", 0);
         return { sandbox };
@@ -604,10 +610,12 @@ export const ensureSandboxConnection = async (
     // Persist before observing abort: late success still owns these files.
     await finishWorkspaceCreation(userID, creating, sandbox.sandboxId);
     reportCreateStep("binding_persisted");
+    void recordWorkspaceCreatedAt(sandbox.sandboxId);
     signal?.throwIfAborted();
     rememberE2BSandboxVersion(sandbox, createVersion);
     markE2BSandboxLeaseFresh(sandbox);
     trackWorkspaceSize(userID, sandbox, sizing);
+    observeConnectedSandboxHealthSnapshot(sandbox);
     setSandbox(sandbox);
     reportBoot(createPath, 1);
     return { sandbox };

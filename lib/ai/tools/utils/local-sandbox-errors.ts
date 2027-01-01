@@ -44,6 +44,9 @@ export type LocalFileRequestFailure =
 
 /** Records the local failure origin without classifying private error text. */
 export class LocalFileRequestError extends Error {
+  /** A change was sent, but no reply says whether it was made. */
+  changeUnconfirmed = false;
+
   constructor(
     readonly failure: LocalFileRequestFailure,
     message: string,

@@ -3,7 +3,7 @@ import { createRedisClient } from "../redis";
 import {
   addTeamSeats,
   getVacantSeats,
-  startTeamSeatCycle,
+  renewTeamSeats,
   vacateTeamSeat,
 } from "../team-seats";
 
@@ -48,27 +48,51 @@ describe("team seats", () => {
     },
   );
 
-  it.each([
-    [1, "applied"],
-    [2, "already_applied"],
-    [0, "stale"],
-  ])("reports renewal outcome %i as %s", async (code, outcome) => {
-    redis.eval.mockResolvedValue(code);
+  it("renews the whole Team in one call and reports each member in order", async () => {
+    redis.eval.mockResolvedValue([
+      [1, 1, 900],
+      [2, 0, 0],
+      [0, 0, 0],
+    ]);
 
     await expect(
-      startTeamSeatCycle(
+      renewTeamSeats(
         "org_1",
+        ["user_1", "user_2", "user_3"],
         { subscriptionId: "sub_1", invoiceId: "in_1", occurredAtMs: 1_000 },
         5,
       ),
-    ).resolves.toBe(outcome);
-    // Stripe dates are in seconds, the ledger's in milliseconds.
-    expect(redis.eval.mock.calls[0][2]).toEqual([
-      1_000,
-      "sub_1",
-      "in_1",
-      5_000,
+    ).resolves.toEqual([
+      {
+        outcome: "applied",
+        recoveredFromPaymentFailure: true,
+        paymentFailureAtMs: 900,
+      },
+      { outcome: "already_applied", recoveredFromPaymentFailure: false },
+      { outcome: "stale", recoveredFromPaymentFailure: false },
     ]);
+
+    expect(redis.eval).toHaveBeenCalledTimes(1);
+    const [, keys, args] = redis.eval.mock.calls[0];
+    expect(keys.slice(2)).toEqual([
+      "usage:monthly:user_1:team",
+      "usage:monthly:user_2:team",
+      "usage:monthly:user_3:team",
+    ]);
+    // Stripe dates are in seconds, the ledger's in milliseconds.
+    expect(args.slice(6)).toEqual([1_000, "sub_1", "in_1", 5_000]);
+  });
+
+  it("fails a renewal when Redis is not configured, so Stripe retries", async () => {
+    (createRedisClient as jest.Mock).mockReturnValue(null);
+
+    await expect(
+      renewTeamSeats("org_1", ["user_1"], {
+        subscriptionId: "sub_1",
+        invoiceId: "in_1",
+        occurredAtMs: 1_000,
+      }),
+    ).rejects.toThrow("not configured");
   });
 
   it("rejects instead of reporting no used seats when Redis is unavailable", async () => {

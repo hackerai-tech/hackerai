@@ -140,6 +140,30 @@ describe("UpgradeConfirmationDialog", () => {
     });
   });
 
+  it("hides the next invoice but keeps the period when there is no renewal", async () => {
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: () =>
+        Promise.resolve({
+          proratedAmount: 40,
+          proratedCredit: 10,
+          totalDue: 30,
+          currentPlan: "pro",
+          quantity: 1,
+          currentPeriodStart: 1_800_000_000,
+          currentPeriodEnd: 1_802_592_000,
+          nextInvoiceDate: null,
+          nextInvoiceAmount: 60,
+        }),
+    });
+
+    render(<UpgradeConfirmationDialog {...defaultProps} />);
+
+    expect(await screen.findByText(/Current period:/)).toBeInTheDocument();
+    expect(screen.queryByText(/Next invoice on/)).not.toBeInTheDocument();
+    expect(screen.queryByText("$60.00")).not.toBeInTheDocument();
+  });
+
   describe("API calls", () => {
     it("should pass quantity to preview API", async () => {
       mockFetch.mockResolvedValueOnce({

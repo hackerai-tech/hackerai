@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
     paths:
+      - "lib/ai/tools/utils/project-build-cleanup.ts"
+      - "lib/ai/tools/utils/terminal-scratch.ts"
+      - "lib/ai/tools/utils/__tests__/terminal-cleanup.test.ts"
       - "lib/ai/tools/utils/pty-session-manager.ts"
       - "lib/ai/tools/utils/terminal-execution-record.ts"
       - "lib/ai/tools/utils/__tests__/pty-checkpoint-diagnostics.test.ts"
@@ -28,6 +31,9 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - "lib/ai/tools/utils/project-build-cleanup.ts"
+      - "lib/ai/tools/utils/terminal-scratch.ts"
+      - "lib/ai/tools/utils/__tests__/terminal-cleanup.test.ts"
       - "lib/ai/tools/utils/pty-session-manager.ts"
       - "lib/ai/tools/utils/terminal-execution-record.ts"
       - "lib/ai/tools/utils/__tests__/pty-checkpoint-diagnostics.test.ts"
@@ -78,6 +84,7 @@ jobs:
       - name: Verify native Windows metadata, curl, TLS, shell discovery, and terminal checkpoints
         run: >-
           pnpm exec jest --runInBand --ci
+          lib/ai/tools/utils/__tests__/terminal-cleanup.test.ts
           lib/ai/tools/utils/__tests__/sandbox-file-uploader.windows.test.ts
           lib/ai/tools/utils/__tests__/sandbox-file-uploader.delivery.test.ts
           lib/ai/tools/utils/__tests__/sandbox-upload-response.windows.test.ts

@@ -39,6 +39,7 @@ export const newPayerReviewExplainTask = schemaTask({
     return explainNewPayer({
       messages: excerpt.messages,
       readLimitReached: excerpt.truncated,
+      readContext: excerpt.context,
       publicKey,
       classify: (prompt) => classifyNewPayerExplanation(prompt),
     });

@@ -1,4 +1,5 @@
 import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
+import { withTerminalScratch } from "./utils/terminal-scratch";
 import { verifiedProjectBuildCleanup } from "./utils/project-build-cleanup";
 import { withTerminalCallTiming } from "./utils/terminal-call-timing";
 import { trackForegroundCommand } from "./utils/foreground-commands";
@@ -36,6 +37,7 @@ import {
   observeSandboxResourceFailure,
   observeSandboxRecovery,
   observeTerminalTimeoutRecovery,
+  withConnectedSandboxHealthMonitoring,
 } from "./utils/sandbox-health";
 import {
   isE2BPermanentError,
@@ -75,6 +77,7 @@ import {
 } from "./utils/sandbox-fallback";
 import {
   classifyHostCommand,
+  getHostRiskReason,
   describeHostCommandRisks,
 } from "./utils/host-command-guard";
 import {
@@ -162,6 +165,7 @@ const getTerminalProcessStatus = (
 type TerminalCommandResult = { result: Record<string, unknown> };
 
 type RunTerminalCmdInput = {
+  temporary_directory?: boolean;
   command: string;
   brief?: string;
   justification?: string;
@@ -293,16 +297,20 @@ export const createRunTerminalCmd = (context: ToolContext) => {
     else if (args.level === "warn") console.warn(payload);
     else console.info(payload);
   };
+  const connectedFullAccess =
+    !!context.requestHostCommandApproval &&
+    !context.requestToolApproval &&
+    sandboxManager?.getEffectivePreference?.() !== "e2b";
   const runTerminalCmdTool = createRunTerminalCmdToolSchema({
     approvalGated: !!context.requestToolApproval,
+    connectedFullAccess,
     modelName: context.getCurrentModelName?.() ?? context.modelName,
     // Guidance follows the selected sandbox. Execution checks the acquired
     // sandbox, so a local-to-cloud fallback still detaches cloud services.
     // Benchmark harnesses build tools before attaching a sandbox manager.
     cloudBackgroundServices:
       sandboxManager?.getEffectivePreference?.() === "e2b",
-    // The conditional schema adds approval-only fields, but both branches
-    // normalize to the same execution input handled below.
+    // Mode-specific fields normalize to the same execution input below.
   }) as unknown as Tool<RunTerminalCmdInput, unknown>;
 
   const prepareBrowserEnv = async (
@@ -354,6 +362,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
     execute: async (
       {
         command,
+        temporary_directory,
         brief,
         justification,
         prefix_rule,
@@ -363,6 +372,33 @@ export const createRunTerminalCmd = (context: ToolContext) => {
       }: RunTerminalCmdInput,
       { toolCallId, abortSignal },
     ) => {
+      if (
+        connectedFullAccess &&
+        !temporary_directory &&
+        /\$\{?HACKERAI_SCRATCH\b/.test(command)
+      ) {
+        return {
+          result: {
+            output: "",
+            exitCode: 1,
+            error:
+              "HACKERAI_SCRATCH requires temporary_directory=true. The command was not run.",
+          },
+        };
+      }
+      if (
+        temporary_directory &&
+        (interactive || is_background || !connectedFullAccess)
+      ) {
+        return {
+          result: {
+            output: "",
+            exitCode: 1,
+            error:
+              "A temporary directory requires a foreground, non-interactive Full access command on a connected machine.",
+          },
+        };
+      }
       // PTY geometry is fixed server-side (DEFAULT_PTY_COLS / DEFAULT_PTY_ROWS).
       // The model intentionally has no knob for this — a terminal size should
       // match a real display, not a model-chosen value. UIs that render the
@@ -538,7 +574,11 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           ...(terminalInspection ? { inspection: terminalInspection } : {}),
         },
         ...(hostCommandGuard
-          ? { hostCommandGuard, hostRiskCategory: hostCommandRisks[0].category }
+          ? {
+              hostCommandGuard,
+              hostRiskCategory: hostCommandRisks[0].category,
+              hostRiskReason: getHostRiskReason(hostCommandRisks),
+            }
           : {}),
       });
       if (approval && !approval.approved) {
@@ -738,7 +778,16 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               ),
             );
           const delta = await (isE2B
-            ? withE2BSandboxLeaseHeartbeat(sandbox, waitForInitialOutput)
+            ? withE2BSandboxLeaseHeartbeat(sandbox, () =>
+                withConnectedSandboxHealthMonitoring(
+                  sandbox,
+                  {
+                    onResourceMetrics: context.onSandboxResourceMetrics,
+                    signal: abortSignal,
+                  },
+                  waitForInitialOutput,
+                ),
+              )
             : waitForInitialOutput());
           await drainEmitQueue();
           const snapshots = await getSessionSnapshots(
@@ -1018,7 +1067,14 @@ export const createRunTerminalCmd = (context: ToolContext) => {
           if (blockedAfterReconnect) return blockedAfterReconnect;
           return await (isE2BSandbox(recovery.sandbox) && !is_background
             ? withE2BSandboxLeaseHeartbeat(recovery.sandbox, () =>
-                executeWithLocalRelayRecovery(recovery.sandbox, false),
+                withConnectedSandboxHealthMonitoring(
+                  recovery.sandbox,
+                  {
+                    onResourceMetrics: context.onSandboxResourceMetrics,
+                    signal: abortSignal,
+                  },
+                  () => executeWithLocalRelayRecovery(recovery.sandbox, false),
+                ),
               )
             : executeWithLocalRelayRecovery(recovery.sandbox, false));
         };
@@ -1046,7 +1102,15 @@ export const createRunTerminalCmd = (context: ToolContext) => {
         try {
           return await (isE2BSandbox(sandbox) && !is_background
             ? withE2BSandboxLeaseHeartbeat(sandbox, () =>
-                executeWithLocalRelayRecovery(sandbox, usedCachedReadiness),
+                withConnectedSandboxHealthMonitoring(
+                  sandbox,
+                  {
+                    onResourceMetrics: context.onSandboxResourceMetrics,
+                    signal: abortSignal,
+                  },
+                  () =>
+                    executeWithLocalRelayRecovery(sandbox, usedCachedReadiness),
+                ),
               )
             : executeWithLocalRelayRecovery(sandbox, usedCachedReadiness));
         } catch (error) {
@@ -1122,7 +1186,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
               },
             };
           }
-          markSandboxReady(sandboxInstance);
+          markSandboxReady(sandboxInstance, context.onSandboxResourceMetrics);
           capture(
             started.kind,
             started.kind === "cap_reached" ? started.running.length : null,
@@ -1198,6 +1262,20 @@ export const createRunTerminalCmd = (context: ToolContext) => {
             writer.write(part);
           };
 
+          if (
+            temporary_directory &&
+            (!isCentrifugoSandbox(sandboxInstance) ||
+              (await sandboxInstance.detectShell(abortSignal)) !== "bash")
+          ) {
+            throw new Error(
+              "A temporary directory requires a connected machine with a Bash-compatible shell. The command was not run.",
+            );
+          }
+
+          const foregroundCommand = temporary_directory
+            ? withTerminalScratch(command)
+            : command;
+
           // Augment PATH for local sandboxes so user-installed tools
           // (e.g. ~/go/bin/waybackurls) are found without full paths.
           const buildEffectiveCommand = () =>
@@ -1207,7 +1285,7 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   isE2BSandbox(sandboxInstance) &&
                   detectAgentBrowserUsage(command)
                   ? `umask 077; unset AGENT_BROWSER_SESSION_NAME AGENT_BROWSER_PROFILE AGENT_BROWSER_STATE; ${command}`
-                  : command,
+                  : foregroundCommand,
                 agentBrowserEnv,
               ),
               sandboxInstance,
@@ -1754,7 +1832,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                 abortSignal?.removeEventListener("abort", onAbort);
                 execution = exec;
                 if (isE2BSandbox(sandboxInstance)) {
-                  markSandboxReady(sandboxInstance);
+                  markSandboxReady(
+                    sandboxInstance,
+                    context.onSandboxResourceMetrics,
+                  );
                 }
 
                 if (exec?.pid) {
@@ -1945,7 +2026,10 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   // Handle CommandExitError as a valid result (non-zero exit code)
                   if (error instanceof CommandExitError) {
                     if (isE2BSandbox(sandboxInstance)) {
-                      markSandboxReady(sandboxInstance);
+                      markSandboxReady(
+                        sandboxInstance,
+                        context.onSandboxResourceMetrics,
+                      );
                     }
                     // Save full output to file when truncated (show path at top so AI sees it first)
                     let savedOutputPath: string | undefined;

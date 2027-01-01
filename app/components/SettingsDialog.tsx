@@ -274,9 +274,15 @@ const SettingsDialog = ({
             accountTab,
           ];
 
-  const normalizedInitialTab = initialTab ?? null;
+  const hasTab = (id: string) => tabs.some((t) => t.id === id);
+  // Usage-limit actions ask for Extra Usage. Members without that tab get
+  // Usage, which shows the shared pool.
+  const normalizedInitialTab =
+    initialTab === "Extra Usage" && !hasTab(initialTab) && hasTab("Usage")
+      ? "Usage"
+      : (initialTab ?? null);
   const canShowInitialTab = normalizedInitialTab
-    ? tabs.some((t) => t.id === normalizedInitialTab)
+    ? hasTab(normalizedInitialTab)
     : false;
   const [prevInitialTab, setPrevInitialTab] = useState<string | null>(null);
   const [prevCanShowInitialTab, setPrevCanShowInitialTab] = useState(false);

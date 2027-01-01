@@ -22,6 +22,10 @@ import {
   type TokenBucketEmitContext,
 } from "@/lib/api/chat-stream-helpers";
 import { writeRateLimitWarning } from "@/lib/utils/stream-writer-utils";
+import {
+  MONTHLY_USAGE_PROGRESS_PART_TYPE,
+  type MonthlyUsageProgressData,
+} from "@/lib/chat/monthly-usage-progress";
 import type { LimitCapReason } from "@/lib/limit-pressure";
 import type { FreeAllowancePeriod } from "@/lib/rate-limit/free-allowance-period";
 import {
@@ -61,6 +65,11 @@ export interface BudgetSnapshot {
   paidDailyFreeAllowance?: { mode: ChatMode };
   /** True when the selected model bills 100% of run usage to Extra Usage. */
   chargeAllUsage?: boolean;
+  /**
+   * Included points the stream-start warning counted as used, which includes
+   * the upfront estimate. Monthly usage progress starts from this amount.
+   */
+  monthlyUsedPointsShownAtStart?: number;
   /**
    * Whether to apply the paid request multiplier (1.2x) and Extra Usage
    * stored-point conversion (1.5x, i.e. 1.8x total on overflow). Defaults to
@@ -157,6 +166,10 @@ export function captureBudgetSnapshot(args: {
       extraUsageConfig?.monthlyRemainingDollars,
     chargeAllUsage: extraUsageConfig?.chargeAllUsage ?? false,
     applyUsageMultiplier: true,
+    monthlyUsedPointsShownAtStart: Math.max(
+      0,
+      monthlyLimitPoints - rateLimitInfo.monthly!.remaining,
+    ),
   };
 }
 
@@ -174,6 +187,8 @@ export class BudgetMonitor {
   private lastProjectedUsedPoints: number | undefined;
   private lastUsedSinceStartPoints = 0;
   private recentStepCostsPoints: number[] = [];
+  /** Cents the monthly warning shows; undefined when progress is off. */
+  private monthlyUsageShownCents: number | undefined;
 
   constructor(
     private readonly snapshot: BudgetSnapshot,
@@ -183,6 +198,8 @@ export class BudgetMonitor {
       agentRunSpendCap?: AgentRunSpendCap | null;
       extraUsageConfig?: ExtraUsageConfig;
       onAgentRunSpendCapHit?: (hit: AgentRunSpendCapHit) => void;
+      /** Keep a shown paid monthly warning's amount current between thresholds. */
+      monthlyUsageProgress?: boolean;
     } = {},
   ) {
     const startUsedPercent = snapshot.chargeAllUsage
@@ -192,6 +209,21 @@ export class BudgetMonitor {
         100;
     this.highestThresholdEmitted =
       BUDGET_THRESHOLDS.filter((t) => startUsedPercent >= t).pop() ?? 0;
+    // Only the paid monthly included-usage warning; never Free, the paid
+    // daily free allowance, or a run billed entirely to Extra Usage.
+    if (
+      options.monthlyUsageProgress &&
+      subscription !== "free" &&
+      !snapshot.paidDailyFreeAllowance &&
+      !snapshot.chargeAllUsage &&
+      !snapshot.allowancePeriod &&
+      (snapshot.budgetPeriod ?? "monthly") === "monthly"
+    ) {
+      this.monthlyUsageShownCents = this.pointsToCents(
+        snapshot.monthlyUsedPointsShownAtStart ??
+          snapshot.monthlyLimitPoints - snapshot.monthlyRemainingAtStart,
+      );
+    }
   }
 
   checkAfterStep(currentCostDollars: number): BudgetCheckDecision {
@@ -284,6 +316,7 @@ export class BudgetMonitor {
       (projectedUsedPoints / snapshot.monthlyLimitPoints) * 100;
     this.lastProjectedUsedPoints = projectedUsedPoints;
 
+    const thresholdBeforeStep = this.highestThresholdEmitted;
     let abortDetails: BudgetAbortDetails | null = null;
 
     for (const threshold of BUDGET_THRESHOLDS) {
@@ -351,9 +384,54 @@ export class BudgetMonitor {
       }
     }
 
-    return abortDetails
-      ? { type: "abort", details: abortDetails }
-      : { type: "continue" };
+    if (abortDetails) return { type: "abort", details: abortDetails };
+    this.writeMonthlyUsageProgress({
+      usedPercent,
+      projectedUsedPoints,
+      warnedThisStep: this.highestThresholdEmitted !== thresholdBeforeStep,
+    });
+    return { type: "continue" };
+  }
+
+  private pointsToCents(points: number): number {
+    return Math.round((points / POINTS_PER_DOLLAR) * 100);
+  }
+
+  /**
+   * Between the 75% warning and the 100% transition, send the amount the
+   * monthly warning shows whenever its cents change. A cache hit can lower
+   * the initial estimate. A threshold warning already carries the new amount.
+   */
+  private writeMonthlyUsageProgress(args: {
+    usedPercent: number;
+    projectedUsedPoints: number;
+    warnedThisStep: boolean;
+  }): void {
+    if (this.monthlyUsageShownCents === undefined) return;
+    const usedCents = this.pointsToCents(args.projectedUsedPoints);
+    if (args.warnedThisStep) {
+      this.monthlyUsageShownCents = usedCents;
+      return;
+    }
+    if (
+      args.usedPercent < BUDGET_THRESHOLDS[0] ||
+      args.usedPercent >= 100 ||
+      usedCents === this.monthlyUsageShownCents
+    ) {
+      return;
+    }
+    this.monthlyUsageShownCents = usedCents;
+    this.writer.write({
+      type: MONTHLY_USAGE_PROGRESS_PART_TYPE,
+      data: {
+        resetTime: this.snapshot.monthlyResetTime.toISOString(),
+        limitDollars: this.snapshot.monthlyLimitPoints / POINTS_PER_DOLLAR,
+        usedDollars: usedCents / 100,
+        // Same rounding as the token-bucket warning below 100%.
+        remainingPercent: Math.max(1, Math.round(100 - args.usedPercent)),
+      } satisfies MonthlyUsageProgressData,
+      transient: true,
+    });
   }
 
   private nextStepCostPoints(): number {

@@ -88,6 +88,18 @@ describe("ModelSelector where plans cannot be bought", () => {
     expect(await screen.findByText("HackerAI Max")).toBeVisible();
   });
 
+  it("draws the paid models link in a color that shows on the dark menu", async () => {
+    mockSubscription = "free";
+    await openSelector(true);
+
+    // The primary color is black in the dark theme.
+    const link = await screen.findByRole("link", {
+      name: "Get access to paid models",
+    });
+    expect(link).toHaveClass("border-foreground/25", "bg-foreground/5");
+    expect(link.querySelector("svg")).toHaveClass("text-foreground");
+  });
+
   it("shows HackerAI Max for Team users with funded Team Extra Usage even when billing is disabled", async () => {
     mockSubscription = "team";
     global.fetch = jest.fn(async () => ({

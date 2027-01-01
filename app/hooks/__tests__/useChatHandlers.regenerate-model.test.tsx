@@ -327,7 +327,10 @@ describe("useChatHandlers regenerate model", () => {
 
       expect(regenerateAdmitted).not.toHaveBeenCalled();
       expect(mockMutation).toHaveBeenCalledWith(
-        expect.objectContaining({ chatId: "chat-1", resetSummary: true }),
+        expect.objectContaining({ chatId: "chat-1" }),
+      );
+      expect(mockMutation).not.toHaveBeenCalledWith(
+        expect.objectContaining({ resetSummary: true }),
       );
       expect(mockRegenerate).toHaveBeenCalledWith({
         body: expect.not.objectContaining({
@@ -866,7 +869,10 @@ describe("replacement request ownership across awaited work", () => {
     },
     "response deletion": {
       status: "ready",
-      matches: (args: MutationArgs) => args.resetSummary === true,
+      matches: (args: MutationArgs) =>
+        typeof args.chatId === "string" &&
+        args.skipSave === undefined &&
+        args.newContent === undefined,
     },
     "the edit save": {
       status: "ready",

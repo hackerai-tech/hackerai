@@ -529,6 +529,10 @@ export const buildAgentToolApprovalRequester = ({
             operation: request.operation,
             run_permission_mode: runPermissionMode,
             host_risk_category: request.hostRiskCategory ?? "unknown",
+            // Emit only this literal, never the request's own string.
+            ...(request.hostRiskReason === "recursive_delete" && {
+              host_risk_reason: "recursive_delete",
+            }),
             ...(outcome &&
               started !== undefined && {
                 outcome,

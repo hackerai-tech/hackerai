@@ -160,6 +160,11 @@ describe("FileUploadPreview generated pasted text attachments", () => {
     fireEvent.click(screen.getByLabelText("Open Pasted text.txt"));
     const editor = screen.getByLabelText("Pasted text content");
     expect(editor).toHaveValue("Original pasted content");
+    // 100vh ignores a phone's address bar and would push the header off screen.
+    expect(screen.getByRole("dialog")).toHaveClass(
+      "h-[calc(100dvh-32px)]",
+      "md:h-[calc(100dvh-80px)]",
+    );
     expect(
       screen.getByText("Changes save automatically as you edit"),
     ).toBeInTheDocument();

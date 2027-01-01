@@ -38,9 +38,172 @@ export const buildRollingModelMessages = (
   return [...checkpoint.baseMessages, ...rawMessages.slice(cursor)];
 };
 
-const getSerializedBytes = (value: unknown): number | undefined => {
+const ROLLING_COMPACTION_IMAGE_EQUIVALENT_TOKENS = 1_500;
+const ROLLING_COMPACTION_FILE_EQUIVALENT_TOKENS = 4_000;
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isImageMediaType = (value: unknown): boolean =>
+  typeof value === "string" && value.toLowerCase().startsWith("image/");
+
+const getPartMediaType = (part: Record<string, unknown>): unknown =>
+  part.mediaType ?? part.mimeType ?? part.mime;
+
+const isInlineMediaDataUrl = (value: unknown): boolean =>
+  typeof value === "string" &&
+  /^data:(?:image\/|application\/pdf[;,])/i.test(value);
+
+const stripInlineMediaValue = (value: unknown): unknown => {
+  if (value instanceof URL) {
+    return value.toString();
+  }
+  if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
+    return "[inline-media]";
+  }
+  if (typeof value === "string" && value.length > 256) {
+    return "[inline-media]";
+  }
+  if (isInlineMediaDataUrl(value)) {
+    return "[inline-media]";
+  }
+  return value;
+};
+
+type CompactionWeightState = {
+  imageCount: number;
+  fileCount: number;
+};
+
+const getMessageContentMediaKind = (
+  part: Record<string, unknown>,
+): "image" | "file" | null => {
+  if (part.type === "image" && "image" in part) return "image";
+  if (part.type === "file" && "data" in part) {
+    return isImageMediaType(getPartMediaType(part)) ? "image" : "file";
+  }
+  return null;
+};
+
+const getToolContentMediaKind = (
+  item: Record<string, unknown>,
+): "image" | "file" | null => {
+  const type = item.type;
+  if (
+    (type === "image-url" && "url" in item) ||
+    (type === "image-data" && "data" in item)
+  ) {
+    return "image";
+  }
+  if (
+    (type === "file-url" && "url" in item) ||
+    (type === "file-data" && "data" in item) ||
+    (type === "media" && "data" in item)
+  ) {
+    return isImageMediaType(getPartMediaType(item)) ? "image" : "file";
+  }
+  return null;
+};
+
+const sanitizeMediaPart = (
+  part: Record<string, unknown>,
+  mediaKind: "image" | "file",
+  state: CompactionWeightState,
+): Record<string, unknown> => {
+  if (mediaKind === "image") state.imageCount++;
+  else state.fileCount++;
+
+  let changed = false;
+  const next: Record<string, unknown> = {};
+  for (const [key, child] of Object.entries(part)) {
+    const nextChild =
+      key === "data" || key === "image" || key === "url"
+        ? stripInlineMediaValue(child)
+        : child;
+    if (nextChild !== child) changed = true;
+    next[key] = nextChild;
+  }
+  return changed ? next : part;
+};
+
+const sanitizeToolResultPart = (
+  part: Record<string, unknown>,
+  state: CompactionWeightState,
+): Record<string, unknown> => {
+  const output = part.output;
+  if (
+    !isRecord(output) ||
+    output.type !== "content" ||
+    !Array.isArray(output.value)
+  ) {
+    return part;
+  }
+
+  let valueChanged = false;
+  const nextValue = output.value.map((item) => {
+    if (!isRecord(item)) return item;
+    const mediaKind = getToolContentMediaKind(item);
+    if (!mediaKind) return item;
+    const sanitizedItem = sanitizeMediaPart(item, mediaKind, state);
+    if (sanitizedItem !== item) valueChanged = true;
+    return sanitizedItem;
+  });
+
+  if (!valueChanged) return part;
+  return {
+    ...part,
+    output: { ...output, value: nextValue },
+  };
+};
+
+const sanitizeMessageForCompactionWeight = (
+  message: ModelMessage,
+  state: CompactionWeightState,
+): ModelMessage => {
+  const record = message as unknown as Record<string, unknown>;
+  if (!Array.isArray(record.content)) {
+    return message;
+  }
+
+  let contentChanged = false;
+  const nextContent = record.content.map((part) => {
+    if (!isRecord(part)) return part;
+    const directMediaKind = getMessageContentMediaKind(part);
+    if (directMediaKind) {
+      const sanitizedPart = sanitizeMediaPart(part, directMediaKind, state);
+      if (sanitizedPart !== part) contentChanged = true;
+      return sanitizedPart;
+    }
+    if (part.type === "tool-result") {
+      const sanitizedToolResult = sanitizeToolResultPart(part, state);
+      if (sanitizedToolResult !== part) contentChanged = true;
+      return sanitizedToolResult;
+    }
+    return part;
+  });
+
+  if (!contentChanged) return message;
+  return { ...message, content: nextContent } as ModelMessage;
+};
+
+const estimateRollingCompactionWeight = (
+  messages: ModelMessage[],
+): number | undefined => {
   try {
-    return new TextEncoder().encode(JSON.stringify(value)).byteLength;
+    const state: CompactionWeightState = {
+      imageCount: 0,
+      fileCount: 0,
+    };
+    const sanitized = messages.map((message) =>
+      sanitizeMessageForCompactionWeight(message, state),
+    );
+    // Ensure messages are JSON-serializable before trusting the estimate.
+    JSON.stringify(sanitized);
+    return (
+      estimateSummaryInputTokens(sanitized) +
+      state.imageCount * ROLLING_COMPACTION_IMAGE_EQUIVALENT_TOKENS +
+      state.fileCount * ROLLING_COMPACTION_FILE_EQUIVALENT_TOKENS
+    );
   } catch {
     return undefined;
   }
@@ -50,10 +213,12 @@ export const isRollingCompactionEffective = (
   previousMessages: ModelMessage[],
   compactedMessages: ModelMessage[],
 ): boolean => {
-  const previousBytes = getSerializedBytes(previousMessages);
-  const compactedBytes = getSerializedBytes(compactedMessages);
-  if (previousBytes === undefined || compactedBytes === undefined) return true;
-  return compactedBytes < previousBytes * ROLLING_COMPACTION_MAX_SIZE_RATIO;
+  const previousWeight = estimateRollingCompactionWeight(previousMessages);
+  const compactedWeight = estimateRollingCompactionWeight(compactedMessages);
+  if (previousWeight === undefined || compactedWeight === undefined) {
+    return true;
+  }
+  return compactedWeight < previousWeight * ROLLING_COMPACTION_MAX_SIZE_RATIO;
 };
 
 /** Tool definitions are sent with every tool-enabled request. Unplannable schemas fail closed. */

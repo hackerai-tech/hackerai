@@ -367,6 +367,60 @@ describe("resumePausedSubscription", () => {
     expect(mockCreateSubscription).not.toHaveBeenCalled();
   });
 
+  it("lets cron claimResume retire suspended pauses without throwing before claim, while manual still blocks upfront", async () => {
+    mockAssertUserCanStartBillingTransaction.mockRejectedValue(
+      new Error("Account suspended"),
+    );
+    mockConvexMutation.mockResolvedValueOnce(null as never);
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    await expect(
+      resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      }),
+    ).resolves.toEqual({ outcome: "not_claimable" });
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "subscriptionPauses.claimResume",
+      expect.objectContaining({ pauseId: "pause_1", manual: false }),
+    );
+    expect(mockAssertUserCanStartBillingTransaction).not.toHaveBeenCalled();
+
+    await expect(
+      resumePausedSubscription(pauseRecord() as never, {
+        trigger: "manual",
+        now: NOW,
+      }),
+    ).rejects.toThrow("Account suspended");
+    expect(mockAssertUserCanStartBillingTransaction).toHaveBeenCalledTimes(1);
+    expect(mockCreateSubscription).not.toHaveBeenCalled();
+  });
+
+  it("releases the uncharged claim if post-claim suspension check throws on cron", async () => {
+    mockAssertUserCanStartBillingTransaction.mockRejectedValueOnce(
+      new Error("Convex lookup unavailable"),
+    );
+    const { resumePausedSubscription } = await import("../pause-resume");
+
+    await expect(
+      resumePausedSubscription(pauseRecord() as never, {
+        trigger: "cron",
+        now: NOW,
+      }),
+    ).rejects.toThrow("Convex lookup unavailable");
+    expect(mockConvexMutation).toHaveBeenCalledWith(
+      "subscriptionPauses.markResumeFailed",
+      expect.objectContaining({
+        pauseId: "pause_1",
+        unchargedClaim: expect.objectContaining({
+          claimedAt: NOW,
+          attemptCount: 1,
+        }),
+      }),
+    );
+    expect(mockCreateSubscription).not.toHaveBeenCalled();
+  });
+
   it.each(["manual", "cron"] as const)(
     "stops a %s resume before contacting Stripe when deletion wins authorization",
     async (trigger) => {

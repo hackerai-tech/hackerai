@@ -960,6 +960,40 @@ const failedOpenGet = async (
   return fields ?? {};
 };
 
+it.each(["lt6m", "gte6m"])(
+  "logs wrapper age %s only in a spare slot after close proof on a missing socket",
+  async (age) => {
+    const context = {
+      capture_stage: "stream_status",
+      capture_error_kind: "command_exit",
+      capture_command_exit_code: 2,
+      capture_precondition_reason: "socket_stat",
+      capture_precondition_error: "missing",
+      capture_wrapper_age: "older",
+      capture_close_proof_failure_v1: "proof_absent",
+      capture_wrapper_older_age_v1: age,
+    };
+    const fields = await failedOpenGet(context);
+    expect(Object.entries(fields).at(-1)).toEqual([
+      "capture_wrapper_older_age_v1",
+      age,
+    ]);
+    jest.mocked(phLogger.info).mockClear();
+    const full = await failedOpenGet({
+      ...Object.fromEntries(
+        Array.from({ length: 73 - Object.keys(fields).length }, (_, i) => [
+          "extra_" + i,
+          i,
+        ]),
+      ),
+      ...context,
+    });
+    expect(Object.keys(full)).toHaveLength(72);
+    expect(full.capture_close_proof_failure_v1).toBe("proof_absent");
+    expect(full).not.toHaveProperty("capture_wrapper_older_age_v1");
+  },
+);
+
 it("logs the failed-OPEN queue state in the final spare slot only, displacing nothing", async () => {
   const filler = (count: number) =>
     Object.fromEntries(

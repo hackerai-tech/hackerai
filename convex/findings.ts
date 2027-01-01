@@ -1111,6 +1111,25 @@ export const createFindingForBackend = mutation({
     const duplicate = findStrictDuplicate(input, current);
 
     if (duplicate) {
+      const saved = {
+        success: true as const,
+        ...(evidenceVerification?.warning
+          ? { warning: evidenceVerification.warning }
+          : {}),
+        finding_id: duplicate.finding_id,
+        title: duplicate.title,
+        target: duplicate.target,
+        ...(duplicate.endpoint ? { endpoint: duplicate.endpoint } : {}),
+        severity: duplicate.severity,
+        cvss_score: duplicate.cvss_score,
+      };
+      // The caller repeats a call whose reply was lost. The finding that call
+      // already saved is its result, not a duplicate of itself.
+      if (
+        duplicate.message_id === args.messageId &&
+        duplicate.tool_call_id === args.toolCallId
+      )
+        return saved;
       if (projectId && duplicate.project_id === projectId) {
         const occ = await recordProjectOccurrence(ctx, {
           existing: duplicate,
@@ -1124,17 +1143,8 @@ export const createFindingForBackend = mutation({
         });
         if (!occ.duplicate) {
           return {
-            success: true as const,
+            ...saved,
             occurrence_recorded: true as const,
-            ...(evidenceVerification?.warning
-              ? { warning: evidenceVerification.warning }
-              : {}),
-            finding_id: duplicate.finding_id,
-            title: duplicate.title,
-            target: duplicate.target,
-            ...(duplicate.endpoint ? { endpoint: duplicate.endpoint } : {}),
-            severity: duplicate.severity,
-            cvss_score: duplicate.cvss_score,
             seen_count: occ.seenCount,
             first_seen_at: occ.firstSeenAt,
             last_seen_at: occ.lastSeenAt,

@@ -526,6 +526,76 @@ describe("web request correlation at Agent dispatch", () => {
     },
   );
 
+  describe("Unicode in the submitted user message", () => {
+    const message = (text: string) => ({
+      id: "message-1",
+      role: "user",
+      parts: [{ type: "text", text }],
+    });
+
+    it.each([
+      ["/api/agent", "\uD83D"],
+      ["/api/agent-long", "\uDE00"],
+    ] as const)(
+      "rejects a lone surrogate at %s before saving or dispatching",
+      async (endpoint, half) => {
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        const input = message(`private-canary ${half} end`);
+        if (endpoint === "/api/agent-long") {
+          input.parts.unshift({ type: "text", text: "Valid first part" });
+        }
+        const response = await start(endpoint, "full_access", requestId, {
+          messages: [input],
+        });
+
+        expect(response.status).toBe(400);
+        const body = await response.json();
+        expect(body).toMatchObject({
+          code: "bad_request:api",
+          cause: expect.stringMatching(/retype/i),
+        });
+        expect(JSON.stringify(body)).not.toContain("private-canary");
+        expect(mockGetUserIDAndPro).not.toHaveBeenCalled();
+        expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+        expect(mockTriggerTask).not.toHaveBeenCalled();
+        expect(sessions.start).not.toHaveBeenCalled();
+        expect(warn).not.toHaveBeenCalled();
+        expect(error).not.toHaveBeenCalled();
+      },
+    );
+
+    it("preserves a valid pair and decomposed text even with malformed history", async () => {
+      const input = message("😀 cafe\u0301 日本語");
+      const response = await start("/api/agent", "full_access", requestId, {
+        messages: [{ ...message("\uD83D"), id: "earlier" }, input],
+      });
+      expect(response.status).toBe(200);
+      expect(
+        mockHandleInitialChatAndUserMessage.mock.calls[0][0].messages.at(-1)
+          .parts,
+      ).toEqual([{ type: "text", text: "😀 cafe\u0301 日本語" }]);
+      expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { messages: [{ ...message("\uDE00"), role: "assistant" }] },
+      { messages: [message("\uD83D")], regenerate: true },
+    ])(
+      "skips the user save check for assistant text or regeneration (%#)",
+      async (body) => {
+        const response = await start(
+          "/api/agent",
+          "full_access",
+          requestId,
+          body,
+        );
+        expect(response.status).toBe(200);
+        expect(mockTriggerTask).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
   it("refuses a reminder send when the flag is off before saving or dispatching", async () => {
     const response = await start("/api/agent", "full_access", requestId, {
       retestReminder: true,

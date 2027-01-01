@@ -6,9 +6,7 @@ import { useConvexAuth } from "convex/react";
 import { LandingChatInput } from "../components/ChatInput/LandingChatInput";
 import Header from "../components/Header";
 import Footer from "../components/Footer";
-import { usePricingDialog } from "../hooks/usePricingDialog";
 import { useGlobalState } from "../contexts/GlobalState";
-import { useBillingEnabled } from "@/app/contexts/BillingAvailability";
 import { useComposerInput } from "../contexts/ComposerState";
 import { usePentestgptMigration } from "../hooks/usePentestgptMigration";
 import { navigateToAuth } from "../hooks/useTauri";
@@ -30,10 +28,6 @@ const Chat = dynamic(
     ),
   },
 );
-
-const PricingDialog = dynamic(() => import("../components/PricingDialog"), {
-  ssr: false,
-});
 
 const TeamWelcomeDialog = dynamic(
   () =>
@@ -154,24 +148,16 @@ const AuthenticatedContent = () => {
 // Main page component with Convex authentication
 export default function HomePageClient() {
   const {
-    subscription,
     teamWelcomeDialogOpen,
     setTeamWelcomeDialogOpen,
     migrateFromPentestgptDialogOpen,
     setMigrateFromPentestgptDialogOpen,
   } = useGlobalState();
-  const { showPricing, handleClosePricing, pricingContext } =
-    usePricingDialog(subscription);
-  const billingEnabled = useBillingEnabled();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
   const hasPersistentChatHost = useHasPersistentChatHost();
 
   const { isMigrating, migrate } = usePentestgptMigration();
-  const [hasOpenedPricing, setHasOpenedPricing] = useState(showPricing);
-  if (showPricing && !hasOpenedPricing) {
-    setHasOpenedPricing(true);
-  }
   const [hasOpenedTeamWelcome, setHasOpenedTeamWelcome] = useState(
     teamWelcomeDialogOpen,
   );
@@ -190,13 +176,6 @@ export default function HomePageClient() {
       <>
         {!hasPersistentChatHost && <AuthenticatedContent />}
         <ExtraUsagePurchaseToast />
-        {billingEnabled && hasOpenedPricing && (
-          <PricingDialog
-            isOpen={showPricing}
-            onClose={handleClosePricing}
-            context={pricingContext}
-          />
-        )}
         {hasOpenedTeamWelcome && (
           <TeamWelcomeDialog
             open={teamWelcomeDialogOpen}

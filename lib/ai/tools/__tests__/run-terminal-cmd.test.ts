@@ -3530,6 +3530,159 @@ exit 7
       },
     );
 
+    test.each([
+      ["posix", "rm -rf build && cmake -S . -B build"],
+      ["posix", 'rm -rf -- "./build" && npm run build'],
+      ["bash", "rm -rf ./build && cmake -S . -B build"],
+      ["cmd", 'rmdir /s /q "build" && cmake -S . -B build'],
+      ["cmd", "rd /q /s build"],
+    ])(
+      "cleans verified output before rebuilding on %s: %s",
+      async (shell, command) => {
+        const sandbox = {
+          ...projectSandbox(),
+          isWindows: () => shell !== "posix",
+          detectShell: async () => (shell === "cmd" ? "cmd" : "bash"),
+          getWorkingDirectory: () =>
+            shell === "posix" ? "/home/me/project" : "C:\\Work Tree",
+        };
+        const marker =
+          shell === "posix"
+            ? "/home/me/project/build/CMakeCache.txt"
+            : "C:\\Work Tree\\build\\CMakeCache.txt";
+        sandbox.files.stat.mockImplementation(async (path) => ({
+          kind: path === marker ? "file" : "missing",
+        }));
+        const requestHostCommandApproval = deny();
+        const { context } = makeContext({
+          sandbox,
+          requestHostCommandApproval,
+        });
+        expect((await run(context, command)).result.exitCode).toBe(0);
+        expect(requestHostCommandApproval).not.toHaveBeenCalled();
+        expect(terminalCommands(sandbox)).toEqual([
+          expect.stringContaining(command),
+        ]);
+      },
+    );
+
+    test.each([
+      "rm -rf build && rm -rf ../outside",
+      "rm -rf build && cat ~/.ssh/id_rsa",
+      "rm -rf build && git reset --hard",
+      "rm -rf build && find . -delete",
+      "cd somewhere && rm -rf build",
+      'rm -rf "$output"',
+      "rm -rf /tmp/existing",
+      "rm -rf build/../other",
+      "rm -rf build\u00a0",
+      "rm -rf build && echo ok; rm -rf other",
+    ])(
+      "does not extend a build decision to unverified work: %s",
+      async (command) => {
+        const sandbox = projectSandbox();
+        const requestHostCommandApproval = deny();
+        const { context } = makeContext({
+          sandbox,
+          requestHostCommandApproval,
+        });
+        expect((await run(context, command)).result.approvalDenied).toBe(true);
+        expect(requestHostCommandApproval).toHaveBeenCalledWith(
+          expect.objectContaining({
+            hostRiskReason: "recursive_delete",
+            target: command,
+          }),
+        );
+        expect(terminalCommands(sandbox)).toEqual([]);
+      },
+    );
+
+    test("a foreground scratch command owns its cleanup on Git Bash", async () => {
+      const sandbox = {
+        ...makeLocalSandbox(),
+        isWindows: () => true,
+        detectShell: async () => "bash",
+      };
+      const requestHostCommandApproval = deny();
+      const { context } = makeContext({ sandbox, requestHostCommandApproval });
+      const command =
+        'echo smoke > "$HACKERAI_SCRATCH/log" && cat "$HACKERAI_SCRATCH/log"';
+      await runTool(createRunTerminalCmd(context), {
+        command,
+        temporary_directory: true,
+        is_background: false,
+        interactive: false,
+      });
+      expect(requestHostCommandApproval).not.toHaveBeenCalled();
+      expect(terminalCommands(sandbox)).toEqual([
+        expect.stringContaining("HACKERAI_SCRATCH="),
+      ]);
+    });
+
+    test("requesting scratch space cannot approve a separate deletion", async () => {
+      const sandbox = projectSandbox();
+      const requestHostCommandApproval = deny();
+      const { context } = makeContext({ sandbox, requestHostCommandApproval });
+      await runTool(createRunTerminalCmd(context), {
+        command: "rm -rf ../outside",
+        temporary_directory: true,
+        is_background: false,
+        interactive: false,
+      });
+      expect(requestHostCommandApproval).toHaveBeenCalledTimes(1);
+      expect(terminalCommands(sandbox)).toEqual([]);
+    });
+
+    test.each([
+      ["bash", "rd /s /q build"],
+      ["cmd", "rm -rf build"],
+    ])("requires the matching Windows shell on %s", async (shell, command) => {
+      const sandbox = {
+        ...projectSandbox(),
+        isWindows: () => true,
+        getWorkingDirectory: () => "C:\\work",
+        detectShell: async () => shell,
+      };
+      sandbox.files.stat.mockResolvedValue({ kind: "file" });
+      const { context } = makeContext({
+        sandbox,
+        requestHostCommandApproval: deny(),
+      });
+      expect((await run(context, command)).result.approvalDenied).toBe(true);
+      expect(terminalCommands(sandbox)).toEqual([]);
+    });
+
+    test.each([
+      { shell: "cmd", temporary_directory: true },
+      { shell: "bash", temporary_directory: false },
+      { shell: "bash", temporary_directory: true, interactive: true },
+      { shell: "bash", temporary_directory: true, is_background: true },
+    ])(
+      "never runs a scratch command with an unset directory: %j",
+      async ({ shell, ...input }) => {
+        const sandbox = {
+          ...makeLocalSandbox(),
+          isWindows: () => true,
+          detectShell: async () => shell,
+        };
+        const { context } = makeContext({
+          sandbox,
+          requestHostCommandApproval: deny(),
+        });
+        const result = await runTool(createRunTerminalCmd(context), {
+          command: 'echo smoke > "$HACKERAI_SCRATCH/log"',
+          ...input,
+        });
+        expect(result).toMatchObject({
+          result: {
+            exitCode: 1,
+            error: expect.stringMatching(/temporary.directory/i),
+          },
+        });
+        expect(terminalCommands(sandbox)).toEqual([]);
+      },
+    );
+
     test("a verified build still asks in a supervised run", async () => {
       const sandbox = projectSandbox();
       const requestToolApproval = deny();

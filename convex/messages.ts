@@ -61,6 +61,7 @@ import {
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
 } from "../lib/utils/message-search";
+import { includesIgnoringCase } from "../lib/utils/text-match";
 
 /**
  * Extract text content from message parts for search and display
@@ -508,17 +509,22 @@ const tryFallbackSummary = async (
     const cutoffMsg = cutoffMessages[i];
     const retainedTailStartId =
       previousSummaries[i].retained_tail?.start_message_id;
-    const retainedTailStartExists =
+    const retainedTailStartMsg =
       !retainedTailStartId ||
-      retainedTailStartId === previousSummaries[i].summary_up_to_message_id ||
-      !!(await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
-        .first());
+      retainedTailStartId === previousSummaries[i].summary_up_to_message_id
+        ? cutoffMsg
+        : await ctx.db
+            .query("messages")
+            .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
+            .first();
+    const retainedTailPredatesDeletion =
+      !retainedTailStartId ||
+      (retainedTailStartMsg !== null &&
+        retainedTailStartMsg._creationTime < earliestDeletedTime);
 
     if (
       cutoffMsg &&
-      retainedTailStartExists &&
+      retainedTailPredatesDeletion &&
       cutoffMsg._creationTime < earliestDeletedTime
     ) {
       await ctx.db.patch(summaryId, {
@@ -624,11 +630,20 @@ const checkAndInvalidateSummary = async (
       return;
     }
 
+    const preservedBlockStart = summary.summary_text.indexOf(
+      "<preserved_user_message>",
+    );
+    const preservedBlock =
+      preservedBlockStart >= 0
+        ? summary.summary_text.slice(preservedBlockStart)
+        : "";
     const shouldInvalidate = deletedMessages.some(
       (msg) =>
         msg.creationTime <= cutoffMessage._creationTime ||
         (retainedTailStartMessageId != null &&
-          msg.id === retainedTailStartMessageId),
+          msg.id === retainedTailStartMessageId) ||
+        (preservedBlock.length > 0 &&
+          preservedBlock.includes(`"messageId":${JSON.stringify(msg.id)}`)),
     );
 
     if (shouldInvalidate) {
@@ -2972,6 +2987,12 @@ export const searchMessages = query({
         });
       }
 
+      // Someone who types a task's name wants that task before messages that
+      // only mention it, so a title holding the whole query ranks first.
+      const TITLE_HAS_QUERY_SCORE = 4;
+      const titleHasQuery = (title: string) =>
+        includesIgnoringCase(title.replace(/\s+/g, " "), searchQuery);
+
       // Add chat title results (only if not already added via message).
       // We skip the "recent message preview" lookup to avoid an N+1 per
       // title-only match — clients render the chat title itself in that row.
@@ -2985,7 +3006,9 @@ export const searchMessages = query({
           );
           if (existingResult) {
             existingResult.match_type = "both";
-            existingResult.relevance_score = 3; // Both matches get highest score
+            existingResult.relevance_score = titleHasQuery(chat.title)
+              ? TITLE_HAS_QUERY_SCORE
+              : 3; // Both matches rank above a message match alone
             existingResult.updated_at = chat.update_time; // Use chat's update time
           }
         } else {
@@ -2997,7 +3020,10 @@ export const searchMessages = query({
             updated_at: chat.update_time,
             chat_title: chat.title,
             match_type: "title",
-            relevance_score: 1, // Title-only matches get lower score
+            // A title sharing only some of the words ranks last
+            relevance_score: titleHasQuery(chat.title)
+              ? TITLE_HAS_QUERY_SCORE
+              : 1,
           });
         }
       }
@@ -3302,8 +3328,23 @@ async function replaceEditedQuestion(
   }
 }
 
-/** The Ask handler has admitted this edit. Recheck the owner and the exact
- * saved turn here so a delayed request cannot erase a newer answer. */
+/**
+ * Every saved reply is one the user asked to replace. A listed reply may be
+ * missing: an answer stopped by the edit itself is discarded, never saved.
+ */
+const holdsOnlyListedReplies = (
+  chain: Doc<"messages">[],
+  listed: Set<string>,
+  userId: string,
+): boolean =>
+  chain.every(
+    (msg) =>
+      (msg.user_id === undefined || msg.user_id === userId) &&
+      (msg.role !== "assistant" || listed.has(msg.id)),
+  );
+
+/** The Ask handler has admitted this edit. Recheck the owner and the saved
+ * turn here so a delayed request cannot erase an answer the user has not seen. */
 export const editFreeAskForBackend = mutation({
   args: {
     serviceKey: v.string(),
@@ -3344,7 +3385,7 @@ export const editFreeAskForBackend = mutation({
           msg.id !== args.messageId ||
           msg.goal?.sent ||
           (msg.user_id && msg.user_id !== args.userId) ||
-          !oldChainMatches(chain, expected, args.userId) ||
+          !holdsOnlyListedReplies(chain, expected, args.userId) ||
           !args.fileIds.every((id) =>
             msg.file_ids?.some((fileId) => fileId === id),
           )
