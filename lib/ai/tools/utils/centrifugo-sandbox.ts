@@ -2882,6 +2882,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     err instanceof RelayOperationReadinessTimeout
                       ? "operation_ready_timeout"
                       : "publish_timeout",
+                    err,
                   );
                   if (cancelRequested || opts?.signal?.aborted) publishCancel();
                   return;
