@@ -229,6 +229,7 @@ import {
   updateChatTitle,
   getUserCustomization,
   persistAgentApprovalGrant,
+  getAuthorizationHistory,
   getMessagesByChatId,
   getChatStatusForBackend,
   getCurrentAgentEntitlementContext,
@@ -2790,6 +2791,32 @@ export const agentLongTask = task({
       const findingCheckAssignment = lateRunFlags.then(
         (flags) => flags?.[FINDING_INDEPENDENT_CHECK_FLAG] === true,
       );
+      // Approve for me and finding checks rely on what the user wrote, which a
+      // saved summary leaves out of the model's history.
+      const authorizationHistoryPromise = findingCheckAssignment.then(
+        async (findingCheckEnabled) => {
+          const modelHistory = {
+            messages: messagesForProcessing,
+            historyTruncated: fetched.historyTruncated,
+          };
+          if (!findingCheckEnabled && agentPermissionMode !== "auto_review")
+            return modelHistory;
+          const history = await getAuthorizationHistory({
+            chatId,
+            userId,
+            regenerate,
+            hasSummary: Boolean(chat?.latest_summary_id),
+            modelHistory,
+          });
+          // Hidden, so the saved messages do not return it.
+          return goalContinuationMessage && history !== modelHistory
+            ? {
+                ...history,
+                messages: [...history.messages, goalContinuationMessage],
+              }
+            : history;
+        },
+      );
       const savedLoginAssignment = lateRunFlags.then(
         (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
       );
@@ -3523,6 +3550,12 @@ export const agentLongTask = task({
               const { sandbox } = await approvalSandboxManager.getSandbox();
               return getAgentApprovalSandboxIdentity(sandbox);
             };
+            const authorizationHistory = await authorizationHistoryPromise;
+            const autoReviewAuthorizationContext =
+              extractAgentAutoReviewAuthorizationContext(
+                authorizationHistory.messages,
+                { historyTruncated: authorizationHistory.historyTruncated },
+              );
             const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode,
               approvalSessionId,
@@ -3561,11 +3594,7 @@ export const agentLongTask = task({
               revalidateAfterSuspend: revalidateAfterApprovalSuspend,
               revalidateAfterAutoReview,
               autoReviewAssignment,
-              autoReviewAuthorizationContext:
-                extractAgentAutoReviewAuthorizationContext(
-                  messagesForProcessing,
-                  { historyTruncated: fetched.historyTruncated },
-                ),
+              autoReviewAuthorizationContext,
               autoReviewConversationContext:
                 extractAgentAutoReviewConversationContext(
                   messagesForProcessing,
@@ -3683,11 +3712,7 @@ export const agentLongTask = task({
                 triggerRegion,
                 approvalSessionId,
                 autoReviewAssignment,
-                autoReviewAuthorizationContext:
-                  extractAgentAutoReviewAuthorizationContext(
-                    messagesForProcessing,
-                    { historyTruncated: fetched.historyTruncated },
-                  ),
+                autoReviewAuthorizationContext,
                 autoReviewConversationContext:
                   extractAgentAutoReviewConversationContext(
                     messagesForProcessing,
@@ -3716,14 +3741,15 @@ export const agentLongTask = task({
                     !handoffNotesReadable || steerClaimIncomplete
                       ? undefined
                       : findingCheckUserScope(
-                          messagesForProcessing,
+                          authorizationHistory.messages,
                           followUps,
                           {
-                            historyTruncated: fetched.historyTruncated,
+                            historyTruncated:
+                              authorizationHistory.historyTruncated,
                           },
                         ),
                   currentRequest: currentUserRequest(
-                    messagesForProcessing,
+                    authorizationHistory.messages,
                     followUps,
                     {
                       isAutomaticContinuation: Boolean(
