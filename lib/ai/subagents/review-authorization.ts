@@ -11,8 +11,9 @@ const SAVE_WINDOW_MS = 5_000;
 
 /**
  * The user's words for a child's approval review: those saved when it was
- * created, then follow-ups the user has sent to the parent run since. The child
- * itself never receives those follow-ups. Incomplete when they cannot be read.
+ * created, then the parent run's open follow-ups sent since. The child itself
+ * never receives those follow-ups. Incomplete when they cannot be read, or
+ * when their place among the saved words is unclear.
  */
 export const readSubagentAuthorizationContext = async (
   row: Pick<
@@ -34,18 +35,29 @@ export const readSubagentAuthorizationContext = async (
       chatId: row.chat_id,
       runId: row.parent_trigger_run_id,
     });
-    const savedTexts = new Set(saved.text.split(USER_INSTRUCTION_SEPARATOR));
-    const later = open.filter(
-      ({ text, createdAt }) =>
-        // One sent during the save may have missed it, even if its text repeats
-        // an earlier message. Adding one twice keeps the newest word last.
-        !savedTexts.has(text.trim()) ||
-        createdAt === undefined ||
-        createdAt >= row.created_at - SAVE_WINDOW_MS,
+    const savedTexts = saved.text.split(USER_INSTRUCTION_SEPARATOR);
+    // Everything from the first follow-up the save missed is newer than it.
+    const firstMissed = open.findIndex(
+      ({ text }) => !savedTexts.includes(text.trim()),
     );
-    if (later.length === 0) return saved;
+    const later = firstMissed < 0 ? [] : open.slice(firstMissed);
+    // One sent during the save was either saved or only repeats older words.
+    // If it was saved last, both mean the same. Otherwise its place is unclear.
+    const sentDuringSave = open
+      .slice(0, firstMissed < 0 ? open.length : firstMissed)
+      .filter(
+        ({ createdAt }) =>
+          createdAt === undefined ||
+          createdAt >= row.created_at - SAVE_WINDOW_MS,
+      )
+      .map(({ text }) => USER_INSTRUCTION_SEPARATOR + text.trim())
+      .join("");
+    const complete =
+      saved.complete &&
+      (USER_INSTRUCTION_SEPARATOR + saved.text).endsWith(sentDuringSave);
+    if (later.length === 0) return { ...saved, complete };
     return extractAgentAutoReviewAuthorizationContext([], {
-      historyTruncated: !saved.complete,
+      historyTruncated: !complete,
       followUps: [saved.text, ...later.map(({ text }) => text)],
     });
   } catch {

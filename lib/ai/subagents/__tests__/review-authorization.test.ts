@@ -58,6 +58,22 @@ it("keeps the saved words unchanged when nothing new was sent", async () => {
   );
 });
 
+it("keeps the saved words when the newest one was sent just before the save", async () => {
+  sent({ id: "s1", text: earlier, createdAt: CREATED_AT - 100 });
+  await expect(readSubagentAuthorizationContext(row)).resolves.toEqual(
+    row.auto_review_authorization_context,
+  );
+});
+
+it("is incomplete when a follow-up could be older or newer than the last saved words", async () => {
+  // Either the saved first message, or a repeat of it sent during the save.
+  sent({ id: "s1", text: scope, createdAt: CREATED_AT - 100 });
+  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
+    text: words(scope, earlier),
+    complete: false,
+  });
+});
+
 it("is incomplete, so the user is asked, when follow-ups cannot be read", async () => {
   mockQuery.mockRejectedValue(new Error("fetch failed"));
   await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({

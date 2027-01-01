@@ -392,6 +392,12 @@ export const createDelegateTaskTool = (
       );
       const autoReviewAuthorizationContext =
         await config.readAutoReviewAuthorizationContext?.();
+      if (execution.abortSignal?.aborted) {
+        return {
+          success: false,
+          error: "The run was stopped before the subagent was created.",
+        };
+      }
       config.onBeforeReserve();
       const reservation = await reserveSubagent({
         subagentId: proposedSubagentId,
