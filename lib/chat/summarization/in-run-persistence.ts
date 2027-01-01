@@ -13,6 +13,7 @@ import {
 import {
   persistSummary,
   persistSummaryTranscript,
+  wasResponseSaved,
   type SummaryPersistenceMetadata,
 } from "./helpers";
 import {
@@ -66,6 +67,8 @@ export interface InRunCompactionCheckpoint {
   transcriptSavePromise?: Promise<string | null>;
   model?: string;
   reason?: SummaryPersistenceMetadata["reason"];
+  /** The unsaved response that reached it, if a later one carries it. */
+  continuedFrom?: { messageId: string; userId: string };
 }
 
 /**
@@ -75,9 +78,11 @@ export interface InRunCompactionCheckpoint {
  */
 export const carryCheckpointToNextResponse = (
   checkpoint: InRunCompactionCheckpoint | undefined,
+  continuedFrom: { messageId: string; userId: string },
 ): InRunCompactionCheckpoint | undefined =>
   checkpoint && {
     ...checkpoint,
+    continuedFrom,
     summarizationMarkerId: "",
     uncoveredToolCallIds: undefined,
     uncoveredStepCount: undefined,
@@ -369,6 +374,14 @@ export async function persistLatestInRunCompactionAfterSave({
   registerBackgroundWork?: (work: Promise<void>) => void;
 }): Promise<void> {
   if (!chatId || !savedMessageId || !checkpoint.checkpointText.trim()) {
+    return;
+  }
+  // Stop can save that response from the browser. The chat then holds all of
+  // its steps, and this checkpoint would hide the ones it does not cover.
+  if (
+    checkpoint.continuedFrom &&
+    (await wasResponseSaved(chatId, checkpoint.continuedFrom))
+  ) {
     return;
   }
 

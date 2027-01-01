@@ -6589,7 +6589,10 @@ export const agentLongTask = task({
                               normalizedRetryMessages,
                             );
                           state.latestInRunCompaction =
-                            carryCheckpointToNextResponse(preservedCheckpoint);
+                            carryCheckpointToNextResponse(preservedCheckpoint, {
+                              messageId: assistantMessageId,
+                              userId,
+                            });
                         } else {
                           usageTracker.prepareModelRetry(
                             getProviderRetryUsageOptions({

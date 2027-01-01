@@ -898,6 +898,27 @@ const getMessagesPageForBackendWithRetry = async ({
   }
 };
 
+/** Whether one of the chat's latest messages has this ID. */
+export async function isRecentMessageSaved({
+  chatId,
+  userId,
+  messageId,
+}: {
+  chatId: string;
+  userId: string;
+  messageId: string;
+}): Promise<boolean> {
+  const { page } = await getMessagesPageForBackendWithRetry({
+    chatId,
+    userId,
+    paginationOpts: { numItems: 5, cursor: null },
+    regenerate: false,
+    newMessagesCount: 0,
+    retryBudget: { used: 0 },
+  });
+  return page.some((message) => message.id === messageId);
+}
+
 async function queryChatDocumentWithRetry<T>(
   operation: "chats.getChatById" | "chats.getChatStatusForBackend",
   queryRef:

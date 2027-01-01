@@ -75,7 +75,10 @@ import {
   compactMessageForStorage,
   estimateSerializedSizeBytes,
 } from "@/lib/chat/compaction/storage-compaction";
-import { persistLatestInRunCompactionAfterSave } from "@/lib/chat/summarization/in-run-persistence";
+import {
+  carryCheckpointToNextResponse,
+  persistLatestInRunCompactionAfterSave,
+} from "@/lib/chat/summarization/in-run-persistence";
 import { getAuthorizationHistory, getMessagesByChatId } from "../actions";
 
 const SCOPE = "Test app.example.test only. Never touch /billing.";
@@ -118,18 +121,19 @@ const storedOver = (message: UIMessage, overBytes: number) =>
     softLimitBytes: estimateSerializedSizeBytes(message.parts) - overBytes,
   }).message;
 
-const saveCheckpoint = () =>
+const checkpoint = {
+  checkpointText: "AGENT checkpoint",
+  summaryText: "AGENT checkpoint",
+  summarizationMarkerId: "summarization-status-1",
+  atStep: 1,
+};
+const saveCheckpoint = (saved = answer, reached = checkpoint) =>
   persistLatestInRunCompactionAfterSave({
     chatId: "chat-1",
-    savedMessageId: answer.id,
-    rawParts: answer.parts,
-    savedParts: answer.parts,
-    checkpoint: {
-      checkpointText: "AGENT checkpoint",
-      summaryText: "AGENT checkpoint",
-      summarizationMarkerId: "summarization-status-1",
-      atStep: 1,
-    },
+    savedMessageId: saved.id,
+    rawParts: saved.parts,
+    savedParts: saved.parts,
+    checkpoint: reached,
     maxTokens: 200_000,
   });
 
@@ -211,11 +215,44 @@ it("keeps the order of a reply and an instruction the Agent read one step later"
   mockChat.messages[1] = replyFirst({ type: "step-start" }, text("AGENT"));
   const { autoReview, checkScope } = await loadNextTurn();
   expect(autoReview.complete).toBe(true);
-  for (const scope of [autoReview.text, checkScope!])
-    expect(scope.indexOf("Skip /exports too")).toBeGreaterThan(
-      scope.indexOf("Use the staging account"),
-    );
+  for (const scope of [autoReview.text, checkScope!]) {
+    const reply = scope.indexOf("Use the staging account");
+    expect(reply).toBeGreaterThan(-1);
+    expect(scope.indexOf("Skip /exports too")).toBeGreaterThan(reply);
+  }
 });
+
+it.each([true, false])(
+  "a recovery after the checkpoint loses no later work (Stop saved the interrupted answer: %s)",
+  async (stopSavedIt) => {
+    const next = {
+      id: "answer-2",
+      role: "assistant",
+      parts: [{ type: "step-start" }, text("AGENT recovered answer")],
+    } as UIMessage;
+    mockChat.summary = null;
+    mockChat.messages = [
+      user("user-1", SCOPE),
+      ...(stopSavedIt ? [answer] : []),
+      next,
+    ];
+    await saveCheckpoint(
+      next,
+      carryCheckpointToNextResponse(checkpoint, {
+        messageId: answer.id,
+        userId: "user-1",
+      }),
+    );
+    mockChat.messages.push(user("user-2", "Now test /profile"));
+
+    const history = JSON.stringify((await loadNextTurn()).modelHistory);
+    expect(history).toContain("AGENT recovered answer");
+    // The checkpoint stands in for an answer that was never saved.
+    expect(history).toContain(
+      stopSavedIt ? "AGENT final answer" : "AGENT checkpoint",
+    );
+  },
+);
 
 it.each<[string, () => void]>([
   [

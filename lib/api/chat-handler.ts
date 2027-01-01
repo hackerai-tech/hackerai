@@ -2474,6 +2474,7 @@ export const createChatHandler = () => {
                             state.latestInRunCompaction =
                               carryCheckpointToNextResponse(
                                 preservedCheckpoint,
+                                { messageId: assistantMessageId, userId },
                               );
                           }
                         } else if (shouldRetryWithVisionSummary) {
@@ -2491,7 +2492,10 @@ export const createChatHandler = () => {
                               imageRecovery.messages,
                             );
                           state.latestInRunCompaction =
-                            carryCheckpointToNextResponse(preservedCheckpoint);
+                            carryCheckpointToNextResponse(preservedCheckpoint, {
+                              messageId: assistantMessageId,
+                              userId,
+                            });
                         } else {
                           // Ordinary failed-provider retries replace model usage;
                           // loop recovery and output-limit legs stay billed.

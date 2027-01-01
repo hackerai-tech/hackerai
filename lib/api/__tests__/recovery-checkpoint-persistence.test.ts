@@ -9,9 +9,12 @@ import ts from "typescript";
 import type { UIMessage } from "ai";
 
 const mockSaveChatSummary = jest.fn();
+let mockSavedByStop: string[] = [];
 jest.mock("server-only", () => ({}), { virtual: true });
 jest.mock("@/lib/db/actions", () => ({
   saveChatSummary: (...args: unknown[]) => mockSaveChatSummary(...args),
+  isRecentMessageSaved: async ({ messageId }: { messageId: string }) =>
+    mockSavedByStop.includes(messageId),
 }));
 
 import {
@@ -110,7 +113,10 @@ const cases = callers.flatMap(([caller, file, count]) =>
   Array.from({ length: count }, (_, index) => ({ caller, file, index })),
 );
 
-beforeEach(() => mockSaveChatSummary.mockReset());
+beforeEach(() => {
+  mockSaveChatSummary.mockReset();
+  mockSavedByStop = [];
+});
 
 it.each(cases)(
   "$caller saves the checkpoint with the response recovery $index keeps, and not with the next one",
@@ -229,6 +235,8 @@ it.each([
         target.latestInRunCompaction = undefined;
       },
       carryCheckpointToNextResponse,
+      assistantMessageId: kept.id,
+      userId: "user",
       emptyResponseContinuation:
         cause === "an empty answer"
           ? {
@@ -273,14 +281,22 @@ it.each([
     // The next response shows the earlier badge too. None of its steps are in
     // the checkpoint, so the next turn must read all of them.
     const next = withMarker({ ...kept, id: "next-response" });
-    await persistLatestInRunCompactionAfterSave({
-      chatId: "chat",
-      savedMessageId: next.id,
-      rawParts: next.parts as UIMessage["parts"],
-      savedParts: next.parts as UIMessage["parts"],
-      checkpoint,
-      maxTokens: 200_000,
-    });
+    const saveNext = () =>
+      persistLatestInRunCompactionAfterSave({
+        chatId: "chat",
+        savedMessageId: next.id,
+        rawParts: next.parts as UIMessage["parts"],
+        savedParts: next.parts as UIMessage["parts"],
+        checkpoint,
+        maxTokens: 200_000,
+      });
+    // Stop saved the interrupted response: its later steps would be skipped.
+    mockSavedByStop = [kept.id];
+    await saveNext();
+    expect(mockSaveChatSummary).not.toHaveBeenCalled();
+
+    mockSavedByStop = [];
+    await saveNext();
     expect(mockSaveChatSummary).toHaveBeenCalledWith(
       expect.objectContaining({
         summaryUpToMessageId: "next-response",
