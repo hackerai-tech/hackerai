@@ -1697,10 +1697,11 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
   });
 
   test("incomplete Agent turns persist and bill observed work before offering continuation", () => {
-    for (const source of [chatHandlerSrc, taskSrc]) {
-      const autoContinueIdx = source.lastIndexOf(
-        "const autoContinueStopSource =",
-      );
+    for (const [source, offer] of [
+      [chatHandlerSrc, "const autoContinueStopSource ="],
+      [taskSrc, "offerAutoContinue(assistantMessageId)"],
+    ]) {
+      const autoContinueIdx = source.lastIndexOf(offer);
       const persistenceIdx = source.lastIndexOf(
         "sendFileMetadataToStream(accumulatedFiles)",
         autoContinueIdx,

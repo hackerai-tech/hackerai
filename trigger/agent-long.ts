@@ -5341,6 +5341,45 @@ export const agentLongTask = task({
               retry_paid_estimate_v1?: "lt_200k" | "lt_480k" | "gte_480k";
             };
 
+            // Don't auto-continue on elapsed timeout. Runs that hit their plan cap
+            // are large enough that the user should explicitly decide whether to
+            // continue.
+            const offerAutoContinue = (messageId: string) => {
+              const autoContinueStopSource = getAgentAutoContinueStopSource({
+                stoppedDueToStepLimit: state.stoppedDueToStepLimit,
+                finishReason: state.streamFinishReason,
+                stoppedDueToTokenExhaustion: state.stoppedDueToTokenExhaustion,
+                stoppedDueToPostSummarizationIncomplete:
+                  state.stoppedDueToPostSummarizationIncomplete,
+              });
+              if (
+                !activeGoal &&
+                !budgetTerminal() &&
+                autoContinueStopSource &&
+                !isAutomaticContinuation
+              ) {
+                writeAutoContinue(writer);
+                phLogger.info("Agent auto-continue signaled", {
+                  event: "agent_auto_continue_signaled",
+                  chat_id: chatId,
+                  assistant_id: messageId,
+                  finish_reason: state.streamFinishReason,
+                  stop_source: autoContinueStopSource,
+                  last_step_input_tokens: state.lastStepInputTokens,
+                  had_summarization: summarizationTracker.hasSummarized,
+                });
+              } else if (autoContinueStopSource && isAutomaticContinuation) {
+                phLogger.info("Agent auto-continue limit reached", {
+                  event: "agent_auto_continue_suppressed",
+                  chat_id: chatId,
+                  assistant_id: messageId,
+                  finish_reason: state.streamFinishReason,
+                  stop_source: autoContinueStopSource,
+                  reason: "continuation_run",
+                });
+              }
+            };
+
             const finalizeRetryStream = async ({
               retryDecision,
               retryMessages,
@@ -5372,6 +5411,13 @@ export const agentLongTask = task({
                 retryAborted = true;
                 state.streamFinishReason = manualResume;
               }
+              const isUserInitiatedAbort = () =>
+                retryAborted &&
+                triggerSignal.aborted &&
+                !state.stoppedDueToBudgetExhaustion &&
+                !state.stoppedDueToAgentRunSpendCap &&
+                !state.stoppedDueToElapsedTimeout;
+              if (isUserInitiatedAbort()) state.streamFinishReason = undefined;
               // A failed local safety read already ended this leg; it is
               // neither a provider empty answer nor a finished continuation.
               if (!budgetFinish) retryProviderErrors.release();
@@ -5583,7 +5629,25 @@ export const agentLongTask = task({
               const accumulatedFiles = getFileAccumulator().getAll();
               const newFileIds = accumulatedFiles.map((file) => file.fileId);
               const fallbackGenerationTimeMs = Date.now() - retryStartTime;
-              for (const message of retryMessages) {
+              const skipSave = shouldSkipAbortedMessageSave({
+                isAborted: retryAborted,
+                shouldSkipSaveSignal: false,
+                hasVisibleAssistantContent:
+                  hasVisibleAssistantContent(retryMessages),
+                hasNewFiles: newFileIds.length > 0,
+                hasIncompleteToolCalls:
+                  summarizeIncompleteToolParts(retryMessages).length > 0,
+                hasUsageToRecord: Boolean(state.streamUsage),
+              });
+              // On a user cancel, only patch an answer that is already saved.
+              const useUpdateOnly = shouldUseUpdateOnlyForAbortedSave({
+                isAborted: retryAborted,
+                isUserInitiatedAbort: isUserInitiatedAbort(),
+              })
+                ? true
+                : undefined;
+              let savedAssistantMessage = false;
+              for (const message of skipSave ? [] : retryMessages) {
                 if (message.role !== "assistant") continue;
                 const processed = markExpiredApprovalTools(
                   stripAgentLongHeartbeatParts(
@@ -5591,6 +5655,8 @@ export const agentLongTask = task({
                   ),
                   expiredApprovalToolCallIds,
                 );
+                if (!processed.parts?.length && newFileIds.length === 0)
+                  continue;
                 let persistedAssistantParts: UIMessage["parts"] | undefined;
                 await saveMessage({
                   chatId,
@@ -5609,10 +5675,14 @@ export const agentLongTask = task({
                   abliterationRouting: abliteratedTelemetry?.getRoutingMarker(
                     !retryAborted && state.streamFinishReason === "stop",
                   ),
-                  onPersistedParts: (parts) => {
-                    persistedAssistantParts = parts;
-                  },
+                  updateOnly: useUpdateOnly,
+                  onPersistedParts: useUpdateOnly
+                    ? undefined
+                    : (parts) => {
+                        persistedAssistantParts = parts;
+                      },
                 });
+                savedAssistantMessage = true;
                 if (persistedAssistantParts && state.latestInRunCompaction) {
                   const checkpoint = state.latestInRunCompaction;
                   state.latestInRunCompaction = undefined;
@@ -5630,20 +5700,29 @@ export const agentLongTask = task({
                   await drainBackgroundRunWork();
                 }
               }
-              writer.write({
-                type: "message-metadata",
-                messageMetadata: {
-                  mode,
-                  createdAt: retryStartTime,
-                  generationStartedAt: retryStartTime,
-                  generationTimeMs: fallbackGenerationTimeMs,
-                },
-              });
+              if (savedAssistantMessage) {
+                writer.write({
+                  type: "message-metadata",
+                  messageMetadata: {
+                    mode,
+                    createdAt: retryStartTime,
+                    generationStartedAt: retryStartTime,
+                    generationTimeMs: fallbackGenerationTimeMs,
+                  },
+                });
+              }
               sendFileMetadataToStream(
                 accumulatedFiles,
                 budgetFinishResult ? retryMessageId : undefined,
               );
               retryProviderErrors.release();
+              // A provider failure can leave the finish reason of the step
+              // before it. Of those, only a context overflow can continue.
+              if (
+                !skipSave &&
+                (outcome !== "error" || state.stoppedDueToTokenExhaustion)
+              )
+                offerAutoContinue(retryMessageId);
               if (providerRecoveryAttempts > 0) {
                 const recoveryFields = {
                   userId,
@@ -7545,48 +7624,8 @@ export const agentLongTask = task({
                       }
                       primaryProviderErrors.release();
 
-                      // Don't auto-continue on elapsed timeout. Runs that hit
-                      // their plan cap are large enough that the user should
-                      // explicitly decide whether to continue.
-                      const autoContinueStopSource =
-                        getAgentAutoContinueStopSource({
-                          stoppedDueToStepLimit: state.stoppedDueToStepLimit,
-                          finishReason: state.streamFinishReason,
-                          stoppedDueToTokenExhaustion:
-                            state.stoppedDueToTokenExhaustion,
-                          stoppedDueToPostSummarizationIncomplete:
-                            state.stoppedDueToPostSummarizationIncomplete,
-                        });
                       goalFinishReason = state.streamFinishReason;
-                      if (
-                        !activeGoal &&
-                        !budgetTerminal() &&
-                        autoContinueStopSource &&
-                        !isAutomaticContinuation
-                      ) {
-                        writeAutoContinue(writer);
-                        phLogger.info("Agent auto-continue signaled", {
-                          event: "agent_auto_continue_signaled",
-                          chat_id: chatId,
-                          assistant_id: assistantMessageId,
-                          finish_reason: state.streamFinishReason,
-                          stop_source: autoContinueStopSource,
-                          last_step_input_tokens: state.lastStepInputTokens,
-                          had_summarization: summarizationTracker.hasSummarized,
-                        });
-                      } else if (
-                        autoContinueStopSource &&
-                        isAutomaticContinuation
-                      ) {
-                        phLogger.info("Agent auto-continue limit reached", {
-                          event: "agent_auto_continue_suppressed",
-                          chat_id: chatId,
-                          assistant_id: assistantMessageId,
-                          finish_reason: state.streamFinishReason,
-                          stop_source: autoContinueStopSource,
-                          reason: "continuation_run",
-                        });
-                      }
+                      offerAutoContinue(assistantMessageId);
                     } finally {
                       if (!retryScheduled) {
                         await releaseFreeRunLockOnce();
