@@ -3139,9 +3139,18 @@ async function handleSubscriptionUpdated(
     const transitionId =
       latestInvoiceId ??
       `subscription:${subscription.id}:${currentTier}:${subscriptionCurrentPeriodEndSeconds(subscription) ?? "unknown"}`;
-    const previousIncludedUsagePoints = includedUsagePointsForStripePrice(
-      previousItems?.data?.[0]?.price,
-    );
+    const previousPrice = previousItems?.data?.[0]?.price;
+    const previousIncludedUsagePoints =
+      includedUsagePointsForStripePrice(previousPrice);
+    // Switching from an annual tier to a monthly tier starts a new monthly
+    // billing period in Stripe. Pass its period end so the stashed deadline
+    // tracks the new monthly cycle instead of the old annual 30-day timer.
+    const switchedFromAnnualToMonthly =
+      priceBillingInterval(previousPrice) === "year" &&
+      priceBillingInterval(currentPrice) === "month";
+    const targetPeriodEndSeconds = switchedFromAnnualToMonthly
+      ? monthlyUsagePeriodEndSeconds(subscription)
+      : undefined;
     await Promise.all(
       userIds.map((uid) =>
         stashTierChangeBucketState(uid, previousTier, {
@@ -3151,6 +3160,9 @@ async function handleSubscriptionUpdated(
             transitionId,
           },
           oldCycleAllocationPoints: previousIncludedUsagePoints,
+          ...(targetPeriodEndSeconds !== undefined && {
+            targetPeriodEndSeconds,
+          }),
         }),
       ),
     );
