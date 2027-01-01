@@ -220,7 +220,10 @@ function createDesktopSandbox(
 }
 
 /** Starts saving one terminal checkpoint through the sandbox's file relay. */
-function startCheckpoint(sandbox: CentrifugoSandbox) {
+function startCheckpoint(
+  sandbox: CentrifugoSandbox,
+  output = "PRIVATE_OUTPUT",
+) {
   const store = createTerminalRecordStore(sandbox, "user", "scope");
   const saved = store.save({
     version: 1,
@@ -233,7 +236,7 @@ function startCheckpoint(sandbox: CentrifugoSandbox) {
     exitReason: null,
     createdAt: 1,
     updatedAt: 2,
-    output: "PRIVATE_OUTPUT",
+    output,
     outputTruncated: false,
     artifactPaths: [],
   });
@@ -661,6 +664,55 @@ describe("CentrifugoSandbox", () => {
       expect(jest.getTimerCount()).toBe(0);
     });
 
+    /**
+     * Save one checkpoint whose publish ends uncertain, let it reach its
+     * deadline, and return the fields of its single warning.
+     */
+    async function unconfirmedCheckpointWarning(
+      publish: () => Promise<Response>,
+      output?: string,
+    ) {
+      const otherCalls = global.fetch;
+      global.fetch = jest.fn((url: string | URL | Request) =>
+        String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+      ) as typeof fetch;
+      const sandbox = createSandbox({
+        isDesktop: true,
+        capabilities: { commands: true, files: true, operationChannels: true },
+      });
+      const { store, saved } = startCheckpoint(sandbox, output);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(6000);
+      // The uncertain publish keeps the original request waiting.
+      expect(reply.unsubscribe).not.toHaveBeenCalled();
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(119_000);
+      await expect(saved).resolves.toBeNull();
+      expect(publishCalls()).toHaveLength(1);
+      expect(reply.publish).not.toHaveBeenCalled();
+      expect(mockClients).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+
+      store.reportCheckpointIssue({
+        terminalSessionId: "abcd1234",
+        sessionKind: "pty",
+        reason: "save_unacknowledged",
+      });
+      const warnings = guardLog.mock.calls.filter(
+        ([event]) => event === "terminal_record_checkpoint_unconfirmed",
+      );
+      expect(warnings).toHaveLength(1);
+      expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+      return warnings[0][1];
+    }
+    const httpStatus = (status: number) => async () =>
+      ({
+        ok: false,
+        status,
+        body: { cancel: async () => {} },
+      }) as unknown as Response;
     const unreadBody = (error: () => Error) => async () =>
       ({
         ok: true,
@@ -676,65 +728,65 @@ describe("CentrifugoSandbox", () => {
         "request_transport",
         () => Promise.reject(new TypeError("PRIVATE fetch failed")),
       ],
-      [
-        "http_5xx",
-        async () =>
-          ({
-            ok: false,
-            status: 503,
-            body: { cancel: async () => {} },
-          }) as unknown as Response,
-      ],
+      ["http_5xx", httpStatus(503)],
       ["response_timeout", unreadBody(timeoutError)],
       ["response_unreadable", unreadBody(() => new SyntaxError("PRIVATE"))],
     ])(
       "reports %s for a terminal checkpoint's unacknowledged publish without replaying it",
       async (stage, publish) => {
-        const otherCalls = global.fetch;
-        global.fetch = jest.fn((url: string | URL | Request) =>
-          String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
-        ) as typeof fetch;
-        const sandbox = createSandbox({
-          isDesktop: true,
-          capabilities: {
-            commands: true,
-            files: true,
-            operationChannels: true,
-          },
-        });
-        const { store, saved } = startCheckpoint(sandbox);
-        await jest.advanceTimersByTimeAsync(0);
-        const reply = mockSubscriptions[0];
-        reply.emit("subscribed");
-        await jest.advanceTimersByTimeAsync(6000);
-        // The uncertain publish keeps the original request waiting.
-        expect(reply.unsubscribe).not.toHaveBeenCalled();
-        reply.emit("subscribed");
-        await jest.advanceTimersByTimeAsync(119_000);
-        await expect(saved).resolves.toBeNull();
-        expect(publishCalls()).toHaveLength(1);
-        expect(reply.publish).not.toHaveBeenCalled();
-        expect(mockClients).toHaveLength(1);
-        expect(jest.getTimerCount()).toBe(0);
-
-        store.reportCheckpointIssue({
-          terminalSessionId: "abcd1234",
-          sessionKind: "pty",
-          reason: "save_unacknowledged",
-        });
-        const warnings = guardLog.mock.calls.filter(
-          ([event]) => event === "terminal_record_checkpoint_unconfirmed",
-        );
-        expect(warnings).toHaveLength(1);
-        expect(warnings[0][1]).toMatchObject({
+        const fields = await unconfirmedCheckpointWarning(publish);
+        expect(fields).toMatchObject({
           failure_category: "timeout",
           local_file_timeout_phase_v1: "request_publication_started",
           local_file_timeout_wait_v1: "publish_unacknowledged",
           local_file_publish_uncertainty_v1: stage,
         });
-        expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+        // Only an HTTP 5xx answer has a status to report.
+        expect("local_file_publish_http_status_v1" in fields).toBe(
+          stage === "http_5xx",
+        );
+        expect("checkpoint_record_size_band_v1" in fields).toBe(
+          stage === "http_5xx",
+        );
       },
     );
+
+    // The larger records are published as fragments; the first one fails.
+    it.each([
+      [500, "ASCII", "x", 1, "up_to_8_kib"],
+      // 5,000 characters but 10,000 UTF-8 bytes.
+      [502, "multi-byte", "é", 5_000, "over_8_to_32_kib"],
+      [503, "ASCII", "x", 40_000, "over_32_to_128_kib"],
+      [504, "ASCII", "x", 150_000, "over_128_kib"],
+    ] as const)(
+      "reports HTTP %s and the size band of a checkpoint with %s output %s x %s as %s",
+      async (status, _encoding, character, count, band) => {
+        await expect(
+          unconfirmedCheckpointWarning(
+            httpStatus(status),
+            character.repeat(count),
+          ),
+        ).resolves.toMatchObject({
+          local_file_publish_uncertainty_v1: "http_5xx",
+          local_file_publish_http_status_v1: status,
+          checkpoint_record_size_band_v1: band,
+        });
+      },
+    );
+
+    it("omits the status and size band when the checkpoint was split into several writes", async () => {
+      const fields = await unconfirmedCheckpointWarning(
+        httpStatus(503),
+        "x".repeat(262_144),
+      );
+      expect(fields).toHaveProperty("failure_category");
+      for (const field of [
+        "local_file_timeout_phase_v1",
+        "local_file_publish_http_status_v1",
+        "checkpoint_record_size_band_v1",
+      ])
+        expect(fields).not.toHaveProperty(field);
+    });
   });
 
   describe("a readiness reply after the Desktop readiness wait timed out", () => {

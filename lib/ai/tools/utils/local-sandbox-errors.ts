@@ -83,6 +83,8 @@ export class LocalFileRequestError extends Error {
   dispatchWait?: LocalFileDispatchWait;
   /** Only with a "publish_unacknowledged" wait; never a decision input. */
   publishUncertainty?: LocalFilePublishUncertainty;
+  /** Only with an "http_5xx" uncertainty; never a decision input. */
+  publishHttpStatus?: number;
 
   constructor(
     readonly failure: LocalFileRequestFailure,

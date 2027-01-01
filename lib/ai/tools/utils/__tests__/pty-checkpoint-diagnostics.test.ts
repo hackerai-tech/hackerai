@@ -9,6 +9,7 @@ import type { AnySandbox } from "@/types";
 import {
   checkpointCommandContext,
   checkpointCloudErrorContext,
+  checkpointLocalFileTimeoutContext,
   checkpointNativeFilesystemErrorContext,
   PersistenceError,
   persistenceCommandError,
@@ -841,6 +842,100 @@ describe("unconfirmed terminal checkpoint diagnostics", () => {
       expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
     }
     expect(getter).not.toHaveBeenCalled();
+  });
+
+  const publishFailure = (fields: Record<string, unknown> = {}) =>
+    Object.assign(localFileError("timeout", true), {
+      dispatchWait: "publish_unacknowledged",
+      publishUncertainty: "http_5xx",
+      ...fields,
+    });
+
+  it("omits a missing, malformed or unreadable publish status but keeps the other fields", async () => {
+    const getter = jest.fn(() => 503);
+    const accessor = Object.defineProperty(
+      publishFailure(),
+      "publishHttpStatus",
+      { get: getter },
+    );
+    const throwing = new Proxy(publishFailure({ publishHttpStatus: 503 }), {
+      getOwnPropertyDescriptor(target, property) {
+        if (property === "publishHttpStatus") throw new Error("PRIVATE_TRAP");
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    for (const error of [
+      publishFailure(),
+      ...[499, 600, 503.5, NaN, "503", "PRIVATE_STATUS"].map(
+        (publishHttpStatus) => publishFailure({ publishHttpStatus }),
+      ),
+      accessor,
+      throwing,
+    ]) {
+      info.mockClear();
+      const { store, write } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledTimes(1);
+      const fields = info.mock.calls[0][1];
+      expect(fields).toMatchObject({
+        local_file_timeout_wait_v1: "publish_unacknowledged",
+        local_file_publish_uncertainty_v1: "http_5xx",
+        checkpoint_record_size_band_v1: "up_to_8_kib",
+      });
+      expect(fields).not.toHaveProperty("local_file_publish_http_status_v1");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another uncertainty", { publishUncertainty: "response_timeout" }],
+    ["an unknown uncertainty", { publishUncertainty: "PRIVATE_STAGE" }],
+    ["another wait", { dispatchWait: "result_after_ready" }],
+    ["an unpublished change", { changeUnconfirmed: false }],
+  ])(
+    "omits the publish status and size band for %s",
+    (_case, fields: Record<string, unknown>) => {
+      const context = checkpointLocalFileTimeoutContext(
+        publishFailure({ publishHttpStatus: 503, ...fields }),
+        1,
+      );
+      expect(context).toHaveProperty("local_file_timeout_phase_v1");
+      expect(context).not.toHaveProperty("local_file_publish_http_status_v1");
+      expect(context).not.toHaveProperty("checkpoint_record_size_band_v1");
+    },
+  );
+
+  it.each([
+    [1, "up_to_8_kib"],
+    [8 * 1024, "up_to_8_kib"],
+    [8 * 1024 + 1, "over_8_to_32_kib"],
+    [32 * 1024, "over_8_to_32_kib"],
+    [32 * 1024 + 1, "over_32_to_128_kib"],
+    [128 * 1024, "over_32_to_128_kib"],
+    [128 * 1024 + 1, "over_128_kib"],
+    [undefined, undefined],
+    [0, undefined],
+    [-1, undefined],
+    [1.5, undefined],
+    [NaN, undefined],
+    [Infinity, undefined],
+  ])("reports %s record bytes only as the size band %s", (bytes, band) => {
+    // Exact fields: the byte count itself must never be reported.
+    expect(
+      checkpointLocalFileTimeoutContext(
+        publishFailure({ publishHttpStatus: 599 }),
+        bytes,
+      ),
+    ).toStrictEqual({
+      local_file_timeout_phase_v1: "request_publication_started",
+      local_file_timeout_wait_v1: "publish_unacknowledged",
+      local_file_publish_uncertainty_v1: "http_5xx",
+      local_file_publish_http_status_v1: 599,
+      ...(band && { checkpoint_record_size_band_v1: band }),
+    });
   });
 
   it("keeps the existing timeout fields when the publication marker is unreadable", async () => {
