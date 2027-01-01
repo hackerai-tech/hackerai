@@ -338,7 +338,8 @@ function ChatLayoutContent({
                     : "-translate-x-full"
                 } ${
                   isMobile
-                    ? "w-full max-w-80"
+                    ? // Fills a phone; the cap is for small tablets and split windows.
+                      "w-full max-w-md"
                     : "w-[300px] max-w-[calc(100vw-2rem)]"
                 }`}
                 onClick={(e) => e.stopPropagation()}

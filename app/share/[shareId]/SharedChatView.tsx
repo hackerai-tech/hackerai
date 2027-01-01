@@ -425,7 +425,7 @@ export function SharedChatView({ shareId }: SharedChatViewProps) {
           <Sheet open={chatSidebarOpen} onOpenChange={setChatSidebarOpen}>
             <SheetContent
               side="left"
-              className="w-80 max-w-full gap-0 [&>button]:hidden"
+              className="w-full max-w-md gap-0 max-[28rem]:border-r-0 sm:max-w-md [&>button]:hidden"
               data-shortcuts-scope="navigation"
               aria-describedby={undefined}
               onOpenAutoFocus={() => {
