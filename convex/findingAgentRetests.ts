@@ -1,11 +1,22 @@
 import { v, type Infer } from "convex/values";
 import { internalMutation, mutation, query } from "./lib/serviceFunctions";
 import { internal } from "./_generated/api";
-import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
+import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
-import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
-import { isUserDeletionFenced } from "./lib/userDeletionFence";
+import {
+  authorizeFinding,
+  findingFollowUpFailure as failure,
+  findingFollowUpProvenanceArgs as provenanceArgs,
+  hasValidFindingFollowUpProvenance,
+  isFindingFollowUpRunLive as isRunLive,
+  isOwnedFindingFollowUpRun,
+  isValidFindingFollowUpEnvironment,
+  loadMovedFindingSourceChats,
+  resolveActiveFindingFollowUpRunRef,
+  resolveFindingFollowUpViewState,
+  type FindingFollowUpReadCtx as ReadCtx,
+} from "./lib/findingFollowUp";
 import {
   agentRetestEnvironmentValidator,
   agentRetestEvidenceVerificationValidator,
@@ -18,56 +29,15 @@ import {
 } from "../lib/findings/agent-retest";
 import { MAX_SCHEDULES } from "../lib/schedules/recurrence";
 
+export { authorizeFinding };
+
 export const AGENT_RETEST_HISTORY_LIMIT = 20;
 export const AGENT_RETESTS_PER_HOUR = 20;
 const RUNNING_SCAN_LIMIT = 20;
 const DELETE_BATCH_SIZE = 50;
 const HOUR_MS = 60 * 60 * 1000;
-const MAX_ID_LENGTH = 128;
 
-type ReadCtx = Pick<QueryCtx, "db">;
 type Run = Doc<"finding_agent_retest_runs">;
-
-/**
- * Re-authorize the finding, its source chat and the user's history access on
- * every operation. A deleting chat or user is treated as unavailable.
- */
-export async function authorizeFinding(
-  ctx: ReadCtx,
-  userId: string,
-  findingId: string,
-  chatId?: string,
-): Promise<{ finding: Doc<"findings">; chat: Doc<"chats"> } | null> {
-  await assertUserCanAccessChatHistory(ctx as QueryCtx, userId);
-  if (await isUserDeletionFenced(ctx.db, userId)) return null;
-  const finding = await ctx.db
-    .query("findings")
-    .withIndex("by_finding_id", (q) => q.eq("finding_id", findingId))
-    .unique();
-  if (!finding || finding.user_id !== userId) return null;
-  if (chatId !== undefined && finding.chat_id !== chatId) return null;
-  const chat = await ctx.db
-    .query("chats")
-    .withIndex("by_chat_id", (q) => q.eq("id", finding.chat_id))
-    .unique();
-  if (
-    !chat ||
-    chat.user_id !== userId ||
-    chat.deletion_started_at !== undefined
-  )
-    return null;
-  return { finding, chat };
-}
-
-/** A retest is live only while the exact run that started it is still active. */
-function isRunLive(run: Run, chat: Doc<"chats">): boolean {
-  if (chat.canceled_at !== undefined) return false;
-  if (run.trigger_run_id !== undefined)
-    return chat.active_trigger_run_id === run.trigger_run_id;
-  if (run.stream_id !== undefined)
-    return chat.active_stream_id === run.stream_id;
-  return false;
-}
 
 const interruptedPatch = (now: number) => ({
   status: "finished" as const,
@@ -82,17 +52,8 @@ function toView(
   chat: Doc<"chats">,
   sourceChat?: Doc<"chats"> | null,
 ): Infer<typeof agentRetestViewValidator> {
-  const movedSource =
-    run.source_chat_id !== undefined && run.source_chat_id !== run.chat_id;
-  const liveChat = movedSource ? sourceChat : chat;
-  const sourceDeleted =
-    movedSource &&
-    (!liveChat ||
-      liveChat.user_id !== run.user_id ||
-      liveChat.deletion_started_at !== undefined);
-  const interrupted =
-    run.interrupted === true ||
-    (run.status === "running" && (!liveChat || !isRunLive(run, liveChat)));
+  const { movedSource, sourceDeleted, interrupted } =
+    resolveFindingFollowUpViewState(run, chat, sourceChat);
   return {
     retest_id: run._id as string,
     chat_id: run.chat_id,
@@ -209,31 +170,7 @@ export const getHistoryForBackend = query({
     const ownedRuns = runs.filter(
       (run) => run.user_id === args.userId && run.chat_id === access.chat.id,
     );
-    const movedSourceIds = Array.from(
-      new Set(
-        ownedRuns
-          .map((run) =>
-            run.source_chat_id && run.source_chat_id !== run.chat_id
-              ? run.source_chat_id
-              : null,
-          )
-          .filter((id): id is string => id !== null),
-      ),
-    );
-    const sourceChats = new Map(
-      await Promise.all(
-        movedSourceIds.map(
-          async (chatId) =>
-            [
-              chatId,
-              await ctx.db
-                .query("chats")
-                .withIndex("by_chat_id", (q) => q.eq("id", chatId))
-                .unique(),
-            ] as const,
-        ),
-      ),
-    );
+    const sourceChats = await loadMovedFindingSourceChats(ctx, ownedRuns);
     return {
       available: true as const,
       finding: {
@@ -253,22 +190,8 @@ export const getHistoryForBackend = query({
   },
 });
 
-const failure = <E extends string>(error: E, message: string) => ({
-  success: false as const,
-  error,
-  message,
-});
-
 export const startForBackend = mutation({
-  args: {
-    serviceKey: v.string(),
-    userId: v.string(),
-    chatId: v.string(),
-    findingId: v.string(),
-    assistantMessageId: v.string(),
-    triggerRunId: v.optional(v.string()),
-    expectedUpdatedAt: v.number(),
-  },
+  args: { ...provenanceArgs, expectedUpdatedAt: v.number() },
   returns: v.union(
     v.object({
       success: v.literal(true),
@@ -290,11 +213,7 @@ export const startForBackend = mutation({
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    if (
-      !args.assistantMessageId ||
-      args.assistantMessageId.length > MAX_ID_LENGTH ||
-      (args.triggerRunId?.length ?? 0) > MAX_ID_LENGTH
-    )
+    if (!hasValidFindingFollowUpProvenance(args))
       return failure("not_found", "Retest provenance is unavailable.");
     const access = await authorizeFinding(
       ctx,
@@ -311,17 +230,8 @@ export const startForBackend = mutation({
         "The report changed. Read it again with get_report before starting.",
       );
 
-    // Bind the record to the exact active run so a stopped, crashed or
-    // replaced run is shown as interrupted rather than still running.
-    const ref =
-      args.triggerRunId !== undefined
-        ? chat.active_trigger_run_id === args.triggerRunId
-          ? { trigger_run_id: args.triggerRunId }
-          : null
-        : chat.active_stream_id !== undefined
-          ? { stream_id: chat.active_stream_id }
-          : null;
-    if (!ref || chat.canceled_at !== undefined)
+    const ref = resolveActiveFindingFollowUpRunRef(chat, args.triggerRunId);
+    if (!ref)
       return failure(
         "not_active",
         "This Agent run can't be tracked, so no retest was started. Report results in chat only.",
@@ -414,12 +324,7 @@ export const startForBackend = mutation({
 
 export const completeForBackend = mutation({
   args: {
-    serviceKey: v.string(),
-    userId: v.string(),
-    chatId: v.string(),
-    findingId: v.string(),
-    assistantMessageId: v.string(),
-    triggerRunId: v.optional(v.string()),
+    ...provenanceArgs,
     result: agentRetestResultValidator,
     retainedEvidenceRefs: v.array(v.string()),
     evidenceVerification: v.optional(agentRetestEvidenceVerificationValidator),
@@ -450,7 +355,7 @@ export const completeForBackend = mutation({
     const submitted = new Set(parsed.result.evidence_refs);
     if (
       args.retainedEvidenceRefs.some((ref) => !submitted.has(ref)) ||
-      (args.environment?.name?.length ?? 0) > 80
+      !isValidFindingFollowUpEnvironment(args.environment)
     )
       return failure("validation", "Invalid evidence or environment.");
     const key = agentRetestResultKey(
@@ -468,12 +373,7 @@ export const completeForBackend = mutation({
       return failure("not_found", "The report is not available in this chat.");
 
     const run = await findRun(ctx, args.findingId, args.assistantMessageId);
-    if (
-      !run ||
-      run.user_id !== args.userId ||
-      run.chat_id !== args.chatId ||
-      run.trigger_run_id !== args.triggerRunId
-    )
+    if (!isOwnedFindingFollowUpRun(run, args))
       return failure(
         "not_found",
         "No retest was started by this response. Call start_finding_retest first.",
