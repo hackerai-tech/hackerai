@@ -80,7 +80,8 @@ export function ProjectDeleteDialog({
           <AlertDialogTitle>Delete “{project.name}”?</AlertDialogTitle>
           <AlertDialogDescription>
             Tasks in this project will be kept and moved to the Tasks section.
-            This action cannot be undone.
+            Notes from this project stay in Settings. This action cannot be
+            undone.
           </AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
