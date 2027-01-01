@@ -1,4 +1,8 @@
 import type { IsolatedOperationPhase } from "./dispatch-operation";
+import {
+  CentrifugoServerApiError,
+  type CentrifugoUncertainStage,
+} from "./server-api";
 
 type ReceiverState = {
   sequence: number;
@@ -29,6 +33,42 @@ export type ReceiverCleanupReason =
 /** Which wait timed out after command publication started. */
 export type DispatchUncertainReason =
   "publish_timeout" | "operation_ready_timeout";
+
+const PUBLISH_UNCERTAIN_STAGES = [
+  "request_timeout",
+  "request_transport",
+  "http_5xx",
+  "response_timeout",
+  "response_unreadable",
+] as const satisfies readonly CentrifugoUncertainStage[];
+
+/** Where a Server API publish lost its outcome; never whether it was received.
+ * Reads only own data properties of the typed error, so no getter runs, and
+ * returns only allowlisted values. */
+function publishUncertainty(error: unknown): {
+  dispatch_uncertain_stage_v1?: CentrifugoUncertainStage;
+  dispatch_uncertain_http_status_v1?: number;
+} {
+  try {
+    if (!(error instanceof CentrifugoServerApiError)) return {};
+    const own = (key: "uncertainStage" | "status"): unknown =>
+      Object.getOwnPropertyDescriptor(error, key)?.value;
+    const value = own("uncertainStage");
+    const stage = PUBLISH_UNCERTAIN_STAGES.find((known) => known === value);
+    if (!stage) return {};
+    const status = stage === "http_5xx" ? own("status") : undefined;
+    return {
+      dispatch_uncertain_stage_v1: stage,
+      ...(typeof status === "number" &&
+        Number.isInteger(status) &&
+        status >= 500 &&
+        status <= 599 && { dispatch_uncertain_http_status_v1: status }),
+    };
+  } catch {
+    // Observability must not change command delivery or cleanup.
+    return {};
+  }
+}
 
 const ATTACHMENT_LOCAL_COPY_OWNER_STAGES = [
   "shell_detection",
@@ -110,11 +150,13 @@ export function createReceiverDiagnostics(
   let dispatchPhase: IsolatedOperationPhase | "not_started" | "uncertain" =
     "not_started";
   let uncertainReason: DispatchUncertainReason | undefined;
+  let uncertainPublish: ReturnType<typeof publishUncertainty> | undefined;
   const uncertainty = () =>
     uncertainReason
       ? {
           dispatch_uncertain_version: 1,
           dispatch_uncertain_reason: uncertainReason,
+          ...uncertainPublish,
         }
       : {};
   // Set only by a matching readiness reply after a readiness timeout.
@@ -204,9 +246,14 @@ export function createReceiverDiagnostics(
     ) {
       emit(phase);
     },
-    dispatchUncertain(reason: DispatchUncertainReason) {
+    /** `error` only refines a publish timeout; it is never retained or logged. */
+    dispatchUncertain(reason: DispatchUncertainReason, error?: unknown) {
       dispatchPhase = "uncertain";
       uncertainReason = reason;
+      uncertainPublish =
+        context.enabled && !closed && reason === "publish_timeout"
+          ? publishUncertainty(error)
+          : undefined;
       emit("dispatch_uncertain", uncertainty());
     },
     /** An `operation_ready` reply on this command's own receiver. Records

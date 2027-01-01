@@ -787,6 +787,103 @@ describe("CentrifugoSandbox", () => {
       ])
         expect(fields).not.toHaveProperty(field);
     });
+
+    it.each<
+      [string, number | undefined, "late" | "no", () => Promise<Response>]
+    >([
+      ["http_5xx", 500, "late", httpStatus(500)],
+      ["http_5xx", 500, "no", httpStatus(500)],
+      [
+        "request_transport",
+        undefined,
+        "late",
+        () => Promise.reject(new TypeError("PRIVATE fetch failed")),
+      ],
+      [
+        "request_timeout",
+        undefined,
+        "no",
+        () => Promise.reject(timeoutError()),
+      ],
+      ["response_timeout", undefined, "late", unreadBody(timeoutError)],
+      [
+        "response_unreadable",
+        undefined,
+        "no",
+        unreadBody(() => new SyntaxError("PRIVATE")),
+      ],
+    ])(
+      "reports %s (HTTP status %s) for a Desktop command with %s output and never executes it again",
+      async (stage, status, output, publish) => {
+        const otherCalls = global.fetch;
+        global.fetch = jest.fn((url: string | URL | Request) =>
+          String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+        ) as typeof fetch;
+        const sandbox = createSandbox({
+          isDesktop: true,
+          capabilities: { commands: true, operationChannels: true },
+        });
+        const result = sandbox.commands
+          .run("PRIVATE_COMMAND", { timeoutMs: 10_000 })
+          .catch((error) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(11_000);
+        expect(reply.unsubscribe).not.toHaveBeenCalled();
+        reply.emit("subscribed");
+        if (output === "late") {
+          reply.emit("publication", {
+            data: {
+              type: "stdout",
+              commandId: FIXED_UUID,
+              data: "PRIVATE late output",
+            },
+          });
+          reply.emit("publication", {
+            data: { type: "exit", commandId: FIXED_UUID, exitCode: 0 },
+          });
+          await expect(result).resolves.toMatchObject({
+            stdout: "PRIVATE late output",
+            exitCode: 0,
+          });
+        } else {
+          await jest.advanceTimersByTimeAsync(33_999);
+          expect(reply.unsubscribe).not.toHaveBeenCalled();
+          await jest.advanceTimersByTimeAsync(1);
+          await expect(result).resolves.toMatchObject({
+            dispatched: true,
+            retryable: false,
+          });
+          expect((await result).message).toContain(
+            "Command timeout after 45000ms",
+          );
+        }
+        expect(publishCalls()).toHaveLength(1);
+        expect(reply.publish).not.toHaveBeenCalled();
+        expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        const records = receiverRecords();
+        const uncertain = records.filter(
+          (record) => "dispatch_uncertain_reason" in record,
+        );
+        expect(uncertain.map((record) => record.phase)).toEqual([
+          "dispatch_uncertain",
+          "command_wait",
+          "cleanup",
+        ]);
+        for (const record of uncertain) {
+          expect(record).toMatchObject({
+            dispatch_uncertain_version: 1,
+            dispatch_uncertain_reason: "publish_timeout",
+            dispatch_uncertain_stage_v1: stage,
+          });
+          expect(record.dispatch_uncertain_http_status_v1).toBe(status);
+        }
+        expect(JSON.stringify(records)).not.toContain("PRIVATE");
+      },
+    );
   });
 
   describe("a readiness reply after the Desktop readiness wait timed out", () => {

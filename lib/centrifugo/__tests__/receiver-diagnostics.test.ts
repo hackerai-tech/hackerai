@@ -1,4 +1,5 @@
 import { createReceiverDiagnostics } from "../receiver-diagnostics";
+import { CentrifugoServerApiError } from "../server-api";
 
 describe("receiver diagnostics", () => {
   afterEach(() => jest.restoreAllMocks());
@@ -147,6 +148,129 @@ describe("receiver diagnostics", () => {
       suppressed_transitions: 10,
       dispatch_uncertain_version: 1,
       dispatch_uncertain_reason: "publish_timeout",
+    });
+  });
+
+  describe("uncertain publish outcome", () => {
+    const STAGE = "dispatch_uncertain_stage_v1";
+    const STATUS = "dispatch_uncertain_http_status_v1";
+    const serverError = (fields: object = {}) =>
+      Object.assign(
+        new CentrifugoServerApiError("PRIVATE_MESSAGE", {
+          code: 1,
+          status: 500,
+          uncertainStage: "http_5xx",
+          cause: new Error("PRIVATE_CAUSE"),
+        }),
+        fields,
+      );
+    /** The records of one command whose dispatch ended uncertain. */
+    const record = (
+      error: unknown,
+      reason: "publish_timeout" | "operation_ready_timeout" = "publish_timeout",
+    ) => {
+      const log = jest.spyOn(console, "info").mockImplementation(() => {});
+      const diagnostics = createReceiverDiagnostics(
+        { enabled: true, commandId: "id" },
+        () => ({
+          sequence: -1,
+          terminalReceived: false,
+          cancelRequested: false,
+          dispatched: true,
+        }),
+      );
+      diagnostics.start();
+      expect(() => diagnostics.dispatchUncertain(reason, error)).not.toThrow();
+      diagnostics.finish("deadline");
+      const records = log.mock.calls.map(([value]) => JSON.parse(value));
+      expect(records.map(({ phase }) => phase)).toEqual([
+        "started",
+        "dispatch_uncertain",
+        "cleanup",
+      ]);
+      for (const uncertain of records.slice(1))
+        expect(uncertain).toMatchObject({
+          dispatch_uncertain_version: 1,
+          dispatch_uncertain_reason: reason,
+        });
+      expect(JSON.stringify(records)).not.toContain("PRIVATE");
+      return records.slice(1);
+    };
+
+    it.each([
+      ["lowest 5xx", 500, 500],
+      ["highest 5xx", 599, 599],
+      ["4xx", 499, undefined],
+      ["above 5xx", 600, undefined],
+      ["fractional", 500.5, undefined],
+      ["NaN", NaN, undefined],
+      ["string", "500", undefined],
+      ["missing", undefined, undefined],
+    ])("bounds a %s status", (_label, status, expected) => {
+      for (const uncertain of record(serverError({ status }))) {
+        expect(uncertain[STAGE]).toBe("http_5xx");
+        expect(uncertain[STATUS]).toBe(expected);
+      }
+    });
+
+    it("omits a status that does not belong to an HTTP 5xx answer", () => {
+      for (const uncertain of record(
+        serverError({ uncertainStage: "response_unreadable" }),
+      )) {
+        expect(uncertain[STAGE]).toBe("response_unreadable");
+        expect(uncertain).not.toHaveProperty(STATUS);
+      }
+    });
+
+    const getter = jest.fn(() => "http_5xx");
+    const inherited = serverError();
+    delete (inherited as { uncertainStage?: unknown }).uncertainStage;
+    Object.setPrototypeOf(
+      inherited,
+      Object.create(CentrifugoServerApiError.prototype, {
+        uncertainStage: { value: "http_5xx" },
+      }),
+    );
+    const throwing = (trap: "getPrototypeOf" | "getOwnPropertyDescriptor") =>
+      new Proxy(serverError(), {
+        [trap]() {
+          throw new Error("PRIVATE_TRAP");
+        },
+      });
+    it("omits stage and status for a readiness timeout", () => {
+      for (const uncertain of record(
+        serverError(),
+        "operation_ready_timeout",
+      )) {
+        expect(uncertain).not.toHaveProperty(STAGE);
+        expect(uncertain).not.toHaveProperty(STATUS);
+      }
+    });
+
+    it.each<[string, unknown]>([
+      [
+        "an untyped error",
+        { code: 1, status: 500, uncertainStage: "http_5xx" },
+      ],
+      ["no error", undefined],
+      ["an unknown stage", serverError({ uncertainStage: "PRIVATE_STAGE" })],
+      [
+        "a boxed stage",
+        serverError({ uncertainStage: new String("http_5xx") }),
+      ],
+      ["an inherited stage", inherited],
+      [
+        "an accessor stage",
+        Object.defineProperty(serverError(), "uncertainStage", { get: getter }),
+      ],
+      ["an unreadable prototype", throwing("getPrototypeOf")],
+      ["an unreadable property", throwing("getOwnPropertyDescriptor")],
+    ])("omits stage and status for %s", (_label, error) => {
+      for (const uncertain of record(error)) {
+        expect(uncertain).not.toHaveProperty(STAGE);
+        expect(uncertain).not.toHaveProperty(STATUS);
+      }
+      expect(getter).not.toHaveBeenCalled();
     });
   });
 
