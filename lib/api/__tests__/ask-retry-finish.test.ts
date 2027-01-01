@@ -272,6 +272,18 @@ describe("what a stopped fallback answer saves", () => {
       expect(checkpoints).toHaveBeenCalledTimes(1);
     },
   );
+
+  it.each([
+    ["keeps", "the time limit", true, 1],
+    ["skips", "Stop", false, 0],
+  ])("%s reasoning alone after %s", async (_, __, timedOut, count) => {
+    const { saves } = await finish({
+      aborted: true,
+      timedOut,
+      parts: [{ type: "reasoning", text: "Checking the query." }],
+    });
+    expect(saves).toHaveLength(count);
+  });
 });
 
 describe("how a fallback answer is reported", () => {

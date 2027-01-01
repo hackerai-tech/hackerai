@@ -2583,11 +2583,11 @@ export const createChatHandler = () => {
                                   subscriberStopped = true;
                                 }
 
+                                const isPreemptiveAbort =
+                                  preemptiveTimeout?.isPreemptive() ?? false;
                                 const isUserInitiatedAbort = () =>
                                   retryAborted &&
-                                  !(
-                                    preemptiveTimeout?.isPreemptive() ?? false
-                                  ) &&
+                                  !isPreemptiveAbort &&
                                   !state.stoppedDueToBudgetExhaustion &&
                                   !state.stoppedDueToAgentRunSpendCap &&
                                   !state.stoppedDueToElapsedTimeout;
@@ -2768,8 +2768,9 @@ export const createChatHandler = () => {
                                     (f) => f.fileId,
                                   );
 
-                                  const skipSave = shouldSkipAbortedMessageSave(
-                                    {
+                                  const skipSave =
+                                    !isPreemptiveAbort &&
+                                    shouldSkipAbortedMessageSave({
                                       isAborted: retryAborted,
                                       shouldSkipSaveSignal:
                                         cancellationSubscriber.shouldSkipSave(),
@@ -2785,8 +2786,7 @@ export const createChatHandler = () => {
                                       hasUsageToRecord: Boolean(
                                         state.streamUsage,
                                       ),
-                                    },
-                                  );
+                                    });
                                   // On Stop, only patch an answer that is already saved.
                                   const useUpdateOnly =
                                     shouldUseUpdateOnlyForAbortedSave({
