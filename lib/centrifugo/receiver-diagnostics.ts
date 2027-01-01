@@ -42,13 +42,16 @@ const PUBLISH_UNCERTAIN_STAGES = [
   "response_unreadable",
 ] as const satisfies readonly CentrifugoUncertainStage[];
 
-/** Where a Server API publish lost its outcome; never whether it was received.
- * Reads only own data properties of the typed error, so no getter runs, and
- * returns only allowlisted values. */
-function publishUncertainty(error: unknown): {
+/** Where a Server API publish lost its outcome; never whether it was received. */
+export type PublishUncertainty = {
   dispatch_uncertain_stage_v1?: CentrifugoUncertainStage;
+  /** Only with stage `http_5xx`. */
   dispatch_uncertain_http_status_v1?: number;
-} {
+};
+
+/** Reads only own data properties of the typed error, so no getter runs, and
+ * returns only allowlisted values. */
+function publishUncertainty(error: unknown): PublishUncertainty {
   try {
     if (!(error instanceof CentrifugoServerApiError)) return {};
     const own = (key: "uncertainStage" | "status"): unknown =>
@@ -150,7 +153,7 @@ export function createReceiverDiagnostics(
   let dispatchPhase: IsolatedOperationPhase | "not_started" | "uncertain" =
     "not_started";
   let uncertainReason: DispatchUncertainReason | undefined;
-  let uncertainPublish: ReturnType<typeof publishUncertainty> | undefined;
+  let uncertainPublish: PublishUncertainty | undefined;
   const uncertainty = () =>
     uncertainReason
       ? {
@@ -256,6 +259,8 @@ export function createReceiverDiagnostics(
           : undefined;
       emit("dispatch_uncertain", uncertainty());
     },
+    /** The finite values already logged for this receiver, if any. */
+    publishUncertainty: () => uncertainPublish,
     /** An `operation_ready` reply on this command's own receiver. Records
      * only that one arrived after the readiness wait timed out; it implies
      * nothing about execution or cancellation. Reads only an own data

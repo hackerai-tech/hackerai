@@ -1,4 +1,7 @@
-import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import type {
+  PublishUncertainty,
+  ReceiverCleanupReason,
+} from "@/lib/centrifugo/receiver-diagnostics";
 import type {
   CloudAttachmentDnsDecision,
   CloudAttachmentEgressListShape,
@@ -155,6 +158,8 @@ type DownloadInput = {
 };
 
 const contexts = new WeakMap<object, AttachmentDownloadFailureContext>();
+// Kept apart from `contexts`, which attachment events export whole.
+const publishUncertainties = new WeakMap<object, PublishUncertainty>();
 
 /** One static `--write-out` line from the selected curl command. Values are
  * scoped to curl's report, not to individual attempts. No URL, host or
@@ -889,6 +894,8 @@ export type AttachmentCommandReceiver = {
   firstMessageObserved: boolean;
   /** Recorded only with reason `client_error`. */
   clientError?: AttachmentCommandReceiverClientError;
+  /** Recorded only with reason `deadline` after publication started. */
+  publishUncertainty?: PublishUncertainty;
 };
 type ReceiverContext = {
   attachment_command_receiver_version: 1;
@@ -1050,8 +1057,15 @@ export function recordAttachmentCommandReceiver(
     return;
   try {
     const previous: AnyFailureContext = { ...contexts.get(error) };
-    // A reused rejection must not keep an earlier receiver's client detail.
+    // A reused rejection must not keep an earlier receiver's detail.
     for (const key of CLIENT_ERROR_KEYS) delete previous[key];
+    publishUncertainties.delete(error);
+    if (
+      input.reason === "deadline" &&
+      input.publicationStarted === true &&
+      input.publishUncertainty?.dispatch_uncertain_stage_v1
+    )
+      publishUncertainties.set(error, input.publishUncertainty);
     const clientError =
       input.reason === "client_error"
         ? clientErrorContext(input.clientError)
@@ -1071,6 +1085,15 @@ export function recordAttachmentCommandReceiver(
   } catch {
     // Optional diagnostics must preserve the original rejection.
   }
+}
+
+/** Where the exact rejection's own receiver lost its publish outcome before
+ * its deadline. Absent for any other error, reason or wrapper. */
+export function getAttachmentCommandPublishUncertainty(
+  error: unknown,
+): PublishUncertainty | undefined {
+  // A WeakMap lookup with a primitive is simply a miss.
+  return publishUncertainties.get(error as object);
 }
 
 /** Record the setup attempt whose rejection is rethrown; retried attempts'
