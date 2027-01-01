@@ -1,5 +1,8 @@
 import { createCommandSessionHandle } from "../command-session-handle";
-import { PtySessionManager } from "../pty-session-manager";
+import {
+  PtySessionManager,
+  type PtyCloseWaitPhase,
+} from "../pty-session-manager";
 
 const deferred = () => {
   let resolve!: () => void;
@@ -155,6 +158,93 @@ describe("terminal record work at response shutdown", () => {
     await shutdown;
     expect(workerFinished).toBe(true);
     expect(save).toHaveBeenCalledTimes(1);
+  });
+
+  /** One command whose creation, kill and save each block until released. */
+  const startBlockedShutdown = async (
+    onWait: (phase: PtyCloseWaitPhase) => void,
+  ) => {
+    const manager = new PtySessionManager();
+    const creation = deferred();
+    const kill = deferred();
+    const save = deferred();
+    const saved: string[] = [];
+    const created = manager.create("blocked", {
+      createHandle: async () => {
+        await creation.promise;
+        const handle = createCommandSessionHandle({
+          kill: async () => {
+            await kill.promise;
+            handle.resolveExit(130);
+            return true;
+          },
+        });
+        return handle;
+      },
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "printf QA",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save: async (record) => {
+          await save.promise;
+          saved.push(record.status);
+          return "/qa/record.json";
+        },
+        prune: async () => {},
+        checkpointOnStart: false,
+      },
+    });
+    const state = { closed: false };
+    const shutdown = manager.closeAll("blocked", { onWait }).then(() => {
+      state.closed = true;
+    });
+    return { manager, creation, kill, save, saved, created, state, shutdown };
+  };
+
+  it("names the one wait that blocks shutdown: creation, then session close, then record drain", async () => {
+    let phase: PtyCloseWaitPhase | undefined;
+    const run = await startBlockedShutdown((next) => {
+      phase = next;
+    });
+
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect([phase, run.state.closed]).toEqual(["pending_creations", false]);
+
+    run.creation.resolve();
+    await jest.advanceTimersByTimeAsync(60_000);
+    expect([phase, run.state.closed]).toEqual(["session_close", false]);
+
+    // Closing the session waits only briefly for its save; the drain does not.
+    // Stay below 60 s, after which an unchanged record is saved once more.
+    run.kill.resolve();
+    await jest.advanceTimersByTimeAsync(30_000);
+    expect([phase, run.state.closed]).toEqual(["record_drain", false]);
+
+    run.save.resolve();
+    await run.shutdown;
+    expect(run.saved).toEqual(["stopped"]);
+    await run.created;
+  });
+
+  it("shuts down completely when the observer throws at every wait", async () => {
+    const onWait = jest.fn(() => {
+      throw new Error("observer failed");
+    });
+    const run = await startBlockedShutdown(onWait);
+    run.creation.resolve();
+    run.kill.resolve();
+    run.save.resolve();
+    await jest.advanceTimersByTimeAsync(10);
+
+    await expect(run.shutdown).resolves.toBeUndefined();
+    expect(onWait).toHaveBeenCalledTimes(3);
+    expect(run.saved).toEqual(["stopped"]);
+    expect(run.manager.list("blocked")).toEqual([]);
+    await run.created;
   });
 });
 

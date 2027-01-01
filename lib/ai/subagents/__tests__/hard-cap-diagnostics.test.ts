@@ -1,5 +1,10 @@
 import { createActiveRuntimeBudget } from "@/lib/chat/active-runtime-budget";
 import type { ProviderModelHistoryEntry } from "@/lib/ai/provider-model-history";
+import { createCommandSessionHandle } from "@/lib/ai/tools/utils/command-session-handle";
+import {
+  PtySessionManager,
+  type PtyCloseWaitPhase,
+} from "@/lib/ai/tools/utils/pty-session-manager";
 import {
   createSubagentHardCapMarker,
   SUBAGENT_HARD_CAP_MARKER_LEAD_MS,
@@ -33,6 +38,8 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
   let lifecycle: "runtime" | "cleanup" = "runtime";
   let waitPhase: SubagentGenerationWaitPhase | undefined;
   let resultAccepted = false;
+  let cleanupStep: string | undefined;
+  let ptyCloseWaitPhase: PtyCloseWaitPhase | undefined;
   const budget = createActiveRuntimeBudget({
     maxDurationMs: ACTIVE_BUDGET_MS,
     onExceeded: () => {
@@ -65,6 +72,8 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
         runtimeStage,
         generationWaitPhase: waitPhase,
         resultAccepted,
+        cleanupStep,
+        ptyCloseWaitPhase,
         activeBudgetFiredAtMs: firedAt,
         activeBudgetFiredStage: firedStage,
         activeElapsedMs: budget.getElapsedTimeMs(),
@@ -104,8 +113,15 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
       resultAccepted = true;
       runtimeStage = "result_finalization";
     },
-    enterCleanup: () => {
+    enterCleanup: (step?: string) => {
       lifecycle = "cleanup";
+      cleanupStep = step;
+    },
+    setCleanupStep: (step: string) => {
+      cleanupStep = step;
+    },
+    setPtyCloseWaitPhase: (phase: PtyCloseWaitPhase) => {
+      ptyCloseWaitPhase = phase;
     },
   };
 }
@@ -270,6 +286,76 @@ describe("createSubagentHardCapMarker", () => {
     expect(fields).not.toHaveProperty("generation_wait_phase");
     expect(JSON.stringify(fields)).not.toContain("private-operation-label");
   });
+
+  it("reports the closeAll wait that a real blocked terminal shutdown is in", async () => {
+    const run = startSyntheticRun();
+    run.enterRuntime();
+    await jest.advanceTimersByTimeAsync(ACTIVE_BUDGET_MS);
+
+    const manager = new PtySessionManager();
+    let releaseKill!: () => void;
+    const handle = createCommandSessionHandle({
+      kill: async () => {
+        await new Promise<void>((resolve) => {
+          releaseKill = resolve;
+        });
+        handle.resolveExit(130);
+        return true;
+      },
+    });
+    await manager.create("child-1", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "private-command",
+    });
+    run.enterCleanup("pty_sessions");
+    const shutdown = manager.closeAll("child-1", {
+      onWait: run.setPtyCloseWaitPhase,
+    });
+    await jest.advanceTimersByTimeAsync(MARKER_AT_MS - ACTIVE_BUDGET_MS);
+
+    expect(run.emit).toHaveBeenCalledTimes(1);
+    const fields = run.emit.mock.calls[0][0];
+    expect(fields).toMatchObject({
+      hard_cap_phase: "cleanup",
+      cleanup_step: "pty_sessions",
+      pty_close_wait_phase: "session_close",
+    });
+    expect(JSON.stringify(fields)).not.toContain("private-command");
+
+    releaseKill();
+    await jest.advanceTimersByTimeAsync(0);
+    await shutdown;
+  });
+
+  it.each([
+    // The label stays set after closeAll returns; it must not look current.
+    ["a later cleanup step", "cleanup", "browser_sessions", "record_drain"],
+    ["the runtime phase", "runtime", "pty_sessions", "record_drain"],
+    ["an unrecognized value", "cleanup", "pty_sessions", "private-label"],
+    ["a close that named no wait", "cleanup", "pty_sessions", undefined],
+  ] as const)(
+    "omits the terminal close wait for %s",
+    (_when, lifecycle, step, phase) => {
+      const run = startSyntheticRun();
+      run.enterRuntime();
+      if (lifecycle === "cleanup") run.enterCleanup(step);
+      else run.setCleanupStep(step);
+      if (phase) run.setPtyCloseWaitPhase(phase as PtyCloseWaitPhase);
+
+      jest.advanceTimersByTime(MARKER_AT_MS);
+      const fields = run.emit.mock.calls[0][0];
+      expect(fields).toMatchObject({
+        lifecycle_phase: lifecycle,
+        cleanup_step: step,
+      });
+      expect(fields).not.toHaveProperty("pty_close_wait_phase");
+      expect(JSON.stringify(fields)).not.toContain("private-label");
+    },
+  );
 
   it("does not emit for a run that settles normally after its budget fires", () => {
     const run = startSyntheticRun();
