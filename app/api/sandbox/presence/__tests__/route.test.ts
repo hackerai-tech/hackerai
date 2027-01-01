@@ -427,5 +427,10 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
       }),
     );
     expect(mockMutation).not.toHaveBeenCalled();
+    expect(mockDisconnect).toHaveBeenCalledTimes(1);
+    for (const sub of mockSubs) {
+      expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(sub.eventNames()).toEqual([]);
+    }
   });
 });
