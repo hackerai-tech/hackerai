@@ -524,6 +524,31 @@ describe("findings Convex lifecycle", () => {
     ).toMatchObject({ finding_count: 2 });
   });
 
+  it("gives a repeated save its own finding instead of calling it a duplicate", async () => {
+    const { createFindingForBackend } = await import("../findings");
+    const tables = seedTables();
+    const { ctx } = createMockCtx(tables);
+    // The worker sends the identical call again when the first reply was lost.
+    const args = createArgs({
+      comparisonSnapshot: [],
+      evidenceVerification: {
+        checked_refs: [],
+        unavailable_refs: ["capture.txt"],
+        warning: "One capture was unavailable.",
+      },
+    });
+
+    const first = await createFindingForBackend.handler(ctx, args);
+    const repeated = await createFindingForBackend.handler(ctx, args);
+
+    expect(first).toMatchObject({ success: true });
+    expect(repeated).toEqual(first);
+    expect(tables.findings).toHaveLength(1);
+    expect(tables.finding_sources).toEqual([
+      expect.objectContaining({ finding_count: 1 }),
+    ]);
+  });
+
   it("paginates newest-first and applies ownership, severity, chat, and search", async () => {
     const { listFindings } = await import("../findings");
     const tables = seedTables();
@@ -2015,7 +2040,7 @@ describe("exact finding identity", () => {
     expect(
       await createFindingForBackend.handler(
         ctx,
-        createArgs({ report: inFile(0) }),
+        createArgs({ toolCallId: "tool-2", report: inFile(0) }),
       ),
     ).toMatchObject({
       success: false,
