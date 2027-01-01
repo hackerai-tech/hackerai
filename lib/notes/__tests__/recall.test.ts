@@ -658,6 +658,11 @@ describe("notes recall after the user moves to another target", () => {
     title: "Rules of engagement",
     target: "label:zulu bank",
   });
+  const shortLabel = candidate({
+    note_id: "q4-note",
+    title: "Rules of engagement",
+    target: "label:q4",
+  });
   const recalledFor = async (
     turns: string[],
     goalObjective?: string,
@@ -667,6 +672,7 @@ describe("notes recall after the user moves to another target", () => {
       async (args: { targets: string[]; searchText?: string }) => [
         ...(args.targets.includes("shop.example.com") ? [host] : []),
         ...(/\b(?:zulu|bank)\b/.test(args.searchText ?? "") ? [label] : []),
+        ...(/\bq4\b/.test(args.searchText ?? "") ? [shortLabel] : []),
       ],
     );
     const { section } = await recall.buildRelevantNotesSection({
@@ -692,8 +698,12 @@ describe("notes recall after the user moves to another target", () => {
       ["zulu-note"],
     ],
     [
-      "a client named before a long follow-up",
-      ["Test shop.example.com", "Zulu Bank next please", longFollowUp],
+      "a client named before a follow-up",
+      [
+        "Test shop.example.com",
+        "Zulu Bank next please",
+        "Check how each role reaches the login form",
+      ],
       ["zulu-note"],
     ],
     [
@@ -706,11 +716,7 @@ describe("notes recall after the user moves to another target", () => {
     ],
     [
       "a client whose name the bounded search cannot reach",
-      [
-        "Test shop.example.com",
-        "Zulu Bank next please",
-        `${longFollowUp}, covering mobile, desktop and partner clients`,
-      ],
+      ["Test shop.example.com", "Zulu Bank next please", longFollowUp],
       [],
     ],
     [
@@ -741,6 +747,11 @@ describe("notes recall after the user moves to another target", () => {
     [
       "a client without saved notes",
       ["Now switch to Umbrella Corp", "continue"],
+      [],
+    ],
+    [
+      "a short client name the bounded search cannot reach",
+      ["Q4", longFollowUp],
       [],
     ],
     [
@@ -782,6 +793,9 @@ describe("notes recall after the user moves to another target", () => {
     ["test /admin next"],
     ["move on to the login form"],
     ["try GET instead of POST"],
+    [
+      "Check the login form and the password reset flow for missing rate limits",
+    ],
   ])(
     "keeps the current target for a same-target follow-up: %s",
     async (turn) => {

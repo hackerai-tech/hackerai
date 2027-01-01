@@ -235,14 +235,15 @@ export function buildRelevantRecallScope(
   };
 }
 
+const wordsOf = (text: string) =>
+  text
+    .normalize("NFKC")
+    .toLowerCase()
+    .split(/[^\p{L}\p{N}]+/u)
+    .filter(Boolean);
+
 const termsOf = (text: string) =>
-  new Set(
-    text
-      .normalize("NFKC")
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter(isRecallKeyword),
-  );
+  new Set(wordsOf(text).filter(isRecallKeyword));
 
 type ScoredCandidate = {
   candidate: RecallCandidate;
@@ -447,14 +448,7 @@ const SEARCH_MAX_CHARS = 400;
  * later words of a long task may not be searched.
  */
 export function searchTextFor(taskText: string): string {
-  const words = new Set(
-    taskText
-      .slice(0, TASK_TEXT_LIMIT)
-      .normalize("NFKC")
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter(Boolean),
-  );
+  const words = new Set(wordsOf(taskText.slice(0, TASK_TEXT_LIMIT)));
   const terms: string[] = [];
   let chars = 0;
   for (const word of words) {
@@ -468,20 +462,8 @@ export function searchTextFor(taskText: string): string {
 }
 
 /**
- * Query for a task that inherits earlier turns, newest first. Keywords come
- * before filler words, which would otherwise use up the query before a client
- * named one turn earlier is searched.
- */
-function searchTextForTurns(turns: readonly string[]): string {
-  const text = turns.join(" ");
-  return searchTextFor(
-    turns.length > 1 ? [...termsOf(text), text].join(" ") : text,
-  );
-}
-
-/**
- * The turns up to the first one whose keywords did not all fit in the query.
- * That turn may name a saved label the lookup could not return, so nothing
+ * The turns up to the first one whose words did not all fit in the query. Any
+ * word left out may be a saved label the lookup could not return, so nothing
  * older applies.
  */
 function getCheckedTurns(
@@ -490,7 +472,7 @@ function getCheckedTurns(
 ): readonly string[] {
   const searched = new Set(searchText.split(" "));
   const unchecked = turns.findIndex((turn) =>
-    [...termsOf(turn)].some((term) => !searched.has(term)),
+    wordsOf(turn).some((word) => !searched.has(word)),
   );
   return unchecked < 0 ? turns : turns.slice(0, unchecked + 1);
 }
@@ -513,7 +495,7 @@ export async function buildRelevantNotesSection({
   let timedOut = false;
   let result: RelevantNotesSection;
   const turns = scope.turns ?? [scope.taskText];
-  const searchText = searchTextForTurns(turns);
+  const searchText = searchTextFor(scope.taskText);
   try {
     const candidates = await Promise.race([
       getNoteRecallCandidates({
