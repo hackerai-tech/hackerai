@@ -1,6 +1,8 @@
 import {
   getLocalFileRequestFailure,
   isDesktopStopUnconfirmed,
+  LOCAL_FILE_DISPATCH_WAITS,
+  type LocalFileDispatchWait,
   LocalFileRequestError,
   NativePathResolutionError,
 } from "./local-sandbox-errors";
@@ -194,15 +196,29 @@ export function checkpointNativeFilesystemErrorContext(
   return result;
 }
 
+/** An unreadable or unknown wait is omitted without losing the timeout phase. */
+function localFileDispatchWait(
+  error: LocalFileRequestError,
+): LocalFileDispatchWait | undefined {
+  try {
+    const wait = Object.getOwnPropertyDescriptor(error, "dispatchWait")?.value;
+    return LOCAL_FILE_DISPATCH_WAITS.find((known) => known === wait);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Split the shared timeout category using only the relay adapter's typed fields.
  * "publication_started" means the adapter began publishing the change, not that
  * the client received or applied it. Chunked writes are wrapped, so they carry
- * no phase: one chunk's state does not describe the whole write.
+ * no phase: one chunk's state does not describe the whole write. The wait splits
+ * only request_publication_started; a readiness timeout already names its wait.
  */
 export function checkpointLocalFileTimeoutContext(error: unknown): {
   local_file_timeout_phase_v1?: `${"readiness" | "request"}_${
     "before_publication" | "publication_started"}`;
+  local_file_timeout_wait_v1?: LocalFileDispatchWait;
 } {
   try {
     if (!(error instanceof LocalFileRequestError)) return {};
@@ -218,10 +234,13 @@ export function checkpointLocalFileTimeoutContext(error: unknown): {
     )
       return {};
     const kind = failure === "readiness_timeout" ? "readiness" : "request";
+    const wait =
+      started && kind === "request" ? localFileDispatchWait(error) : undefined;
     return {
       local_file_timeout_phase_v1: started
         ? `${kind}_publication_started`
         : `${kind}_before_publication`,
+      ...(wait && { local_file_timeout_wait_v1: wait }),
     };
   } catch {
     return {}; // Optional context cannot invalidate the existing fields.

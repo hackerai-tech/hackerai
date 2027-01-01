@@ -751,6 +751,54 @@ describe("unconfirmed terminal checkpoint diagnostics", () => {
     expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
   });
 
+  it("omits an inapplicable or unreadable final wait but keeps the timeout phase", async () => {
+    const withWait = (
+      failure: LocalFileRequestError["failure"],
+      started: boolean,
+      dispatchWait: unknown,
+    ) => Object.assign(localFileError(failure, started), { dispatchWait });
+    const getter = jest.fn(() => "result_after_ready");
+    const accessor = Object.defineProperty(
+      localFileError("timeout", true),
+      "dispatchWait",
+      { get: getter },
+    );
+    const throwing = new Proxy(localFileError("timeout", true), {
+      getOwnPropertyDescriptor(target, property) {
+        if (property === "dispatchWait") throw new Error("PRIVATE_TRAP");
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    for (const [error, phase] of [
+      [
+        withWait("timeout", true, "PRIVATE_WAIT"),
+        "request_publication_started",
+      ],
+      [accessor, "request_publication_started"],
+      [throwing, "request_publication_started"],
+      [
+        withWait("timeout", false, "result_after_ready"),
+        "request_before_publication",
+      ],
+      [
+        withWait("readiness_timeout", true, "result_after_ready"),
+        "readiness_publication_started",
+      ],
+      [withWait("dispatch_error", true, "result_after_ready"), undefined],
+    ] as const) {
+      info.mockClear();
+      const { store } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(info).toHaveBeenCalledTimes(1);
+      const fields = info.mock.calls[0][1];
+      expect(fields?.local_file_timeout_phase_v1).toBe(phase);
+      expect(fields).not.toHaveProperty("local_file_timeout_wait_v1");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
   it("keeps the existing timeout fields when the publication marker is unreadable", async () => {
     const getter = jest.fn(() => true);
     const accessor = Object.defineProperty(

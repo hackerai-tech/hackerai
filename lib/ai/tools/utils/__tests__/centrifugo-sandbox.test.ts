@@ -9219,6 +9219,78 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    it.each([
+      ["publish reply lost", true, "request", "publish_unacknowledged"],
+      ["ready, no result", true, "request", "result_after_ready"],
+      ["published, no result", false, "request", "result_after_shared_publish"],
+      ["publish still pending", false, "request", "dispatch_pending"],
+      ["readiness reply lost", true, "readiness", undefined],
+    ] as const)(
+      "reports a terminal checkpoint's final wait after: %s (isolated=%s)",
+      async (state, operationChannels, kind, wait) => {
+        const sandbox = createSandbox({
+          isDesktop: true,
+          capabilities: { commands: true, files: true, operationChannels },
+        });
+        const store = createTerminalRecordStore(sandbox, "user", "scope");
+        const saved = store.save({
+          version: 1,
+          session: "abcd1234",
+          sandboxInstance: terminalSandboxInstance(sandbox),
+          command: "PRIVATE_COMMAND",
+          pid: 1,
+          status: "running",
+          exitCode: null,
+          exitReason: null,
+          createdAt: 1,
+          updatedAt: 2,
+          output: "PRIVATE_OUTPUT",
+          outputTruncated: false,
+          artifactPaths: [],
+        });
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        const control = new MockSubscription();
+        const sender = operationChannels ? control : reply;
+        if (operationChannels)
+          mockClients[0].newSubscription.mockReturnValueOnce(control);
+        if (state === "publish reply lost")
+          sender.publish.mockRejectedValueOnce({ code: 1, message: "timeout" });
+        if (state === "publish still pending")
+          sender.publish.mockReturnValueOnce(new Promise(() => {}));
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        if (state === "ready, no result")
+          reply.emit("publication", {
+            data: { type: "operation_ready", requestId: FIXED_UUID },
+          });
+        // Reconnecting must neither resend the change nor alter its deadline.
+        await jest.advanceTimersByTimeAsync(6000);
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(119_000);
+        await expect(saved).resolves.toBeNull();
+        expect(sender.publish).toHaveBeenCalledTimes(1);
+        expect(mockClients).toHaveLength(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        store.reportCheckpointIssue({
+          terminalSessionId: "abcd1234",
+          sessionKind: "pty",
+          reason: "save_unacknowledged",
+        });
+        const warnings = guardLog.mock.calls.filter(
+          ([event]) => event === "terminal_record_checkpoint_unconfirmed",
+        );
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0][1]).toMatchObject({
+          failure_category: "timeout",
+          local_file_timeout_phase_v1: `${kind}_publication_started`,
+        });
+        expect(warnings[0][1].local_file_timeout_wait_v1).toBe(wait);
+        expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+      },
+    );
+
     it("keeps isolated file presence rejection distinct from a dispatch error", async () => {
       const sandbox = createSandbox({
         isDesktop: true,
@@ -9807,6 +9879,10 @@ describe("CentrifugoSandbox", () => {
       const neverSent = failureOf(sandbox.files.write("C:\\repo\\a.txt", "a"));
       await jest.advanceTimersByTimeAsync(130_000);
       expect(await neverSent).toMatchObject({ changeUnconfirmed: false });
+      expect(await neverSent).not.toHaveProperty(
+        "dispatchWait",
+        expect.anything(),
+      );
 
       for (const change of ["write", "append", "remove"] as const) {
         const unanswered = failureOf(
@@ -9832,6 +9908,10 @@ describe("CentrifugoSandbox", () => {
       await jest.advanceTimersByTimeAsync(130_000);
       expect(readSubscription.publish).toHaveBeenCalledTimes(1);
       expect(await unansweredRead).toMatchObject({ changeUnconfirmed: false });
+      expect(await unansweredRead).not.toHaveProperty(
+        "dispatchWait",
+        expect.anything(),
+      );
     });
 
     it("batches isolated-channel Desktop writes up to 256 KiB as single UTF-8 file_write without inner base64 and keeps frames <= 15", async () => {
