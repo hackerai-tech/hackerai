@@ -1129,9 +1129,15 @@ function finish(code, value) {
     if (multiHeldKept !== undefined && value?.m === 2 &&
         Buffer.byteLength(JSON.stringify({ ...value, mk: multiHeldKept })) <= 544)
       value = { ...value, mk: multiHeldKept };
-    if (olderWrapperAge !== undefined && value?.os1 === 1 && value?.o1 === 0 &&
-        Buffer.byteLength(JSON.stringify({ ...value, a1: olderWrapperAge })) <= 544)
-      value = { ...value, a1: olderWrapperAge };
+    // Last: when a1 alone does not fit, only the not_checked CLI placeholder [1, 2] yields
+    // to it, and only when that swap fits. Every other CLI observation keeps its place.
+    if (olderWrapperAge !== undefined && value?.os1 === 1 && value?.o1 === 0) {
+      const aged = { ...value, a1: olderWrapperAge };
+      const { cv, ...swapped } = aged;
+      if (Buffer.byteLength(JSON.stringify(aged)) <= 544) value = aged;
+      else if (cv?.length === 2 && cv[0] === 1 && cv[1] === 2 &&
+          Buffer.byteLength(JSON.stringify(swapped)) <= 544) value = swapped;
+    }
   }
   // Helper-selected disposition, not actual exit delivery; exit3 is only this
   // helper's own deadline.
