@@ -84,6 +84,8 @@ export interface SummaryPersistenceMetadata {
   status: "completed";
   transcriptPath?: string;
   retainedTail?: RetainedTailMetadata;
+  /** Only for a run's own checkpoint: when the run read the chat. */
+  historyReadAt?: number;
 }
 
 export interface SummarizationResult {
@@ -1143,10 +1145,10 @@ export const persistSummary = async (
 /** False when it cannot be read: a response is rarely saved by Stop alone. */
 export const wasResponseSaved = async (
   chatId: string,
-  response: { messageId: string; userId: string },
+  responses: { messageIds: string[]; userId: string },
 ): Promise<boolean> => {
   try {
-    return await isRecentMessageSaved({ chatId, ...response });
+    return await isRecentMessageSaved({ chatId, ...responses });
   } catch (error) {
     console.error("[Summarization] Failed to look up a response:", error);
     return false;

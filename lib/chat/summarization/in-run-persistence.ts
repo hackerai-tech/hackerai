@@ -67,8 +67,10 @@ export interface InRunCompactionCheckpoint {
   transcriptSavePromise?: Promise<string | null>;
   model?: string;
   reason?: SummaryPersistenceMetadata["reason"];
-  /** The unsaved response that reached it, if a later one carries it. */
-  continuedFrom?: { messageId: string; userId: string };
+  /** When the run read the chat: it knows no message stored later. */
+  historyReadAt?: number;
+  /** The unsaved responses that reached it, if a later one carries it. */
+  continuedFrom?: { messageIds: string[]; userId: string };
 }
 
 /**
@@ -78,11 +80,17 @@ export interface InRunCompactionCheckpoint {
  */
 export const carryCheckpointToNextResponse = (
   checkpoint: InRunCompactionCheckpoint | undefined,
-  continuedFrom: { messageId: string; userId: string },
+  unsaved: { messageId: string; userId: string },
 ): InRunCompactionCheckpoint | undefined =>
   checkpoint && {
     ...checkpoint,
-    continuedFrom,
+    continuedFrom: {
+      messageIds: [
+        ...(checkpoint.continuedFrom?.messageIds ?? []),
+        unsaved.messageId,
+      ],
+      userId: unsaved.userId,
+    },
     summarizationMarkerId: "",
     uncoveredToolCallIds: undefined,
     uncoveredStepCount: undefined,
@@ -428,6 +436,7 @@ export async function persistLatestInRunCompactionAfterSave({
         ? resolvedTranscriptPath
         : undefined,
     retainedTail,
+    historyReadAt: checkpoint.historyReadAt,
   });
 
   if (

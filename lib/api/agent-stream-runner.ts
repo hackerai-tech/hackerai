@@ -4190,6 +4190,7 @@ export async function createAgentStream(
                     inRunResult.compactionModel ??
                     inRunResult.summarizationUsage?.model,
                   reason: inRunResult.compactionReason,
+                  historyReadAt: ctx.streamStartTime,
                 };
                 writeSummarizationCompleted(
                   ctx.writer,

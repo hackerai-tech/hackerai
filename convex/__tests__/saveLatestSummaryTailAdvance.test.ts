@@ -512,24 +512,23 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
     expect(secondReloadJson).not.toContain(`marker-${firstStart}`);
   });
 
-  // The answer ran from 4_000 to 5_000. Reload starts at the cutoff, so a
-  // message stored before it is only remembered if the summary covers it.
-  const ownTail = makeRetainedTail({ start_message_id: "msg-5" });
+  // The run read the chat at 4_000 and its answer was stored at 5_000. Reload
+  // starts at the answer, so a message stored before it is only remembered if
+  // the summary covers it.
   it.each([
-    ["sent while the answer ran", 4_500, {}, ownTail, false],
-    ["sent then, with no step after the checkpoint", 4_500, {}, null, false],
-    ["the answer replies to", 3_500, {}, ownTail, true],
-    ["hidden from the chat", 4_500, { is_hidden: true }, ownTail, true],
+    ["sent while the answer ran", 4_500, {}, { historyReadAt: 4_000 }, false],
+    ["the answer replies to", 3_500, {}, { historyReadAt: 4_000 }, true],
     [
-      "covered by a summary made when a later turn starts",
+      "hidden from the chat",
       4_500,
-      {},
-      makeRetainedTail({ start_message_id: "msg-6" }),
+      { is_hidden: true },
+      { historyReadAt: 4_000 },
       true,
     ],
+    ["read by the later turn that made the summary", 4_500, {}, {}, true],
   ])(
-    "never lets an answer's checkpoint hide a user message (%s)",
-    async (_case, sentAt, fields, retainedTail, saved) => {
+    "never lets a run's checkpoint hide a user message (%s)",
+    async (_case, sentAt, fields, origin, saved) => {
       setupMockDb(
         {
           "msg-user": {
@@ -539,11 +538,11 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
             ...fields,
           },
           "msg-5": {
-            id: "msg-5",
             _creationTime: 5_000,
             chat_id: CHAT_ID,
             role: "assistant",
-            generation_started_at: 4_000,
+            // A recovery restarted it after every message above.
+            generation_started_at: 4_800,
           },
         },
         makeSummaryDoc({
@@ -558,7 +557,8 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
         chatId: CHAT_ID,
         summaryText: "checkpoint",
         summaryUpToMessageId: "msg-5",
-        metadata: retainedTail ? { retainedTail: retainedTail as any } : {},
+        // Both kinds of summary can resume inside the answer itself.
+        metadata: { retainedTail: makeRetainedTail() as any, ...origin },
       });
 
       // Without the save, the earlier summary stays and hides nothing newer.

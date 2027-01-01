@@ -206,7 +206,8 @@ describe("createAgentStream in-run compaction checkpoint tracking", () => {
     );
     state.lastStepInputTokens = 265_000;
 
-    await createAgentStream("test-model", buildContext() as any, state);
+    const context = buildContext();
+    await createAgentStream("test-model", context as any, state);
     const { prepareStep } = mockStreamText.mock.calls[0][0] as {
       prepareStep: (args: {
         messages: ModelMessage[];
@@ -235,6 +236,7 @@ describe("createAgentStream in-run compaction checkpoint tracking", () => {
       transcriptSavePromise: undefined,
       model: "model-glm-5.3-flash",
       reason: "provider_input_threshold",
+      historyReadAt: context.streamStartTime,
     });
 
     resetAgentStreamStateForRetry(state);

@@ -16,6 +16,7 @@ type Summary = {
 const mockChat: {
   messages: UIMessage[];
   summary: Summary | null;
+  historyReadAt?: number;
   failFullRead: boolean;
 } = { messages: [], summary: null, failFullRead: false };
 
@@ -55,12 +56,14 @@ jest.mock("convex/browser", () => ({
       }
     }
     async mutation(ref: never, args: any) {
-      if (getFunctionName(ref) === "chats:saveLatestSummary")
+      if (getFunctionName(ref) === "chats:saveLatestSummary") {
         mockChat.summary = {
           summary_text: args.summaryText,
           summary_up_to_message_id: args.summaryUpToMessageId,
           retained_tail: args.metadata.retainedTail,
         };
+        mockChat.historyReadAt = args.metadata.historyReadAt;
+      }
       return null;
     }
   },
@@ -126,6 +129,7 @@ const checkpoint = {
   summaryText: "AGENT checkpoint",
   summarizationMarkerId: "summarization-status-1",
   atStep: 1,
+  historyReadAt: 1_000,
 };
 const saveCheckpoint = (saved = answer, reached = checkpoint) =>
   persistLatestInRunCompactionAfterSave({
@@ -231,6 +235,7 @@ it.each([true, false])(
       parts: [{ type: "step-start" }, text("AGENT recovered answer")],
     } as UIMessage;
     mockChat.summary = null;
+    mockChat.historyReadAt = undefined;
     mockChat.messages = [
       user("user-1", SCOPE),
       ...(stopSavedIt ? [answer] : []),
@@ -247,6 +252,8 @@ it.each([true, false])(
 
     const history = JSON.stringify((await loadNextTurn()).modelHistory);
     expect(history).toContain("AGENT recovered answer");
+    // The save can then tell which messages the run never read.
+    if (!stopSavedIt) expect(mockChat.historyReadAt).toBe(1_000);
     // The checkpoint stands in for an answer that was never saved.
     expect(history).toContain(
       stopSavedIt ? "AGENT final answer" : "AGENT checkpoint",

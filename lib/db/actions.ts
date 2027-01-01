@@ -898,15 +898,15 @@ const getMessagesPageForBackendWithRetry = async ({
   }
 };
 
-/** Whether one of the chat's latest messages has this ID. */
+/** Whether one of the chat's latest messages has one of these IDs. */
 export async function isRecentMessageSaved({
   chatId,
   userId,
-  messageId,
+  messageIds,
 }: {
   chatId: string;
   userId: string;
-  messageId: string;
+  messageIds: string[];
 }): Promise<boolean> {
   const { page } = await getMessagesPageForBackendWithRetry({
     chatId,
@@ -916,7 +916,7 @@ export async function isRecentMessageSaved({
     newMessagesCount: 0,
     retryBudget: { used: 0 },
   });
-  return page.some((message) => message.id === messageId);
+  return page.some((message) => messageIds.includes(message.id));
 }
 
 async function queryChatDocumentWithRetry<T>(
@@ -3487,6 +3487,7 @@ export async function saveChatSummary({
     error?: string;
     transcriptPath?: string;
     retainedTail?: RetainedTailMetadata;
+    historyReadAt?: number;
   };
 }) {
   try {

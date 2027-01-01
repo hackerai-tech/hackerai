@@ -2824,25 +2824,21 @@ async function isSameCutoffRetainedTailAdvance(
 }
 
 /**
- * An answer's own checkpoint covers only what its run read. A message the user
- * sent while it ran can be stored before the answer, and the next turn, which
+ * A run's checkpoint covers only what the run read. A message the user sent
+ * while it ran can be stored before its answer, and the next turn, which
  * reloads from the answer on, would then never see it.
  */
 async function hidesUnreadUserMessage(
   ctx: MutationCtx,
   cutoff: Doc<"messages">,
-  retainedTail: RetainedTailDoc | undefined,
+  historyReadAt: number,
 ): Promise<boolean> {
-  const startedAt = cutoff.generation_started_at;
-  if (cutoff.role !== "assistant" || startedAt === undefined) return false;
-  // A summary made when a later turn starts has read that message.
-  if (retainedTail && retainedTail.start_message_id !== cutoff.id) return false;
   const unread = await ctx.db
     .query("messages")
     .withIndex("by_chat_id", (q) =>
       q
         .eq("chat_id", cutoff.chat_id)
-        .gt("_creationTime", startedAt)
+        .gt("_creationTime", historyReadAt)
         .lt("_creationTime", cutoff._creationTime),
     )
     .filter((q) =>
@@ -2885,6 +2881,8 @@ export const saveLatestSummary = mutation({
         estimatedCompactedInputTokens: v.optional(v.number()),
         transcriptPath: v.optional(v.string()),
         retainedTail: v.optional(retainedTailValidator),
+        // Only for a run's own checkpoint: when the run read the chat.
+        historyReadAt: v.optional(v.number()),
       }),
     ),
   },
@@ -2922,12 +2920,10 @@ export const saveLatestSummary = mutation({
       }
       const incomingCutoffCreationTime = cutoffMessage._creationTime;
 
+      const historyReadAt = args.metadata?.historyReadAt;
       if (
-        await hidesUnreadUserMessage(
-          ctx,
-          cutoffMessage,
-          args.metadata?.retainedTail,
-        )
+        historyReadAt !== undefined &&
+        (await hidesUnreadUserMessage(ctx, cutoffMessage, historyReadAt))
       ) {
         convexLogger.info("chat_summary_unread_message_save_skipped", {
           service: "convex",

@@ -13,8 +13,8 @@ let mockSavedByStop: string[] = [];
 jest.mock("server-only", () => ({}), { virtual: true });
 jest.mock("@/lib/db/actions", () => ({
   saveChatSummary: (...args: unknown[]) => mockSaveChatSummary(...args),
-  isRecentMessageSaved: async ({ messageId }: { messageId: string }) =>
-    mockSavedByStop.includes(messageId),
+  isRecentMessageSaved: async ({ messageIds }: { messageIds: string[] }) =>
+    messageIds.some((id) => mockSavedByStop.includes(id)),
 }));
 
 import {
@@ -66,6 +66,17 @@ function recoveryCode(file: string, part: "save" | "branches"): string[] {
                 ),
               ),
             code,
+            // What the recovery does when it kept no response to save.
+            ...node.statements
+              .slice(reset + 1)
+              .filter(
+                (statement) =>
+                  ts.isIfStatement(statement) &&
+                  statement.pos >= code.end &&
+                  statement
+                    .getText(source)
+                    .includes("carryCheckpointToNextResponse"),
+              ),
           ]
             .map((statement) => statement.getText(source))
             .join("\n"),
@@ -202,6 +213,59 @@ it.each(cases)(
     expect(state.latestInRunCompaction).toBeUndefined();
   },
 );
+
+it("hands the checkpoint on when a second Agent recovery has no response to keep", async () => {
+  const state: Record<string, unknown> = {
+    latestInRunCompaction: carryCheckpointToNextResponse(
+      {
+        checkpointText: "CHECKPOINT",
+        summaryText: "CHECKPOINT",
+        summarizationMarkerId: marker.id,
+        atStep: 1,
+      },
+      { messageId: kept.id, userId: "user" },
+    ),
+  };
+  const saveMessage = jest.fn();
+  const dependencies = {
+    state,
+    resetAgentStreamStateForRetry: (target: typeof state) => {
+      target.latestInRunCompaction = undefined;
+    },
+    nextContinuation: { messages: [] },
+    saveMessage,
+    carryCheckpointToNextResponse,
+    retryMessageId: "failed-retry",
+    userId: "user",
+  };
+  const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+  await new AsyncFunction(
+    ...Object.keys(dependencies),
+    recoveryCode("../../../trigger/agent-long.ts", "save")[1],
+  )(...Object.values(dependencies));
+  expect(saveMessage).not.toHaveBeenCalled();
+
+  const checkpoint = state.latestInRunCompaction as InRunCompactionCheckpoint;
+  expect(checkpoint?.checkpointText).toBe("CHECKPOINT");
+  const saveNext = () =>
+    persistLatestInRunCompactionAfterSave({
+      chatId: "chat",
+      savedMessageId: "next-response",
+      rawParts: kept.parts,
+      savedParts: kept.parts,
+      checkpoint,
+      maxTokens: 200_000,
+    });
+  // Stop may have saved either response that was interrupted.
+  for (const id of [kept.id, "failed-retry"]) {
+    mockSavedByStop = [id];
+    await saveNext();
+  }
+  expect(mockSaveChatSummary).not.toHaveBeenCalled();
+  mockSavedByStop = [];
+  await saveNext();
+  expect(mockSaveChatSummary).toHaveBeenCalledTimes(1);
+});
 
 it("covers every recovery that saves a kept response", () => {
   expect(callers.map(([, file]) => recoveryCode(file, "save").length)).toEqual(

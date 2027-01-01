@@ -6941,6 +6941,18 @@ export const agentLongTask = task({
                                   });
                                 }
                               }
+                              // The failed leg left nothing to save it with.
+                              if (
+                                !nextContinuation.messages.some(
+                                  (message) => message.role === "assistant",
+                                )
+                              ) {
+                                state.latestInRunCompaction =
+                                  carryCheckpointToNextResponse(
+                                    preservedCheckpoint,
+                                    { messageId: retryMessageId, userId },
+                                  );
+                              }
                               preFallbackCacheRead =
                                 usageTracker.cacheReadTokens;
                               preFallbackCacheWrite =
