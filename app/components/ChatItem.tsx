@@ -59,6 +59,7 @@ import {
   PinOff,
   LoaderCircle,
   MessageCircleQuestionMark,
+  ShieldAlert,
   ShieldQuestion,
   Folder,
   FolderInput,
@@ -104,6 +105,7 @@ import { formatTaskTitle, formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { useSidebarProjectList } from "@/app/contexts/SidebarProjectList";
 import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useSidebarTaskUnreadCompletion } from "@/app/hooks/useSidebarTaskUnreadCompletion";
+import { SidebarTaskAge } from "./SidebarTaskAge";
 import type { SidebarInputReason } from "./sidebar-chat-status";
 import {
   getRouteChatIdFromPathname,
@@ -128,7 +130,9 @@ interface ChatItemProps {
   isStreaming?: boolean;
   isAwaitingApproval?: boolean;
   needsInputReason?: SidebarInputReason;
+  updatedAt?: number;
   lastRunFinishedAt?: number;
+  findingCount?: number;
 }
 
 const CHAT_OPTIONS_CONTENT_CLASS =
@@ -397,9 +401,15 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   isStreaming = false,
   isAwaitingApproval = false,
   needsInputReason,
+  updatedAt = 0,
   lastRunFinishedAt,
+  findingCount = 0,
 }) => {
   const taskTitle = formatTaskTitle(title);
+  const findingCountLabel =
+    findingCount > 0
+      ? `${findingCount} ${findingCount === 1 ? "finding" : "findings"}`
+      : undefined;
   const router = useRouter();
   const [isHovered, setIsHovered] = useState(false);
   const [isFocusedWithin, setIsFocusedWithin] = useState(false);
@@ -462,15 +472,13 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     !isAwaitingApproval &&
     (!isHovered || isMobile) &&
     (!isDropdownOpen || isMobile);
+  const isIdle = !isStreaming && !needsInputReason && !isAwaitingApproval;
   const showUnreadCompletionIndicator =
-    hasUnreadCompletion &&
-    !isStreaming &&
-    !needsInputReason &&
-    !isAwaitingApproval &&
-    (!isHovered || isMobile) &&
-    (!isDropdownOpen || isMobile);
-  const showRunStatusIndicator =
-    showStreamingIndicator || showUnreadCompletionIndicator;
+    hasUnreadCompletion && isIdle && !isInlineRenaming;
+  // A run can finish long after the send that last moved the task up the list.
+  const lastActiveAt = Math.max(updatedAt, lastRunFinishedAt ?? 0);
+  const showAge = lastActiveAt > 0 && isIdle && (!showActions || isMobile);
+  const showRunStatusIndicator = showStreamingIndicator || showAge;
   const visibleActionSlotCount =
     Number(showRunStatusIndicator) + Number(showActions);
   const rightPaddingClass =
@@ -984,7 +992,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
               }[needsInputReason ?? "approval"]
             }`
           : ""
-      }${hasUnreadCompletion && !needsInputReason && !isAwaitingApproval ? " with unread result" : ""}`}
+      }${findingCountLabel ? `, ${findingCountLabel}` : ""}${hasUnreadCompletion && !needsInputReason && !isAwaitingApproval ? " with unread result" : ""}`}
       data-testid={`chat-item-${id}`}
     >
       <div
@@ -1023,6 +1031,27 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
             />
           ) : (
             <span className="min-w-0 flex-1 truncate">{taskTitle}</span>
+          )}
+          {showUnreadCompletionIndicator ? (
+            <span
+              className="size-2 shrink-0 rounded-full bg-blue-400"
+              data-testid="chat-item-unread-completion-indicator"
+              role="status"
+              aria-label="Task finished"
+              title="Task finished"
+            />
+          ) : null}
+          {/* A waiting task's status is more urgent and needs the room. */}
+          {findingCountLabel && !showInputStatus && !isInlineRenaming && (
+            <span
+              className="inline-flex shrink-0 items-center gap-1 text-xs font-normal tabular-nums text-muted-foreground"
+              data-testid="chat-item-finding-count"
+              title={findingCountLabel}
+              aria-hidden="true"
+            >
+              <ShieldAlert className="size-3.5" aria-hidden="true" />
+              {findingCount > 99 ? "99+" : findingCount}
+            </span>
           )}
           {showInputStatus && (
             <span
@@ -1064,18 +1093,12 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
             />
           </div>
         ) : null}
-        {showUnreadCompletionIndicator ? (
+        {showAge ? (
           <div
-            className="flex size-8 flex-shrink-0 items-center justify-center"
-            data-testid="chat-item-unread-completion-indicator"
-            role="status"
-            aria-label="Task finished"
-            title="Task finished"
+            className="flex size-8 flex-shrink-0 items-center justify-end whitespace-nowrap pe-2 text-xs tabular-nums text-muted-foreground"
+            data-testid="chat-item-age"
           >
-            <span
-              className="size-2 rounded-full bg-blue-400"
-              aria-hidden="true"
-            />
+            <SidebarTaskAge timestamp={lastActiveAt} />
           </div>
         ) : null}
         {showActions ? (

@@ -24,6 +24,7 @@ export const sidebarChatValidator = v.object({
   last_run_finished_at: v.optional(v.number()),
   goal_needs_input: v.optional(v.boolean()),
   browser_needs_input: v.optional(v.boolean()),
+  finding_count: v.optional(v.number()),
 });
 
 export const sidebarChatsPageValidator = v.object({
@@ -43,6 +44,7 @@ export const sidebarChatsPageValidator = v.object({
 export type SidebarChatAttention = {
   goal_needs_input?: boolean;
   browser_needs_input?: boolean;
+  finding_count?: number;
 };
 
 /**
@@ -94,6 +96,9 @@ export function projectSidebarChat(
       : {}),
     ...(attention?.goal_needs_input ? { goal_needs_input: true } : {}),
     ...(attention?.browser_needs_input ? { browser_needs_input: true } : {}),
+    ...(attention?.finding_count
+      ? { finding_count: attention.finding_count }
+      : {}),
   };
 }
 
@@ -141,6 +146,35 @@ async function subagentBrowserNeedsInput(ctx: QueryCtx, chat: Doc<"chats">) {
 }
 
 const SIDEBAR_NEEDS_INPUT_GOAL_LIMIT = 100;
+const SIDEBAR_FINDING_SOURCE_LIMIT = 50;
+
+/**
+ * Findings saved per chat. Most users have few chats with findings, so one
+ * small read per user replaces a lookup per row; only users above the limit
+ * need lookups for their older chats.
+ */
+async function getFindingCountReader(ctx: QueryCtx, userId: string) {
+  const sources = await ctx.db
+    .query("finding_sources")
+    .withIndex("by_user_and_latest", (q) => q.eq("user_id", userId))
+    .order("desc")
+    .take(SIDEBAR_FINDING_SOURCE_LIMIT);
+  const counts = new Map(
+    sources.map((source) => [source.chat_id, source.finding_count]),
+  );
+  return async (chatId: string) => {
+    const count = counts.get(chatId);
+    if (count !== undefined || sources.length < SIDEBAR_FINDING_SOURCE_LIMIT)
+      return count;
+    const source = await ctx.db
+      .query("finding_sources")
+      .withIndex("by_user_chat", (q) =>
+        q.eq("user_id", userId).eq("chat_id", chatId),
+      )
+      .unique();
+    return source?.finding_count;
+  };
+}
 
 /** Only public attention bits belong in a sidebar row. */
 export async function getSidebarChatAttention(
@@ -158,15 +192,23 @@ export async function getSidebarChatAttention(
   );
   const needsInputChatIdsByUser = new Map<string, Set<string>>();
   const overflowUsers = new Set<string>();
+  const findingCountReaders = new Map<
+    string,
+    Awaited<ReturnType<typeof getFindingCountReader>>
+  >();
 
   await Promise.all(
     activeUserIds.map(async (userId) => {
-      const goals = await ctx.db
-        .query("agent_goals")
-        .withIndex("by_userId_and_state", (q) =>
-          q.eq("userId", userId).eq("state", "needs_input"),
-        )
-        .take(SIDEBAR_NEEDS_INPUT_GOAL_LIMIT + 1);
+      const [goals, findingCountReader] = await Promise.all([
+        ctx.db
+          .query("agent_goals")
+          .withIndex("by_userId_and_state", (q) =>
+            q.eq("userId", userId).eq("state", "needs_input"),
+          )
+          .take(SIDEBAR_NEEDS_INPUT_GOAL_LIMIT + 1),
+        getFindingCountReader(ctx, userId),
+      ]);
+      findingCountReaders.set(userId, findingCountReader);
       if (goals.length > SIDEBAR_NEEDS_INPUT_GOAL_LIMIT) {
         overflowUsers.add(userId);
       }
@@ -218,6 +260,7 @@ export async function getSidebarChatAttention(
           waitsForUser(chat, browser, chat.active_trigger_run_id) ||
           (!!chat.active_trigger_run_id &&
             (await subagentBrowserNeedsInput(ctx, chat))),
+        finding_count: await findingCountReaders.get(chat.user_id)?.(chat.id),
       };
     }),
   );
