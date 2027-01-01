@@ -1,9 +1,6 @@
 import "@testing-library/jest-dom";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
-import {
-  forgetRenewalSwitch,
-  rememberRenewalSwitch,
-} from "@/app/hooks/usePendingRenewalSwitch";
+import { rememberRenewalSwitch } from "@/app/hooks/usePendingRenewalSwitch";
 import { getFunctionName } from "convex/server";
 import {
   describe,
@@ -2869,7 +2866,7 @@ describe("ChatInput - Integration Tests", () => {
             screen.getAllByRole("button", { name: "Continue to checkout" }),
           ).toHaveLength(1);
         } finally {
-          act(() => forgetRenewalSwitch());
+          window.localStorage.clear();
         }
       },
     );
