@@ -31,7 +31,12 @@ export type HostCommandRisk = {
   label: string;
 };
 
+/** Stable, content-free code for one rule. Used only for measurement. */
+export type HostRiskReason = "recursive_delete";
+
 type Rule = { label: string; pattern: RegExp };
+
+const RECURSIVE_DELETE_LABEL = "recursive delete";
 
 const SEP = String.raw`[\\/]`;
 
@@ -118,7 +123,7 @@ const ENV_SECRETS =
 
 const DESTRUCTIVE_RULES: Rule[] = [
   {
-    label: "recursive delete",
+    label: RECURSIVE_DELETE_LABEL,
     pattern: new RegExp(
       [
         String.raw`\b(?:rm|ri|del|erase|rmdir|rd|Remove-Item)\b[^;|&\n]*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|-Recurse|\/s)(?=\s|$)`,
@@ -497,6 +502,17 @@ export const classifyHostCommand = (command: string): HostCommandRisk[] => {
 
   return risks;
 };
+
+/**
+ * The measured reason for a flagged command, or undefined for every other
+ * rule. A command that also matches other rules still counts.
+ */
+export const getHostRiskReason = (
+  risks: readonly HostCommandRisk[],
+): HostRiskReason | undefined =>
+  risks.some((risk) => risk.label === RECURSIVE_DELETE_LABEL)
+    ? "recursive_delete"
+    : undefined;
 
 const isRelativePath = (path: string): boolean =>
   !/^(?:[\\/~$%]|[A-Za-z]:)/.test(path);

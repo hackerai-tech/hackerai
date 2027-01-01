@@ -33,6 +33,11 @@ import {
 import { deriveAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
 import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 import {
+  classifyHostCommand,
+  describeHostCommandRisks,
+  getHostRiskReason,
+} from "@/lib/ai/tools/utils/host-command-guard";
+import {
   APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
   INTERRUPTED_TOOL_ERROR_TEXT,
   markExpiredApprovalTools,
@@ -1641,6 +1646,70 @@ describe("host command guard approvals", () => {
         [
           "agent_host_approval_resolved",
           { ...common, outcome, wait_ms: waitMs },
+        ],
+      ]);
+    },
+  );
+
+  it.each([
+    {
+      name: "records a recursive delete",
+      command: "rm -rf ./private-dir",
+      expected: { host_risk_reason: "recursive_delete" },
+    },
+    {
+      name: "records a recursive delete combined with another risk",
+      command: "git reset --hard private-ref && rm -rf ./private-dir",
+      expected: { host_risk_reason: "recursive_delete" },
+    },
+    {
+      name: "omits the reason for another destructive command",
+      command: "git reset --hard private-ref",
+      expected: {},
+    },
+    {
+      name: "drops a reason outside the allowlist",
+      command: "rm -rf ./private-dir",
+      reason: "rm -rf ./private-dir" as never,
+      expected: {},
+    },
+  ])(
+    "$name in both host approval events",
+    async ({ command, reason, expected }) => {
+      const risks = classifyHostCommand(command);
+      const { requestHostCommandApproval } =
+        buildAgentApprovalRequesters(requesterOptions());
+      const result = track(
+        requestHostCommandApproval!({
+          ...request,
+          target: command,
+          hostCommandGuard: describeHostCommandRisks(risks),
+          hostRiskCategory: risks[0].category,
+          hostRiskReason: reason ?? getHostRiskReason(risks),
+        }),
+      );
+      await flush();
+      mockSessionWaits[0].resolve({
+        ok: true,
+        output: signedDecision(pendingApprovalId(), "deny", "private reason"),
+      });
+      await flush();
+      expect(result.value).toMatchObject({ approved: false });
+      // Exact payloads: any added field, such as command text, fails here.
+      const common = {
+        userId: "user-1",
+        trigger_run_id: "run-1",
+        operation: "terminal_execute",
+        run_permission_mode: "full_access",
+        host_risk_category: "destructive",
+        ...expected,
+        $process_person_profile: false,
+      };
+      expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+        ["agent_host_approval_requested", common],
+        [
+          "agent_host_approval_resolved",
+          { ...common, outcome: "denied", wait_ms: expect.any(Number) },
         ],
       ]);
     },
