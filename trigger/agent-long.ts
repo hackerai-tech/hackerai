@@ -3133,8 +3133,10 @@ export const agentLongTask = task({
               chatLogger?.setChat(chatLogContext, selectedModel);
               rateLimitInfo = rescue.rateLimitInfo;
             }
-            // Each subagent rechecks the monthly limit that a run rescued by
-            // the daily free allowance has already spent, so none can start.
+            // A run rescued by the daily free allowance did not fit in the
+            // monthly limit, and each subagent checks that limit again. One can
+            // start only if a little of it, or Extra Usage, is left, so these
+            // runs do not offer delegation.
             const delegationAvailable =
               subagentsEnabled && !paidDailyFreeAllowanceReservation;
 
@@ -3965,7 +3967,7 @@ export const agentLongTask = task({
                       })()
                     : {}),
                   ...(subagentsEnabled && {
-                    search_skills: createSearchSkillsTool(),
+                    search_skills: createSearchSkillsTool(delegationAvailable),
                     load_skill: createLoadSkillTool(),
                   }),
                 }),

@@ -2,6 +2,7 @@ import { describe, expect, it, jest } from "@jest/globals";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
+import { createSearchSkillsTool } from "@/lib/ai/tools/subagent-skill-tools";
 
 const source = ts.createSourceFile(
   "agent-long.ts",
@@ -58,13 +59,14 @@ const offeredBy = (paidDailyFreeAllowanceReservation: object | undefined) => {
     subagentsEnabled: true,
     paidDailyFreeAllowanceReservation,
     systemPrompt,
+    createSearchSkillsTool,
     delegationConfig: () => ({}),
     ctx: { deployment: undefined },
   };
   const code = ts.transpileModule(
     `${runDelegation.join("\n")}
     ${promptCalls.join(";\n")};
-    return Object.keys({ ${toolSpreads.join(",\n")} });`,
+    return { ${toolSpreads.join(",\n")} };`,
     { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
   ).outputText;
   // Every other identifier is a value or a factory these checks never read.
@@ -77,16 +79,25 @@ const offeredBy = (paidDailyFreeAllowanceReservation: object | undefined) => {
           ? target[key]
           : () => ({}),
   });
-  const tools = new Function("env", `with (env) { ${code} }`)(env) as string[];
+  const tools = new Function("env", `with (env) { ${code} }`)(env) as Record<
+    string,
+    { description?: string }
+  >;
   expect(systemPrompt).toHaveBeenCalledTimes(1);
-  return { tools, promptDelegation: systemPrompt.mock.calls[0][7] };
+  return {
+    tools: Object.keys(tools),
+    promptDelegation: systemPrompt.mock.calls[0][7],
+    skillSearchNamesDelegation:
+      tools.search_skills.description?.includes("delegate_task"),
+  };
 };
 
 describe("delegation on a run rescued by the daily free allowance", () => {
-  it("offers no subagent, since each one would fail the spent monthly limit", () => {
+  it("offers no subagent and names none in the skill search", () => {
     expect(offeredBy({ status: {} })).toEqual({
       tools: SKILL_TOOLS,
       promptDelegation: false,
+      skillSearchNamesDelegation: false,
     });
   });
 
@@ -94,6 +105,7 @@ describe("delegation on a run rescued by the daily free allowance", () => {
     expect(offeredBy(undefined)).toEqual({
       tools: [...DELEGATION_TOOLS, ...SKILL_TOOLS],
       promptDelegation: true,
+      skillSearchNamesDelegation: true,
     });
   });
 });
