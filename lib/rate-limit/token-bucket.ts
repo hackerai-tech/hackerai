@@ -277,7 +277,7 @@ const THIRTY_DAYS_SECONDS = 30 * 24 * 60 * 60;
 const BILLING_CREDIT_STATE_TTL_SECONDS = 35 * 24 * 60 * 60;
 const REDIS_SCAN_COUNT = 500;
 const REDIS_DELETE_BATCH_SIZE = 100;
-const RATE_LIMIT_SERVICE_NOT_CONFIGURED =
+export const RATE_LIMIT_SERVICE_NOT_CONFIGURED =
   "Rate limiting service is not configured";
 
 const throwRateLimitServiceNotConfigured = (): never => {
@@ -803,8 +803,12 @@ redis.call("PERSIST", bucketKey)
 return {1, remaining, allocation}
 `;
 
-const APPLY_PAID_BUCKET_RESET_SCRIPT = `
-local bucketKey = KEYS[1]
+/**
+ * Reads the arguments built by `paidBucketResetArgs` and defines
+ * `resetPaidBucket(bucketKey)`. A Team renewal runs it for every member in one
+ * transaction; every other paid invoice runs it for one bucket.
+ */
+export const PAID_BUCKET_RESET_LUA = `
 local remaining = tonumber(ARGV[1])
 local allocation = tonumber(ARGV[2])
 local tierMax = tonumber(ARGV[3])
@@ -816,63 +820,69 @@ local subscriptionId = ARGV[8]
 local invoiceId = ARGV[9]
 local periodEndMs = tonumber(ARGV[10])
 
-local existingTransitionType = redis.call("HGET", bucketKey, "billingTransitionType")
-local existingTransitionAtMs = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
-local existingSubscriptionId = redis.call("HGET", bucketKey, "billingSubscriptionId")
-local existingInvoiceId = redis.call("HGET", bucketKey, "billingInvoiceId")
+local function resetPaidBucket(bucketKey)
+  local existingTransitionType = redis.call("HGET", bucketKey, "billingTransitionType")
+  local existingTransitionAtMs = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
+  local existingSubscriptionId = redis.call("HGET", bucketKey, "billingSubscriptionId")
+  local existingInvoiceId = redis.call("HGET", bucketKey, "billingInvoiceId")
 
-if existingTransitionType == "paid"
-  and existingSubscriptionId == subscriptionId
-  and existingInvoiceId == invoiceId then
+  if existingTransitionType == "paid"
+    and existingSubscriptionId == subscriptionId
+    and existingInvoiceId == invoiceId then
+    if periodEndMs > 0 then
+      redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
+      redis.call("PERSIST", bucketKey)
+    end
+    return {2, 0, 0}
+  end
+
+  if existingTransitionAtMs and existingTransitionAtMs > transitionAtMs then
+    return {0, 0, 0}
+  end
+  if existingTransitionAtMs
+    and existingTransitionAtMs == transitionAtMs
+    and existingTransitionType ~= "payment_failed" then
+    return {0, 0, 0}
+  end
+
+  local recoveredFromPaymentFailure = existingTransitionType == "payment_failed"
+    and existingSubscriptionId == subscriptionId
+    and existingInvoiceId == invoiceId
+
+  redis.call("DEL", bucketKey)
+  redis.call(
+    "HSET",
+    bucketKey,
+    "tokens", remaining,
+    "cycleAllocation", allocation,
+    "cycleTierMax", tierMax,
+    "cycleStartedAt", cycleStartedAt,
+    "refilledAt", refilledAt,
+    "billingTransitionType", "paid",
+    "billingTransitionAtMs", transitionAtMs,
+    "billingSubscriptionId", subscriptionId,
+    "billingInvoiceId", invoiceId
+  )
   if periodEndMs > 0 then
     redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
     redis.call("PERSIST", bucketKey)
+  else
+    redis.call("EXPIRE", bucketKey, expireSeconds)
   end
-  return {2, 0, 0}
+  return {
+    1,
+    recoveredFromPaymentFailure and 1 or 0,
+    recoveredFromPaymentFailure and existingTransitionAtMs or 0
+  }
 end
+`;
 
-if existingTransitionAtMs and existingTransitionAtMs > transitionAtMs then
-  return {0, 0, 0}
-end
-if existingTransitionAtMs
-  and existingTransitionAtMs == transitionAtMs
-  and existingTransitionType ~= "payment_failed" then
-  return {0, 0, 0}
-end
-
-local recoveredFromPaymentFailure = existingTransitionType == "payment_failed"
-  and existingSubscriptionId == subscriptionId
-  and existingInvoiceId == invoiceId
-
-redis.call("DEL", bucketKey)
-redis.call(
-  "HSET",
-  bucketKey,
-  "tokens", remaining,
-  "cycleAllocation", allocation,
-  "cycleTierMax", tierMax,
-  "cycleStartedAt", cycleStartedAt,
-  "refilledAt", refilledAt,
-  "billingTransitionType", "paid",
-  "billingTransitionAtMs", transitionAtMs,
-  "billingSubscriptionId", subscriptionId,
-  "billingInvoiceId", invoiceId
-)
-if periodEndMs > 0 then
-  redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
-  redis.call("PERSIST", bucketKey)
-else
-  redis.call("EXPIRE", bucketKey, expireSeconds)
-end
-return {
-  1,
-  recoveredFromPaymentFailure and 1 or 0,
-  recoveredFromPaymentFailure and existingTransitionAtMs or 0
-}
+const APPLY_PAID_BUCKET_RESET_SCRIPT = `${PAID_BUCKET_RESET_LUA}
+return resetPaidBucket(KEYS[1])
 `;
 
 // Record the verified paid annual invoice as the bucket's latest paid
-// transition, so APPLY_PAID_BUCKET_RESET_SCRIPT and
+// transition, so PAID_BUCKET_RESET_LUA and
 // FREEZE_DELINQUENT_BUCKET_SCRIPT reject older invoices and cannot install or
 // restore a monthly deadline. Holds, another subscription, newer evidence and
 // ties leave the bucket unchanged.
@@ -1940,22 +1950,33 @@ export const freezeRateLimitBucketForDelinquency = async (
   };
 };
 
-/**
- * Atomically replace the monthly bucket after a paid subscription invoice.
- *
- * A duplicate paid event cannot refill credits twice, and a paid event older
- * than a recorded failure cannot clear a newer delinquency hold.
- */
-export const resetRateLimitBucketAfterPayment = async (
-  userId: string,
+export type PaidBucketResetArgs = [
+  remaining: number,
+  allocation: number,
+  tierMax: number,
+  cycleStartedAt: number,
+  refilledAt: number,
+  expireSeconds: number,
+  transitionAtMs: number,
+  subscriptionId: string,
+  invoiceId: string,
+  periodEndMs: number,
+];
+
+/** What PAID_BUCKET_RESET_LUA returns for one bucket. */
+export type PaidBucketResetReply = [
+  outcomeCode: number,
+  recoveredCode: number,
+  paymentFailureAtMs: number,
+];
+
+/** Build the arguments that PAID_BUCKET_RESET_LUA reads. */
+export const paidBucketResetArgs = (
   subscription: SubscriptionTier,
   transition: BillingCreditTransitionIdentity,
   periodEndSeconds?: number,
   cycleAllocationPoints?: number,
-): Promise<PaidCreditResetResult> => {
-  const redis = createRedisClient();
-  if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
-
+): PaidBucketResetArgs => {
   const defaultAllocation = MONTHLY_CREDITS[subscription] ?? 0;
   const tierMax = getMaxMonthlyCredits(subscription);
   if (tierMax <= 0) {
@@ -1979,56 +2000,72 @@ export const resetRateLimitBucketAfterPayment = async (
     Number.isFinite(transition.occurredAtMs) && transition.occurredAtMs > 0
       ? Math.floor(transition.occurredAtMs)
       : nowMs;
-  const [outcomeCode, recoveredCode, paymentFailureAtMsRaw] = await redis.eval<
-    [
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
-      number,
-      string,
-      string,
-      number,
-    ],
-    [number, number, number]
-  >(
-    APPLY_PAID_BUCKET_RESET_SCRIPT,
-    [getMonthlyBucketKey(userId, subscription)],
-    [
-      cycleAllocation,
-      cycleAllocation,
-      tierMax,
-      nowMs,
-      refilledAt,
-      getCycleExpireSeconds(periodEndSeconds, nowSeconds),
-      transitionAtMs,
-      transition.subscriptionId,
-      transition.invoiceId,
-      periodEndSeconds &&
-      Number.isFinite(periodEndSeconds) &&
-      periodEndSeconds > 0
-        ? periodEndSeconds * 1000
-        : 0,
-    ],
-  );
 
-  return {
-    outcome:
-      outcomeCode === 1
-        ? "applied"
-        : outcomeCode === 2
-          ? "already_applied"
-          : "stale",
-    recoveredFromPaymentFailure: recoveredCode === 1,
-    ...(recoveredCode === 1 &&
-      typeof paymentFailureAtMsRaw === "number" &&
-      Number.isFinite(paymentFailureAtMsRaw) &&
-      paymentFailureAtMsRaw > 0 && {
-        paymentFailureAtMs: paymentFailureAtMsRaw,
-      }),
-  };
+  return [
+    cycleAllocation,
+    cycleAllocation,
+    tierMax,
+    nowMs,
+    refilledAt,
+    getCycleExpireSeconds(periodEndSeconds, nowSeconds),
+    transitionAtMs,
+    transition.subscriptionId,
+    transition.invoiceId,
+    periodEndSeconds &&
+    Number.isFinite(periodEndSeconds) &&
+    periodEndSeconds > 0
+      ? periodEndSeconds * 1000
+      : 0,
+  ];
+};
+
+export const toPaidCreditResetResult = ([
+  outcomeCode,
+  recoveredCode,
+  paymentFailureAtMs,
+]: PaidBucketResetReply): PaidCreditResetResult => ({
+  outcome:
+    outcomeCode === 1
+      ? "applied"
+      : outcomeCode === 2
+        ? "already_applied"
+        : "stale",
+  recoveredFromPaymentFailure: recoveredCode === 1,
+  ...(recoveredCode === 1 &&
+    typeof paymentFailureAtMs === "number" &&
+    Number.isFinite(paymentFailureAtMs) &&
+    paymentFailureAtMs > 0 && { paymentFailureAtMs }),
+});
+
+/**
+ * Atomically replace the monthly bucket after a paid subscription invoice.
+ *
+ * A duplicate paid event cannot refill credits twice, and a paid event older
+ * than a recorded failure cannot clear a newer delinquency hold. A Team renewal
+ * uses `renewTeamSeats` instead, because its allowances belong to seats.
+ */
+export const resetRateLimitBucketAfterPayment = async (
+  userId: string,
+  subscription: SubscriptionTier,
+  transition: BillingCreditTransitionIdentity,
+  periodEndSeconds?: number,
+  cycleAllocationPoints?: number,
+): Promise<PaidCreditResetResult> => {
+  const redis = createRedisClient();
+  if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
+
+  return toPaidCreditResetResult(
+    await redis.eval<PaidBucketResetArgs, PaidBucketResetReply>(
+      APPLY_PAID_BUCKET_RESET_SCRIPT,
+      [getMonthlyBucketKey(userId, subscription)],
+      paidBucketResetArgs(
+        subscription,
+        transition,
+        periodEndSeconds,
+        cycleAllocationPoints,
+      ),
+    ),
+  );
 };
 
 export type AnnualAllowanceScheduleOutcome =
@@ -2448,6 +2485,7 @@ local cycleStartedAt = tonumber(ARGV[4])
 local refilledAt = tonumber(ARGV[5])
 local expireSeconds = tonumber(ARGV[6])
 local periodEndMs = tonumber(ARGV[7])
+local nextCycleAllocation = tonumber(ARGV[8]) or 0
 
 redis.call("DEL", bucketKey)
 redis.call(
@@ -2463,6 +2501,9 @@ if periodEndMs > 0 then
   redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
   redis.call("PERSIST", bucketKey)
 else
+  if nextCycleAllocation > 0 and nextCycleAllocation ~= allocation then
+    redis.call("HSET", bucketKey, "nextCycleAllocation", nextCycleAllocation)
+  end
   redis.call("EXPIRE", bucketKey, expireSeconds)
 end
 return remaining
@@ -2484,6 +2525,7 @@ local completedTtlSeconds = tonumber(ARGV[8])
 local periodEndMs = tonumber(ARGV[9])
 local carriedConsumed = tonumber(ARGV[10])
 local defaultAllocation = tonumber(ARGV[11]) or tierMax
+local nextCycleAllocation = tonumber(ARGV[12]) or 0
 
 if redis.call("GET", claimKey) ~= expectedClaim then
   return {0, 0}
@@ -2519,6 +2561,9 @@ if periodEndMs > 0 then
   redis.call("HSET", bucketKey, "billingPeriodEndMs", periodEndMs)
   redis.call("PERSIST", bucketKey)
 else
+  if nextCycleAllocation > 0 and nextCycleAllocation ~= allocation then
+    redis.call("HSET", bucketKey, "nextCycleAllocation", nextCycleAllocation)
+  end
   redis.call("EXPIRE", bucketKey, expireSeconds)
 end
 redis.call("SET", completedKey, "1", "EX", completedTtlSeconds)
@@ -2638,6 +2683,7 @@ const writeMonthlyBucketState = async (
   cycleAllocation: number,
   remainingCredits: number,
   periodEndSeconds?: number,
+  nextCycleAllocation?: number,
 ): Promise<void> => {
   const defaultAllocation = MONTHLY_CREDITS[tier] ?? 0;
   const tierMax = getMaxMonthlyCredits(tier);
@@ -2654,6 +2700,12 @@ const writeMonthlyBucketState = async (
     normalizedAllocation,
     Math.max(0, Math.round(remainingCredits)),
   );
+  const normalizedNextCycleAllocation =
+    nextCycleAllocation !== undefined &&
+    Number.isFinite(nextCycleAllocation) &&
+    nextCycleAllocation > 0
+      ? Math.min(tierMax, Math.round(nextCycleAllocation))
+      : 0;
   const nowMs = Date.now();
   const nowSeconds = Math.floor(nowMs / 1000);
   const refilledAt =
@@ -2662,25 +2714,30 @@ const writeMonthlyBucketState = async (
     periodEndSeconds > nowSeconds
       ? (periodEndSeconds - THIRTY_DAYS_SECONDS) * 1000
       : nowMs;
-  await redis.eval<
-    [number, number, number, number, number, number, number],
-    number
-  >(
+  const scriptArgs: number[] = [
+    normalizedRemaining,
+    normalizedAllocation,
+    tierMax,
+    nowMs,
+    refilledAt,
+    getCycleExpireSeconds(periodEndSeconds, nowSeconds),
+    periodEndSeconds &&
+    Number.isFinite(periodEndSeconds) &&
+    periodEndSeconds > 0
+      ? periodEndSeconds * 1000
+      : 0,
+  ];
+  if (
+    !periodEndSeconds &&
+    normalizedNextCycleAllocation > 0 &&
+    normalizedNextCycleAllocation !== normalizedAllocation
+  ) {
+    scriptArgs.push(normalizedNextCycleAllocation);
+  }
+  await redis.eval<number[], number>(
     SET_MONTHLY_BUCKET_STATE_SCRIPT,
     [getMonthlyBucketKey(userId, tier)],
-    [
-      normalizedRemaining,
-      normalizedAllocation,
-      tierMax,
-      nowMs,
-      refilledAt,
-      getCycleExpireSeconds(periodEndSeconds, nowSeconds),
-      periodEndSeconds &&
-      Number.isFinite(periodEndSeconds) &&
-      periodEndSeconds > 0
-        ? periodEndSeconds * 1000
-        : 0,
-    ],
+    scriptArgs,
   );
 };
 
@@ -2769,6 +2826,7 @@ export const applyProratedTierChangeBucket = async (
       number,
       number,
       number,
+      number,
     ],
     [number, number]
   >(
@@ -2793,6 +2851,9 @@ export const applyProratedTierChangeBucket = async (
         : 0,
       credits.consumedCredits,
       defaultAllocation,
+      // Restore the full target-tier monthly allowance on the next 30-day
+      // timer refill for annual tier changes.
+      newCycleMax,
     ],
   );
   if (applied !== 1) return null;
@@ -2852,6 +2913,7 @@ export const initProratedBucket = async (
       cycleAllocation,
       totalCredits,
       periodEndSeconds,
+      periodEndSeconds === undefined ? cycleMax : undefined,
     );
   } catch (error) {
     console.error(`[initProratedBucket] Failed for user ${userId}:`, error);

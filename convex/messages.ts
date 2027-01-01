@@ -509,17 +509,22 @@ const tryFallbackSummary = async (
     const cutoffMsg = cutoffMessages[i];
     const retainedTailStartId =
       previousSummaries[i].retained_tail?.start_message_id;
-    const retainedTailStartExists =
+    const retainedTailStartMsg =
       !retainedTailStartId ||
-      retainedTailStartId === previousSummaries[i].summary_up_to_message_id ||
-      !!(await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
-        .first());
+      retainedTailStartId === previousSummaries[i].summary_up_to_message_id
+        ? cutoffMsg
+        : await ctx.db
+            .query("messages")
+            .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
+            .first();
+    const retainedTailPredatesDeletion =
+      !retainedTailStartId ||
+      (retainedTailStartMsg !== null &&
+        retainedTailStartMsg._creationTime < earliestDeletedTime);
 
     if (
       cutoffMsg &&
-      retainedTailStartExists &&
+      retainedTailPredatesDeletion &&
       cutoffMsg._creationTime < earliestDeletedTime
     ) {
       await ctx.db.patch(summaryId, {
@@ -625,11 +630,20 @@ const checkAndInvalidateSummary = async (
       return;
     }
 
+    const preservedBlockStart = summary.summary_text.indexOf(
+      "<preserved_user_message>",
+    );
+    const preservedBlock =
+      preservedBlockStart >= 0
+        ? summary.summary_text.slice(preservedBlockStart)
+        : "";
     const shouldInvalidate = deletedMessages.some(
       (msg) =>
         msg.creationTime <= cutoffMessage._creationTime ||
         (retainedTailStartMessageId != null &&
-          msg.id === retainedTailStartMessageId),
+          msg.id === retainedTailStartMessageId) ||
+        (preservedBlock.length > 0 &&
+          preservedBlock.includes(`"messageId":${JSON.stringify(msg.id)}`)),
     );
 
     if (shouldInvalidate) {

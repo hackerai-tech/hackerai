@@ -189,6 +189,7 @@ import {
   isContextUsageEnabled,
   isProviderApiError,
   injectNotesIntoMessages,
+  stripImageAttachments,
   getContentFilterRetryModel,
   getFallbackSlugs,
   getRetryFallbackModel,
@@ -2749,14 +2750,18 @@ export const agentLongTask = task({
       let requestHasImages =
         countFileAttachments(messagesForProcessing).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const findingWorkflowToolsRelevant =
-        shouldExposeFindingWorkflowTools(processedMessages);
-      const findingRetestAssignment = findingWorkflowToolsRelevant
-        ? isFindingRetestsEnabled(userId)
-        : Promise.resolve(false);
-      const findingHuntAssignment = findingWorkflowToolsRelevant
-        ? isFindingHuntsEnabled(userId)
-        : Promise.resolve(false);
+      const findingWorkflowToolsRelevant = shouldExposeFindingWorkflowTools({
+        messages: processedMessages,
+        userId,
+        chatId,
+        isNewChat: !!isNewChat,
+      });
+      const findingRetestAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingRetestsEnabled(userId),
+      );
+      const findingHuntAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingHuntsEnabled(userId),
+      );
       const budgetFinishEligible = !activeGoal && !payload.scheduledRun;
       const lateRunFlags = resolveAgentRunFlag({
         signal: userStopSignal.signal,
@@ -4205,6 +4210,7 @@ export const agentLongTask = task({
               injectNotesIntoMessages(finalMessages, {
                 ...noteInjectionOpts,
                 preloadedRecall,
+                hasNotesTools: notesEnabled,
               }),
             ]);
             // Keep system prompt immutable across goal continuation runs so
@@ -4254,6 +4260,14 @@ export const agentLongTask = task({
               localDesktopAttachmentsPrepared && truncatedMessages.length > 0
                 ? truncatedMessages
                 : processedMessages;
+            if (fetched.preSummarizationDroppedMessages?.length) {
+              state.preSummarizationDroppedMessages =
+                subscription === "free"
+                  ? stripImageAttachments(
+                      fetched.preSummarizationDroppedMessages,
+                    )
+                  : fetched.preSummarizationDroppedMessages;
+            }
             terminalAgentState = state;
 
             const budgetSnapshot = captureBudgetSnapshot({

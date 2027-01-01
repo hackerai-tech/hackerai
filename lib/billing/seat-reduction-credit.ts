@@ -28,7 +28,7 @@ type SeatReductionInput = SeatBillingPeriod & {
   seatsRemoved: number;
   /** Seats without a current member, including any held for an invitation. */
   vacantSeats: number;
-  /** The vacant seats that have less than a full allowance left. */
+  /** The listed vacant seats. Any that are missing have a full allowance. */
   usedSeats: VacantSeat[];
   nowMs: number;
   /** Included usage one seat receives per usage cycle. */
@@ -38,7 +38,7 @@ type SeatReductionInput = SeatBillingPeriod & {
 export type SeatReductionPricing = {
   /** Part of Stripe's time-based credit to withhold, from 0 to 1. */
   withheldShare: number;
-  /** The used seats this reduction gives up. */
+  /** The listed seats this reduction gives up. */
   givenUp: VacantSeat[];
 };
 

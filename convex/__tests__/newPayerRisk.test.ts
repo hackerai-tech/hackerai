@@ -114,6 +114,7 @@ async function reviewMessages(
         ) => Promise<{
           messages: { role: string; text: string }[];
           truncated: boolean;
+          context?: string;
         }>;
       };
     };
@@ -154,18 +155,47 @@ describe("reviewMessages", () => {
         { role: "assistant", text: "assistant_reply" },
       ],
       truncated: false,
+      context: "complete",
     });
   });
 
-  it("marks the read truncated when more messages remain past the cap", async () => {
+  it("marks the read incomplete when more messages remain past the cap", async () => {
+    // Even when only assistant text is seen to be cut or left unread, the
+    // rows past the cap could be the user's.
     const result = await reviewMessages({
       chats: [chat("chat_1")],
       messages: Array.from({ length: 121 }, (_, index) =>
-        message(`m${index}`, PAID_AT + index),
+        message(`m${index}`, PAID_AT + index, {
+          role: "assistant",
+          parts: [{ type: "text", text: "a".repeat(4_001) }],
+        }),
       ),
     });
     expect(result.messages).toHaveLength(120);
-    expect(result.truncated).toBe(true);
+    expect(result).toMatchObject({
+      truncated: true,
+      context: "incomplete_read",
+    });
+  });
+
+  it("separates clipped assistant text from clipped user text", async () => {
+    const long = [{ type: "text", text: "a".repeat(4_001) }];
+    const tables = (clippedUser: boolean) => ({
+      chats: [chat("chat_1")],
+      messages: [
+        message("question", PAID_AT, clippedUser ? { parts: long } : {}),
+        message("reply", PAID_AT + 1, { role: "assistant", parts: long }),
+      ],
+    });
+    await expect(reviewMessages(tables(false))).resolves.toMatchObject({
+      truncated: true,
+      context: "assistant_only",
+    });
+    // A later clipped reply does not hide the clipped question.
+    await expect(reviewMessages(tables(true))).resolves.toMatchObject({
+      truncated: true,
+      context: "user_clipped",
+    });
   });
 
   it("keeps new turns in a fork while excluding copied user and assistant turns", async () => {
@@ -189,6 +219,7 @@ describe("reviewMessages", () => {
         { role: "assistant", text: "new reply" },
       ],
       truncated: false,
+      context: "complete",
     });
   });
 
@@ -209,6 +240,7 @@ describe("reviewMessages", () => {
         { role: "user", text: "later context" },
       ],
       truncated: true,
+      context: "user_clipped",
     });
   });
   it("reads a long message whole for the explanation, within its prompt budget", async () => {
@@ -226,6 +258,7 @@ describe("reviewMessages", () => {
         { role: "user", text: "later context" },
       ],
       truncated: false,
+      context: "complete",
     });
     // The scheduled review still clips it.
     await expect(reviewMessages(tables)).resolves.toMatchObject({
@@ -244,7 +277,10 @@ describe("reviewMessages", () => {
       "explanation",
     );
     expect(budget.messages).toHaveLength(31);
-    expect(budget.truncated).toBe(true);
+    expect(budget).toMatchObject({
+      truncated: true,
+      context: "incomplete_read",
+    });
   });
 
   it("stops checking chats at the lookup cap instead of exceeding Convex read limits", async () => {
@@ -260,7 +296,11 @@ describe("reviewMessages", () => {
         message("after_cap", PAID_AT + 1_000),
       ],
     });
-    expect(result).toEqual({ messages: [], truncated: true });
+    expect(result).toEqual({
+      messages: [],
+      truncated: true,
+      context: "incomplete_read",
+    });
   });
 });
 

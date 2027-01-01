@@ -11,7 +11,8 @@ import {
   restoreAnnualAllowanceSchedule,
   stashTierChangeBucketState,
   applyProratedTierChangeBucket,
-  startTeamSeatCycle,
+  renewTeamSeats,
+  clearTeamPaidPeriod,
 } from "@/lib/rate-limit";
 import { phLogger } from "@/lib/posthog/server";
 import {
@@ -1584,6 +1585,9 @@ async function handleInvoicePaid(
     isEntitledSubscription &&
     resetMode.mode === "subscription_update_proration"
   ) {
+    if (!monthlyUsagePeriodEndSeconds(subscription)) {
+      await clearTeamPaidPeriod(orgId, subscription.id);
+    }
     await recordAddedTeamSeats(invoice, subscription, orgId, userIds);
   }
 
@@ -1801,36 +1805,31 @@ async function handleInvoicePaid(
   const paidTransitionAtMs = invoice.status_transitions?.paid_at
     ? invoice.status_transitions.paid_at * 1000
     : eventOccurredAtMs;
-  // Forget the seats vacated last cycle before resetting member buckets. If
-  // this step fails and Stripe retries, no member has received new-cycle
-  // credits yet; once it commits, the persisted invoice marker ensures retries
-  // or concurrent deliveries never forget seats vacated in the new cycle.
-  if (tier === "team" && orgId) {
-    await startTeamSeatCycle(
-      orgId,
-      {
-        subscriptionId,
-        invoiceId: invoice.id,
-        occurredAtMs: paidTransitionAtMs,
-      },
-      usagePeriodEnd,
-    );
-  }
-  const resetResults = await Promise.all(
-    userIds.map((uid) =>
-      resetRateLimitBucketAfterPayment(
-        uid,
-        tier,
-        {
-          subscriptionId,
-          invoiceId: invoice.id,
-          occurredAtMs: paidTransitionAtMs,
-        },
-        usagePeriodEnd,
-        includedUsagePoints,
-      ),
-    ),
-  );
+  const paidTransition = {
+    subscriptionId,
+    invoiceId: invoice.id,
+    occurredAtMs: paidTransitionAtMs,
+  };
+  const resetResults =
+    tier === "team" && orgId
+      ? await renewTeamSeats(
+          orgId,
+          userIds,
+          paidTransition,
+          usagePeriodEnd,
+          includedUsagePoints,
+        )
+      : await Promise.all(
+          userIds.map((uid) =>
+            resetRateLimitBucketAfterPayment(
+              uid,
+              tier,
+              paidTransition,
+              usagePeriodEnd,
+              includedUsagePoints,
+            ),
+          ),
+        );
   const staleResetCount = resetResults.filter(
     (result) => result.outcome === "stale",
   ).length;
@@ -1931,11 +1930,7 @@ async function handleInvoicePaid(
       periodStartMs: invoiceBillingDetails.periodStart,
       periodEndMs: invoiceBillingDetails.periodEnd,
       previousUsagePeriodEnd: usagePeriodEnd,
-      creditIdentity: {
-        subscriptionId,
-        invoiceId: invoice.id,
-        occurredAtMs: paidTransitionAtMs,
-      },
+      creditIdentity: paidTransition,
       includedUsagePoints,
     });
   }
@@ -3347,6 +3342,7 @@ type SubscriptionDeletedStep =
   | "void_unpaid_canceled_renewal_invoice"
   | "resolve_subscription"
   | "resolve_user_ids_from_customer"
+  | "clear_team_paid_period"
   | "record_cancellation_completed"
   | "mark_retention_pause_effective"
   | "set_referral_codes_paid_eligibility"
@@ -3447,6 +3443,11 @@ async function handleSubscriptionDeleted(
   console.log(
     `[Subscription Webhook] subscription.deleted: tier ${tier ?? "unknown"} cancelled for ${userIds.length} user(s) (reason: ${cancellationReason ?? "none"})`,
   );
+
+  if (tier === "team" && orgId) {
+    diagnostic.subscriptionDeletedStep = "clear_team_paid_period";
+    await clearTeamPaidPeriod(orgId, subscription.id);
+  }
 
   diagnostic.subscriptionDeletedStep = "record_cancellation_completed";
   await recordCancellationCompleted({
@@ -3610,11 +3611,8 @@ async function handleSubscriptionWebhook(
     );
   }
 
-  // Abandoned-checkout reminders are queued by Checkout Session ID, so this
-  // event never touches the shared fulfillment idempotency record. Queue
-  // before the analytics branch below, which also handles expired sessions
-  // and returns; a Stripe retry after either failure is deduplicated by
-  // session ID.
+  // Cancel pending reminders and retain promotions declines before analytics
+  // returns. Both operations are idempotent on Stripe redelivery.
   if (event.type === "checkout.session.expired") {
     diagnostic.phase = "checkout_recovery";
     const request = checkoutRecoveryRequest(
@@ -3627,19 +3625,18 @@ async function handleSubscriptionWebhook(
           api.checkoutRecovery.enqueue,
           { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...request },
         );
-        phLogger.info("checkout_recovery_email_queued", {
+        phLogger.info("checkout_expiry_processed", {
           stripe_event_id: event.id,
           requested_plan: request.requestedPlan,
-          queued: result.queued,
           reason: result.reason,
         });
       } catch {
-        phLogger.warn("checkout_recovery_email_queue_failed", {
+        phLogger.warn("checkout_expiry_processing_failed", {
           stripe_event_id: event.id,
         });
         after(() => phLogger.flush());
         return NextResponse.json(
-          { error: "Failed to queue checkout recovery" },
+          { error: "Failed to process checkout expiry" },
           { status: 500 },
         );
       }

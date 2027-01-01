@@ -11632,6 +11632,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
 
 describe("prepared rolling compaction", () => {
   const DS = "model-deepseek-v4.1-flash-1214-pro";
+  const TRIGGER_RUN_ID = "run_cm4x7k2p90001v8l3q5w9z6bt";
   const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
   const toolTurn = (id: string, output: string): ModelMessage[] => [
     {
@@ -11876,7 +11877,7 @@ describe("prepared rolling compaction", () => {
         text: "PREPARED",
         usage: summaryUsage,
       });
-      const run = await setup();
+      const run = await setup({ triggerRunId: TRIGGER_RUN_ID });
       await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
       await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
       expect(mockGetPreparedPromptVariant).toHaveBeenCalledWith("user", "pro");
@@ -11885,8 +11886,10 @@ describe("prepared rolling compaction", () => {
       );
       const [[, runId]] = mockReportPreparedCompactionStart.mock.calls;
       expect(mockReportPreparedCompactionStart.mock.calls).toEqual([
-        ["user", runId, promptVariant],
+        ["user", runId, promptVariant, TRIGGER_RUN_ID],
       ]);
+      expect(runId).toBe(run.state.compactionRunId);
+      expect(runId).not.toBe(TRIGGER_RUN_ID);
       expect(mockExposePreparedPrompt.mock.calls).toEqual([
         ["user", promptVariant, runId],
       ]);
@@ -11918,14 +11921,16 @@ describe("prepared rolling compaction", () => {
         text: "PREPARED",
         usage: summaryUsage,
       });
-      const run = await setup();
+      const run = await setup({ triggerRunId: TRIGGER_RUN_ID });
       await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
       await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
       expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
       expect(
         mockGeneratePreparedRollingSummary.mock.calls[0][0],
       ).not.toHaveProperty("promptVariant");
-      expect(mockReportPreparedCompactionStart).toHaveBeenCalledTimes(1);
+      expect(mockReportPreparedCompactionStart.mock.calls).toEqual([
+        ["user", run.state.compactionRunId, undefined, TRIGGER_RUN_ID],
+      ]);
       expect(mockExposePreparedPrompt).not.toHaveBeenCalled();
       await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
       await Promise.all(run.background);
@@ -12025,6 +12030,7 @@ describe("prepared rolling compaction", () => {
     expect(mockReportPreparedCompactionStart).toHaveBeenCalledWith(
       "user",
       expect.any(String),
+      undefined,
       undefined,
     );
     expect(run.tracker.recordSummarization).not.toHaveBeenCalled();

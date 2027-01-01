@@ -2,12 +2,17 @@ import "@testing-library/jest-dom";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import React from "react";
+import { SWRConfig } from "swr";
 import ChatRouteLayout from "../layout";
-import PricingDialog from "@/app/components/PricingDialog";
-import { usePricingDialog } from "@/app/hooks/usePricingDialog";
+import HomePageClient from "../HomePageClient";
+import ChatPage from "../c/[id]/page";
+import { BillingAvailabilityProvider } from "@/app/contexts/BillingAvailability";
+import { redirectToPricing } from "@/app/hooks/usePricingDialog";
+import { captureAuthenticatedEvent } from "@/lib/analytics/client";
+import type { SubscriptionTier } from "@/types";
 
 type MockGlobalState = {
-  subscription: "free";
+  subscription: SubscriptionTier;
   isCheckingProPlan: boolean;
   teamPricingDialogOpen: boolean;
   setTeamPricingDialogOpen: React.Dispatch<React.SetStateAction<boolean>>;
@@ -25,8 +30,29 @@ jest.mock("@/app/hooks/useHasAuthenticatedBefore", () => ({
   useHasAuthenticatedBefore: () => true,
 }));
 
-jest.mock("@/app/components/ChatLayout", () => ({
-  ChatLayout: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+jest.mock("@/app/components/ChatLayout", () => {
+  const { PersistentChatHostContext } = jest.requireActual(
+    "@/app/contexts/PersistentChatHostContext",
+  );
+  return {
+    ChatLayout: ({ children }: { children: React.ReactNode }) => (
+      <PersistentChatHostContext.Provider value={true}>
+        {children}
+      </PersistentChatHostContext.Provider>
+    ),
+  };
+});
+
+jest.mock("next/navigation", () => ({
+  useRouter: () => ({ replace: jest.fn() }),
+}));
+
+jest.mock("@/app/hooks/usePentestgptMigration", () => ({
+  usePentestgptMigration: () => ({ isMigrating: false, migrate: jest.fn() }),
+}));
+
+jest.mock("@/app/components/extra-usage", () => ({
+  ExtraUsagePurchaseToast: () => null,
 }));
 
 jest.mock("@/app/contexts/ChatRoutePresentationContext", () => ({
@@ -56,6 +82,7 @@ jest.mock("@/app/hooks/useUpgrade", () => ({
 jest.mock("@/lib/analytics/client", () => ({
   addAuthenticatedExceptionStep: jest.fn(),
   captureAuthenticatedEvent: jest.fn(() => true),
+  captureUpgradeCtaClick: jest.fn(),
   captureUpgradeCtaImpression: jest.fn(),
   captureQueuedAuthenticatedEvent: jest.fn(),
   getPermittedAnalyticsUserId: () => null,
@@ -67,31 +94,116 @@ jest.mock("@/app/components/UpgradeConfirmationDialog", () => ({
   default: () => null,
 }));
 
-function ExistingChatPricing() {
-  const { showPricing, handleClosePricing } = usePricingDialog("free");
-  return <PricingDialog isOpen={showPricing} onClose={handleClosePricing} />;
-}
-
-function ExistingChatRoute() {
+function ChatRoute({
+  subscription = "free",
+  children,
+}: {
+  subscription?: SubscriptionTier;
+  children?: React.ReactNode;
+}) {
   const [teamPricingDialogOpen, setTeamPricingDialogOpen] = React.useState(
     () => window.location.hash === "#team-pricing-seat-selection",
   );
 
   return (
-    <mockGlobalStateContext.Provider
-      value={{
-        subscription: "free",
-        isCheckingProPlan: false,
-        teamPricingDialogOpen,
-        setTeamPricingDialogOpen,
-      }}
-    >
-      <ChatRouteLayout>
-        <ExistingChatPricing />
-      </ChatRouteLayout>
-    </mockGlobalStateContext.Provider>
+    <SWRConfig value={{ provider: () => new Map() }}>
+      <mockGlobalStateContext.Provider
+        value={{
+          subscription,
+          isCheckingProPlan: false,
+          teamPricingDialogOpen,
+          setTeamPricingDialogOpen,
+        }}
+      >
+        <ChatRouteLayout>{children}</ChatRouteLayout>
+      </mockGlobalStateContext.Provider>
+    </SWRConfig>
   );
 }
+
+const UpgradeButton = () => (
+  <button onClick={() => redirectToPricing({ surface: "account_settings" })}>
+    Upgrade plan
+  </button>
+);
+
+describe("Plans from the chat routes", () => {
+  beforeEach(() => {
+    global.fetch = jest.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        hasActiveSubscription: true,
+        cancelAtPeriodEnd: false,
+        canSwitchToAnnual: true,
+      }),
+    }) as jest.Mock;
+  });
+
+  it.each([
+    ["/", <HomePageClient key="home" />],
+    ["/c/existing-chat", <ChatPage key="chat" />],
+    ["/findings", <h1 key="findings">Findings</h1>],
+  ])(
+    "opens one plan dialog from an upgrade button on %s",
+    async (path, page) => {
+      window.history.replaceState({}, "", path);
+      const user = userEvent.setup();
+      render(
+        <ChatRoute subscription="pro">
+          {page}
+          <UpgradeButton />
+        </ChatRoute>,
+      );
+
+      await user.click(
+        await screen.findByRole("button", { name: "Upgrade plan" }),
+      );
+
+      expect(
+        await screen.findByRole("dialog", { name: "Upgrade your plan" }),
+      ).toBeVisible();
+      expect(window.location.pathname).toBe(path);
+      // A second mounted dialog would count every view twice.
+      expect(
+        jest
+          .mocked(captureAuthenticatedEvent)
+          .mock.calls.filter(([event]) => event === "pricing_viewed"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("lets an Ultra monthly subscriber reach the annual switch", async () => {
+    window.history.replaceState(
+      {},
+      "",
+      "/?pricing_plan=ultra&pricing_billing=yearly#pricing",
+    );
+    render(<ChatRoute subscription="ultra" />);
+
+    expect(
+      await screen.findByRole("button", { name: "Switch to annual" }),
+    ).toBeEnabled();
+  });
+
+  it("does not offer plans where billing is unavailable", async () => {
+    window.history.replaceState({}, "", "/findings");
+    const user = userEvent.setup();
+    render(
+      <BillingAvailabilityProvider billingEnabled={false}>
+        <ChatRoute>
+          <UpgradeButton />
+        </ChatRoute>
+      </BillingAvailabilityProvider>,
+    );
+
+    await user.click(
+      await screen.findByRole("button", { name: "Upgrade plan" }),
+    );
+
+    expect(captureAuthenticatedEvent).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+});
 
 describe("Team pricing from an existing chat", () => {
   beforeEach(() => {
@@ -110,7 +222,7 @@ describe("Team pricing from an existing chat", () => {
 
   it("opens Team seat selection without leaving the chat route", async () => {
     const user = userEvent.setup();
-    render(<ExistingChatRoute />);
+    render(<ChatRoute />);
 
     await user.click(
       await screen.findByRole("button", { name: "View Team Plans" }),
@@ -130,7 +242,7 @@ describe("Team pricing from an existing chat", () => {
       "/c/existing-chat?selectedPlan=yearly&numSeats=3#team-pricing-seat-selection",
     );
 
-    render(<ExistingChatRoute />);
+    render(<ChatRoute />);
 
     expect(
       await screen.findByRole("dialog", { name: "Team Pricing" }),

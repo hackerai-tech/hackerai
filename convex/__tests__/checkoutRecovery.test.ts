@@ -112,502 +112,73 @@ function harness() {
   return { ctx, run, enqueue, attempt, rows };
 }
 
-test("an abandoned checkout gets one reminder that links to pricing and can unsubscribe", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const { ctx, enqueue, attempt, rows } = harness();
-
-  await expect(enqueue()).resolves.toEqual({ queued: true });
-  await attempt(rows()[0]._id);
-
-  expect(rows()[0]).toMatchObject({ status: "sent", attempts: 1 });
-  expect(fetch).toHaveBeenCalledTimes(1);
-  const body = JSON.parse(fetch.mock.calls[0][1]!.body as string);
-  expect(body.to).toBe(recipient);
-  expect(body.html).toContain(
-    "https://hackerai.co/?utm_source=hackerai&amp;utm_medium=email&amp;utm_campaign=checkout_recovery#pricing",
-  );
-  expect(body.headers).toEqual({
-    "List-Unsubscribe": `<https://hackerai.co/api/email/unsubscribe?token=${rows()[0].unsubscribe_token}>`,
-    "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-  });
-
-  // A second abandoned checkout inside the window gets no second email.
-  await expect(enqueue()).resolves.toEqual({
-    queued: false,
-    reason: "recently_reminded",
-  });
-  expect(ctx.scheduler.runAfter).toHaveBeenCalledTimes(2); // send + lease
-});
-
-test.each(["test", "control"])(
-  "verification %s changes only the existing reminder instructions",
-  async (arm) => {
-    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-    flagResult.mockImplementation(async (key: string) => ({
-      enabled: true,
-      variant: key === "checkout-auth-recovery" ? arm : "test",
-    }));
-    findCheckoutAuthRecovery.mockResolvedValue({
-      status: "expired",
-      plan: "pro-monthly-plan",
-      amountCents: 2900,
-    });
-    const { enqueue, attempt, rows } = harness();
-    await enqueue();
-    await attempt(rows()[0]._id);
-    expect(findCheckoutAuthRecovery).toHaveBeenCalledWith(expect.anything(), {
-      userId: "user_1",
-      customerId: "cus_1",
-      expectedSessionId: "cs_0",
-    });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    const email = JSON.parse(fetch.mock.calls[0][1]!.body as string);
-    expect(email.text.includes("Bank verification")).toBe(arm === "test");
-    if (arm === "test") expect(email.text).toContain("$29 USD per month");
-    expect(email.html).toContain("#pricing");
-    expect(email.headers["List-Unsubscribe-Post"]).toBe(
-      "List-Unsubscribe=One-Click",
-    );
-    expect(capture).toHaveBeenCalledWith(
-      expect.objectContaining({
-        event: "checkout_auth_recovery_exposure",
-        properties: expect.objectContaining({
-          "$feature/checkout-auth-recovery": arm,
-          surface: "reminder",
-        }),
-      }),
-    );
-    expect(exposures()).toHaveLength(1);
-  },
-);
-
-test("a verification lookup failure keeps the ordinary reminder with no new exposure", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  findCheckoutAuthRecovery.mockRejectedValue(new Error("Unavailable"));
-  const { enqueue, attempt, rows } = harness();
-  await enqueue();
-  await attempt(rows()[0]._id);
-  expect(fetch).toHaveBeenCalledTimes(1);
-  expect(JSON.parse(fetch.mock.calls[0][1]!.body as string).text).not.toContain(
-    "Bank verification",
-  );
-  expect(capture).not.toHaveBeenCalledWith(
-    expect.objectContaining({ event: "checkout_auth_recovery_exposure" }),
-  );
-});
-
-test("a customer who subscribed after abandoning checkout gets no reminder", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  listSubscriptions.mockResolvedValue({ data: [{ status: "active" }] });
-  const { enqueue, attempt, rows } = harness();
-
-  await enqueue();
-  await attempt(rows()[0]._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(rows()[0]).toMatchObject({
-    status: "canceled",
-    error: "already_subscribed",
-  });
-});
-
-test("a declined promotions checkbox or an unsubscribe stops the reminder", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const { run, enqueue, attempt, rows } = harness();
-
-  await expect(enqueue({ promotionsConsent: "opt_out" })).resolves.toEqual({
-    queued: false,
-    reason: "consent_declined",
-  });
-
-  // Unsubscribing while a reminder is queued cancels it before sending.
-  await enqueue({ userId: "user_2" });
-  const queued = rows()[1];
-  await expect(
-    run("unsubscribe", { serviceKey, token: queued.unsubscribe_token }),
-  ).resolves.toEqual({ unsubscribed: true });
-  await attempt(queued._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(queued).toMatchObject({ status: "canceled", error: "unsubscribed" });
-  await expect(
-    enqueue({ userId: "user_2", sessionId: "cs_later" }),
-  ).resolves.toEqual({ queued: false, reason: "unsubscribed" });
-});
-
-test("a checkout decline outlasts the reminder window for that account only", async () => {
-  const start = 1_800_000_000_000;
-  const now = jest.spyOn(Date, "now").mockReturnValue(start);
-  const { ctx, enqueue } = harness();
-  await enqueue({ customerId: "cus_old", promotionsConsent: "opt_out" });
-
-  now.mockReturnValue(start + 120 * 24 * 60 * 60 * 1000);
-  for (const promotionsConsent of [undefined, "opt_in"]) {
-    await expect(
-      enqueue({ customerId: "cus_new", promotionsConsent }),
-    ).resolves.toEqual({ queued: false, reason: "consent_declined" });
-  }
-  expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
-  await expect(enqueue({ userId: "user_2" })).resolves.toEqual({
-    queued: true,
-  });
-});
-
-test("a decline recorded while mail is disabled still applies when it returns", async () => {
-  const { enqueue, rows } = harness();
-  delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
-  await expect(enqueue()).resolves.toEqual({
-    queued: false,
-    reason: "not_configured",
-  });
-  await enqueue({ promotionsConsent: "opt_out" });
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0]).toMatchObject({
-    status: "canceled",
-    error: "consent_declined",
-  });
-
-  process.env.CLOUDFLARE_EMAIL_API_TOKEN = "synthetic-token";
-  await expect(enqueue()).resolves.toEqual({
-    queued: false,
-    reason: "consent_declined",
-  });
-});
-
-test.each(["first attempt", "retry"])(
-  "a decline on another checkout stops the queued %s before assignment",
-  async (stage) => {
-    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-    const { enqueue, attempt, rows } = harness();
-    await enqueue();
-    const reminder = rows()[0];
-    if (stage === "retry") {
-      fetch.mockResolvedValueOnce(
-        Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
-      );
-      await attempt(reminder._id);
-      expect(reminder).toMatchObject({ status: "pending", attempts: 1 });
-    }
-    await enqueue({ promotionsConsent: "opt_out" });
-    await attempt(reminder._id);
-
-    const previousAttempts = stage === "retry" ? 1 : 0;
-    expect(reminder).toMatchObject({
-      status: "canceled",
-      error: "consent_declined",
-      attempts: previousAttempts,
-    });
-    expect(fetch).toHaveBeenCalledTimes(previousAttempts);
-    expect(exposures()).toHaveLength(previousAttempts);
-  },
-);
-
-test("a decline during lookup stops delivery and verification exposure", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const { enqueue, attempt, rows } = harness();
-  await enqueue();
-  getUser.mockImplementationOnce(async (id: string) => {
-    await enqueue({ promotionsConsent: "opt_out" });
-    return { id, email: recipient, emailVerified: true };
-  });
-  findCheckoutAuthRecovery.mockResolvedValue({
-    status: "expired",
-    plan: "pro-monthly-plan",
-    amountCents: 2900,
-  });
-  await attempt(rows()[0]._id);
-
-  expect(rows()[0]).toMatchObject({
-    status: "canceled",
-    error: "consent_declined",
-  });
-  expect(fetch).not.toHaveBeenCalled();
-  expect(capture).not.toHaveBeenCalledWith(
-    expect.objectContaining({ event: "checkout_auth_recovery_exposure" }),
-  );
-});
-
-test("a throttled send is retried, and Stripe redelivery never queues twice", async () => {
-  const fetch = jest
-    .spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(
-      Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
-    )
-    .mockResolvedValueOnce(sent());
-  const { ctx, enqueue, attempt, rows } = harness();
-
-  findCheckoutAuthRecovery.mockResolvedValue({
-    status: "expired",
-    plan: "pro-monthly-plan",
-    amountCents: 2900,
-  });
-  const authExposures = () =>
-    capture.mock.calls.filter(
-      ([event]) => event.event === "checkout_auth_recovery_exposure",
-    );
-  await enqueue({ sessionId: "cs_same" });
-  await expect(enqueue({ sessionId: "cs_same" })).resolves.toEqual({
-    queued: false,
-    reason: "duplicate_session",
-  });
-  await attempt(rows()[0]._id);
-  expect(rows()[0]).toMatchObject({ status: "pending", attempts: 1 });
-  expect(authExposures()).toHaveLength(0);
-  expect(ctx.scheduler.runAfter).toHaveBeenLastCalledWith(
-    60_000,
-    expect.anything(),
-    { recoveryId: rows()[0]._id },
-  );
-
-  await attempt(rows()[0]._id);
-  expect(rows()[0]).toMatchObject({
-    status: "sent",
-    attempts: 2,
-    variant: "test",
-  });
-  expect(fetch).toHaveBeenCalledTimes(2);
-  expect(authExposures()).toHaveLength(1);
-  // The retry keeps its arm and is not exposed again.
-  expect(exposures()).toHaveLength(1);
-});
-
-test("a Cloudflare server error is never resent, since the reminder may have gone out", async () => {
-  const fetch = jest
-    .spyOn(globalThis, "fetch")
-    .mockResolvedValue(
-      Response.json({ errors: [{ code: 10000 }] }, { status: 502 }),
-    );
-  const { enqueue, attempt, rows } = harness();
-
-  await enqueue();
-  await attempt(rows()[0]._id);
-  expect(rows()[0]).toMatchObject({ status: "uncertain", attempts: 1 });
-  await attempt(rows()[0]._id);
-  expect(fetch).toHaveBeenCalledTimes(1);
-});
-
-test("the holdout arm is exposed at the same point but gets no email", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  flagResult.mockResolvedValue({ enabled: true, variant: "control" });
-  const { enqueue, attempt, rows } = harness();
-
-  await enqueue();
-  await attempt(rows()[0]._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(findCheckoutAuthRecovery).not.toHaveBeenCalled();
-  expect(rows()[0]).toMatchObject({
-    status: "canceled",
-    error: "holdout",
-    variant: "control",
-  });
-  expect(exposures()).toEqual([
-    [
-      expect.objectContaining({
-        distinctId: "user_1",
-        properties: expect.objectContaining({
-          "$feature/checkout-recovery-email": "control",
-        }),
-      }),
-    ],
-  ]);
-});
-
-test("nobody is emailed or exposed while the experiment is off or unconfigured", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const { enqueue, attempt, rows } = harness();
-
-  flagResult.mockResolvedValue({ enabled: false });
-  await enqueue({ userId: "user_off" });
-  await attempt(rows()[0]._id);
-  delete process.env.POSTHOG_PROJECT_API_KEY;
-  await enqueue({ userId: "user_unconfigured" });
-  await attempt(rows()[1]._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(exposures()).toHaveLength(0);
-  expect(rows().map((row) => row.error)).toEqual([
-    "experiment_off",
-    "experiment_not_configured",
-  ]);
-});
-
-test("the 30-day window runs from delivery, so a retried send still blocks the next session", async () => {
-  jest
-    .spyOn(globalThis, "fetch")
-    .mockResolvedValueOnce(
-      Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
-    )
-    .mockResolvedValue(sent());
-  const now = jest.spyOn(Date, "now");
-  const { enqueue, attempt, rows } = harness();
-  const start = 1_800_000_000_000;
-
-  now.mockReturnValue(start);
-  await enqueue();
-  await attempt(rows()[0]._id);
-  now.mockReturnValue(start + 60_000);
-  await attempt(rows()[0]._id);
-  expect(rows()[0]).toMatchObject({ status: "sent", sent_at: start + 60_000 });
-
-  now.mockReturnValue(start + recovery.CHECKOUT_RECOVERY_WINDOW_MS + 30_000);
-  await expect(enqueue()).resolves.toEqual({
-    queued: false,
-    reason: "recently_reminded",
-  });
-  now.mockReturnValue(start + recovery.CHECKOUT_RECOVERY_WINDOW_MS + 61_000);
-  await expect(enqueue()).resolves.toEqual({ queued: true });
-});
-
-test("a reminder delayed past a day is canceled instead of sent late", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const now = jest.spyOn(Date, "now");
-  const { enqueue, attempt, rows } = harness();
-  const start = 1_800_000_000_000;
-
-  now.mockReturnValue(start);
-  await enqueue();
-  now.mockReturnValue(start + 2 * 24 * 60 * 60 * 1000);
-  await attempt(rows()[0]._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(rows()[0]).toMatchObject({ status: "canceled", error: "stale" });
-});
-
-test("an older live subscription behind a page of canceled ones still blocks the reminder", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  listSubscriptions
-    .mockResolvedValueOnce({
-      data: [{ id: "sub_canceled", status: "canceled" }],
-      has_more: true,
-    })
-    .mockResolvedValueOnce({
-      data: [{ id: "sub_live", status: "active" }],
-      has_more: false,
-    });
-  const { enqueue, attempt, rows } = harness();
-
-  await enqueue();
-  await attempt(rows()[0]._id);
-
-  expect(listSubscriptions).toHaveBeenLastCalledWith(
-    expect.objectContaining({ starting_after: "sub_canceled" }),
-  );
-  expect(fetch).not.toHaveBeenCalled();
-  expect(rows()[0]).toMatchObject({ error: "already_subscribed" });
-});
-
-test("a subscription scan that runs long is retried instead of outlasting the send lease", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const now = jest.spyOn(Date, "now");
-  let clock = 1_800_000_000_000;
-  now.mockImplementation(() => clock);
-  // Every page is slow and another page always follows.
-  listSubscriptions.mockImplementation(async () => {
-    clock += 20_000;
-    return {
-      data: [{ id: `sub_${clock}`, status: "canceled" }],
-      has_more: true,
-    };
-  });
-  const { enqueue, attempt, rows } = harness();
-
-  await enqueue();
-  await attempt(rows()[0]._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(listSubscriptions).toHaveBeenCalledTimes(2);
-  expect(rows()[0]).toMatchObject({
+function legacyRow(overrides: Record<string, unknown> = {}) {
+  return {
+    user_id: "user_1",
+    stripe_checkout_session_id: "cs_old",
+    stripe_customer_id: "cus_1",
+    requested_plan: "pro-monthly-plan",
+    app_url: "https://hackerai.co",
+    unsubscribe_token: "a".repeat(64),
     status: "pending",
-    error: "stripe_lookup_slow",
-  });
-});
+    attempts: 0,
+    created_at: Date.now(),
+    updated_at: Date.now(),
+    ...overrides,
+  };
+}
 
-test("a send that would start after the lease could expire is retried instead", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const now = jest.spyOn(Date, "now");
-  let clock = 1_800_000_000_000;
-  now.mockImplementation(() => clock);
-  // One final page that stays connected but answers after 100 seconds.
-  listSubscriptions.mockImplementation(async () => {
-    clock += 100_000;
-    return { data: [{ id: "sub_old", status: "canceled" }], has_more: false };
-  });
-  const { enqueue, attempt, rows } = harness();
+test.each([undefined, "opt_in"])(
+  "an expiry with consent %s never schedules a reminder, even on redelivery",
+  async (promotionsConsent) => {
+    const { ctx, enqueue, rows } = harness();
+    for (let i = 0; i < 2; i++)
+      await expect(
+        enqueue({ sessionId: "cs_old", promotionsConsent }),
+      ).resolves.toMatchObject({ queued: false });
+    expect(rows()).toHaveLength(0);
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  },
+);
 
-  await enqueue();
-  await attempt(rows()[0]._id);
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(rows()[0]).toMatchObject({ status: "pending", error: "lookup_slow" });
-});
-
-test("a billing hold, an unsubscribe during the lookups, or account deletion stops the reminder", async () => {
-  const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-  const { ctx, run, enqueue, attempt, rows } = harness();
-
-  // A non-fraud dispute holds billing without blocking chat access.
-  await ctx.db.insert("user_suspensions", {
-    user_id: "user_hold",
-    status: "active",
-    category: "dispute_billing_hold",
-  });
-  await enqueue({ userId: "user_hold" });
-  await attempt(rows()[0]._id);
-
-  // The user unsubscribes from an older reminder while WorkOS is answering.
-  await enqueue({ userId: "user_racing" });
-  getUser.mockImplementationOnce(async (id: string) => {
-    await run("unsubscribe", {
-      serviceKey,
-      token: rows()[1].unsubscribe_token,
-    });
-    return { id, email: recipient, emailVerified: true };
-  });
-  await attempt(rows()[1]._id);
-
-  await ctx.db.insert("user_deletion_fences", {
-    user_id: "user_deleted",
-    started_at: 1,
-  });
-  await expect(enqueue({ userId: "user_deleted" })).resolves.toEqual({
-    queued: false,
-    reason: "account_deleted",
-  });
-
-  expect(fetch).not.toHaveBeenCalled();
-  expect(rows().map((row) => row.error)).toEqual([
-    "account_suspended",
-    "unsubscribed",
-  ]);
-});
-
-test("turning the experiment off stops a reminder already waiting to retry", async () => {
-  const fetch = jest
-    .spyOn(globalThis, "fetch")
-    .mockResolvedValue(
-      Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+test.each([{}, { attempts: 1, variant: "test" }])(
+  "cancels a legacy expiry job %j before any lookup or delivery",
+  async (overrides) => {
+    const { ctx, attempt, rows } = harness();
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    const id = await ctx.db.insert(
+      "checkout_recovery_emails",
+      legacyRow(overrides),
     );
-  const { enqueue, attempt, rows } = harness();
+    await attempt(id);
+    await attempt(id);
+    expect(rows()[0]).toMatchObject({
+      status: "canceled",
+      error: "checkout_expired",
+    });
+    expect(retrieveCustomer).not.toHaveBeenCalled();
+    expect(flagResult).not.toHaveBeenCalled();
+    expect(capture).not.toHaveBeenCalled();
+    expect(fetch).not.toHaveBeenCalled();
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+  },
+);
 
-  await enqueue({ userId: "user_flag_off" });
-  await attempt(rows()[0]._id);
-  expect(rows()[0]).toMatchObject({ status: "pending", variant: "test" });
-
-  flagResult.mockResolvedValue({ enabled: false });
-  await attempt(rows()[0]._id);
-  flagResult.mockResolvedValue({ enabled: true, variant: "test" });
-  await enqueue({ userId: "user_unconfigured_retry" });
-  await attempt(rows()[1]._id);
-  expect(rows()[1]).toMatchObject({ status: "pending", variant: "test" });
-  delete process.env.POSTHOG_PROJECT_API_KEY;
-  await attempt(rows()[1]._id);
-
-  expect(fetch).toHaveBeenCalledTimes(2); // only the two throttled first sends
-  expect(rows().map((row) => [row.status, row.error])).toEqual([
-    ["canceled", "experiment_off"],
-    ["canceled", "experiment_not_configured"],
-  ]);
+test("an in-flight legacy receipt cannot schedule another attempt", async () => {
+  const { ctx, run, rows } = harness();
+  const recoveryId = await ctx.db.insert(
+    "checkout_recovery_emails",
+    legacyRow({ status: "sending", attempts: 1 }),
+  );
+  await run("finish", {
+    recoveryId,
+    attempt: 1,
+    status: "retry",
+    variant: "test",
+    error: "http_429",
+  });
+  expect(rows()[0]).toMatchObject({ status: "failed", variant: "test" });
+  expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
 });
 
 describe("early reminder after a verification failure on an open checkout", () => {
@@ -664,7 +235,7 @@ describe("early reminder after a verification failure on an open checkout", () =
         earlyAuth: { failedAt, attempt: attemptDigest },
         ...overrides,
       });
-    // The ordinary expiry (or open-session decline) enqueue for the session.
+    // The expiry webhook and open-session declines share this payload.
     const expiry = (overrides: Record<string, unknown> = {}) =>
       h.enqueue({
         sessionId: "cs_open",
@@ -680,12 +251,8 @@ describe("early reminder after a verification failure on an open checkout", () =
 
   test("is sent once at seven minutes with the approved copy and its own telemetry", async () => {
     const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-    // Neither the pricing-dialog holdout nor turning off the expiry reminder
-    // may veto a permitted email.
-    flags({
-      "checkout-auth-recovery": { enabled: true, variant: "control" },
-      "checkout-recovery-email": { enabled: false },
-    });
+    // Pricing-dialog assignment is independent.
+    flags({ "checkout-auth-recovery": { enabled: true, variant: "control" } });
     const { ctx, now, early, attempt, rows } = earlyHarness();
 
     await expect(early()).resolves.toEqual({ queued: true });
@@ -747,7 +314,7 @@ describe("early reminder after a verification failure on an open checkout", () =
       const fetch = jest
         .spyOn(globalThis, "fetch")
         .mockImplementation(async () => response());
-      const { now, early, expiry, enqueue, attempt, rows } = earlyHarness();
+      const { now, early, expiry, attempt, rows } = earlyHarness();
       await early();
       now.mockReturnValue(failedAt + minutes(7));
       await attempt(rows()[0]._id);
@@ -761,10 +328,15 @@ describe("early reminder after a verification failure on an open checkout", () =
       now.mockReturnValue(failedAt + 24 * 60 * 60 * 1000);
       await expect(expiry()).resolves.toEqual({
         queued: false,
-        reason: "duplicate_session",
+        reason: "checkout_expired",
       });
       // The account cooldown covers the user's other checkouts.
-      await expect(enqueue({ sessionId: "cs_other" })).resolves.toEqual({
+      await expect(
+        early({
+          sessionId: "cs_other",
+          earlyAuth: { failedAt: Date.now(), attempt: attemptDigest },
+        }),
+      ).resolves.toEqual({
         queued: false,
         reason: "recently_reminded",
       });
@@ -778,7 +350,12 @@ describe("early reminder after a verification failure on an open checkout", () =
       });
 
       now.mockReturnValue(failedAt + 60 * 24 * 60 * 60 * 1000);
-      await expect(enqueue({ sessionId: "cs_much_later" })).resolves.toEqual({
+      await expect(
+        early({
+          sessionId: "cs_much_later",
+          earlyAuth: { failedAt: Date.now(), attempt: attemptDigest },
+        }),
+      ).resolves.toEqual({
         queued: false,
         reason: "consent_declined",
       });
@@ -786,7 +363,7 @@ describe("early reminder after a verification failure on an open checkout", () =
     },
   );
 
-  test("one that sent nothing leaves the ordinary expiry reminder for that session", async () => {
+  test("an immediate holdout gets no fallback on expiry", async () => {
     const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
     flags({
       "checkout-auth-immediate": { enabled: true, variant: "control" },
@@ -800,25 +377,17 @@ describe("early reminder after a verification failure on an open checkout", () =
       error: "immediate_control",
     });
 
-    findCheckoutAuthRecovery.mockResolvedValue(null);
     now.mockReturnValue(failedAt + 24 * 60 * 60 * 1000);
-    await expect(expiry()).resolves.toEqual({ queued: true });
-    await attempt(rows()[1]._id);
-
-    expect(rows()[1]).toMatchObject({ status: "sent", variant: "test" });
-    expect(rows()[1].early_auth).toBeUndefined();
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(fetch.mock.calls[0][1]!.body as string).html).toContain(
-      "utm_campaign=checkout_recovery#pricing",
-    );
-    expect(exposures()).toHaveLength(1);
+    await expect(expiry()).resolves.toMatchObject({ queued: false });
+    expect(rows()).toHaveLength(1);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(exposures()).toHaveLength(0);
     expect(events("checkout_recovery_email_outcome")).toEqual([
       expect.objectContaining({
         error: "immediate_control",
         reminder_timing: "immediate",
         checkout_auth_immediate_variant: "control",
       }),
-      expect.objectContaining({ outcome: "sent", reminder_timing: "expired" }),
     ]);
   });
 
@@ -828,7 +397,7 @@ describe("early reminder after a verification failure on an open checkout", () =
     await early();
     await expect(expiry({ promotionsConsent: "opt_out" })).resolves.toEqual({
       queued: false,
-      reason: "consent_declined",
+      reason: "duplicate_session",
     });
     expect(rows()[0]).toMatchObject({
       status: "canceled",
@@ -842,7 +411,8 @@ describe("early reminder after a verification failure on an open checkout", () =
     await early({ userId: "user_2", sessionId: "cs_short" });
     await expect(
       expiry({ userId: "user_2", sessionId: "cs_short" }),
-    ).resolves.toEqual({ queued: true });
+    ).resolves.toEqual({ queued: false, reason: "checkout_expired" });
+    expect(rows()).toHaveLength(2);
     expect(
       rows().find((row) => row.user_id === "user_2" && row.early_auth),
     ).toMatchObject({ status: "canceled", error: "checkout_expired" });
@@ -878,41 +448,225 @@ describe("early reminder after a verification failure on an open checkout", () =
       "early_stale",
     ],
   ])("is rejected without a row for %s", async (_case, overrides, reason) => {
-    const { ctx, early, expiry, rows } = earlyHarness();
+    const { ctx, early, rows } = earlyHarness();
     await expect(early(overrides)).resolves.toEqual({
       queued: false,
       reason,
     });
     expect(rows()).toHaveLength(0);
     expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
-    // The session's ordinary expiry reminder is unaffected.
-    await expect(expiry()).resolves.toEqual({ queued: true });
   });
 
-  test.each([
-    ["held out", { enabled: true, variant: "control" }],
-    ["unavailable", undefined],
-  ])("is sent while the expiry reminder is %s", async (_case, result) => {
-    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-    flags({ "checkout-recovery-email": result });
-    const { now, early, attempt, rows } = earlyHarness();
-    await early();
-    now.mockReturnValue(failedAt + minutes(7));
-    await attempt(rows()[0]._id);
-    expect(rows()[0]).toMatchObject({ status: "sent" });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(exposures()).toHaveLength(0);
+  test("a decline survives disabled mail, duplicate webhooks and the account cooldown", async () => {
+    const { early, expiry, ctx, rows, now } = earlyHarness();
+    delete process.env.CLOUDFLARE_EMAIL_API_TOKEN;
+    await expect(early()).resolves.toMatchObject({
+      queued: false,
+      reason: "not_configured",
+    });
+    const decline = { sessionId: "cs_decline", promotionsConsent: "opt_out" };
+    await expiry(decline);
+    await expiry(decline);
+    expect(rows()).toHaveLength(1);
+    expect(rows()[0]).toMatchObject({
+      status: "canceled",
+      promotions_consent: "opt_out",
+    });
+    process.env.CLOUDFLARE_EMAIL_API_TOKEN = "synthetic-token";
+    now.mockReturnValue(failedAt + 4 * recovery.CHECKOUT_RECOVERY_WINDOW_MS);
+    const earlyAuth = { failedAt: Date.now(), attempt: attemptDigest };
+    await expect(early({ customerId: "cus_new", earlyAuth })).resolves.toEqual({
+      queued: false,
+      reason: "consent_declined",
+    });
+    expect(ctx.scheduler.runAfter).not.toHaveBeenCalled();
+    await expect(
+      early({ userId: "user_2", sessionId: "cs_other", earlyAuth }),
+    ).resolves.toEqual({ queued: true });
   });
 
-  test("an account reminded recently gets no early reminder", async () => {
-    jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
-    findCheckoutAuthRecovery.mockResolvedValue(null);
-    const { early, enqueue, attempt, rows } = earlyHarness();
-    await enqueue({ sessionId: "cs_old" });
-    await attempt(rows()[0]._id);
+  test("old unsubscribe links still cancel queued mail and block later checkouts", async () => {
+    const { ctx, early, run, attempt, rows } = earlyHarness();
+    const old = Date.now() - 2 * recovery.CHECKOUT_RECOVERY_WINDOW_MS;
+    const row = legacyRow({
+      status: "sent",
+      created_at: old,
+      updated_at: old,
+      sent_at: old,
+    });
+    await ctx.db.insert("checkout_recovery_emails", row);
+    await expect(early()).resolves.toEqual({ queued: true });
+    await expect(
+      run("unsubscribe", { serviceKey, token: row.unsubscribe_token }),
+    ).resolves.toEqual({ unsubscribed: true });
+    await attempt(rows()[1]._id);
+    expect(rows()[1]).toMatchObject({
+      status: "canceled",
+      error: "unsubscribed",
+    });
+    await expect(early({ sessionId: "cs_other" })).resolves.toEqual({
+      queued: false,
+      reason: "unsubscribed",
+    });
+    expect(retrieveCustomer).not.toHaveBeenCalled();
+  });
+
+  test("a historical send holds the cooldown from delivery, not enqueue", async () => {
+    const { ctx, early, now } = earlyHarness();
+    const sentAt = Date.now() - recovery.CHECKOUT_RECOVERY_WINDOW_MS;
+    await ctx.db.insert(
+      "checkout_recovery_emails",
+      legacyRow({
+        status: "sent",
+        sent_at: sentAt,
+        updated_at: sentAt,
+        created_at: sentAt - minutes(30),
+      }),
+    );
     await expect(early()).resolves.toEqual({
       queued: false,
       reason: "recently_reminded",
+    });
+    now.mockReturnValue(Date.now() + 1);
+    await expect(early({ sessionId: "cs_later" })).resolves.toEqual({
+      queued: true,
+    });
+  });
+
+  test("a delayed event cannot recreate records for a deleted account", async () => {
+    const { ctx, early, expiry, rows } = earlyHarness();
+    await ctx.db.insert("user_deletion_fences", {
+      user_id: "user_1",
+      started_at: 1,
+    });
+    await expect(early()).resolves.toMatchObject({ reason: "account_deleted" });
+    await expect(
+      expiry({ promotionsConsent: "opt_out" }),
+    ).resolves.toMatchObject({ reason: "account_deleted" });
+    expect(rows()).toHaveLength(0);
+  });
+
+  test("a throttled send recovers once despite repeated webhooks", async () => {
+    const fetch = jest
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+      )
+      .mockResolvedValueOnce(sent());
+    const { early, now, attempt, rows } = earlyHarness();
+    await early();
+    await expect(early()).resolves.toEqual({
+      queued: false,
+      reason: "duplicate_session",
+    });
+    now.mockReturnValue(failedAt + minutes(7));
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({ status: "pending", attempts: 1 });
+    now.mockReturnValue(failedAt + minutes(8));
+    await attempt(rows()[0]._id);
+    await attempt(rows()[0]._id);
+    expect(rows()[0]).toMatchObject({ status: "sent", attempts: 2 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  test.each(["first attempt", "retry"])(
+    "a decline on another checkout stops the queued %s before assignment",
+    async (stage) => {
+      const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+      const { early, enqueue, attempt, rows, now } = earlyHarness();
+      await early();
+      now.mockReturnValue(failedAt + minutes(7));
+      const reminder = rows()[0];
+      if (stage === "retry") {
+        fetch.mockResolvedValueOnce(
+          Response.json({ errors: [{ code: 10001 }] }, { status: 429 }),
+        );
+        await attempt(reminder._id);
+        expect(reminder).toMatchObject({ status: "pending", attempts: 1 });
+      }
+      await enqueue({ promotionsConsent: "opt_out" });
+      await attempt(reminder._id);
+
+      const previousAttempts = stage === "retry" ? 1 : 0;
+      expect(reminder).toMatchObject({
+        status: "canceled",
+        error: "consent_declined",
+        attempts: previousAttempts,
+      });
+      expect(fetch).toHaveBeenCalledTimes(previousAttempts);
+      expect(flagResult).toHaveBeenCalledTimes(previousAttempts);
+    },
+  );
+
+  test("an older live subscription behind a page of canceled ones still blocks the reminder", async () => {
+    const { early, attempt, rows, now } = earlyHarness();
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+    now.mockReturnValue(failedAt + minutes(7));
+    listSubscriptions
+      .mockResolvedValueOnce({
+        data: [{ id: "sub_canceled", status: "canceled" }],
+        has_more: true,
+      })
+      .mockResolvedValueOnce({
+        data: [{ id: "sub_live", status: "active" }],
+        has_more: false,
+      });
+
+    await early();
+    await attempt(rows()[0]._id);
+
+    expect(listSubscriptions).toHaveBeenLastCalledWith(
+      expect.objectContaining({ starting_after: "sub_canceled" }),
+    );
+    expect(fetch).not.toHaveBeenCalled();
+    expect(rows()[0]).toMatchObject({ error: "already_subscribed" });
+  });
+
+  test("a subscription scan that runs long is retried instead of outlasting the send lease", async () => {
+    const { early, attempt, rows, now } = earlyHarness();
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+
+    let clock = 1_800_000_000_000;
+    now.mockImplementation(() => clock);
+    // Every page is slow and another page always follows.
+    listSubscriptions.mockImplementation(async () => {
+      clock += 20_000;
+      return {
+        data: [{ id: `sub_${clock}`, status: "canceled" }],
+        has_more: true,
+      };
+    });
+
+    await early();
+    await attempt(rows()[0]._id);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(listSubscriptions).toHaveBeenCalledTimes(2);
+    expect(rows()[0]).toMatchObject({
+      status: "pending",
+      error: "stripe_lookup_slow",
+    });
+  });
+
+  test("a send that would start after the lease could expire is retried instead", async () => {
+    const { early, attempt, rows, now } = earlyHarness();
+    const fetch = jest.spyOn(globalThis, "fetch").mockResolvedValue(sent());
+
+    let clock = 1_800_000_000_000;
+    now.mockImplementation(() => clock);
+    // One final page that stays connected but answers after 100 seconds.
+    listSubscriptions.mockImplementation(async () => {
+      clock += 100_000;
+      return { data: [{ id: "sub_old", status: "canceled" }], has_more: false };
+    });
+
+    await early();
+    await attempt(rows()[0]._id);
+
+    expect(fetch).not.toHaveBeenCalled();
+    expect(rows()[0]).toMatchObject({
+      status: "pending",
+      error: "lookup_slow",
     });
   });
 

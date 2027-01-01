@@ -128,6 +128,16 @@ export const reviewMessages = query({
     ),
     truncated: v.boolean(),
     recoveredCount: v.optional(v.number()),
+    /** What the read left out; see ReviewReadContext. */
+    context: v.optional(
+      v.union(
+        v.literal("complete"),
+        v.literal("assistant_only"),
+        v.literal("user_clipped"),
+        v.literal("user_omitted"),
+        v.literal("incomplete_read"),
+      ),
+    ),
   }),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -138,6 +148,7 @@ export const reviewMessages = query({
       from: args.paidAt - NEW_PAYER_FREE_USE_WINDOW_MS,
       to: args.paidAt + NEW_PAYER_SCORE_DELAY_MS,
       keep: "oldest",
+      includeContext: true,
       ...REVIEW_READS[args.read ?? "review"],
     });
   },
