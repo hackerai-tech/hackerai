@@ -27,6 +27,7 @@ import {
   isThisMonth,
 } from "date-fns";
 import { useGlobalStateActions } from "../contexts/GlobalState";
+import { isTauriEnvironment } from "../hooks/useTauri";
 import {
   recordDesktopAction,
   useDesktopWorkflow,
@@ -82,6 +83,8 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
 }) => {
   const { user } = useAuth();
   const { enabled } = useDesktopWorkflow();
+  // The web app always has keyboard results. Desktop gets them with its workflow.
+  const keyboard = enabled || !isTauriEnvironment();
   const resultsId = React.useId();
   const [activeIndex, setActiveIndex] = useState(0);
   const router = useRouter();
@@ -144,11 +147,11 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
         }));
   // Match the visual order, including the date groups in the empty-query state.
   const recent =
-    enabled && !trimmedDebouncedQuery
+    keyboard && !trimmedDebouncedQuery
       ? groups.flatMap((group) => group.chats)
       : [];
   const count =
-    !enabled || searchQuery.trim() !== trimmedDebouncedQuery || isSearching
+    !keyboard || searchQuery.trim() !== trimmedDebouncedQuery || isSearching
       ? 0
       : trimmedDebouncedQuery
         ? allResults.length
@@ -156,7 +159,7 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
   const selected = count ? Math.min(activeIndex, count - 1) : -1;
   const optionId = (index: number) => resultsId + "-option-" + index;
   const optionProps = (index: number) =>
-    enabled
+    keyboard
       ? {
           id: optionId(index),
           role: "option",
@@ -430,6 +433,8 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
       return;
     if (event.key === "Enter") {
       event.preventDefault();
+      // The press that opened search must not also open the first task.
+      if (event.repeat) return;
       if (trimmedDebouncedQuery) openResult(allResults[selected]);
       else handleChatClick(recent[selected].id, recent[selected].title);
     } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -523,13 +528,13 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
               <Input
                 placeholder="Search messages..."
                 aria-label="Search messages"
-                role={enabled ? "combobox" : undefined}
-                aria-controls={enabled ? resultsId : undefined}
-                aria-expanded={enabled ? true : undefined}
+                role={keyboard ? "combobox" : undefined}
+                aria-controls={keyboard ? resultsId : undefined}
+                aria-expanded={keyboard ? true : undefined}
                 aria-activedescendant={
                   selected >= 0 ? optionId(selected) : undefined
                 }
-                onKeyDown={enabled ? onSearchKey : undefined}
+                onKeyDown={keyboard ? onSearchKey : undefined}
                 value={searchQuery}
                 maxLength={MAX_MESSAGE_SEARCH_QUERY_LENGTH}
                 onChange={(e) => {
@@ -557,8 +562,8 @@ export const MessageSearchDialog: React.FC<MessageSearchDialogProps> = ({
         <div className="flex-1 overflow-hidden">
           <div
             id={resultsId}
-            role={enabled ? "listbox" : undefined}
-            aria-label={enabled ? "Tasks" : undefined}
+            role={keyboard ? "listbox" : undefined}
+            aria-label={keyboard ? "Tasks" : undefined}
             className="h-full overflow-y-auto"
           >
             {!trimmedDebouncedQuery ? (
