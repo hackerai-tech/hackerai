@@ -245,6 +245,15 @@ describe("automatic continuation after a recovery leg", () => {
     ["a goal decides what runs next", { activeGoal: {} }],
     ["the budget ended the run", { budgetTerminal: () => true }],
     [
+      "the time limit was reached along with the context limit",
+      {
+        state: {
+          stoppedDueToElapsedTimeout: true,
+          stoppedDueToTokenExhaustion: true,
+        },
+      },
+    ],
+    [
       "the computer was lost",
       { manualResumeFinishReason: () => "local-connection-lost" },
     ],

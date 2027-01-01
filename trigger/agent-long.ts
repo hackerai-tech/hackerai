@@ -5355,6 +5355,7 @@ export const agentLongTask = task({
               if (
                 !activeGoal &&
                 !budgetTerminal() &&
+                !state.stoppedDueToElapsedTimeout &&
                 autoContinueStopSource &&
                 !isAutomaticContinuation
               ) {
