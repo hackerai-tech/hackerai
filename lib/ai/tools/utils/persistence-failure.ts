@@ -3,6 +3,8 @@ import {
   isDesktopStopUnconfirmed,
   LOCAL_FILE_DISPATCH_WAITS,
   type LocalFileDispatchWait,
+  LOCAL_FILE_PUBLISH_UNCERTAINTIES,
+  type LocalFilePublishUncertainty,
   LocalFileRequestError,
   NativePathResolutionError,
 } from "./local-sandbox-errors";
@@ -208,17 +210,34 @@ function localFileDispatchWait(
   }
 }
 
+/** An unreadable or unknown cause is omitted without losing the wait. */
+function localFilePublishUncertainty(
+  error: LocalFileRequestError,
+): LocalFilePublishUncertainty | undefined {
+  try {
+    const cause = Object.getOwnPropertyDescriptor(
+      error,
+      "publishUncertainty",
+    )?.value;
+    return LOCAL_FILE_PUBLISH_UNCERTAINTIES.find((known) => known === cause);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Split the shared timeout category using only the relay adapter's typed fields.
  * "publication_started" means the adapter began publishing the change, not that
  * the client received or applied it. Chunked writes are wrapped, so they carry
  * no phase: one chunk's state does not describe the whole write. The wait splits
  * only request_publication_started; a readiness timeout already names its wait.
+ * The publish uncertainty splits only a publish_unacknowledged wait.
  */
 export function checkpointLocalFileTimeoutContext(error: unknown): {
   local_file_timeout_phase_v1?: `${"readiness" | "request"}_${
     "before_publication" | "publication_started"}`;
   local_file_timeout_wait_v1?: LocalFileDispatchWait;
+  local_file_publish_uncertainty_v1?: LocalFilePublishUncertainty;
 } {
   try {
     if (!(error instanceof LocalFileRequestError)) return {};
@@ -236,11 +255,16 @@ export function checkpointLocalFileTimeoutContext(error: unknown): {
     const kind = failure === "readiness_timeout" ? "readiness" : "request";
     const wait =
       started && kind === "request" ? localFileDispatchWait(error) : undefined;
+    const uncertainty =
+      wait === "publish_unacknowledged"
+        ? localFilePublishUncertainty(error)
+        : undefined;
     return {
       local_file_timeout_phase_v1: started
         ? `${kind}_publication_started`
         : `${kind}_before_publication`,
       ...(wait && { local_file_timeout_wait_v1: wait }),
+      ...(uncertainty && { local_file_publish_uncertainty_v1: uncertainty }),
     };
   } catch {
     return {}; // Optional context cannot invalidate the existing fields.

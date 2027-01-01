@@ -59,12 +59,30 @@ export const LOCAL_FILE_DISPATCH_WAITS = [
 ] as const;
 export type LocalFileDispatchWait = (typeof LOCAL_FILE_DISPATCH_WAITS)[number];
 
+/**
+ * What left a "publish_unacknowledged" change uncertain. The Server API stages
+ * are CentrifugoUncertainStage; "non_server_api" is any other code 1 error and
+ * does not name its transport. None says whether the change was delivered.
+ */
+export const LOCAL_FILE_PUBLISH_UNCERTAINTIES = [
+  "request_timeout",
+  "request_transport",
+  "http_5xx",
+  "response_timeout",
+  "response_unreadable",
+  "non_server_api",
+] as const;
+export type LocalFilePublishUncertainty =
+  (typeof LOCAL_FILE_PUBLISH_UNCERTAINTIES)[number];
+
 /** Records the local failure origin without classifying private error text. */
 export class LocalFileRequestError extends Error {
   /** A change was sent, but no reply says whether it was made. */
   changeUnconfirmed = false;
   /** Only for an unconfirmed change's "timeout"; never a decision input. */
   dispatchWait?: LocalFileDispatchWait;
+  /** Only with a "publish_unacknowledged" wait; never a decision input. */
+  publishUncertainty?: LocalFilePublishUncertainty;
 
   constructor(
     readonly failure: LocalFileRequestFailure,

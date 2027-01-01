@@ -219,6 +219,27 @@ function createDesktopSandbox(
   );
 }
 
+/** Starts saving one terminal checkpoint through the sandbox's file relay. */
+function startCheckpoint(sandbox: CentrifugoSandbox) {
+  const store = createTerminalRecordStore(sandbox, "user", "scope");
+  const saved = store.save({
+    version: 1,
+    session: "abcd1234",
+    sandboxInstance: terminalSandboxInstance(sandbox),
+    command: "PRIVATE_COMMAND",
+    pid: 1,
+    status: "running",
+    exitCode: null,
+    exitReason: null,
+    createdAt: 1,
+    updatedAt: 2,
+    output: "PRIVATE_OUTPUT",
+    outputTruncated: false,
+    artifactPaths: [],
+  });
+  return { store, saved };
+}
+
 /**
  * Helper: starts a command, then simulates publication messages from the sandbox client.
  * Returns the promise and the subscription so the caller can emit messages.
@@ -639,6 +660,81 @@ describe("CentrifugoSandbox", () => {
       await jest.advanceTimersByTimeAsync(5000);
       expect(jest.getTimerCount()).toBe(0);
     });
+
+    const unreadBody = (error: () => Error) => async () =>
+      ({
+        ok: true,
+        json: async () => {
+          throw error();
+        },
+      }) as unknown as Response;
+    const timeoutError = () =>
+      new DOMException("PRIVATE_TIMEOUT", "TimeoutError");
+    it.each<[string, () => Promise<Response>]>([
+      ["request_timeout", () => Promise.reject(timeoutError())],
+      [
+        "request_transport",
+        () => Promise.reject(new TypeError("PRIVATE fetch failed")),
+      ],
+      [
+        "http_5xx",
+        async () =>
+          ({
+            ok: false,
+            status: 503,
+            body: { cancel: async () => {} },
+          }) as unknown as Response,
+      ],
+      ["response_timeout", unreadBody(timeoutError)],
+      ["response_unreadable", unreadBody(() => new SyntaxError("PRIVATE"))],
+    ])(
+      "reports %s for a terminal checkpoint's unacknowledged publish without replaying it",
+      async (stage, publish) => {
+        const otherCalls = global.fetch;
+        global.fetch = jest.fn((url: string | URL | Request) =>
+          String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+        ) as typeof fetch;
+        const sandbox = createSandbox({
+          isDesktop: true,
+          capabilities: {
+            commands: true,
+            files: true,
+            operationChannels: true,
+          },
+        });
+        const { store, saved } = startCheckpoint(sandbox);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(6000);
+        // The uncertain publish keeps the original request waiting.
+        expect(reply.unsubscribe).not.toHaveBeenCalled();
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(119_000);
+        await expect(saved).resolves.toBeNull();
+        expect(publishCalls()).toHaveLength(1);
+        expect(reply.publish).not.toHaveBeenCalled();
+        expect(mockClients).toHaveLength(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        store.reportCheckpointIssue({
+          terminalSessionId: "abcd1234",
+          sessionKind: "pty",
+          reason: "save_unacknowledged",
+        });
+        const warnings = guardLog.mock.calls.filter(
+          ([event]) => event === "terminal_record_checkpoint_unconfirmed",
+        );
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0][1]).toMatchObject({
+          failure_category: "timeout",
+          local_file_timeout_phase_v1: "request_publication_started",
+          local_file_timeout_wait_v1: "publish_unacknowledged",
+          local_file_publish_uncertainty_v1: stage,
+        });
+        expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+      },
+    );
   });
 
   describe("a readiness reply after the Desktop readiness wait timed out", () => {
@@ -9232,22 +9328,7 @@ describe("CentrifugoSandbox", () => {
           isDesktop: true,
           capabilities: { commands: true, files: true, operationChannels },
         });
-        const store = createTerminalRecordStore(sandbox, "user", "scope");
-        const saved = store.save({
-          version: 1,
-          session: "abcd1234",
-          sandboxInstance: terminalSandboxInstance(sandbox),
-          command: "PRIVATE_COMMAND",
-          pid: 1,
-          status: "running",
-          exitCode: null,
-          exitReason: null,
-          createdAt: 1,
-          updatedAt: 2,
-          output: "PRIVATE_OUTPUT",
-          outputTruncated: false,
-          artifactPaths: [],
-        });
+        const { store, saved } = startCheckpoint(sandbox);
         await jest.advanceTimersByTimeAsync(0);
         const reply = mockSubscriptions[0];
         const control = new MockSubscription();
@@ -9287,6 +9368,9 @@ describe("CentrifugoSandbox", () => {
           local_file_timeout_phase_v1: `${kind}_publication_started`,
         });
         expect(warnings[0][1].local_file_timeout_wait_v1).toBe(wait);
+        expect(warnings[0][1].local_file_publish_uncertainty_v1).toBe(
+          wait === "publish_unacknowledged" ? "non_server_api" : undefined,
+        );
         expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
       },
     );

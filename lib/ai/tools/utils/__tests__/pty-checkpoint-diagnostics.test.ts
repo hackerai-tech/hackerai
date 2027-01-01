@@ -799,6 +799,50 @@ describe("unconfirmed terminal checkpoint diagnostics", () => {
     expect(getter).not.toHaveBeenCalled();
   });
 
+  it("omits an inapplicable or unreadable publish uncertainty but keeps the wait", async () => {
+    const unacknowledged = (
+      publishUncertainty?: unknown,
+      dispatchWait = "publish_unacknowledged",
+    ) =>
+      Object.assign(localFileError("timeout", true), {
+        dispatchWait,
+        ...(publishUncertainty === undefined ? {} : { publishUncertainty }),
+      });
+    const getter = jest.fn(() => "http_5xx");
+    const accessor = Object.defineProperty(
+      unacknowledged(),
+      "publishUncertainty",
+      { get: getter },
+    );
+    const throwing = new Proxy(unacknowledged("http_5xx"), {
+      getOwnPropertyDescriptor(target, property) {
+        if (property === "publishUncertainty") throw new Error("PRIVATE_TRAP");
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    for (const [error, wait] of [
+      [unacknowledged(), "publish_unacknowledged"],
+      [unacknowledged("PRIVATE_STAGE"), "publish_unacknowledged"],
+      [accessor, "publish_unacknowledged"],
+      [throwing, "publish_unacknowledged"],
+      [unacknowledged("http_5xx", "result_after_ready"), "result_after_ready"],
+    ] as const) {
+      info.mockClear();
+      const { store } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(info).toHaveBeenCalledTimes(1);
+      const fields = info.mock.calls[0][1];
+      expect(fields).toMatchObject({
+        local_file_timeout_phase_v1: "request_publication_started",
+        local_file_timeout_wait_v1: wait,
+      });
+      expect(fields).not.toHaveProperty("local_file_publish_uncertainty_v1");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
   it("keeps the existing timeout fields when the publication marker is unreadable", async () => {
     const getter = jest.fn(() => true);
     const accessor = Object.defineProperty(
