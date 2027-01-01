@@ -14,7 +14,10 @@ import {
   findingCheckResultFields,
   findingCheckStatusValidator,
 } from "./findingIndependentCheckValidators";
-import { resolveFindingCheckOutcome } from "../lib/ai/subagents/finding-check-outcome";
+import {
+  resolveFindingCheckOutcome,
+  type FindingCheckOutcome,
+} from "../lib/ai/subagents/finding-check-outcome";
 import { decideAutomaticFindingCheck } from "../lib/ai/subagents/finding-validation-gate";
 import { findingClaimRevision } from "../lib/findings/claim-revision";
 import type { SubscriptionTier } from "../types/chat";
@@ -35,6 +38,12 @@ const latestCheck = (ctx: ReadCtx, findingId: string) =>
     .query("finding_independent_checks")
     .withIndex("by_finding_and_started", (q) => q.eq("finding_id", findingId))
     .order("desc")
+    .first();
+
+const checkOfRun = (ctx: ReadCtx, subagentId: string) =>
+  ctx.db
+    .query("finding_independent_checks")
+    .withIndex("by_subagent_id", (q) => q.eq("subagent_id", subagentId))
     .first();
 
 /**
@@ -135,18 +144,15 @@ export async function admitFindingCheck(
 /**
  * Save the result when a validator run ends, in the transaction that ends it.
  * Every terminal transition calls this, so no check stays on "checking". It
- * writes the check record only, never the finding.
+ * writes the check record only, never the finding, and returns what it saved.
  */
 export async function settleFindingCheck(
   ctx: Pick<MutationCtx, "db">,
   run: Pick<Run, "subagent_id" | "user_id" | "finding_check">,
   end: Parameters<typeof resolveFindingCheckOutcome>[0]["run"],
-): Promise<void> {
+): Promise<FindingCheckOutcome | undefined> {
   if (!run.finding_check) return;
-  const check = await ctx.db
-    .query("finding_independent_checks")
-    .withIndex("by_subagent_id", (q) => q.eq("subagent_id", run.subagent_id))
-    .first();
+  const check = await checkOfRun(ctx, run.subagent_id);
   // Missing when the finding was deleted; a finished record never changes.
   if (check?.status !== "checking") return;
   const finding = await findFinding(ctx, check.finding_id);
@@ -158,6 +164,27 @@ export async function settleFindingCheck(
       (await findingClaimRevision(finding)) === check.claim_revision,
   });
   await ctx.db.patch(check._id, { ...outcome, finished_at: Date.now() });
+  return outcome;
+}
+
+/**
+ * What the finding shows now for the check this run performed, so the parent
+ * Agent reports the same result as the page. Undefined for other runs, and once
+ * the finding is deleted.
+ */
+export async function readCheckOfRun(
+  ctx: ReadCtx,
+  run: Pick<Run, "subagent_id" | "finding_check">,
+) {
+  if (!run.finding_check) return undefined;
+  const check = await checkOfRun(ctx, run.subagent_id);
+  const finding = check && (await findFinding(ctx, check.finding_id));
+  if (!finding) return undefined;
+  return {
+    status: check.status,
+    reason: check.reason,
+    outdated: (await findingClaimRevision(finding)) !== check.claim_revision,
+  };
 }
 
 const checkViewValidator = v.object({

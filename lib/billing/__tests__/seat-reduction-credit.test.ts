@@ -116,6 +116,15 @@ describe("priceSeatReduction", () => {
     expect(oneAtATime).toBeCloseTo(5 * together.withheldShare);
   });
 
+  it("gives up a listed full seat, so no one can take it afterwards", () => {
+    const { withheldShare, givenUp } = reduce(3, {
+      vacantSeats: 2,
+      usedSeats: left(1, 0),
+    });
+    expect(withheldShare).toBe(0);
+    expect(givenUp.map(({ id }) => id)).toEqual(["seat_1"]);
+  });
+
   it("gives up the least used seats while others stay vacant", () => {
     const { withheldShare, givenUp } = reduce(3, {
       seatsRemoved: 2,

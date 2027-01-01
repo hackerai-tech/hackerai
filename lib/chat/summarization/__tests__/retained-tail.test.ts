@@ -4,6 +4,7 @@ import {
   projectMessagesToTokenBudget,
   selectRetainedTailForSummarization,
 } from "../retained-tail";
+import { removeDuplicateToolParts } from "@/lib/chat/chat-processor";
 import { countMessagesTokens, safeCountTokens } from "@/lib/token-utils";
 import {
   createAgentSteerPart,
@@ -624,6 +625,63 @@ describe("retained tail selection", () => {
       max_tool_calls_per_assistant: 1,
       unmatched_tool_call_count: 0,
       unmatched_tool_result_count: 0,
+    });
+  });
+
+  it("keeps original part coordinates aligned when removeDuplicateToolParts drops duplicate dynamic-tool parts", () => {
+    const rawParts: UIMessage["parts"] = [];
+    for (let i = 0; i < 45; i++) {
+      rawParts.push({
+        type: "tool-run_terminal_cmd",
+        toolCallId: `call-${i}`,
+        state: "output-available",
+        input: { command: `cmd-${i}` },
+        output: `out-${i} ` + "detail ".repeat(20),
+      } as any);
+    }
+    // Insert duplicate dynamic-tool parts before the final raw part (index 49).
+    for (let j = 0; j < 4; j++) {
+      rawParts.push({
+        type: "dynamic-tool",
+        toolName: "run_terminal_cmd",
+        toolCallId: `call-${40 + j}`,
+        state: "output-available",
+        input: { command: `cmd-${40 + j}` },
+        output: `dup-${j}`,
+      } as any);
+    }
+    rawParts.push({ type: "text", text: "final conclusion" });
+    expect(rawParts).toHaveLength(50);
+
+    const rawMessage: UIMessage = {
+      id: "msg-dup",
+      role: "assistant",
+      parts: rawParts,
+    };
+    const reloaded = projectRetainedTailFromMessages(
+      [rawMessage],
+      {
+        start_message_id: "msg-dup",
+        start_part_index: 4,
+        budget_tokens: 100_000,
+        retained_tokens: 1_000,
+        retained_message_count: 1,
+        retained_part_count: 46,
+        projected_part_count: 0,
+        strategy: "token_budgeted_tail_v1",
+      },
+      { budgetTokens: 100_000, preserveStepStarts: true },
+    );
+    const deduped = removeDuplicateToolParts(reloaded);
+    expect(deduped[0].parts).toHaveLength(42);
+
+    const nextSelection = selectRetainedTailForSummarization(deduped, {
+      budgetTokens: 20,
+      preserveStepStarts: true,
+    });
+    expect(nextSelection.retainedTail).toMatchObject({
+      start_message_id: "msg-dup",
+      start_part_index: 49,
     });
   });
 });

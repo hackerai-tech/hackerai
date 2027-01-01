@@ -22,6 +22,7 @@ import type {
   AgentAutoReviewConversationContext,
 } from "@/lib/chat/agent-auto-review";
 import type { SubagentBillingPolicy } from "@/lib/ai/subagents/billing";
+import type { FindingCheckView } from "@/lib/findings/independent-check";
 
 const serviceKey = process.env.CONVEX_SERVICE_ROLE_KEY!;
 
@@ -474,6 +475,11 @@ export const resumeSubagentForParent = async (args: {
 
 export type ParentSubagentState = {
   terminal: (PersistedSubagent & { title?: string }) | null;
+  /** The saved state of the finding check the terminal run performed. */
+  findingCheck?: Pick<
+    FindingCheckView,
+    "status" | "reason" | "outdated"
+  > | null;
   active: Array<PersistedSubagent & { title?: string }>;
   unmatchedTargetAgentIds: string[];
   pendingDeliveryCount: number;

@@ -478,6 +478,27 @@ describe("injectNotesIntoMessages", () => {
     const text = (result[0].parts[0] as { text: string }).text;
     expect(text).toContain("Preloaded");
   });
+
+  it("tells an Agent that can look notes up when loading them failed", async () => {
+    // The real lookup reports a failure only when asked to; otherwise it
+    // returns [], which reads as having no saved notes.
+    mockGetNotes.mockImplementation(async ({ throwOnError }) => {
+      if (throwOnError) throw new Error("unavailable");
+      return [];
+    });
+
+    const [message] = await injectNotesIntoMessages([userMessage], {
+      userId: "user-1",
+      subscription: "pro",
+      shouldIncludeNotes: true,
+      hasNotesTools: true,
+    });
+
+    const { text } = message.parts[0] as { text: string };
+    expect(text).toMatch(/^hello\n/);
+    expect(text).toContain("could not be loaded");
+    expect(text).toContain("list_notes");
+  });
 });
 
 // ── Lookup failure warnings ─────────────────────────────────────────────────

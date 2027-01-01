@@ -538,6 +538,90 @@ describe("saving the result", () => {
   });
 });
 
+describe("telling the parent Agent about a finished check", () => {
+  const claim = (ctx: any) =>
+    (subagents.claimNextTerminalForParentBackend as any).handler(ctx, {
+      serviceKey: "k",
+      userId: "user-1",
+      chatId: "chat-1",
+      parentTriggerRunId: "run-1",
+      deliveryClaimId: "claim-1",
+    });
+
+  it.each<
+    [
+      string,
+      {
+        submitted?: Record<string, unknown>;
+        edited?: "during the check" | "after the check";
+      },
+      { status: string; reason?: string; outdated: boolean },
+      string | undefined,
+    ]
+  >([
+    [
+      "refuted",
+      { submitted: { verdict: "rejected" } },
+      { status: "refuted", outdated: false },
+      "rejected",
+    ],
+    [
+      "confirmed for a claim that was edited meanwhile",
+      { edited: "during the check" },
+      { status: "inconclusive", reason: "finding_changed", outdated: true },
+      "inconclusive",
+    ],
+    [
+      "confirmed on evidence that is not a saved file",
+      { submitted: { evidence_refs: ["https://f1.example.test/invoices/2"] } },
+      {
+        status: "inconclusive",
+        reason: "evidence_unverified",
+        outdated: false,
+      },
+      "inconclusive",
+    ],
+    [
+      "confirmed without the steps a verdict needs",
+      { submitted: { reproduction_steps: [] } },
+      { status: "not_checked", reason: "result_unreadable", outdated: false },
+      undefined,
+    ],
+    [
+      "confirmed, then the finding was edited",
+      { edited: "after the check" },
+      { status: "confirmed", outdated: true },
+      "confirmed",
+    ],
+  ])(
+    "gives it the result on the finding, not the one submitted: %s",
+    async (_name, { submitted, edited }, shown, runVerdict) => {
+      const tables = seed(finding("f1"));
+      const ctx = createCtx(tables);
+      const { subagentId } = await reserve(ctx, "f1", {
+        name: "Independent check",
+      });
+      if (edited === "during the check")
+        tables.findings[0].evidence = "New capture";
+      const structuredResult = verdict(submitted);
+      await finish(ctx, subagentId, {
+        verdict: structuredResult.verdict,
+        structuredResult,
+      });
+      if (edited === "after the check")
+        tables.findings[0].evidence = "New capture";
+
+      const { terminal, findingCheck } = await claim(ctx);
+
+      expect(terminal.subagent_id).toBe(subagentId);
+      expect(findingCheck).toEqual(shown);
+      await expect(latest(ctx)).resolves.toMatchObject(shown);
+      // The list of helpers in the chat reads the verdict of the run.
+      expect(tables.subagent_runs[0].verdict).toBe(runVerdict);
+    },
+  );
+});
+
 describe("reading and deleting checks", () => {
   it.each([
     ["title", "Invoice IDOR in exports"],

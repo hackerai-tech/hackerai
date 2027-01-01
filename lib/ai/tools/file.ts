@@ -33,6 +33,7 @@ import {
   validateImageBytes,
 } from "@/lib/utils/image-validation";
 import { validateDownloadUrl } from "./utils/path-validation";
+import { createPureFileModelOutput } from "./prompt-serialization";
 import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
 import { LocalFileRequestError } from "./utils/local-sandbox-errors";
@@ -3518,7 +3519,8 @@ export const createFileWrite = (context: ToolContext) => {
       modelName: context.getCurrentModelName?.() ?? context.modelName,
     }),
     execute: (input, options) => file.execute!(input, options),
-    toModelOutput: file.toModelOutput,
+    // Writes return text only, so formatting one never needs the sandbox.
+    toModelOutput: createPureFileModelOutput,
   });
 };
 

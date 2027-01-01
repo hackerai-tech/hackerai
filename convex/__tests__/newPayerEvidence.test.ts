@@ -132,6 +132,7 @@ it("recovers the deleted request for scoring and the flagged explanation with no
   const recovered = {
     messages: [{ role: "user", text: "question" }],
     truncated: true,
+    context: "incomplete_read",
     recoveredCount: 1,
   };
   for (const args of [

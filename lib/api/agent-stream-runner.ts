@@ -221,6 +221,7 @@ import {
   boundModelMessagesForSummarization,
   compactModelMessagesForSummarization,
   estimateSummaryInputTokens,
+  isSummaryMessage,
 } from "@/lib/chat/summarization/helpers";
 import {
   buildCompactedRollingBase,
@@ -520,6 +521,13 @@ export type AgentStreamState = {
   finalMessages: UIMessage[];
   /** UI history before injected reminders/notes, kept for source-derived checkpoints. */
   sourceUiMessages?: UIMessage[];
+  /**
+   * Older messages dropped strictly by pre-summarization token truncation at
+   * history load. Merged back into the step-0 durable summarization input so
+   * early turns (e.g. Turn 1 scope/specs) are summarized rather than silently
+   * lost when a single turn pushes history past the loading budget.
+   */
+  preSummarizationDroppedMessages?: UIMessage[];
   /** Raw UI messages captured before in-memory pruning, for transcript sidecars. */
   transcriptSourceMessages?: UIMessage[];
   /** Context-window usage data; updated after summarization and each step. */
@@ -3405,6 +3413,7 @@ export async function createAgentStream(
               ctx.userId,
               compactionRunId,
               promptVariant,
+              ctx.triggerRunId,
             );
             if (promptVariant) {
               exposePreparedPrompt(ctx.userId, promptVariant, compactionRunId);
@@ -3661,11 +3670,151 @@ export async function createAgentStream(
                 inputTokens: durablePreparedInputTokens,
               };
             }
+            const preSummarizationDropped =
+              state.preSummarizationDroppedMessages;
+            const hasPreSummarizationDropped =
+              Array.isArray(preSummarizationDropped) &&
+              preSummarizationDropped.length > 0;
+            // Saved dropped attachments may only carry `fileId` (no `url`),
+            // because `preSummarizationDroppedMessages` bypasses live file
+            // preparation. Convert URL-less file parts into safe text
+            // descriptors so `convertToModelMessages` never emits an invalid
+            // file part without `data`.
+            const normalizeDroppedMessageForSummary = (
+              message: UIMessage,
+            ): UIMessage => {
+              if (!Array.isArray(message.parts)) return message;
+              let changed = false;
+              const nextParts = message.parts.map((part) => {
+                if (part?.type !== "file") return part;
+                const filePart = part as unknown as Record<string, unknown>;
+                const url = filePart.url;
+                if (typeof url === "string" && url.length > 0) return part;
+                changed = true;
+                const name =
+                  typeof filePart.filename === "string"
+                    ? filePart.filename
+                    : typeof filePart.name === "string"
+                      ? filePart.name
+                      : "attachment";
+                const mediaType =
+                  typeof filePart.mediaType === "string"
+                    ? filePart.mediaType
+                    : "";
+                return {
+                  type: "text" as const,
+                  text: `[Attached file: ${name}${mediaType ? ` (${mediaType})` : ""}]`,
+                };
+              });
+              return changed ? { ...message, parts: nextParts } : message;
+            };
+            const mergeSameIdMessage = (
+              prepared: UIMessage,
+              rawFull: UIMessage,
+            ): UIMessage => {
+              // Keep prepared attachment/document parts intact on `prepared`;
+              // prepend earlier parts dropped by retained-tail projection and
+              // restore text parts truncated with `[Earlier text shortened]`.
+              const droppedPrefixCount = Math.max(
+                0,
+                rawFull.parts.length - prepared.parts.length,
+              );
+              const prefixParts =
+                droppedPrefixCount > 0
+                  ? rawFull.parts.slice(0, droppedPrefixCount)
+                  : [];
+              const mergedTail = prepared.parts.map((part, idx) => {
+                const rawPart = rawFull.parts[droppedPrefixCount + idx];
+                if (
+                  part?.type === "text" &&
+                  rawPart?.type === "text" &&
+                  typeof (part as { text?: unknown }).text === "string" &&
+                  (part as { text: string }).text.includes(
+                    "[Earlier text shortened]",
+                  ) &&
+                  typeof (rawPart as { text?: unknown }).text === "string"
+                ) {
+                  return rawPart;
+                }
+                return part;
+              });
+              return { ...prepared, parts: [...prefixParts, ...mergedTail] };
+            };
+            const mergePreSummarizationDropped = (
+              base: UIMessage[],
+            ): UIMessage[] => {
+              if (!hasPreSummarizationDropped) return base;
+              const normalizedDropped = preSummarizationDropped.map(
+                normalizeDroppedMessageForSummary,
+              );
+              // When a retained-tail projection partially trimmed a message,
+              // merge missing prefix/shortened text without discarding
+              // prepared attachment content on the live message.
+              const fullById = new Map<string, UIMessage>();
+              const baseIds = new Set(base.map((message) => message.id));
+              const prefixOnly: UIMessage[] = [];
+              for (const dropped of normalizedDropped) {
+                if (baseIds.has(dropped.id)) {
+                  fullById.set(dropped.id, dropped);
+                } else {
+                  baseIds.add(dropped.id);
+                  prefixOnly.push(dropped);
+                }
+              }
+              const hydratedBase =
+                fullById.size > 0
+                  ? base.map((message) => {
+                      const rawFull = fullById.get(message.id);
+                      return rawFull
+                        ? mergeSameIdMessage(message, rawFull)
+                        : message;
+                    })
+                  : base;
+              if (prefixOnly.length === 0) return hydratedBase;
+              if (
+                hydratedBase.length > 0 &&
+                isSummaryMessage(hydratedBase[0])
+              ) {
+                return [
+                  hydratedBase[0],
+                  ...prefixOnly,
+                  ...hydratedBase.slice(1),
+                ];
+              }
+              return [...prefixOnly, ...hydratedBase];
+            };
+            const effectiveProjectionAuthoritative = hasPreSummarizationDropped
+              ? false
+              : projectionAuthoritative;
+            const effectiveDurablePreparedInputTokens =
+              hasPreSummarizationDropped
+                ? undefined
+                : durablePreparedInputTokens;
+            const summarizationMessages = mergePreSummarizationDropped(
+              state.finalMessages,
+            );
+            const summarizationSourceUiMessages = mergePreSummarizationDropped(
+              state.sourceUiMessages ?? state.finalMessages,
+            );
+            const summarizationTranscriptMessages =
+              state.transcriptSourceMessages
+                ? mergePreSummarizationDropped(state.transcriptSourceMessages)
+                : hasPreSummarizationDropped
+                  ? summarizationMessages
+                  : undefined;
+            // Clear once consumed so a failed or skipped startup summary falls
+            // back cleanly to the budget-bounded `state.finalMessages`.
+            state.preSummarizationDroppedMessages = undefined;
             const result = await runSummarizationStep({
               compactionPolicy,
-              messages: state.finalMessages,
-              sourceUiMessages: state.sourceUiMessages,
-              modelMessages: rawModelMessages,
+              messages: summarizationMessages,
+              sourceUiMessages: summarizationSourceUiMessages,
+              // When dropped turns are restored for startup compaction, omit
+              // the bounded `rawModelMessages` so both summary generation and
+              // transcript saving use the full merged UI history.
+              modelMessages: hasPreSummarizationDropped
+                ? undefined
+                : rawModelMessages,
               subscription: ctx.subscription,
               languageModel: effectiveModelInfo.languageModel,
               mode: ctx.mode,
@@ -3681,14 +3830,15 @@ export async function createAgentStream(
                 (ctx.contextUsageOn ? runtimePromptTokens : 0),
               ctxMaxTokens: activeContextBudget,
               providerInputTokens: state.lastStepInputTokens,
-              preparedInputTokens: durablePreparedInputTokens,
-              preparedInputTokensAuthoritative: projectionAuthoritative,
+              preparedInputTokens: effectiveDurablePreparedInputTokens,
+              preparedInputTokensAuthoritative:
+                effectiveProjectionAuthoritative,
               chatSystemPrompt: ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
               ),
-              transcriptMessages: state.transcriptSourceMessages,
+              transcriptMessages: summarizationTranscriptMessages,
               providerPromptPressure,
               onPhaseDuration: ctx.onStartupPhaseDuration,
               ...(generationStepIndex === 0 &&

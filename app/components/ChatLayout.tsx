@@ -28,10 +28,7 @@ import { ConvexErrorBoundary } from "./ConvexErrorBoundary";
 import { AgentInputNotifications } from "./AgentInputNotifications";
 import { RenewalSwitchDialog } from "./RenewalSwitchDialog";
 import { getRouteChatIdFromPathname } from "./chat-route";
-import {
-  loadSettingsDialog,
-  onOpenSettingsDialog,
-} from "@/lib/utils/settings-dialog";
+import { SettingsDialogHost } from "./SettingsDialogHost";
 
 import {
   PersistentChatHostContext,
@@ -55,14 +52,6 @@ const PersistentChat = dynamic(
 
 const isChatRoutePathname = (pathname: string | null | undefined) =>
   pathname === "/" || Boolean(getRouteChatIdFromPathname(pathname));
-
-const SettingsDialog = dynamic(
-  () => loadSettingsDialog().then((module) => module.SettingsDialog),
-  {
-    ssr: false,
-    loading: () => null,
-  },
-);
 
 /**
  * Shared layout for chat routes: Chat Sidebar (left) + main content slot.
@@ -123,62 +112,6 @@ function ChatLayoutContent({
       })),
     );
   }, [chatListData.results, routePresentation]);
-
-  // Settings dialog — local state, opened via custom event from anywhere
-  const [settingsDialogOpen, setSettingsDialogOpen] = useState(false);
-  const [hasOpenedSettingsDialog, setHasOpenedSettingsDialog] = useState(false);
-  const [settingsDialogTab, setSettingsDialogTab] = useState<string | null>(
-    null,
-  );
-
-  const handleOpenSettings = useCallback((tab?: string) => {
-    setHasOpenedSettingsDialog(true);
-    setSettingsDialogTab(null);
-    // Force a fresh state change even if the same tab is requested again
-    queueMicrotask(() => {
-      setSettingsDialogTab(tab ?? null);
-      setSettingsDialogOpen(true);
-    });
-  }, []);
-
-  useEffect(
-    () => onOpenSettingsDialog(handleOpenSettings),
-    [handleOpenSettings],
-  );
-
-  // Billing emails link here; Account settings shows every way to fix payment.
-  useEffect(() => {
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled || window.location.hash !== "#billing") return;
-      handleOpenSettings("Account");
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [handleOpenSettings]);
-
-  // Cleared on close: the router restores the hash if it goes during hydration,
-  // and a reload would then open Settings again.
-  const handleSettingsOpenChange = (open: boolean) => {
-    setSettingsDialogOpen(open);
-    if (open || window.location.hash !== "#billing") return;
-    const { pathname, search } = window.location;
-    window.history.replaceState(null, "", `${pathname}${search}`);
-  };
-
-  useEffect(() => {
-    const handleHashChange = () => {
-      if (
-        window.location.hash === "#pricing" ||
-        window.location.hash === "#team-pricing-seat-selection"
-      ) {
-        setSettingsDialogOpen(false);
-      }
-    };
-    window.addEventListener("hashchange", handleHashChange);
-    return () => window.removeEventListener("hashchange", handleHashChange);
-  }, []);
 
   const forceTaskSidebarRail = Boolean(
     isMobile === false && sidebarOpen && compactTaskSidebar,
@@ -419,14 +352,7 @@ function ChatLayoutContent({
               </div>
             </div>
           )}
-          {/* Load settings on first use, then keep it mounted for close animations. */}
-          {hasOpenedSettingsDialog && (
-            <SettingsDialog
-              open={settingsDialogOpen}
-              onOpenChange={handleSettingsOpenChange}
-              initialTab={settingsDialogTab}
-            />
-          )}
+          <SettingsDialogHost />
           <RenewalSwitchDialog />
         </div>
       </ChatLayoutListsProvider>

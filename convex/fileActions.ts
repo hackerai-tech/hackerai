@@ -909,14 +909,13 @@ export const saveFile = action({
     }
 
     const reservation = (await ctx.runQuery(
-      internal.fileStorage.getFileByS3Key,
-      { s3Key },
+      internal.fileStorage.getPendingUpload,
+      { s3Key, userId: actingUserId },
     )) as {
-      user_id: string;
       s3_region?: string;
       s3_bucket?: string;
     } | null;
-    if (!reservation || reservation.user_id !== actingUserId) {
+    if (!reservation) {
       throw new ConvexError({
         code: "UNAUTHORIZED_UPLOAD_RESERVATION",
         message: `Failed to upload ${args.name}: Upload reservation was not found`,
@@ -929,15 +928,10 @@ export const saveFile = action({
 
     const cleanupUploadedObject = async (stage: string) => {
       try {
-        await ctx.scheduler.runAfter(
-          0,
-          internal.s3Cleanup.deleteS3ObjectAction,
-          {
-            s3Key,
-            ...(storageLocation ? { s3Region: storageLocation.region } : {}),
-            ...(storageLocation ? { s3Bucket: storageLocation.bucket } : {}),
-          },
-        );
+        await ctx.runMutation(internal.fileStorage.discardPendingUpload, {
+          s3Key,
+          userId: actingUserId,
+        });
       } catch (cleanupError) {
         convexLogger.warn("file_upload_storage_cleanup_failed", {
           userId: actingUserId,

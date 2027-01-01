@@ -8,6 +8,7 @@ import {
 } from "@/lib/analytics/client";
 import { publishConvexAuthProviderState } from "@/lib/auth/convex-auth-diagnostics";
 import { getDraftContentById } from "@/lib/utils/client-storage";
+import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { SharedChatView } from "../SharedChatView";
 
 const mockClient = {
@@ -19,6 +20,7 @@ const mockClient = {
 
 const mockFork = jest.fn();
 const mockPush = jest.fn();
+const mockReplace = jest.fn();
 const mockCapture = jest.fn();
 let mockConvexAuth = { isLoading: false, isAuthenticated: true };
 let mockInput = "";
@@ -36,7 +38,7 @@ jest.mock("convex/react", () => ({
   useConvexAuth: () => mockConvexAuth,
 }));
 jest.mock("next/navigation", () => ({
-  useRouter: () => ({ push: mockPush }),
+  useRouter: () => ({ push: mockPush, replace: mockReplace }),
 }));
 let mockIsMobile = true;
 jest.mock("@/hooks/use-mobile", () => ({ useIsMobile: () => mockIsMobile }));
@@ -131,6 +133,19 @@ describe("SharedChatView mobile sidebar latch", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close sidebar" }));
     expect(screen.getByTestId("sheet")).toHaveAttribute("data-state", "closed");
     expect(screen.getByTestId("mobile-main-sidebar")).toBeInTheDocument();
+  });
+});
+
+describe("SharedChatView upgrade", () => {
+  it("opens plans in the chat shell, which owns the pricing dialog", async () => {
+    render(<SharedChatView shareId="12345678-1234-1234-1234-123456789012" />);
+    await screen.findByText("Shared conversation");
+
+    act(() => redirectToPricing({ surface: "sidebar_upgrade_banner" }));
+
+    expect(mockReplace.mock.calls).toEqual([
+      ["/?pricing_surface=sidebar_upgrade_banner#pricing"],
+    ]);
   });
 });
 
