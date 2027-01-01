@@ -162,4 +162,29 @@ describe("Terminal guidance, sidebar resize, and TaskFind", () => {
     for (const phrase of ["snakecasename", "2 3 4"])
       expect([phrase, find(phrase)]).toEqual([phrase, "No matches"]);
   });
+
+  it("searches the formatted text of a reply that is still streaming", () => {
+    const textPart = { type: "text", text: "Alpha **Beta**" };
+    render(
+      <TaskFind
+        messages={
+          [
+            { id: "m1", role: "assistant", parts: [textPart] },
+          ] as unknown as ChatMessage[]
+        }
+        reveal={() => true}
+        highlight={jest.fn()}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const find = (value: string) => {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+      return screen.getByRole("status").textContent;
+    };
+    expect(find("Alpha Beta")).toBe("1 of 1");
+
+    textPart.text = "Alpha **Gamma**";
+    expect(find("Alpha Gamma")).toBe("1 of 1");
+    expect(find("Alpha Beta")).toBe("No matches");
+  });
 });
