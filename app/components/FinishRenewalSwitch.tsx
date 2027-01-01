@@ -142,7 +142,7 @@ function Notice({ pending }: { pending: PendingRenewalSwitch }) {
       </div>
       <button
         type="button"
-        onClick={forgetRenewalSwitch}
+        onClick={() => forgetRenewalSwitch(pending.scope)}
         aria-label="Hide Pro+ checkout notice"
         className="flex h-8 w-8 shrink-0 -translate-y-1.5 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @xl:h-7 @xl:w-7 @xl:translate-y-0 @xl:self-center"
       >

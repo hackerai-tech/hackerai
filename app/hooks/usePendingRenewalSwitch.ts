@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useSyncExternalStore } from "react";
 import type { RenewalSwitchOffer } from "@/lib/billing/api-types";
 
 const STORAGE_KEY = "hackerai:billing:pending-renewal-switch:v1";
@@ -48,9 +48,9 @@ export function rememberRenewalSwitch(
   write({ scope, offer, expiresAt: Date.now() + MAX_AGE_MS });
 }
 
-/** The customer chose another plan or hid the reminder. */
-export function forgetRenewalSwitch(): void {
-  write(null);
+/** This account chose another plan or hid the reminder. */
+export function forgetRenewalSwitch(scope: string): void {
+  if (read()?.scope === scope) write(null);
 }
 
 function subscribe(onChange: () => void) {
@@ -77,8 +77,19 @@ export function usePendingRenewalSwitch(
     },
     getServerSnapshot,
   );
-  return useMemo(
+  const pending = useMemo(
     () => (snapshot ? (JSON.parse(snapshot) as PendingRenewalSwitch) : null),
     [snapshot],
   );
+  const expiresAt = pending?.expiresAt;
+  useEffect(() => {
+    if (!expiresAt) return;
+    // Nothing else re-reads the record while the app is left open.
+    const timer = setTimeout(
+      () => window.dispatchEvent(new Event(CHANGED_EVENT)),
+      expiresAt - Date.now(),
+    );
+    return () => clearTimeout(timer);
+  }, [expiresAt]);
+  return pending;
 }

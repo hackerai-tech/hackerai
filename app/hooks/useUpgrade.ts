@@ -249,7 +249,9 @@ export const useUpgrade = () => {
             startedAt: Date.now(),
           });
           // Another plan replaces an accepted Pro+ switch, and its checkout.
-          if (selectedPlan !== "pro-plus-monthly-plan") forgetRenewalSwitch();
+          if (selectedPlan !== "pro-plus-monthly-plan") {
+            forgetRenewalSwitch(billingScope);
+          }
           if (openedInBrowser) {
             diagnostics.openedInExternalBrowser();
           }

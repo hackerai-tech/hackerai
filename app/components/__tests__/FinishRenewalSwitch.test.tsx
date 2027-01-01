@@ -189,9 +189,10 @@ describe("an accepted Pro+ switch that is not paid yet", () => {
   it.each([
     ["account", { user: { id: "user_2" }, organizationId: "org_1" }],
     ["organization", { user: { id: "user_1" }, organizationId: "org_2" }],
-  ])("is never shown to another %s", async (_label, auth) => {
+  ])("is never shown to, or cleared by, another %s", async (_label, auth) => {
     const view = render(app());
     await acceptThenLeaveCheckout();
+    const accepted = mockAuth;
     mockAuth = auth;
     view.rerender(app());
     expect(
@@ -200,6 +201,12 @@ describe("an accepted Pro+ switch that is not paid yet", () => {
     expect(
       screen.queryByText("Finish switching to Pro+"),
     ).not.toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole("button", { name: "Pick Ultra" }));
+    await waitFor(() => expect(mockOpenCheckout).toHaveBeenCalledTimes(2));
+    mockAuth = accepted;
+    view.rerender(app());
+    expect(await screen.findByText("Finish switching to Pro+")).toBeVisible();
   });
 
   describe("when Free can still chat", () => {
@@ -226,6 +233,23 @@ describe("an accepted Pro+ switch that is not paid yet", () => {
         screen.getByRole("button", { name: "Hide Pro+ checkout notice" }),
       );
       expect(screen.queryByRole("region")).not.toBeInTheDocument();
+    });
+
+    it("disappears at the 24-hour limit while the app stays open", async () => {
+      const first = render(app());
+      await acceptThenLeaveCheckout();
+      first.unmount();
+
+      jest.useFakeTimers({ now: Date.now() });
+      try {
+        render(app());
+        await act(() => jest.advanceTimersByTimeAsync(23 * 60 * 60 * 1000));
+        expect(screen.getByRole("region")).toBeVisible();
+        await act(() => jest.advanceTimersByTimeAsync(60 * 60 * 1000));
+        expect(screen.queryByRole("region")).not.toBeInTheDocument();
+      } finally {
+        jest.useRealTimers();
+      }
     });
 
     it("shows no notice on the web, where checkout replaces the page", async () => {
