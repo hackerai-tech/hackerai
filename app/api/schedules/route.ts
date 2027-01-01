@@ -502,6 +502,18 @@ async function handlePost(
           country: userLocation.country,
         });
       }
+      // Tabs opened before this check send no base and save as before.
+      let base: (typeof definition & { prompt?: string }) | undefined;
+      if (id && body.base) {
+        try {
+          base = {
+            ...validateSchedule(body.base),
+            prompt: body.base.prompt,
+          };
+        } catch {
+          return refuse("Check your schedule.", 400, "invalid");
+        }
+      }
       // A new schedule for a finding is a retest reminder.
       const findingId =
         !id && typeof body.findingId === "string" ? body.findingId : undefined;
@@ -521,6 +533,7 @@ async function handlePost(
         ...owner,
         ...definition,
         ...(id ? { id } : {}),
+        ...(base && { base }),
         ...(organizationId ? { organizationId } : {}),
         ...(findingId !== undefined && { findingId }),
         ...(prompt !== undefined && { prompt, agentRun, userConfirmed: true }),

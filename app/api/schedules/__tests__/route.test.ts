@@ -424,6 +424,22 @@ describe("POST /api/schedules Agent tasks", () => {
     expect(JSON.stringify(mockEvent.mock.calls)).not.toContain("example.com");
   });
 
+  it("passes on what an edit started from and refuses a malformed one", async () => {
+    mockMutation.mockResolvedValue("task-1");
+    const base = { ...saveTask.definition, prompt: "Earlier task" };
+
+    await post({ ...saveTask, id: "task-1", base });
+    expect(mockMutation.mock.calls[0][1]).toMatchObject({ id: "task-1", base });
+
+    mockMutation.mockClear();
+    const response = await post({ ...saveTask, id: "task-1", base: {} });
+    expect(response.status).toBe(400);
+    expect(mockMutation).not.toHaveBeenCalled();
+
+    await post(saveTask);
+    expect(mockMutation.mock.calls[0][1]).not.toHaveProperty("base");
+  });
+
   it("hands a manual run to the start task and returns its chat", async () => {
     mockMutation.mockResolvedValue({ at: 70, agentChatId: "chat-1" });
 
