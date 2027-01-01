@@ -3852,6 +3852,20 @@ export async function createAgentStream(
 
             if (result.summarizationAttempted) {
               compactionAttempts.record(rawModelMessages.length);
+            } else if (
+              result.summarizationSkipReason &&
+              durablePreparedInputTokens !== undefined
+            ) {
+              contextBudgetDecision = {
+                source: "durable_check",
+                inputTokens: durablePreparedInputTokens,
+                summarySkip: {
+                  reason: result.summarizationSkipReason,
+                  input: hasPreSummarizationDropped
+                    ? "restored_history"
+                    : "prepared_request",
+                },
+              };
             }
 
             if (result.needsSummarization && result.summarizedMessages) {

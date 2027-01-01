@@ -1725,7 +1725,7 @@ export const checkAndSummarizeIfNeeded = async ({
 
   // Guard: need enough real messages to split
   if (realMessages.length <= MESSAGES_TO_KEEP_UNSUMMARIZED) {
-    return NO_SUMMARIZATION(uiMessages);
+    return NO_SUMMARIZATION(uiMessages, "no_messages");
   }
 
   // Check token threshold on full messages (including summary) to determine need
@@ -1757,7 +1757,7 @@ export const checkAndSummarizeIfNeeded = async ({
     (!(preparedInputTokensAuthoritative && preparedInputTokens > 0) &&
       getTotalEstimatedTokens() > summarizationThreshold);
   if (!needsCompaction) {
-    return NO_SUMMARIZATION(uiMessages);
+    return NO_SUMMARIZATION(uiMessages, "below_threshold");
   }
 
   const retainedTailBudget = getRetainedTailBudgetTokens(
@@ -1795,7 +1795,10 @@ export const checkAndSummarizeIfNeeded = async ({
     (tailSelection.retainedTail?.projected_part_count ?? 0) > 0;
 
   if (!hasSummarizableHead || !tailSelection.cutoffMessageId) {
-    return NO_SUMMARIZATION(uiMessages);
+    return NO_SUMMARIZATION(
+      uiMessages,
+      hasSummarizableHead ? "missing_cutoff" : "no_summarizable_head",
+    );
   }
 
   const messagesToSummarize = existingSummaryMessage
