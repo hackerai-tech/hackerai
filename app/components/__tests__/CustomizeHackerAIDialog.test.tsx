@@ -47,29 +47,33 @@ describe("CustomizeHackerAIDialog", () => {
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
-  it("keeps typed text when the saved details refresh, and updates the other fields", async () => {
-    const user = userEvent.setup();
-    const dialog = () => (
-      <CustomizeHackerAIDialog open onOpenChange={jest.fn()} />
-    );
-    const { rerender } = render(dialog());
-    await user.type(additionalInfo(), ", with examples");
+  it.each([
+    ["nickname", nickname, "occupation", occupation],
+    ["occupation", occupation, "additional_info", additionalInfo],
+    ["additional_info", additionalInfo, "nickname", nickname],
+  ])(
+    "keeps text typed in %s when the saved details refresh, and updates the other fields",
+    async (key, field, otherKey, otherField) => {
+      const user = userEvent.setup();
+      const dialog = () => (
+        <CustomizeHackerAIDialog open onOpenChange={jest.fn()} />
+      );
+      const typed = `${mockCustomization?.[key]}, edited`;
+      const { rerender } = render(dialog());
+      await user.type(field(), ", edited");
 
-    // A reconnect delivers the same saved values in a new object.
-    mockCustomization = { ...mockCustomization };
-    rerender(dialog());
-    expect(additionalInfo()).toHaveValue(
-      "Prefers short answers, with examples",
-    );
+      // A reconnect delivers the same saved values in a new object.
+      mockCustomization = { ...mockCustomization };
+      rerender(dialog());
+      expect(field()).toHaveValue(typed);
 
-    // Another window changed a field that was not touched here.
-    mockCustomization = { ...mockCustomization, nickname: "Alex" };
-    rerender(dialog());
-    expect(additionalInfo()).toHaveValue(
-      "Prefers short answers, with examples",
-    );
-    expect(nickname()).toHaveValue("Alex");
-  });
+      // Another window changed a field that was not touched here.
+      mockCustomization = { ...mockCustomization, [otherKey]: "Changed" };
+      rerender(dialog());
+      expect(field()).toHaveValue(typed);
+      expect(otherField()).toHaveValue("Changed");
+    },
+  );
 
   it("keeps text typed before the saved details have loaded", async () => {
     const user = userEvent.setup();
