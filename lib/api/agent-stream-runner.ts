@@ -32,6 +32,7 @@ import {
   createAgentSteerPart,
   type AgentSteerInbox,
 } from "@/lib/chat/agent-steer";
+import { getLatestUserTaskText } from "@/lib/notes/recall";
 import { recoverBrowserHandoffCompletion } from "@/lib/ai/browser-handoff/completion-recovery";
 import {
   getAgentContextBudget,
@@ -2749,6 +2750,25 @@ export async function createAgentStream(
     }
     return inbox.delivered();
   };
+  /** A message the user sent during the run can move it to another target. */
+  const currentNoteInjectionOpts = (): NoteInjectionOpts => {
+    const scope = ctx.noteInjectionOpts.relevantRecall;
+    if (!scope) return ctx.noteInjectionOpts;
+    const taskText = getLatestUserTaskText(
+      (ctx.steerInbox?.delivered() ?? []).map(({ id, text }) => ({
+        id,
+        role: "user",
+        parts: [{ type: "text", text }],
+      })),
+      scope.taskText,
+    );
+    return taskText === scope.taskText
+      ? ctx.noteInjectionOpts
+      : {
+          ...ctx.noteInjectionOpts,
+          relevantRecall: { ...scope, taskText },
+        };
+  };
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
   let preparedFinalReport = false;
@@ -3560,7 +3580,7 @@ export async function createAgentStream(
             withBrowserGuidance(prunedSendMessages() as ModelMessage[]),
             {
               toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
+              noteInjectionOpts: currentNoteInjectionOpts(),
             },
           )) as ModelMessage[];
           if (loopRecovery.nudge) {
@@ -3644,21 +3664,43 @@ export async function createAgentStream(
             return pattern.test(combined);
           });
 
+        const withoutNotesBlocks = (messages: ModelMessage[]): ModelMessage[] =>
+          messages.flatMap((message): ModelMessage[] => {
+            if (message.role !== "user") return [message];
+            const strip = (text: string) =>
+              text.replace(NOTES_REMINDER_BLOCK_PATTERN, "").trimEnd();
+            if (typeof message.content === "string") {
+              const content = strip(message.content);
+              return content ? [{ ...message, content }] : [];
+            }
+            const content = message.content.flatMap((part): (typeof part)[] => {
+              if (part.type !== "text") return [part];
+              const text = strip(part.text);
+              return text ? [{ ...part, text }] : [];
+            });
+            return content.length > 0 ? [{ ...message, content }] : [];
+          });
+
         const appendPostCompactionContextReminders = async (
-          baseMessages: ModelMessage[],
+          compactedMessages: ModelMessage[],
         ): Promise<ModelMessage[]> => {
+          const noteInjectionOpts = currentNoteInjectionOpts();
+          // A block kept from the start of the run is for the earlier target.
+          const baseMessages =
+            noteInjectionOpts === ctx.noteInjectionOpts
+              ? compactedMessages
+              : withoutNotesBlocks(compactedMessages);
           const additions: ModelMessage[] = [];
           if (
-            ctx.noteInjectionOpts.shouldIncludeNotes &&
+            noteInjectionOpts.shouldIncludeNotes &&
             typeof buildPostCompactionNotesReminder === "function" &&
             !userMessagesContainReminderBlock(
               baseMessages,
               NOTES_REMINDER_BLOCK_PATTERN,
             )
           ) {
-            const notesReminder = await buildPostCompactionNotesReminder(
-              ctx.noteInjectionOpts,
-            );
+            const notesReminder =
+              await buildPostCompactionNotesReminder(noteInjectionOpts);
             if (notesReminder) {
               additions.push({ role: "user", content: notesReminder });
             }
@@ -4419,7 +4461,7 @@ export async function createAgentStream(
             ) as typeof currentMessages,
             {
               toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
+              noteInjectionOpts: currentNoteInjectionOpts(),
             },
           ));
 

@@ -37,7 +37,7 @@ jest.mock("@/lib/logger", () => ({
 
 const { injectNotesIntoMessages } =
   require("@/lib/api/chat-stream-helpers") as typeof import("@/lib/api/chat-stream-helpers");
-const { buildRelevantRecallScope } =
+const { getLatestUserTaskText } =
   require("@/lib/notes/recall") as typeof import("@/lib/notes/recall");
 
 /** Fixed evaluation clock, so recheck states never drift with the calendar. */
@@ -183,7 +183,7 @@ async function recall(
     userId: "eval-user",
     subscription: "pro",
     shouldIncludeNotes: notesEnabled,
-    relevantRecall: buildRelevantRecallScope(messages),
+    relevantRecall: { taskText: getLatestUserTaskText(messages) },
   });
   const latest = injected.at(-1)!.parts[0] as { text: string };
   const block = latest.text.match(/<notes>[\s\S]*<\/notes>/)?.[0] ?? "";
@@ -251,16 +251,7 @@ describe("Notes recall domain evaluation (context selection only)", () => {
       expected: ["beta-debug", "beta-scope", "pref-readonly"],
     },
     {
-      scenario: "untargeted follow-up after naming a host",
-      messages: [
-        user("Retest https://shop.acme.example invoices", "earlier"),
-        { ...user("Done."), id: "reply", role: "assistant" as const },
-        user("test /admin next"),
-      ],
-      expected: ["pref-readonly", "shop-admin", "shop-idor", "shop-reset"],
-    },
-    {
-      scenario: "untargeted follow-up after switching hosts stays isolated",
+      scenario: "continuing after a switch to another host",
       messages: [
         user("Retest https://shop.acme.example invoices", "t1"),
         { ...user("Done."), id: "r1", role: "assistant" as const },
@@ -271,22 +262,15 @@ describe("Notes recall domain evaluation (context selection only)", () => {
       expected: ["beta-debug", "beta-scope", "pref-readonly"],
     },
     {
-      scenario: "untargeted follow-up on a labeled engagement",
-      messages: [
-        user("Continue the Zulu Bank engagement", "t1"),
-        { ...user("Ready."), id: "r1", role: "assistant" as const },
-        user("test the login flow next"),
-      ],
-      expected: ["pref-readonly", "zulu-roe"],
-    },
-    {
-      scenario: "switching from a host to a labeled engagement stays isolated",
+      scenario: "continuing after a switch to a client without notes",
       messages: [
         user("Retest https://shop.acme.example invoices", "t1"),
         { ...user("Done."), id: "r1", role: "assistant" as const },
-        user("Now switch to the Zulu Bank engagement instead"),
+        user("now test Umbrella Corp", "t2"),
+        { ...user("Checking."), id: "r2", role: "assistant" as const },
+        user("continue"),
       ],
-      expected: ["pref-readonly", "zulu-roe"],
+      expected: ["pref-readonly"],
     },
   ])(
     "$scenario: injects exactly the applicable notes",

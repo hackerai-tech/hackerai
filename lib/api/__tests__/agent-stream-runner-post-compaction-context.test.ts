@@ -5,10 +5,12 @@
  * reminders already present in retained messages.
  */
 import type { ModelMessage, UIMessage } from "ai";
+import { createAgentSteerInbox } from "@/lib/chat/agent-steer";
 
 const mockStreamText = jest.fn();
 const mockRunSummarizationStep = jest.fn();
 const mockBuildPostCompactionNotesReminder = jest.fn();
+const mockApplyPrepareStepReminders = jest.fn();
 const mockCompactModelMessagesInRun = jest.fn();
 
 jest.mock("server-only", () => ({}));
@@ -34,7 +36,8 @@ jest.mock("ai", () => ({
   wrapLanguageModel: jest.fn(({ model }) => model),
 }));
 jest.mock("@/lib/api/chat-stream-helpers", () => ({
-  applyPrepareStepReminders: async (messages: ModelMessage[]) => messages,
+  applyPrepareStepReminders: (...args: unknown[]) =>
+    mockApplyPrepareStepReminders(...args),
   buildPostCompactionNotesReminder: (...args: unknown[]) =>
     mockBuildPostCompactionNotesReminder(...args),
   buildProviderOptions: () => ({}),
@@ -178,6 +181,9 @@ describe("createAgentStream post-compaction notes and goal preservation", () => 
     jest.clearAllMocks();
     mockStreamText.mockImplementation((options: unknown) => ({ options }));
     mockBuildPostCompactionNotesReminder.mockResolvedValue(NOTES_REMINDER);
+    mockApplyPrepareStepReminders.mockImplementation(
+      async (messages: unknown) => messages,
+    );
   });
 
   it("re-injects <notes> and activeGoal contract after durable compaction", async () => {
@@ -385,5 +391,125 @@ describe("createAgentStream post-compaction notes and goal preservation", () => 
     expect(mockBuildPostCompactionNotesReminder).toHaveBeenCalledTimes(1);
     expect(serialized).toContain("Prefer read-only probes first");
     expect(serialized).toContain("pytest tests/auth.py");
+  });
+
+  describe("when the user sends a message during the run", () => {
+    const notesBlock = (text: string) =>
+      `<system-reminder>\n<notes>\n${text}\n</notes>\n</system-reminder>`;
+    const SHOP_NOTES = notesBlock("- [shop-note] shop.example.com");
+    const recallOpts = {
+      userId: "user-1",
+      subscription: "pro" as const,
+      shouldIncludeNotes: true,
+      relevantRecall: { taskText: "Test shop.example.com", projectId: "p1" },
+    };
+    type NotesOpts = { relevantRecall: { taskText: string } };
+    const huge = "recon_finding ".repeat(12_000);
+
+    /** One step that reads `sent`, then compacts a history ending in `tail`. */
+    const compactAfter = async (sent: string, tail: ModelMessage[]) => {
+      // Like recall: notes only for a target the task text names.
+      mockBuildPostCompactionNotesReminder.mockImplementation(
+        async ({ relevantRecall }: NotesOpts) =>
+          ["shop.example.com", "beta.example.com"]
+            .filter((host) => relevantRecall.taskText.includes(host))
+            .map((host) => notesBlock(`- [${host.split(".")[0]}-note] ${host}`))
+            .at(0),
+      );
+      mockCompactModelMessagesInRun.mockResolvedValueOnce({
+        summaryMessage: {
+          id: "in-run-summary-1",
+          role: "user",
+          parts: [
+            {
+              type: "text",
+              text: "<context_summary>\nShort summary\n</context_summary>",
+            },
+          ],
+        },
+        summaryText: "Short summary",
+        summarizationUsage: { inputTokens: 1000, outputTokens: 200 },
+        userMessageContextTokens: 0,
+      });
+      const state = initAgentStreamState(
+        [
+          {
+            id: "u1",
+            role: "user",
+            parts: [{ type: "text", text: "Test shop.example.com" }],
+          },
+        ],
+        { usedTokens: 260_000, maxTokens: 276_000 },
+      );
+      state.lastStepInputTokens = 265_000;
+      await createAgentStream(
+        "test-model",
+        buildContext({
+          noteInjectionOpts: recallOpts,
+          steerInbox: createAgentSteerInbox({
+            claim: async () => [{ id: "steer-1", text: sent }],
+          }),
+        }) as any,
+        state,
+      );
+      const { prepareStep } = mockStreamText.mock.calls[0][0] as {
+        prepareStep: (args: {
+          messages: ModelMessage[];
+          steps: unknown[];
+        }) => Promise<{ messages: ModelMessage[] }>;
+      };
+      const step = (messages: ModelMessage[]) =>
+        prepareStep({ messages, steps: [{ toolResults: [] }] });
+      const messages: ModelMessage[] = [
+        { role: "user", content: "Test shop.example.com" },
+        { role: "assistant", content: huge },
+        ...tail,
+      ];
+      const compacted = JSON.stringify((await step(messages)).messages);
+      expect(mockCompactModelMessagesInRun).toHaveBeenCalledTimes(1);
+      return { compacted, step, messages };
+    };
+
+    it.each([
+      ["switch to beta.example.com", ["beta-note"]],
+      ["now test Umbrella Corp", []],
+      ["keep going", ["shop-note"]],
+    ])("restores the current target's notes: %s", async (sent, expected) => {
+      const { compacted } = await compactAfter(sent, [
+        { role: "user", content: "Second step" },
+      ]);
+      expect(compacted.match(/\w+-note/g) ?? []).toEqual(expected);
+    });
+
+    it.each([
+      ["switch to beta.example.com", ["beta-note"]],
+      ["now test Umbrella Corp", []],
+    ])(
+      "does not keep the earlier target's notes from the recent tail: %s",
+      async (sent, expected) => {
+        const { compacted } = await compactAfter(sent, [
+          { role: "user", content: `Kept instruction\n\n${SHOP_NOTES}` },
+          { role: "user", content: [{ type: "text", text: SHOP_NOTES }] },
+        ]);
+        expect(compacted).toContain("Kept instruction");
+        expect(compacted.match(/\w+-note/g) ?? []).toEqual(expected);
+      },
+    );
+
+    it("refreshes changed notes for the current target", async () => {
+      const { step, messages } = await compactAfter(
+        "switch to beta.example.com",
+        [{ role: "user", content: "Second step" }],
+      );
+      await step([...messages, { role: "assistant", content: "Saved a note" }]);
+      const [, options] = mockApplyPrepareStepReminders.mock.calls.at(-1) as [
+        unknown,
+        { noteInjectionOpts: NotesOpts },
+      ];
+      expect(options.noteInjectionOpts.relevantRecall).toEqual({
+        taskText: "switch to beta.example.com",
+        projectId: "p1",
+      });
+    });
   });
 });

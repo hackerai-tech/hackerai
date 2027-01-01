@@ -8,6 +8,8 @@ import {
 } from "@jest/globals";
 import { safeCountTokens } from "@/lib/token-utils";
 import { generateNotesSection } from "@/lib/system-prompt/notes";
+import { createAgentSteerPart } from "@/lib/chat/agent-steer";
+import { STOPPED_REQUEST_NOTE } from "@/lib/chat/stopped-request-note";
 
 const mockCandidates = jest.fn<any>();
 jest.mock("@/lib/db/actions", () => ({
@@ -36,10 +38,6 @@ const candidate = (overrides: Record<string, unknown> = {}) => ({
 });
 
 const task = "Retest https://alpha.example invoice export";
-
-const taskTextFor = (
-  ...args: Parameters<typeof recall.buildRelevantRecallScope>
-) => recall.buildRelevantRecallScope(...args).taskText;
 
 let random: jest.SpiedFunction<typeof Math.random>;
 
@@ -533,13 +531,19 @@ describe("exposure", () => {
 
 it("uses the latest real user task, skipping continuations and reminders", () => {
   expect(
-    taskTextFor([
-      { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
+    recall.getLatestUserTaskText([
       {
+        id: "m1",
+        role: "user",
+        parts: [{ type: "text", text: "Check alpha.example" }],
+      },
+      {
+        id: "m2",
         role: "assistant",
         parts: [{ type: "text", text: "Visit beta.example" }],
       },
       {
+        id: "m3",
         role: "user",
         metadata: { isAutoContinue: true },
         parts: [{ type: "text", text: "continue" }],
@@ -547,8 +551,9 @@ it("uses the latest real user task, skipping continuations and reminders", () =>
     ] as never),
   ).toBe("Check alpha.example");
   expect(
-    taskTextFor([
+    recall.getLatestUserTaskText([
       {
+        id: "m4",
         role: "user",
         parts: [
           {
@@ -563,10 +568,15 @@ it("uses the latest real user task, skipping continuations and reminders", () =>
 
 it("treats a latest attachment-only message as an empty task, not the previous one", () => {
   expect(
-    taskTextFor([
-      { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
-      { role: "assistant", parts: [{ type: "text", text: "Done" }] },
+    recall.getLatestUserTaskText([
       {
+        id: "m5",
+        role: "user",
+        parts: [{ type: "text", text: "Check alpha.example" }],
+      },
+      { id: "m6", role: "assistant", parts: [{ type: "text", text: "Done" }] },
+      {
+        id: "m7",
         role: "user",
         parts: [
           {
@@ -580,228 +590,143 @@ it("treats a latest attachment-only message as an empty task, not the previous o
   ).toBe("");
 });
 
-it("inherits the active target context on untargeted follow-ups without crossing host switches or summaries", () => {
-  expect(
-    taskTextFor([
-      { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
-      { role: "assistant", parts: [{ type: "text", text: "Done." }] },
-      {
-        role: "user",
-        parts: [{ type: "text", text: "Now test beta.example instead" }],
-      },
-      { role: "assistant", parts: [{ type: "text", text: "Found /login" }] },
-      { role: "user", parts: [{ type: "text", text: "test /admin next" }] },
-    ] as never),
-  ).toBe("test /admin next\nNow test beta.example instead");
-
-  // Skips synthetic context_summary messages and falls back to goalObjective.
-  expect(
-    taskTextFor(
-      [
-        {
-          role: "user",
-          parts: [
-            {
-              type: "text",
-              text: "<context_summary>\nEarlier work on alpha.example\n</context_summary>",
-            },
-          ],
-        },
-        { role: "user", parts: [{ type: "text", text: "continue" }] },
-      ] as never,
-      { goalObjective: "Verify auth bypass on gamma.example" },
-    ),
-  ).toBe("continue\nVerify auth bypass on gamma.example");
-
-  // When only a synthetic summary and assistant tail remain, falls back to goalObjective.
-  expect(
-    taskTextFor(
-      [
-        {
-          role: "user",
-          parts: [
-            {
-              type: "text",
-              text: "<context_summary>\nEarlier work on alpha.example\n</context_summary>",
-            },
-          ],
-        },
-        { role: "assistant", parts: [{ type: "text", text: "Partial work" }] },
-      ] as never,
-      { goalObjective: "Check gamma.example" },
-    ),
-  ).toBe("Check gamma.example");
-
-  // Never truncates an inherited hostname mid-token into a different host.
-  const longLatest = `Results: ${"x".repeat(7973)}`;
-  const combined = taskTextFor([
-    { role: "user", parts: [{ type: "text", text: "Check api.example.com" }] },
-    { role: "assistant", parts: [{ type: "text", text: "Done." }] },
-    { role: "user", parts: [{ type: "text", text: longLatest }] },
-  ] as never);
-  const { extractTaskTargets } = require("@/lib/notes/policy");
-  expect(extractTaskTargets(combined)).not.toContain("api.example");
-});
-
-describe("notes recall after the user moves to another target", () => {
-  const say = (text: string) => ({
+describe("recall when the user continues after moving on", () => {
+  const text = (value: string) => ({ type: "text" as const, text: value });
+  const say = (...values: string[]) => ({
+    id: "user-message",
     role: "user" as const,
-    parts: [{ type: "text" as const, text }],
+    parts: values.map(text),
   });
-  const host = candidate({
-    note_id: "shop-note",
-    title: "Invoice export IDOR",
-    target: "shop.example.com",
+  /** An Agent answer holding what the user sent while it was working. */
+  const answer = (...sent: string[]) => ({
+    id: "answer",
+    role: "assistant" as const,
+    parts: [
+      text("Testing."),
+      ...sent.map((value, i) =>
+        createAgentSteerPart({ id: `steer-${i}`, text: value }),
+      ),
+      text("Done."),
+    ],
   });
-  const label = candidate({
-    note_id: "zulu-note",
-    title: "Rules of engagement",
-    target: "label:zulu bank",
-  });
-  const shortLabel = candidate({
-    note_id: "q4-note",
-    title: "Rules of engagement",
-    target: "label:q4",
-  });
-  const recalledFor = async (
-    turns: string[],
-    goalObjective?: string,
-  ): Promise<string[]> => {
-    // Like the backend: exact targets, plus labels sharing a searched word.
-    mockCandidates.mockImplementation(
-      async (args: { targets: string[]; searchText?: string }) => [
-        ...(args.targets.includes("shop.example.com") ? [host] : []),
-        ...(/\b(?:zulu|bank)\b/.test(args.searchText ?? "") ? [label] : []),
-        ...(/\bq4\b/.test(args.searchText ?? "") ? [shortLabel] : []),
-      ],
-    );
+  const attachment = {
+    type: "file" as const,
+    mediaType: "image/png",
+    url: "https://files.example/scope.png",
+  };
+  const start = say("Test shop.example.com");
+  const notes = {
+    shop: candidate({ note_id: "shop-note", target: "shop.example.com" }),
+    beta: candidate({ note_id: "beta-note", target: "beta.example.com" }),
+    zulu: candidate({ note_id: "zulu-note", target: "label:zulu bank" }),
+  };
+  const recalledFor = async (messages: unknown[], goalObjective?: string) => {
+    mockCandidates.mockResolvedValue(Object.values(notes));
     const { section } = await recall.buildRelevantNotesSection({
       userId: "u",
-      scope: recall.buildRelevantRecallScope(turns.map(say) as never, {
-        goalObjective,
-      }),
+      scope: {
+        taskText: recall.getLatestUserTaskText(
+          messages as never,
+          goalObjective,
+        ),
+      },
     });
     return [...section.matchAll(/^- \[([^\]]+)\]/gm)].map((match) => match[1]);
   };
-  const longFollowUp =
-    "Review how every account role reaches the login form, then list which session cookies survive logout and where tokens rotate";
 
   it.each([
-    [
-      "a client with saved notes",
-      ["Test shop.example.com", "Now switch to Zulu Bank", "continue"],
-      ["zulu-note"],
-    ],
-    [
-      "a client named without switch wording",
-      ["Test shop.example.com", "Zulu Bank next please", "continue"],
-      ["zulu-note"],
-    ],
-    [
-      "a client named before a follow-up",
-      [
-        "Test shop.example.com",
-        "Zulu Bank next please",
-        "Check how each role reaches the login form",
-      ],
-      ["zulu-note"],
-    ],
-    [
-      "a client named late in the latest turn",
-      [
-        "Test shop.example.com invoice export authorization roles",
-        "Please review the authentication flow and session handling for Zulu Bank next",
-      ],
-      ["zulu-note"],
-    ],
-    [
-      "a client whose name the bounded search cannot reach",
-      ["Test shop.example.com", "Zulu Bank next please", longFollowUp],
-      [],
-    ],
-    [
-      "a client without saved notes",
-      ["Test shop.example.com", "Now switch to Umbrella Corp", "continue"],
-      [],
-    ],
-    [
-      "a client without saved notes, in the latest turn",
-      ["Test shop.example.com", "Let's work on a new client, Umbrella Corp"],
-      [],
-    ],
-    [
-      "a client without saved notes, from a labeled engagement",
-      ["Zulu Bank login flow", "Look at Umbrella Corp instead", "continue"],
-      [],
-    ],
-  ])("loads only the new target's notes: %s", async (_, turns, expected) => {
-    await expect(recalledFor(turns)).resolves.toEqual(expected);
+    "continue",
+    "keep going",
+    "carry on",
+    "go on",
+    "resume",
+    "Continue.",
+  ])("keeps the target's notes for %j", async (latest) => {
+    await expect(
+      recalledFor([start, answer(), say("keep going"), answer(), say(latest)]),
+    ).resolves.toEqual(["shop-note"]);
   });
 
   it.each([
     [
-      "a client with saved notes",
-      ["Zulu Bank next please", "continue"],
-      ["zulu-note"],
+      "a host sent mid-run",
+      [answer("switch to beta.example.com")],
+      ["beta-note"],
     ],
+    ["a client sent mid-run", [answer("now test Umbrella Corp")], []],
     [
-      "a client without saved notes",
-      ["Now switch to Umbrella Corp", "continue"],
+      "a client sent mid-run, then a continuation mid-run",
+      [answer("now test Umbrella Corp", "keep going")],
       [],
     ],
+    ["a saved label", [answer(), say("Zulu Bank next please")], ["zulu-note"]],
+    ["a client without notes", [answer(), say("now test Umbrella Corp")], []],
     [
-      "a short client name the bounded search cannot reach",
-      ["Q4", longFollowUp],
+      "a client not named again",
+      [answer(), say("go back to the first client")],
       [],
     ],
-    [
-      "a client named more than six turns ago",
-      [
-        "Now switch to Umbrella Corp",
-        ...Array.from({ length: 7 }, (_, i) => `step ${i}`),
-      ],
-      [],
-    ],
-    [
-      "a client named more than six turns ago without switch wording",
-      [
-        "Zulu Bank next please",
-        ...Array.from({ length: 7 }, (_, i) => `step ${i}`),
-      ],
-      [],
-    ],
-  ])(
-    "does not fall back to a goal on the earlier target: %s",
-    async (_, turns, expected) => {
-      await expect(
-        recalledFor(turns, "Check shop.example.com"),
-      ).resolves.toEqual(expected);
-    },
-  );
+    ["only an attachment", [answer(), { ...say(), parts: [attachment] }], []],
+    ["a step without a target", [answer(), say("test /admin next")], []],
+  ])("stops at the last other message: %s", async (_, moved, expected) => {
+    await expect(
+      recalledFor([start, ...moved, answer(), say("continue")]),
+    ).resolves.toEqual(expected);
+  });
 
-  it("stops at a prior turn too long to check for a client name", async () => {
+  it.each([
+    ["yes", say("yes")],
+    ["ok", say("ok")],
+    ["test /admin next", say("test /admin next")],
+    [
+      "continue with an attachment",
+      { ...say("continue"), parts: [text("continue"), attachment] },
+    ],
+  ])("does not look back for %j", async (_, latest) => {
+    await expect(recalledFor([start, answer(), latest])).resolves.toEqual([]);
+  });
+
+  it("looks past the notes the server adds to a stopped request", async () => {
+    await expect(
+      recalledFor([start, answer(STOPPED_REQUEST_NOTE), say("continue")]),
+    ).resolves.toEqual(["shop-note"]);
     await expect(
       recalledFor([
-        "Test shop.example.com",
-        `Zulu Bank scope: ${"x ".repeat(4_500)}`,
-        "continue",
+        start,
+        say("continue", STOPPED_REQUEST_NOTE),
+        say("continue"),
       ]),
-    ).resolves.toEqual([]);
+    ).resolves.toEqual(["shop-note"]);
   });
 
-  it.each([
-    ["test /admin next"],
-    ["move on to the login form"],
-    ["try GET instead of POST"],
-    [
-      "Check the login form and the password reset flow for missing rate limits",
-    ],
-  ])(
-    "keeps the current target for a same-target follow-up: %s",
-    async (turn) => {
-      await expect(
-        recalledFor(["Test shop.example.com", turn, "continue"]),
-      ).resolves.toEqual(["shop-note"]);
-    },
-  );
+  it("does not take a goal's automatic continuation for the user's message", async () => {
+    // Saved history comes back without the isAutoContinue marker.
+    const automatic = {
+      ...say("Automatic goal continuation. Goal: Check shop.example.com"),
+      id: "goal-continue:run-2",
+    };
+    await expect(
+      recalledFor([
+        start,
+        answer("switch to beta.example.com"),
+        automatic,
+        answer(),
+        say("continue"),
+      ]),
+    ).resolves.toEqual(["beta-note"]);
+  });
+
+  it("uses the goal only when the history holds no other user message", async () => {
+    const summary = say("<context_summary>\nEarlier work\n</context_summary>");
+    const goal = "Check shop.example.com";
+    await expect(
+      recalledFor([summary, answer(), say("continue")], goal),
+    ).resolves.toEqual(["shop-note"]);
+    await expect(
+      recalledFor(
+        [summary, say("now test Umbrella Corp"), answer(), say("continue")],
+        goal,
+      ),
+    ).resolves.toEqual([]);
+  });
 });

@@ -1,4 +1,8 @@
 import type { UIMessage } from "ai";
+import { splitAgentSteerMessages } from "@/lib/chat/agent-steer";
+import { STOPPED_REQUEST_NOTE } from "@/lib/chat/stopped-request-note";
+import { isContextSummaryText } from "@/lib/chat/summarization/prompts";
+import { isServerGeneratedContinuation } from "@/lib/chat/summarization/user-message-context";
 import { getNoteRecallCandidates } from "@/lib/db/actions";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import { safeCountTokens } from "@/lib/token-utils";
@@ -62,13 +66,8 @@ export async function isNotesRelevantRecallEnabled(
 
 /** Server-derived recall scope for one request; never model-controlled. */
 export type RelevantRecallScope = {
-  /** The user task (with bounded inherited context on untargeted follow-ups). */
+  /** The latest real user task, from `getLatestUserTaskText`. */
   taskText: string;
-  /**
-   * The same text by turn, newest first, so selection can drop every turn
-   * older than the newest one that names an engagement label.
-   */
-  turns?: string[];
   /** Server-validated project of the current chat. */
   projectId?: string;
 };
@@ -80,170 +79,56 @@ export type RecallCandidate = Awaited<
 const stripReminders = (text: string) =>
   text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ");
 
-const MAX_PRIOR_RECALL_USER_TURNS = 6;
+/** "Yes" and "ok" are left out: they may accept a switch the Agent suggested. */
+const PLAIN_CONTINUATION =
+  /^(?:continue|keep going|carry on|go on|resume)[\s.!…]*$/i;
 
 /**
- * Wording that moves the work to another client or target without naming a
- * host: "switch to Umbrella Corp", "a new client", "look at Umbrella instead".
- * "Move on to the login form" stays on the same target. A false match only
- * drops inherited notes, while a miss could load another client's notes.
+ * The user's own latest request, messages sent while the Agent was working
+ * included. A plain continuation stands for the message before it. Any other
+ * message is the task, even when it names no target or has no text (e.g.
+ * attachments only); an earlier request never stands in for it. Automatic
+ * continuations, summaries and injected notes are not tasks, and tool output
+ * never defines the target.
  */
-const TARGET_SWITCH_PATTERNS = [
-  /\b(?:switch|mov|chang|pivot|jump)(?:e|ing)?\s+(?:(?:on|over|back)\s+)?to\s+(?!(?:the|a|an|this|that|its)\b|[/"'`])/i,
-  /\b(?:new|another|different|other|next)\s+(?:client|customer|company|target|engagement|program(?:me)?|scope|host|domain|site)\b/i,
-  /\b(?:switch|mov|chang|pivot|jump)(?:e|ing)?\b[^.\n]{0,60}\b(?:client|customer|company|target|engagement|program(?:me)?)\b/i,
-  /\b(?:look|work|focus|start|test|check|scan|assess)(?:ing)?\b[^.\n]{0,60}\binstead\b(?!\s+of\b)/i,
-];
-
-const movesToAnotherTarget = (text: string): boolean =>
-  TARGET_SWITCH_PATTERNS.some((pattern) => pattern.test(text));
-
-const extractPlainUserText = (message: Pick<UIMessage, "parts">): string =>
-  stripReminders(
-    (message.parts ?? [])
-      .flatMap((part) =>
-        part.type === "text" ? [(part as { text: string }).text] : [],
-      )
-      .join("\n"),
-  ).trim();
-
-const isSyntheticSummaryUserMessage = (text: string): boolean =>
-  text.includes("<context_summary>") && text.includes("</context_summary>");
-
-/**
- * Extracts only the latest real user turn's plain text (skipping automatic
- * continuations and synthetic context summaries). Returns `undefined` when no
- * real user turn remains in the loaded history, and `""` when the latest real
- * user turn has no text (e.g. attachment-only).
- */
-function findLatestRealUserTurn(
-  messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
-): { index: number; text: string } | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.role !== "user") continue;
+export function getLatestUserTaskText(
+  messages: readonly UIMessage[],
+  /** The task when no message sets one, such as the active goal. */
+  fallback = "",
+): string {
+  const turns = splitAgentSteerMessages([...messages]);
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const message = turns[i];
+    if (message.role !== "user" || isServerGeneratedContinuation(message))
+      continue;
+    const isStopNote = (part: UIMessage["parts"][number]) =>
+      part.type === "text" && part.text === STOPPED_REQUEST_NOTE;
+    const parts = message.parts.filter((part) => !isStopNote(part));
+    if (parts.length === 0 && message.parts.length > 0) continue;
+    const text = stripReminders(
+      parts
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n"),
+    ).trim();
+    if (isContextSummaryText(text)) continue;
     if (
-      (message.metadata as { isAutoContinue?: boolean } | undefined)
-        ?.isAutoContinue
+      PLAIN_CONTINUATION.test(text) &&
+      parts.every((part) => part.type === "text")
     )
       continue;
-    const text = extractPlainUserText(message);
-    if (text && isSyntheticSummaryUserMessage(text)) continue;
-    return { index: i, text };
+    return text.slice(0, TASK_TEXT_LIMIT);
   }
-  return null;
+  return fallback.trim().slice(0, TASK_TEXT_LIMIT);
 }
-
-/**
- * Appends `addition` to `parts` only when it fits completely inside
- * `TASK_TEXT_LIMIT` without cutting mid-token (which could truncate an
- * inherited hostname like `api.example.com` into a different host
- * `api.example`). When a target-bearing prior turn does not fit whole, falls
- * back to appending its complete extracted target strings if they fit.
- */
-function appendBoundedContextPart(
-  parts: string[],
-  currentLength: number,
-  addition: string,
-): number {
-  if (!addition) return currentLength;
-  const separator = parts.length > 0 ? 1 : 0;
-  if (currentLength + separator + addition.length <= TASK_TEXT_LIMIT) {
-    parts.push(addition);
-    return currentLength + separator + addition.length;
-  }
-  const targets = extractTaskTargets(addition);
-  if (targets.length === 0) return currentLength;
-  // Append only complete host tokens that fit within the remaining budget.
-  let nextLength = currentLength;
-  for (const target of targets) {
-    const sep = parts.length > 0 ? 1 : 0;
-    if (nextLength + sep + target.length > TASK_TEXT_LIMIT) break;
-    parts.push(target);
-    nextLength += sep + target.length;
-  }
-  return nextLength;
-}
-
-/**
- * The user's own latest request, then the earlier turns it inherits, newest
- * first. Automatic continuations, synthetic context summaries, and injected
- * reminders are not tasks, and tool output never defines the target. A latest
- * real user message without text (e.g. attachments only) is an empty task; an
- * earlier request never stands in for it.
- *
- * When the latest request does not name a target host/origin (for example,
- * "continue" or "test /admin next"), inherit recent user turns up to and
- * including the newest one that names a host or moves to another client or
- * target. Nothing older is read, and `goalObjective` applies only when no turn
- * set a target (or when only synthetic summaries remain after compaction).
- */
-function getRecallTurns(
-  messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
-  goalObjective = "",
-): string[] {
-  const latest = findLatestRealUserTurn(messages);
-  const goal = goalObjective.trim();
-
-  if (!latest) return [goal.slice(0, TASK_TEXT_LIMIT)];
-
-  const latestText = latest.text.slice(0, TASK_TEXT_LIMIT);
-  const turns: string[] = [latestText];
-  const setsTarget = (text: string) =>
-    extractTaskTargets(text).length > 0 || movesToAnotherTarget(text);
-  if (!latestText || setsTarget(latestText)) return turns;
-
-  let currentLength = latestText.length;
-  let priorTurns = 0;
-  for (let i = latest.index - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.role !== "user") continue;
-    if (
-      (message.metadata as { isAutoContinue?: boolean } | undefined)
-        ?.isAutoContinue
-    )
-      continue;
-    const priorText = extractPlainUserText(message);
-    if (!priorText || isSyntheticSummaryUserMessage(priorText)) continue;
-    // A turn left out may name a client, so nothing older applies, goal included.
-    if (priorTurns >= MAX_PRIOR_RECALL_USER_TURNS) return turns;
-    const nextLength = appendBoundedContextPart(
-      turns,
-      currentLength,
-      priorText,
-    );
-    if (nextLength === currentLength) return turns;
-    currentLength = nextLength;
-    priorTurns += 1;
-    if (setsTarget(priorText)) return turns;
-  }
-
-  appendBoundedContextPart(turns, currentLength, goal);
-  return turns;
-}
-
-/** Builds the server-derived recall scope for a request. */
-export function buildRelevantRecallScope(
-  messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
-  options?: { projectId?: string; goalObjective?: string },
-): RelevantRecallScope {
-  const turns = getRecallTurns(messages, options?.goalObjective);
-  return {
-    taskText: turns.join("\n"),
-    turns,
-    projectId: options?.projectId,
-  };
-}
-
-const wordsOf = (text: string) =>
-  text
-    .normalize("NFKC")
-    .toLowerCase()
-    .split(/[^\p{L}\p{N}]+/u)
-    .filter(Boolean);
 
 const termsOf = (text: string) =>
-  new Set(wordsOf(text).filter(isRecallKeyword));
+  new Set(
+    text
+      .normalize("NFKC")
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(isRecallKeyword),
+  );
 
 type ScoredCandidate = {
   candidate: RecallCandidate;
@@ -259,21 +144,9 @@ type ScoredCandidate = {
 export function selectRecallCandidates(
   candidates: readonly RecallCandidate[],
   taskText: string,
-  turns: readonly string[] = [taskText],
 ): ScoredCandidate[] {
-  // Labels are known only once candidates load. The newest turn naming one sets
-  // the target, so hosts, labels and keywords from older turns do not apply.
-  const labelTurn = turns.findIndex((turn) =>
-    candidates.some(
-      (candidate) =>
-        candidate.target !== undefined &&
-        taskMentionsLabel(turn, candidate.target),
-    ),
-  );
-  const targetScopeText =
-    labelTurn >= 0 ? turns.slice(0, labelTurn + 1).join("\n") : taskText;
-  const taskTargets = new Set(extractTaskTargets(targetScopeText));
-  const taskTerms = [...termsOf(targetScopeText)].slice(0, 64);
+  const taskTargets = new Set(extractTaskTargets(taskText));
+  const taskTerms = [...termsOf(taskText)].slice(0, 64);
   const scored: ScoredCandidate[] = [];
   for (const candidate of candidates) {
     const titleTerms = termsOf(
@@ -287,7 +160,7 @@ export function selectRecallCandidates(
     );
     if (candidate.target !== undefined) {
       const matches = isLabelTarget(candidate.target)
-        ? taskMentionsLabel(targetScopeText, candidate.target)
+        ? taskMentionsLabel(taskText, candidate.target)
         : taskTargets.has(candidate.target);
       if (matches) scored.push({ candidate, tier: "target", score });
     } else if (candidate.category === "general") {
@@ -448,7 +321,14 @@ const SEARCH_MAX_CHARS = 400;
  * later words of a long task may not be searched.
  */
 export function searchTextFor(taskText: string): string {
-  const words = new Set(wordsOf(taskText.slice(0, TASK_TEXT_LIMIT)));
+  const words = new Set(
+    taskText
+      .slice(0, TASK_TEXT_LIMIT)
+      .normalize("NFKC")
+      .toLowerCase()
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(Boolean),
+  );
   const terms: string[] = [];
   let chars = 0;
   for (const word of words) {
@@ -459,22 +339,6 @@ export function searchTextFor(taskText: string): string {
     chars = next;
   }
   return terms.join(" ");
-}
-
-/**
- * The turns up to the first one whose words did not all fit in the query. Any
- * word left out may be a saved label the lookup could not return, so nothing
- * older applies.
- */
-function getCheckedTurns(
-  turns: readonly string[],
-  searchText: string,
-): readonly string[] {
-  const searched = new Set(searchText.split(" "));
-  const unchecked = turns.findIndex((turn) =>
-    wordsOf(turn).some((word) => !searched.has(word)),
-  );
-  return unchecked < 0 ? turns : turns.slice(0, unchecked + 1);
 }
 
 /**
@@ -494,15 +358,13 @@ export async function buildRelevantNotesSection({
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let result: RelevantNotesSection;
-  const turns = scope.turns ?? [scope.taskText];
-  const searchText = searchTextFor(scope.taskText);
   try {
     const candidates = await Promise.race([
       getNoteRecallCandidates({
         userId,
         projectId: scope.projectId,
         targets: extractTaskTargets(scope.taskText),
-        searchText: searchText || undefined,
+        searchText: searchTextFor(scope.taskText) || undefined,
       }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -511,9 +373,8 @@ export async function buildRelevantNotesSection({
         }, RECALL_TIMEOUT_MS);
       }),
     ]);
-    const checked = getCheckedTurns(turns, searchText);
     result = serializeRecalledNotes(
-      selectRecallCandidates(candidates, checked.join("\n"), checked),
+      selectRecallCandidates(candidates, scope.taskText),
       candidates.length,
     );
   } catch (error) {
