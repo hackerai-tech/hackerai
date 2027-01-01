@@ -225,19 +225,63 @@ function localFilePublishUncertainty(
   }
 }
 
+/** An unreadable or non-5xx status is omitted without losing the uncertainty. */
+function localFilePublishHttpStatus(
+  error: LocalFileRequestError,
+): number | undefined {
+  try {
+    const status: unknown = Object.getOwnPropertyDescriptor(
+      error,
+      "publishHttpStatus",
+    )?.value;
+    return typeof status === "number" &&
+      Number.isInteger(status) &&
+      status >= 500 &&
+      status <= 599
+      ? status
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+type CheckpointRecordSizeBand =
+  "up_to_8_kib" | "over_8_to_32_kib" | "over_32_to_128_kib" | "over_128_kib";
+
+/**
+ * Size of the whole UTF-8 record, not of an HTTP request: the relay adds its
+ * own envelope and splits any record over 32 KiB into several publishes.
+ */
+function checkpointRecordSizeBand(
+  bytes: number | undefined,
+): CheckpointRecordSizeBand | undefined {
+  if (bytes === undefined || !Number.isSafeInteger(bytes) || bytes <= 0)
+    return undefined;
+  if (bytes <= 8 * 1024) return "up_to_8_kib";
+  if (bytes <= 32 * 1024) return "over_8_to_32_kib";
+  return bytes <= 128 * 1024 ? "over_32_to_128_kib" : "over_128_kib";
+}
+
 /**
  * Split the shared timeout category using only the relay adapter's typed fields.
  * "publication_started" means the adapter began publishing the change, not that
  * the client received or applied it. Chunked writes are wrapped, so they carry
  * no phase: one chunk's state does not describe the whole write. The wait splits
  * only request_publication_started; a readiness timeout already names its wait.
- * The publish uncertainty splits only a publish_unacknowledged wait.
+ * The publish uncertainty splits only a publish_unacknowledged wait. The HTTP
+ * status and record size describe only an http_5xx uncertainty; neither says
+ * what caused the response or whether the change was delivered.
  */
-export function checkpointLocalFileTimeoutContext(error: unknown): {
+export function checkpointLocalFileTimeoutContext(
+  error: unknown,
+  recordBytes?: number,
+): {
   local_file_timeout_phase_v1?: `${"readiness" | "request"}_${
     "before_publication" | "publication_started"}`;
   local_file_timeout_wait_v1?: LocalFileDispatchWait;
   local_file_publish_uncertainty_v1?: LocalFilePublishUncertainty;
+  local_file_publish_http_status_v1?: number;
+  checkpoint_record_size_band_v1?: CheckpointRecordSizeBand;
 } {
   try {
     if (!(error instanceof LocalFileRequestError)) return {};
@@ -259,12 +303,19 @@ export function checkpointLocalFileTimeoutContext(error: unknown): {
       wait === "publish_unacknowledged"
         ? localFilePublishUncertainty(error)
         : undefined;
+    const http5xx = uncertainty === "http_5xx";
+    const status = http5xx ? localFilePublishHttpStatus(error) : undefined;
+    const sizeBand = http5xx
+      ? checkpointRecordSizeBand(recordBytes)
+      : undefined;
     return {
       local_file_timeout_phase_v1: started
         ? `${kind}_publication_started`
         : `${kind}_before_publication`,
       ...(wait && { local_file_timeout_wait_v1: wait }),
       ...(uncertainty && { local_file_publish_uncertainty_v1: uncertainty }),
+      ...(status && { local_file_publish_http_status_v1: status }),
+      ...(sizeBand && { checkpoint_record_size_band_v1: sizeBand }),
     };
   } catch {
     return {}; // Optional context cannot invalidate the existing fields.

@@ -519,7 +519,7 @@ export function createTerminalRecordStore(
                     checkpoint_backend: local ? "local" : "cloud",
                     ...checkpointCommandContext(error),
                     ...(local && !ownerOnlyPosix
-                      ? checkpointLocalFileTimeoutContext(error)
+                      ? checkpointLocalFileTimeoutContext(error, payloadBytes)
                       : {}),
                     ...(nativeFilesystemFailure
                       ? checkpointNativeFilesystemErrorContext(
