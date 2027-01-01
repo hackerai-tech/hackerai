@@ -47,6 +47,62 @@ describe("CustomizeHackerAIDialog", () => {
     await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
   });
 
+  it("keeps typed text when the saved details refresh, and updates the other fields", async () => {
+    const user = userEvent.setup();
+    const dialog = () => (
+      <CustomizeHackerAIDialog open onOpenChange={jest.fn()} />
+    );
+    const { rerender } = render(dialog());
+    await user.type(additionalInfo(), ", with examples");
+
+    // A reconnect delivers the same saved values in a new object.
+    mockCustomization = { ...mockCustomization };
+    rerender(dialog());
+    expect(additionalInfo()).toHaveValue(
+      "Prefers short answers, with examples",
+    );
+
+    // Another window changed a field that was not touched here.
+    mockCustomization = { ...mockCustomization, nickname: "Alex" };
+    rerender(dialog());
+    expect(additionalInfo()).toHaveValue(
+      "Prefers short answers, with examples",
+    );
+    expect(nickname()).toHaveValue("Alex");
+  });
+
+  it("keeps text typed before the saved details have loaded", async () => {
+    const user = userEvent.setup();
+    const saved = mockCustomization;
+    mockCustomization = undefined;
+    const dialog = () => (
+      <CustomizeHackerAIDialog open onOpenChange={jest.fn()} />
+    );
+    const { rerender } = render(dialog());
+    await user.type(occupation(), "Analyst");
+
+    mockCustomization = saved;
+    rerender(dialog());
+    expect(occupation()).toHaveValue("Analyst");
+    expect(nickname()).toHaveValue("Sam");
+  });
+
+  it("shows the saved details again after closing without saving", async () => {
+    const user = userEvent.setup();
+    const saved = mockCustomization;
+    const dialog = (open: boolean) => (
+      <CustomizeHackerAIDialog open={open} onOpenChange={jest.fn()} />
+    );
+    const { rerender } = render(dialog(true));
+    await user.type(nickname(), "uel");
+
+    mockCustomization = undefined;
+    rerender(dialog(false));
+    mockCustomization = { ...saved };
+    rerender(dialog(true));
+    expect(nickname()).toHaveValue("Sam");
+  });
+
   it("does not erase saved details when saving before they have loaded", async () => {
     const user = userEvent.setup();
     mockCustomization = undefined;
