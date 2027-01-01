@@ -120,7 +120,13 @@ const boundedCount = (value: number) =>
     ? Math.min(10_000, Math.max(0, Math.trunc(value)))
     : null;
 
-/** What the record drain waits for now. A failed read only omits the counts. */
+const optionalField = (
+  name: string,
+  value: number | undefined,
+  bound: (value: number) => number | null,
+) => (value === undefined ? {} : { [name]: bound(value) });
+
+/** What the record drain waits for now. A failed read only omits the fields. */
 const recordDrainFields = (read: (() => PtyRecordDrainCounts) | undefined) => {
   if (!read) return {};
   try {
@@ -128,6 +134,22 @@ const recordDrainFields = (read: (() => PtyRecordDrainCounts) | undefined) => {
     return {
       pty_record_checkpoints_pending: boundedCount(counts.pendingCheckpoints),
       pty_record_prunes_pending: boundedCount(counts.pendingPrunes),
+      ...optionalField("pty_record_saves_open", counts.openSaves, boundedCount),
+      ...optionalField(
+        "pty_record_saves_open_with_queued_checkpoint",
+        counts.openSavesWithQueuedCheckpoint,
+        boundedCount,
+      ),
+      ...optionalField(
+        "pty_record_oldest_open_save_age_ms",
+        counts.oldestOpenSaveAgeMs,
+        boundedMs,
+      ),
+      ...optionalField(
+        "pty_record_drain_elapsed_ms",
+        counts.drainElapsedMs,
+        boundedMs,
+      ),
     };
   } catch {
     return {};

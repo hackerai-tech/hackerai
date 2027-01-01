@@ -150,6 +150,17 @@ export type PtyRecordDrainCounts = {
   pendingCheckpoints: number;
   /** Retention work. Shutdown already canceled it, but it has not settled. */
   pendingPrunes: number;
+  /** Save calls not yet settled. A checkpoint can be pending without one. */
+  openSaves?: number;
+  /**
+   * Open saves behind which another checkpoint was requested. An unchanged
+   * record can settle it without a second save.
+   */
+  openSavesWithQueuedCheckpoint?: number;
+  /** Absent if no save is open. Above drainElapsedMs: opened before the drain. */
+  oldestOpenSaveAgeMs?: number;
+  /** Absent once the drain is over. */
+  drainElapsedMs?: number;
 };
 
 /** Stop came before the request was sent, so nothing ran. */
@@ -166,6 +177,10 @@ type RecordWork = {
   checkpoints: Set<Promise<void>>;
   checkpointWaiters: Set<() => void>;
   retention: Set<AbortController>;
+  /** A checkpoint was requested that no record snapshot covers yet. */
+  dirty: boolean;
+  /** Monotonic start of the save call now open; a session has at most one. */
+  saveStartedAt?: number;
   /** Aborted once the computer is gone: these writes can only time out. */
   computerGone: AbortController;
   /** The removed command whose last save is still open, for a later read. */
@@ -206,7 +221,6 @@ interface InternalSession extends PtySession {
   executionRecord?: CreateSessionOpts["executionRecord"];
   recordQueue: Promise<void>;
   recordWriting: boolean;
-  recordDirty: boolean;
   reportedRecordCheckpointIssues: Set<RecordCheckpointIssueReason>;
   persistedRecordFingerprint?: string;
   persistedRecordAt?: number;
@@ -474,11 +488,11 @@ export class PtySessionManager {
           checkpoints: new Set(),
           checkpointWaiters: new Set(),
           retention: new Set(),
+          dirty: false,
           computerGone: new AbortController(),
         },
         recordQueue: Promise.resolve(),
         recordWriting: false,
-        recordDirty: false,
         reportedRecordCheckpointIssues: new Set(),
         startRecordTimer: null,
         recordTimer: null,
@@ -691,7 +705,8 @@ export class PtySessionManager {
    * `onWait` is called synchronously right before each wait of this call, even
    * if that wait has nothing to do. It only observes: its errors are ignored.
    * For `record_drain` it also receives a synchronous reader of what this drain
-   * is waiting for at the time of the read; afterwards the reader returns zeros.
+   * is waiting for at the time of the read; afterwards the reader returns zero
+   * pending counts only.
    */
   async closeAll(
     chatId: string,
@@ -739,24 +754,44 @@ export class PtySessionManager {
     const results = await Promise.allSettled(
       sessions.map((s) => this.killAndRemove(s, "closeAll")),
     );
-    let draining: Iterable<RecordWork> =
+    let draining: Iterable<RecordWork> | undefined =
       options?.waitForLateSaves === false
         ? [...groups].filter((work) => !work.finished)
         : groups;
+    const drainStartedAt = performance.now();
     observeWait("record_drain", () => {
-      const counts = { pendingCheckpoints: 0, pendingPrunes: 0 };
+      if (!draining) return { pendingCheckpoints: 0, pendingPrunes: 0 };
+      const now = performance.now();
+      let pendingCheckpoints = 0;
+      let pendingPrunes = 0;
+      let openSaves = 0;
+      let openSavesWithQueuedCheckpoint = 0;
+      let oldestSaveStartedAt = Infinity;
       for (const work of draining) {
         if (work.computerGone.signal.aborted) continue;
-        counts.pendingCheckpoints += work.checkpoints.size;
-        counts.pendingPrunes += work.pending.size - work.checkpoints.size;
+        pendingCheckpoints += work.checkpoints.size;
+        pendingPrunes += work.pending.size - work.checkpoints.size;
+        if (work.saveStartedAt === undefined) continue;
+        openSaves += 1;
+        if (work.dirty) openSavesWithQueuedCheckpoint += 1;
+        oldestSaveStartedAt = Math.min(oldestSaveStartedAt, work.saveStartedAt);
       }
-      return counts;
+      return {
+        pendingCheckpoints,
+        pendingPrunes,
+        openSaves,
+        openSavesWithQueuedCheckpoint,
+        ...(openSaves
+          ? { oldestOpenSaveAgeMs: now - oldestSaveStartedAt }
+          : {}),
+        drainElapsedMs: now - drainStartedAt,
+      };
     });
     try {
       await this.drainRecordWork(draining);
     } finally {
       // A kept reader must not keep finished sessions and their output alive.
-      draining = [];
+      draining = undefined;
     }
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
@@ -817,14 +852,15 @@ export class PtySessionManager {
     }
     if (reason) internal.exitReason = reason;
     if (!internal.executionRecord) return;
-    internal.recordDirty = true;
+    const work = internal.recordWork;
+    work.dirty = true;
     if (!internal.recordWriting) {
       internal.recordWriting = true;
       internal.recordQueue = (async () => {
         // Coalesce updates while the sandbox file transport is slow. Writes
         // remain ordered, so a late running snapshot cannot replace a stop.
-        while (internal.recordDirty) {
-          internal.recordDirty = false;
+        while (work.dirty) {
+          work.dirty = false;
           const exit = internal.exitedNaturally;
           const status =
             internal.exitReason === "termination_unconfirmed" ||
@@ -874,7 +910,13 @@ export class PtySessionManager {
             continue;
           record.updatedAt = Date.now();
           session.recordPersistenceStatus = "pending";
-          const path = await internal.executionRecord!.save(record);
+          let path: string | null;
+          work.saveStartedAt = performance.now();
+          try {
+            path = await internal.executionRecord!.save(record);
+          } finally {
+            work.saveStartedAt = undefined;
+          }
           session.recordPersistenceStatus = path ? "saved" : "failed";
           if (!path)
             this.reportRecordCheckpointIssue(internal, "save_unacknowledged");
@@ -892,14 +934,9 @@ export class PtySessionManager {
         })
         .finally(async () => {
           internal.recordWriting = false;
-          if (internal.recordDirty) await this.checkpoint(session);
+          if (work.dirty) await this.checkpoint(session);
         });
-      this.trackRecordWork(
-        session.chatId,
-        internal.recordWork,
-        internal.recordQueue,
-        true,
-      );
+      this.trackRecordWork(session.chatId, work, internal.recordQueue, true);
     }
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
