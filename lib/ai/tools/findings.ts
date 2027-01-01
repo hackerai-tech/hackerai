@@ -212,7 +212,7 @@ export const createCreateVulnerabilityReport = (
                   independent_check: {
                     agent_id: check.agentId,
                     message:
-                      "A separate Agent is checking this finding. Continue your work and wait for its result before your final answer. The result is saved with the finding: report it to the user, and do not change, downgrade or close the finding because of it.",
+                      "A separate Agent is checking this finding. Continue your work and wait for its result before your final answer. Do not edit this finding until then: an edit voids the check. The result is saved with the finding: report it to the user, and do not change, downgrade or close the finding because of it.",
                   },
                 };
             }
