@@ -37,6 +37,10 @@ const candidate = (overrides: Record<string, unknown> = {}) => ({
 
 const task = "Retest https://alpha.example invoice export";
 
+const taskTextFor = (
+  ...args: Parameters<typeof recall.buildRelevantRecallScope>
+) => recall.buildRelevantRecallScope(...args).taskText;
+
 let random: jest.SpiedFunction<typeof Math.random>;
 
 beforeEach(() => {
@@ -529,7 +533,7 @@ describe("exposure", () => {
 
 it("uses the latest real user task, skipping continuations and reminders", () => {
   expect(
-    recall.getLatestUserTaskText([
+    taskTextFor([
       { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
       {
         role: "assistant",
@@ -543,7 +547,7 @@ it("uses the latest real user task, skipping continuations and reminders", () =>
     ] as never),
   ).toBe("Check alpha.example");
   expect(
-    recall.getLatestUserTaskText([
+    taskTextFor([
       {
         role: "user",
         parts: [
@@ -559,7 +563,7 @@ it("uses the latest real user task, skipping continuations and reminders", () =>
 
 it("treats a latest attachment-only message as an empty task, not the previous one", () => {
   expect(
-    recall.getLatestUserTaskText([
+    taskTextFor([
       { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
       { role: "assistant", parts: [{ type: "text", text: "Done" }] },
       {
@@ -578,7 +582,7 @@ it("treats a latest attachment-only message as an empty task, not the previous o
 
 it("inherits the active target context on untargeted follow-ups without crossing host switches or summaries", () => {
   expect(
-    recall.getLatestUserTaskText([
+    taskTextFor([
       { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
       { role: "assistant", parts: [{ type: "text", text: "Done." }] },
       {
@@ -592,7 +596,7 @@ it("inherits the active target context on untargeted follow-ups without crossing
 
   // Skips synthetic context_summary messages and falls back to goalObjective.
   expect(
-    recall.getLatestUserTaskText(
+    taskTextFor(
       [
         {
           role: "user",
@@ -611,7 +615,7 @@ it("inherits the active target context on untargeted follow-ups without crossing
 
   // When only a synthetic summary and assistant tail remain, falls back to goalObjective.
   expect(
-    recall.getLatestUserTaskText(
+    taskTextFor(
       [
         {
           role: "user",
@@ -630,11 +634,135 @@ it("inherits the active target context on untargeted follow-ups without crossing
 
   // Never truncates an inherited hostname mid-token into a different host.
   const longLatest = `Results: ${"x".repeat(7973)}`;
-  const combined = recall.getLatestUserTaskText([
+  const combined = taskTextFor([
     { role: "user", parts: [{ type: "text", text: "Check api.example.com" }] },
     { role: "assistant", parts: [{ type: "text", text: "Done." }] },
     { role: "user", parts: [{ type: "text", text: longLatest }] },
   ] as never);
   const { extractTaskTargets } = require("@/lib/notes/policy");
   expect(extractTaskTargets(combined)).not.toContain("api.example");
+});
+
+describe("notes recall after the user moves to another target", () => {
+  const say = (text: string) => ({
+    role: "user" as const,
+    parts: [{ type: "text" as const, text }],
+  });
+  const host = candidate({
+    note_id: "shop-note",
+    title: "Invoice export IDOR",
+    target: "shop.example.com",
+  });
+  const label = candidate({
+    note_id: "zulu-note",
+    title: "Rules of engagement",
+    target: "label:zulu bank",
+  });
+  const recalledFor = async (
+    turns: string[],
+    goalObjective?: string,
+  ): Promise<string[]> => {
+    // Like the backend: exact targets, plus labels sharing a searched word.
+    mockCandidates.mockImplementation(
+      async (args: { targets: string[]; searchText?: string }) => [
+        ...(args.targets.includes("shop.example.com") ? [host] : []),
+        ...(/\b(?:zulu|bank)\b/.test(args.searchText ?? "") ? [label] : []),
+      ],
+    );
+    const { section } = await recall.buildRelevantNotesSection({
+      userId: "u",
+      scope: recall.buildRelevantRecallScope(turns.map(say) as never, {
+        goalObjective,
+      }),
+    });
+    return [...section.matchAll(/^- \[([^\]]+)\]/gm)].map((match) => match[1]);
+  };
+  const longFollowUp =
+    "Review how every account role reaches the login form, then list which session cookies survive logout and where tokens rotate";
+
+  it.each([
+    [
+      "a client with saved notes",
+      ["Test shop.example.com", "Now switch to Zulu Bank", "continue"],
+      ["zulu-note"],
+    ],
+    [
+      "a client named without switch wording",
+      ["Test shop.example.com", "Zulu Bank next please", "continue"],
+      ["zulu-note"],
+    ],
+    [
+      "a client named before a long follow-up",
+      ["Test shop.example.com", "Zulu Bank next please", longFollowUp],
+      ["zulu-note"],
+    ],
+    [
+      "a client without saved notes",
+      ["Test shop.example.com", "Now switch to Umbrella Corp", "continue"],
+      [],
+    ],
+    [
+      "a client without saved notes, in the latest turn",
+      ["Test shop.example.com", "Let's work on a new client, Umbrella Corp"],
+      [],
+    ],
+    [
+      "a client without saved notes, from a labeled engagement",
+      ["Zulu Bank login flow", "Look at Umbrella Corp instead", "continue"],
+      [],
+    ],
+  ])("loads only the new target's notes: %s", async (_, turns, expected) => {
+    await expect(recalledFor(turns)).resolves.toEqual(expected);
+  });
+
+  it.each([
+    [
+      "a client with saved notes",
+      ["Zulu Bank next please", "continue"],
+      ["zulu-note"],
+    ],
+    [
+      "a client without saved notes",
+      ["Now switch to Umbrella Corp", "continue"],
+      [],
+    ],
+    [
+      "a client named more than six turns ago",
+      [
+        "Now switch to Umbrella Corp",
+        ...Array.from({ length: 7 }, (_, i) => `step ${i}`),
+      ],
+      [],
+    ],
+  ])(
+    "does not fall back to a goal on the earlier target: %s",
+    async (_, turns, expected) => {
+      await expect(
+        recalledFor(turns, "Check shop.example.com"),
+      ).resolves.toEqual(expected);
+    },
+  );
+
+  it("stops at a prior turn too long to check for a client name", async () => {
+    await expect(
+      recalledFor([
+        "Test shop.example.com",
+        `Zulu Bank scope: ${"x ".repeat(4_500)}`,
+        "continue",
+      ]),
+    ).resolves.toEqual([]);
+  });
+
+  it.each([
+    ["test /admin next"],
+    ["move on to the login form"],
+    ["try GET instead of POST"],
+  ])(
+    "keeps the current target for a same-target follow-up: %s",
+    async (turn) => {
+      await expect(
+        recalledFor(["Test shop.example.com", turn, "continue"]),
+      ).resolves.toEqual(["shop-note"]);
+    },
+  );
 });

@@ -64,8 +64,11 @@ export async function isNotesRelevantRecallEnabled(
 export type RelevantRecallScope = {
   /** The user task (with bounded inherited context on untargeted follow-ups). */
   taskText: string;
-  /** The latest real user turn alone, used to isolate explicit label switches. */
-  latestTurnText?: string;
+  /**
+   * The same text by turn, newest first, so selection can drop every turn
+   * older than the newest one that names an engagement label.
+   */
+  turns?: string[];
   /** Server-validated project of the current chat. */
   projectId?: string;
 };
@@ -78,6 +81,22 @@ const stripReminders = (text: string) =>
   text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ");
 
 const MAX_PRIOR_RECALL_USER_TURNS = 6;
+
+/**
+ * Wording that moves the work to another client or target without naming a
+ * host: "switch to Umbrella Corp", "a new client", "look at Umbrella instead".
+ * "Move on to the login form" stays on the same target. A false match only
+ * drops inherited notes, while a miss could load another client's notes.
+ */
+const TARGET_SWITCH_PATTERNS = [
+  /\b(?:switch|mov|chang|pivot|jump)(?:e|ing)?\s+(?:(?:on|over|back)\s+)?to\s+(?!(?:the|a|an|this|that|its)\b|[/"'`])/i,
+  /\b(?:new|another|different|other|next)\s+(?:client|customer|company|target|engagement|program(?:me)?|scope|host|domain|site)\b/i,
+  /\b(?:switch|mov|chang|pivot|jump)(?:e|ing)?\b[^.\n]{0,60}\b(?:client|customer|company|target|engagement|program(?:me)?)\b/i,
+  /\b(?:look|work|focus|start|test|check|scan|assess)(?:ing)?\b[^.\n]{0,60}\binstead\b(?!\s+of\b)/i,
+];
+
+const movesToAnotherTarget = (text: string): boolean =>
+  TARGET_SWITCH_PATTERNS.some((pattern) => pattern.test(text));
 
 const extractPlainUserText = (message: Pick<UIMessage, "parts">): string =>
   stripReminders(
@@ -147,47 +166,36 @@ function appendBoundedContextPart(
 }
 
 /**
- * The user's own latest request. Automatic continuations, synthetic context
- * summaries, and injected reminders are not tasks, and tool output never
- * defines the target. A latest real user message without text (e.g.
- * attachments only) is an empty task; an earlier request never stands in for it.
+ * The user's own latest request, then the earlier turns it inherits, newest
+ * first. Automatic continuations, synthetic context summaries, and injected
+ * reminders are not tasks, and tool output never defines the target. A latest
+ * real user message without text (e.g. attachments only) is an empty task; an
+ * earlier request never stands in for it.
  *
- * When the latest request has text but does not name a target host/origin
- * (for example, "continue" or "test /admin next"), inherit bounded context
- * from recent prior real user messages up to and including the most recent
- * target-bearing user turn (never crossing an earlier switched host), and
- * fall back to `goalObjective` when no prior user turn names a target (or when
- * only synthetic summaries remain after compaction).
+ * When the latest request does not name a target host/origin (for example,
+ * "continue" or "test /admin next"), inherit recent user turns up to and
+ * including the newest one that names a host or moves to another client or
+ * target. Nothing older is read, and `goalObjective` applies only when no turn
+ * set a target (or when only synthetic summaries remain after compaction).
  */
-export function getLatestUserTaskText(
+function getRecallTurns(
   messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
-  options?: { goalObjective?: string },
-): string {
+  goalObjective = "",
+): string[] {
   const latest = findLatestRealUserTurn(messages);
-  const goalObjective = options?.goalObjective?.trim() ?? "";
+  const goal = goalObjective.trim();
 
-  if (!latest) {
-    return goalObjective.slice(0, TASK_TEXT_LIMIT);
-  }
-  if (!latest.text) return "";
+  if (!latest) return [goal.slice(0, TASK_TEXT_LIMIT)];
 
   const latestText = latest.text.slice(0, TASK_TEXT_LIMIT);
-  // Explicit target in the latest turn always scopes recall strictly to that
-  // turn so switching hosts mid-chat never pulls in an earlier host's notes.
-  if (extractTaskTargets(latestText).length > 0) {
-    return latestText;
-  }
+  const turns: string[] = [latestText];
+  const setsTarget = (text: string) =>
+    extractTaskTargets(text).length > 0 || movesToAnotherTarget(text);
+  if (!latestText || setsTarget(latestText)) return turns;
 
-  const contextParts: string[] = [latestText];
   let currentLength = latestText.length;
-  let priorTurnsIncluded = 0;
-  let inheritedTarget = false;
-
-  for (
-    let i = latest.index - 1;
-    i >= 0 && priorTurnsIncluded < MAX_PRIOR_RECALL_USER_TURNS;
-    i--
-  ) {
+  let priorTurns = 0;
+  for (let i = latest.index - 1; i >= 0; i--) {
     const message = messages[i];
     if (message.role !== "user") continue;
     if (
@@ -197,40 +205,34 @@ export function getLatestUserTaskText(
       continue;
     const priorText = extractPlainUserText(message);
     if (!priorText || isSyntheticSummaryUserMessage(priorText)) continue;
-    currentLength = appendBoundedContextPart(
-      contextParts,
-      currentLength,
-      priorText,
-    );
-    priorTurnsIncluded += 1;
-    if (extractTaskTargets(priorText).length > 0) {
-      inheritedTarget = true;
-      break;
+    // Past the limit, keep looking only to learn whether the target changed.
+    if (priorTurns < MAX_PRIOR_RECALL_USER_TURNS) {
+      const nextLength = appendBoundedContextPart(
+        turns,
+        currentLength,
+        priorText,
+      );
+      // A turn left out for its size may name a client, so stop there.
+      if (nextLength === currentLength) return turns;
+      currentLength = nextLength;
+      priorTurns += 1;
     }
+    if (setsTarget(priorText)) return turns;
   }
 
-  if (!inheritedTarget && goalObjective) {
-    appendBoundedContextPart(contextParts, currentLength, goalObjective);
-  }
-
-  return contextParts.join("\n");
+  appendBoundedContextPart(turns, currentLength, goal);
+  return turns;
 }
 
-/**
- * Builds the server-derived recall scope for a request, capturing both the
- * inherited task context and the latest real user turn alone so explicit
- * engagement-label switches stay isolated from earlier host targets.
- */
+/** Builds the server-derived recall scope for a request. */
 export function buildRelevantRecallScope(
   messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
   options?: { projectId?: string; goalObjective?: string },
 ): RelevantRecallScope {
-  const latest = findLatestRealUserTurn(messages);
+  const turns = getRecallTurns(messages, options?.goalObjective);
   return {
-    taskText: getLatestUserTaskText(messages, {
-      goalObjective: options?.goalObjective,
-    }),
-    latestTurnText: latest?.text.slice(0, TASK_TEXT_LIMIT),
+    taskText: turns.join("\n"),
+    turns,
     projectId: options?.projectId,
   };
 }
@@ -258,20 +260,19 @@ type ScoredCandidate = {
 export function selectRecallCandidates(
   candidates: readonly RecallCandidate[],
   taskText: string,
-  latestTurnText?: string,
+  turns: readonly string[] = [taskText],
 ): ScoredCandidate[] {
-  // If the latest user turn explicitly names a labeled engagement, treat that
-  // turn as a scope boundary so inherited hosts from earlier turns cannot leak.
-  const latestNamesExplicitLabel =
-    typeof latestTurnText === "string" &&
-    latestTurnText.length > 0 &&
+  // Labels are known only once candidates load. The newest turn naming one sets
+  // the target, so hosts, labels and keywords from older turns do not apply.
+  const labelTurn = turns.findIndex((turn) =>
     candidates.some(
       (candidate) =>
         candidate.target !== undefined &&
-        isLabelTarget(candidate.target) &&
-        taskMentionsLabel(latestTurnText, candidate.target),
-    );
-  const targetScopeText = latestNamesExplicitLabel ? latestTurnText : taskText;
+        taskMentionsLabel(turn, candidate.target),
+    ),
+  );
+  const targetScopeText =
+    labelTurn >= 0 ? turns.slice(0, labelTurn + 1).join("\n") : taskText;
   const taskTargets = new Set(extractTaskTargets(targetScopeText));
   const taskTerms = [...termsOf(targetScopeText)].slice(0, 64);
   const scored: ScoredCandidate[] = [];
@@ -439,6 +440,7 @@ export function serializeRecalledNotes(
 
 const SEARCH_MAX_TERMS = 16;
 const SEARCH_MAX_CHARS = 400;
+const SEARCH_LATEST_TURN_WORDS = 8;
 
 /**
  * Bounded retrieval query: the task's unique words in order, including
@@ -469,6 +471,22 @@ export function searchTextFor(taskText: string): string {
 }
 
 /**
+ * Search order for a task that inherits earlier turns: the start of the latest
+ * turn, then the earlier turns, then the rest. A long follow-up would otherwise
+ * use up the query before a client named one turn earlier is searched.
+ */
+function searchTextForTurns([latest, ...prior]: readonly string[]): string {
+  const words = latest.split(/\s+/);
+  return searchTextFor(
+    [
+      ...words.slice(0, SEARCH_LATEST_TURN_WORDS),
+      ...prior,
+      ...words.slice(SEARCH_LATEST_TURN_WORDS),
+    ].join(" "),
+  );
+}
+
+/**
  * Builds the relevant-notes block once for a task. Throws when the lookup
  * fails or exceeds its deadline so callers can keep previously sent context.
  * Records at most one result event per call; a lookup that settles after the
@@ -491,7 +509,8 @@ export async function buildRelevantNotesSection({
         userId,
         projectId: scope.projectId,
         targets: extractTaskTargets(scope.taskText),
-        searchText: searchTextFor(scope.taskText) || undefined,
+        searchText:
+          searchTextForTurns(scope.turns ?? [scope.taskText]) || undefined,
       }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -501,7 +520,7 @@ export async function buildRelevantNotesSection({
       }),
     ]);
     result = serializeRecalledNotes(
-      selectRecallCandidates(candidates, scope.taskText, scope.latestTurnText),
+      selectRecallCandidates(candidates, scope.taskText, scope.turns),
       candidates.length,
     );
   } catch (error) {
