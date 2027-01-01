@@ -258,6 +258,49 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     );
   });
 
+  it("creates no child when the run stops while the user's messages are read", async () => {
+    const controller = new AbortController();
+    const onBeforeReserve = jest.fn();
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve,
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "pro",
+      parentModel: "model-test",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+      readAutoReviewAuthorizationContext: async () => {
+        controller.abort();
+        return { text: "Test app.example.test.", complete: true };
+      },
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Recon helper",
+        task: "Check robots.txt",
+        success_criteria: [],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["terminal"],
+        complexity: "low",
+        expected_duration_minutes: 3,
+        output_kind: "answer",
+      },
+      {
+        toolCallId: "tc_stopped",
+        messages: [],
+        abortSignal: controller.signal,
+      },
+    );
+
+    expect(result).toMatchObject({ success: false });
+    expect(onBeforeReserve).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockTasksTrigger).not.toHaveBeenCalled();
+  });
+
   it("does not acquire a sandbox or reserve a child while a dependency is active", async () => {
     const dependencyId = "sa_dependency0000000001";
     mockConvexQuery

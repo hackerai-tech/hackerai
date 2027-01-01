@@ -127,6 +127,7 @@ describe("wait_for_user", () => {
 
   it("passes submittedAt (or pre-revalidation receive time) to onReply", async () => {
     const onReply = jest.fn();
+    let knownDuringChecks = false;
     forToken.mockResolvedValueOnce({
       ok: true,
       output: {
@@ -144,11 +145,12 @@ describe("wait_for_user", () => {
       {
         onReply,
         revalidateAfterSuspend: async () => {
-          await new Promise((resolve) => setTimeout(resolve, 25));
+          knownDuringChecks = onReply.mock.calls.length === 1;
         },
       },
     );
-    expect(onReply).toHaveBeenCalledWith("Option A", 1_000);
+    expect(onReply.mock.calls).toEqual([["Option A", 1_000]]);
+    expect(knownDuringChecks).toBe(true);
 
     onReply.mockClear();
     let duringRevalidation = 0;

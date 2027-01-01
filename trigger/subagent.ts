@@ -123,6 +123,7 @@ import {
   assertSubagentRuntimeAuthorized,
   guardSubagentToolExecutions,
 } from "@/lib/ai/subagents/runtime-authorization";
+import { readSubagentAuthorizationContext } from "@/lib/ai/subagents/review-authorization";
 import {
   attachSubagentTriggerRun,
   consumePendingSubagentMessages,
@@ -1446,11 +1447,8 @@ export const subagentTask = task({
               autoReviewAssignment: row.auto_review_rollout_phase
                 ? { phase: row.auto_review_rollout_phase }
                 : undefined,
-              autoReviewAuthorizationContext:
-                row.auto_review_authorization_context ?? {
-                  text: "",
-                  complete: false,
-                },
+              readAutoReviewAuthorizationContext: () =>
+                readSubagentAuthorizationContext(row),
               autoReviewConversationContext:
                 row.auto_review_conversation_context ?? {
                   text: "",
