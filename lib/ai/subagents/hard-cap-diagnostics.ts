@@ -7,6 +7,8 @@
  * persists anything, and swallows every failure.
  */
 
+import type { PtyCloseWaitPhase } from "@/lib/ai/tools/utils/pty-session-manager";
+
 /** Emit this long before the compute cap so the log can export before kill. */
 export const SUBAGENT_HARD_CAP_MARKER_LEAD_MS = 60_000;
 // Compute time can trail wall time across suspended waits. Re-check instead of
@@ -58,6 +60,15 @@ const CLEANUP_STEPS: ReadonlySet<string> = new Set([
   "analytics_flush",
 ]);
 
+// A record, so that a wait added to closeAll cannot be forgotten here.
+const PTY_CLOSE_WAIT_PHASES: ReadonlySet<string> = new Set(
+  Object.keys({
+    pending_creations: true,
+    session_close: true,
+    record_drain: true,
+  } satisfies Record<PtyCloseWaitPhase, true>),
+);
+
 // Closed label sets shared with the subagent memory checkpoints.
 export {
   RUNTIME_STAGES as SUBAGENT_RUNTIME_STAGES,
@@ -72,6 +83,8 @@ export type SubagentHardCapState =
       generationWaitPhase?: SubagentGenerationWaitPhase;
       resultAccepted: boolean;
       cleanupStep?: string;
+      /** Latest wait entered by the cleanup's own closeAll call. */
+      ptyCloseWaitPhase?: PtyCloseWaitPhase;
       activeBudgetFiredAtMs?: number;
       activeBudgetFiredStage?: string;
       activeElapsedMs: number;
@@ -207,6 +220,13 @@ export function createSubagentHardCapMarker({
       (state.runtimeStage === "generation" || acceptedResultWait) &&
       typeof waitPhase === "string" &&
       GENERATION_WAIT_PHASES.has(waitPhase);
+    // The label outlives its closeAll call, so later steps must not report it.
+    const ptyWaitPhase = state.ptyCloseWaitPhase;
+    const reportPtyWaitPhase =
+      state.lifecyclePhase === "cleanup" &&
+      state.cleanupStep === "pty_sessions" &&
+      typeof ptyWaitPhase === "string" &&
+      PTY_CLOSE_WAIT_PHASES.has(ptyWaitPhase);
     return {
       ...base,
       hard_cap_phase:
@@ -219,6 +239,7 @@ export function createSubagentHardCapMarker({
       runtime_stage: closed(state.runtimeStage, RUNTIME_STAGES),
       ...(reportWaitPhase ? { generation_wait_phase: waitPhase } : {}),
       cleanup_step: closed(state.cleanupStep, CLEANUP_STEPS),
+      ...(reportPtyWaitPhase ? { pty_close_wait_phase: ptyWaitPhase } : {}),
       active_budget_fired: fired,
       active_budget_fired_stage: closed(
         state.activeBudgetFiredStage,

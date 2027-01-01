@@ -141,6 +141,10 @@ export interface CreateSessionOpts {
   };
 }
 
+/** The three waits of closeAll, in order. Content-free and closed. */
+export type PtyCloseWaitPhase =
+  "pending_creations" | "session_close" | "record_drain";
+
 /** Stop came before the request was sent, so nothing ran. */
 export class StoppedBeforeRequestError extends Error {
   constructor() {
@@ -676,11 +680,24 @@ export class PtySessionManager {
    * `waitForLateSaves: false` leaves saves behind an already returned result
    * open. They stay owned here, so only a caller that has a later closeAll
    * before its process can stop may pass it.
+   *
+   * `onWait` is called synchronously right before each wait of this call, even
+   * if that wait has nothing to do. It only observes: its errors are ignored.
    */
   async closeAll(
     chatId: string,
-    options?: { waitForLateSaves?: boolean },
+    options?: {
+      waitForLateSaves?: boolean;
+      onWait?: (phase: PtyCloseWaitPhase) => void;
+    },
   ): Promise<void> {
+    const observeWait = (phase: PtyCloseWaitPhase) => {
+      try {
+        options?.onWait?.(phase);
+      } catch {
+        // Diagnostics must not change shutdown.
+      }
+    };
     const sessions = Array.from(this.chats.get(chatId)?.values() ?? []);
     const pending = [...(this.pendingCreates.get(chatId) ?? [])];
     const groups = new Set([
@@ -689,6 +706,7 @@ export class PtySessionManager {
     ]);
     // Include only factories admitted before this drain. Later responses own
     // their own creations, even if those factories finish first.
+    observeWait("pending_creations");
     const created = await Promise.allSettled(pending);
     for (const result of created) {
       if (result.status === "fulfilled") {
@@ -702,9 +720,11 @@ export class PtySessionManager {
     for (const work of groups) {
       for (const controller of work.retention) controller.abort();
     }
+    observeWait("session_close");
     const results = await Promise.allSettled(
       sessions.map((s) => this.killAndRemove(s, "closeAll")),
     );
+    observeWait("record_drain");
     await this.drainRecordWork(
       options?.waitForLateSaves === false
         ? [...groups].filter((work) => !work.finished)
