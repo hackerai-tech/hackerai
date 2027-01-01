@@ -14,7 +14,10 @@ import {
   priceSeatReduction,
 } from "@/lib/billing/seat-reduction-credit";
 import { isDefinitiveStripeRejection } from "@/lib/billing/late-renewal-period-restart";
-import { stripeObjectId } from "@/lib/billing/subscription-payment-failure";
+import {
+  invoicePaymentIntent,
+  stripeObjectId,
+} from "@/lib/billing/subscription-payment-failure";
 import {
   acquireTeamInvitationLock,
   type TeamInvitationLock,
@@ -404,15 +407,15 @@ export const POST = async (req: NextRequest) => {
         ? (proratedCharge + proratedCredit + usedSeatAllowance) / seatsDelta
         : 0;
 
-    // Stripe's flexible billing mode doesn't expose current_period_end directly
-    // Calculate next billing date from billing_cycle_anchor and plan interval
+    // Stripe moved billing period dates onto subscription items in v22.
     type SubscriptionWithBillingAnchor = Stripe.Subscription & {
       billing_cycle_anchor?: number;
       current_period_end?: number;
     };
     const sub = activeSubscription as SubscriptionWithBillingAnchor;
 
-    let currentPeriodEnd: number | undefined = sub.current_period_end;
+    let currentPeriodEnd: number | undefined =
+      subscriptionItem.current_period_end ?? sub.current_period_end;
     if (!currentPeriodEnd && sub.billing_cycle_anchor) {
       // Calculate next billing date based on interval
       const anchor = new Date(sub.billing_cycle_anchor * 1000);
@@ -567,28 +570,21 @@ export const PATCH = async (req: NextRequest) => {
             : updatedSubscription.latest_invoice?.id;
 
         if (latestInvoiceId) {
+          const expand = ["payments.data.payment.payment_intent"];
           let invoice = await stripe.invoices.retrieve(latestInvoiceId, {
-            expand: ["payment_intent"],
+            expand,
           });
 
           // Finalize draft invoice if needed
           if (invoice.status === "draft") {
             invoice = await stripe.invoices.finalizeInvoice(latestInvoiceId, {
-              expand: ["payment_intent"],
+              expand,
             });
           }
 
           // Check if payment needs action (3D Secure, etc.)
-          // Note: payment_intent is expanded above but Stripe types don't reflect expansion
-          type InvoiceWithPaymentIntent = Stripe.Invoice & {
-            payment_intent?: Stripe.PaymentIntent | string | null;
-          };
           if (invoice.status !== "paid") {
-            const expandedInvoice = invoice as InvoiceWithPaymentIntent;
-            const paymentIntent =
-              typeof expandedInvoice.payment_intent === "object"
-                ? expandedInvoice.payment_intent
-                : null;
+            const paymentIntent = invoicePaymentIntent(invoice);
 
             if (paymentIntent && paymentIntent.status === "requires_action") {
               return NextResponse.json({
