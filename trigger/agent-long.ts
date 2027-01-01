@@ -3102,6 +3102,10 @@ export const agentLongTask = task({
               chatLogger?.setChat(chatLogContext, selectedModel);
               rateLimitInfo = rescue.rateLimitInfo;
             }
+            // Each subagent rechecks the monthly limit that a run rescued by
+            // the daily free allowance has already spent, so none can start.
+            const delegationAvailable =
+              subagentsEnabled && !paidDailyFreeAllowanceReservation;
 
             flashStart = createFlashAgentStart({
               enqueueReceipt: (payload) =>
@@ -3897,7 +3901,7 @@ export const agentLongTask = task({
                     onReply: (text, submittedAt) =>
                       recordRunScopeUpdate(text, submittedAt),
                   }),
-                  ...(subagentsEnabled
+                  ...(delegationAvailable
                     ? (() => {
                         const config = delegationConfig();
                         return {
@@ -3927,11 +3931,13 @@ export const agentLongTask = task({
                             createSendMessageToAgentTool(toolContext),
                           wait_for_agents: createWaitForAgentsTool(toolContext),
                           cancel_agent: createCancelAgentTool(toolContext),
-                          search_skills: createSearchSkillsTool(),
-                          load_skill: createLoadSkillTool(),
                         };
                       })()
                     : {}),
+                  ...(subagentsEnabled && {
+                    search_skills: createSearchSkillsTool(),
+                    load_skill: createLoadSkillTool(),
+                  }),
                 }),
               },
             );
@@ -3956,7 +3962,7 @@ export const agentLongTask = task({
             };
             // Delegation tools are built; an adoption denominator on the
             // run's own outcome event rather than a separate capture.
-            if (genericDelegationEnabled)
+            if (delegationAvailable)
               runReporting.setGeneralDelegationAvailable();
             cleanupBrowserSessions = cleanupToolBrowsers;
             approvalSandboxManager = sandboxManager;
@@ -4202,7 +4208,7 @@ export const agentLongTask = task({
                 userCustomization,
                 sandboxContext,
                 agentPermissionMode,
-                genericDelegationEnabled,
+                delegationAvailable,
                 cloudSandboxProvider,
                 selectedModelOverride,
               ),
