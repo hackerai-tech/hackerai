@@ -25,6 +25,7 @@ import {
 import { createOpenRouter } from "@openrouter/ai-sdk-provider";
 
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
+import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { getSummarizationThresholdTokens } from "@/lib/chat/summarization/constants";
 import {
   DEEPSEEK_FLASH_LATEST_MODEL_KEY,
@@ -1342,6 +1343,37 @@ describe("getContentFilterRetryModel", () => {
         { subscription: "pro" },
       ),
     ).toBe("model-grok-4.6");
+  });
+
+  it.each([
+    ["with images", true, GROK_4_6_BEDROCK_MODEL_KEY],
+    ["without images", false, "model-deepseek-v4-pro-0813"],
+  ])(
+    "keeps a paid request %s on a model that can read it",
+    (_, hasImageInputs, expected) => {
+      const options = { subscription: "pro", hasImageInputs } as const;
+      expect(
+        getContentFilterRetryModel(
+          DEEPSEEK_FLASH_LATEST_MODEL_KEY,
+          "agent",
+          DEEPSEEK_VISION_SLUG,
+          undefined,
+          options,
+        ),
+      ).toBe(expected);
+    },
+  );
+
+  it("skips every text-only model for a free request with images", () => {
+    expect(
+      getContentFilterRetryModel(
+        "ask-model-free",
+        "ask",
+        GLM_FLASH_SLUG,
+        "model-deepseek-v4-pro-0813",
+        { subscription: "free", hasImageInputs: true },
+      ),
+    ).toBe(DEEPSEEK_FLASH_LATEST_MODEL_KEY);
   });
 
   it("recognizes canonical served-model aliases", () => {
