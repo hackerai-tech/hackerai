@@ -64,6 +64,7 @@ jest.mock("../utils/sandbox-file-uploader", () => ({
   uploadSandboxFileToConvex: jest.fn(),
 }));
 
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { phLogger } from "@/lib/posthog/server";
 import { CommandExitError, InvalidArgumentError } from "@e2b/code-interpreter";
 import { convertToModelMessages, type UIMessage } from "ai";
@@ -3004,6 +3005,61 @@ exit 7
     expect(started.kill).toHaveBeenCalledTimes(1);
   });
 
+  test.each([
+    ["stop refusal", STOP_UNCONFIRMED_MESSAGE],
+    ["runner timeout", "partial stderr\nCommand timed out after 30 seconds"],
+  ])(
+    "does not report a background start on a resolved %s",
+    async (_, stderr) => {
+      const run = jest
+        .fn()
+        .mockResolvedValue({ stdout: "", stderr, exitCode: -1 });
+      const { context, writerWrites } = makeContext({
+        sandbox: {
+          sandboxKind: "centrifugo" as const,
+          isWindows: () => false,
+          commands: { run },
+        },
+      });
+      const tool = createRunTerminalCmd(context);
+      const response = await runTool(tool, {
+        command: "sleep 30",
+        is_background: true,
+        interactive: false,
+        timeout: 5,
+      });
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(response).toMatchObject({
+        result: {
+          status: "failed",
+          executionOutcome: "unknown",
+          exitCode: null,
+          resumable: false,
+          error: expect.stringContaining("Do not rerun"),
+        },
+      });
+      const model = await getModelOutput(tool, response);
+      expect(model).toMatchObject({
+        value: expect.stringMatching(/^Process outcome unknown/),
+      });
+      expect(JSON.stringify(model)).not.toMatch(
+        /process started|partial stderr/i,
+      );
+      expect(writerWrites).not.toContainEqual(
+        expect.objectContaining({
+          type: "data-terminal",
+          data: expect.objectContaining({
+            terminal: expect.stringContaining(
+              "Detached background process started",
+            ),
+          }),
+        }),
+      );
+      if (stderr === STOP_UNCONFIRMED_MESSAGE)
+        expect(JSON.stringify(model)).toContain(STOP_UNCONFIRMED_MESSAGE);
+    },
+  );
+
   test("marks detached background PIDs as non-resumable", async () => {
     const nonE2B = {
       sandboxKind: "centrifugo" as const,
@@ -3018,7 +3074,7 @@ exit 7
       },
     };
 
-    const { context } = makeContext({ sandbox: nonE2B });
+    const { context, writerWrites } = makeContext({ sandbox: nonE2B });
     const result = (await runTool(createRunTerminalCmd(context), {
       command: "sleep 30",
       is_background: true,
@@ -3042,6 +3098,16 @@ exit 7
     expect(options).not.toHaveProperty("retainOutput");
     expect(JSON.stringify(options)).not.toContain("terminal_tool");
     expect(internal).toEqual([undefined, "terminal_tool"]);
+    expect(writerWrites).toContainEqual(
+      expect.objectContaining({
+        type: "data-terminal",
+        data: expect.objectContaining({
+          terminal: expect.stringContaining(
+            "Detached background process started with PID: 1689",
+          ),
+        }),
+      }),
+    );
     expect(result.result.pid).toBe(1689);
     expect(result.result.session).toBeUndefined();
     expect(result.result.resumable).toBe(false);

@@ -1,3 +1,4 @@
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { withTerminalScratch } from "./utils/terminal-scratch";
 import { verifiedProjectBuildCleanup } from "./utils/project-build-cleanup";
 import { withTerminalCallTiming } from "./utils/terminal-call-timing";
@@ -1871,6 +1872,31 @@ export const createRunTerminalCmd = (context: ToolContext) => {
                   const sandboxOutput = [exec.stdout, exec.stderr]
                     .filter(Boolean)
                     .join("\n");
+
+                  // Centrifugo resolves a terminal error with -1, even when a
+                  // command may have started. Never treat that as a launch receipt.
+                  if (
+                    is_background &&
+                    isCentrifugoSandbox(sandboxInstance) &&
+                    exec.exitCode === -1 &&
+                    !processId
+                  ) {
+                    const reason =
+                      exec.stderr === STOP_UNCONFIRMED_MESSAGE
+                        ? STOP_UNCONFIRMED_MESSAGE
+                        : "The background command outcome could not be confirmed.";
+                    resolve({
+                      result: {
+                        status: "failed",
+                        executionOutcome: "unknown",
+                        exitCode: null,
+                        resumable: false,
+                        output: "",
+                        error: `${reason} Do not rerun this command automatically. It may already have executed.`,
+                      },
+                    });
+                    return;
+                  }
 
                   // Track background processes with their output files
                   if (is_background && processId) {
