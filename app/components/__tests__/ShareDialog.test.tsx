@@ -211,13 +211,10 @@ describe("ShareDialog", () => {
       try {
         render(<ShareDialog {...defaultProps} open={true} />);
 
-        await waitFor(() => {
-          expect(
-            screen.getByText(
-              "Failed to generate share link. Please try again.",
-            ),
-          ).toBeInTheDocument();
-        });
+        // An alert, so screen readers hear the failure as well.
+        expect(await screen.findByRole("alert")).toHaveTextContent(
+          "Failed to generate share link. Please try again.",
+        );
         expect(mockShareChatFn).toHaveBeenCalledWith({
           chatId: "test-chat-id",
         });
