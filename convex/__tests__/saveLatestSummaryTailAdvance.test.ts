@@ -116,7 +116,10 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
   let mockCtx: any;
 
   function setupMockDb(
-    messagesById: Record<string, { _creationTime: number; chat_id?: string }>,
+    messagesById: Record<
+      string,
+      { _creationTime: number; chat_id?: string; [field: string]: unknown }
+    >,
     oldSummary: Record<string, any>,
   ) {
     mockCtx.db.get.mockResolvedValue(oldSummary);
@@ -132,14 +135,47 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
         return {
           withIndex: jest.fn((_indexName: string, cb: (q: any) => any) => {
             let requestedId: string | undefined;
+            const bounds = { after: -Infinity, before: Infinity };
             const q = {
               eq: (_field: string, value: string) => {
                 requestedId = value;
                 return q;
               },
+              gt: (_field: string, value: number) => {
+                bounds.after = value;
+                return q;
+              },
+              lt: (_field: string, value: number) => {
+                bounds.before = value;
+                return q;
+              },
             };
             cb(q);
             return {
+              // Only the chat index is filtered.
+              filter: (where: (q: any) => (row: any) => unknown) => {
+                const matches = where({
+                  field: (name: string) => (row: any) => row[name],
+                  eq: (read: any, value: unknown) => (row: any) =>
+                    read(row) === value,
+                  neq: (read: any, value: unknown) => (row: any) =>
+                    read(row) !== value,
+                  and:
+                    (...all: ((row: any) => unknown)[]) =>
+                    (row: any) =>
+                      all.every((one) => one(row)),
+                });
+                return {
+                  first: async () =>
+                    Object.values(messagesById).find(
+                      (row) =>
+                        row.chat_id === requestedId &&
+                        row._creationTime > bounds.after &&
+                        row._creationTime < bounds.before &&
+                        matches(row),
+                    ) ?? null,
+                };
+              },
               first: jest
                 .fn<any>()
                 .mockResolvedValue(
@@ -475,6 +511,62 @@ describe("saveLatestSummary same-message retained_tail advancement", () => {
     expect(secondReloadJson).toContain(`marker-${secondStart}`);
     expect(secondReloadJson).not.toContain(`marker-${firstStart}`);
   });
+
+  // The run read the chat at 4_000 and its answer was stored at 5_000. Reload
+  // starts at the answer, so a message stored before it is only remembered if
+  // the summary covers it.
+  it.each([
+    ["sent while the answer ran", 4_500, {}, { historyReadAt: 4_000 }, false],
+    ["the answer replies to", 3_500, {}, { historyReadAt: 4_000 }, true],
+    [
+      "hidden from the chat",
+      4_500,
+      { is_hidden: true },
+      { historyReadAt: 4_000 },
+      true,
+    ],
+    ["read by the later turn that made the summary", 4_500, {}, {}, true],
+  ])(
+    "never lets a run's checkpoint hide a user message (%s)",
+    async (_case, sentAt, fields, origin, saved) => {
+      setupMockDb(
+        {
+          "msg-user": {
+            _creationTime: sentAt,
+            chat_id: CHAT_ID,
+            role: "user",
+            ...fields,
+          },
+          "msg-5": {
+            _creationTime: 5_000,
+            chat_id: CHAT_ID,
+            role: "assistant",
+            // A recovery restarted it after every message above.
+            generation_started_at: 4_800,
+          },
+        },
+        makeSummaryDoc({
+          summary_up_to_message_id: "msg-1",
+          summary_up_to_message_creation_time: 1_000,
+        }),
+      );
+
+      const { saveLatestSummary } = await import("../chats");
+      await saveLatestSummary.handler(mockCtx, {
+        serviceKey: SERVICE_KEY,
+        chatId: CHAT_ID,
+        summaryText: "checkpoint",
+        summaryUpToMessageId: "msg-5",
+        // Both kinds of summary can resume inside the answer itself.
+        metadata: { retainedTail: makeRetainedTail() as any, ...origin },
+      });
+
+      // Without the save, the earlier summary stays and hides nothing newer.
+      expect(mockCtx.db.insert).toHaveBeenCalledTimes(saved ? 1 : 0);
+      expect(mockCtx.db.patch).toHaveBeenCalledTimes(saved ? 1 : 0);
+      expect(mockCtx.db.delete).toHaveBeenCalledTimes(saved ? 1 : 0);
+    },
+  );
 
   it("rejects late transcript attachment from an earlier same-cutoff summary version", async () => {
     const newerSummary = makeSummaryDoc({

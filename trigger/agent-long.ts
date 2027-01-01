@@ -229,6 +229,7 @@ import {
   updateChatTitle,
   getUserCustomization,
   persistAgentApprovalGrant,
+  getAuthorizationHistory,
   getMessagesByChatId,
   getChatStatusForBackend,
   getCurrentAgentEntitlementContext,
@@ -294,6 +295,10 @@ import {
   createAgentRuntimeCheckpoint,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
+import {
+  carryCheckpointToNextResponse,
+  persistLatestInRunCompactionAfterSave,
+} from "@/lib/chat/summarization/in-run-persistence";
 import {
   AGENT_BUDGET_FINISH_FLAG,
   finishAgentBudgetTurn,
@@ -2789,6 +2794,32 @@ export const agentLongTask = task({
       const findingCheckAssignment = lateRunFlags.then(
         (flags) => flags?.[FINDING_INDEPENDENT_CHECK_FLAG] === true,
       );
+      // Approve for me and finding checks rely on what the user wrote, which a
+      // saved summary leaves out of the model's history.
+      const authorizationHistoryPromise = findingCheckAssignment.then(
+        async (findingCheckEnabled) => {
+          const modelHistory = {
+            messages: messagesForProcessing,
+            historyTruncated: fetched.historyTruncated,
+          };
+          if (!findingCheckEnabled && agentPermissionMode !== "auto_review")
+            return modelHistory;
+          const history = await getAuthorizationHistory({
+            chatId,
+            userId,
+            regenerate,
+            hasSummary: Boolean(chat?.latest_summary_id),
+            modelHistory,
+          });
+          // Hidden, so the saved messages do not return it.
+          return goalContinuationMessage && history !== modelHistory
+            ? {
+                ...history,
+                messages: [...history.messages, goalContinuationMessage],
+              }
+            : history;
+        },
+      );
       const savedLoginAssignment = lateRunFlags.then(
         (flags) => flags?.[SAVED_TEST_LOGINS_FLAG] === true,
       );
@@ -3526,6 +3557,12 @@ export const agentLongTask = task({
               const { sandbox } = await approvalSandboxManager.getSandbox();
               return getAgentApprovalSandboxIdentity(sandbox);
             };
+            const authorizationHistory = await authorizationHistoryPromise;
+            const autoReviewAuthorizationContext =
+              extractAgentAutoReviewAuthorizationContext(
+                authorizationHistory.messages,
+                { historyTruncated: authorizationHistory.historyTruncated },
+              );
             const approvalRequesters = buildAgentApprovalRequesters({
               agentPermissionMode,
               approvalSessionId,
@@ -3564,11 +3601,7 @@ export const agentLongTask = task({
               revalidateAfterSuspend: revalidateAfterApprovalSuspend,
               revalidateAfterAutoReview,
               autoReviewAssignment,
-              autoReviewAuthorizationContext:
-                extractAgentAutoReviewAuthorizationContext(
-                  messagesForProcessing,
-                  { historyTruncated: fetched.historyTruncated },
-                ),
+              autoReviewAuthorizationContext,
               autoReviewConversationContext:
                 extractAgentAutoReviewConversationContext(
                   messagesForProcessing,
@@ -3686,11 +3719,7 @@ export const agentLongTask = task({
                 triggerRegion,
                 approvalSessionId,
                 autoReviewAssignment,
-                autoReviewAuthorizationContext:
-                  extractAgentAutoReviewAuthorizationContext(
-                    messagesForProcessing,
-                    { historyTruncated: fetched.historyTruncated },
-                  ),
+                autoReviewAuthorizationContext,
                 autoReviewConversationContext:
                   extractAgentAutoReviewConversationContext(
                     messagesForProcessing,
@@ -3719,14 +3748,15 @@ export const agentLongTask = task({
                     !handoffNotesReadable || steerClaimIncomplete
                       ? undefined
                       : findingCheckUserScope(
-                          messagesForProcessing,
+                          authorizationHistory.messages,
                           followUps,
                           {
-                            historyTruncated: fetched.historyTruncated,
+                            historyTruncated:
+                              authorizationHistory.historyTruncated,
                           },
                         ),
                   currentRequest: currentUserRequest(
-                    messagesForProcessing,
+                    authorizationHistory.messages,
                     followUps,
                     {
                       isAutomaticContinuation: Boolean(
@@ -5561,6 +5591,7 @@ export const agentLongTask = task({
                   ),
                   expiredApprovalToolCallIds,
                 );
+                let persistedAssistantParts: UIMessage["parts"] | undefined;
                 await saveMessage({
                   chatId,
                   userId,
@@ -5578,7 +5609,26 @@ export const agentLongTask = task({
                   abliterationRouting: abliteratedTelemetry?.getRoutingMarker(
                     !retryAborted && state.streamFinishReason === "stop",
                   ),
+                  onPersistedParts: (parts) => {
+                    persistedAssistantParts = parts;
+                  },
                 });
+                if (persistedAssistantParts && state.latestInRunCompaction) {
+                  const checkpoint = state.latestInRunCompaction;
+                  state.latestInRunCompaction = undefined;
+                  await persistLatestInRunCompactionAfterSave({
+                    chatId,
+                    savedMessageId: processed.id,
+                    rawParts: processed.parts,
+                    savedParts: persistedAssistantParts,
+                    checkpoint,
+                    maxTokens:
+                      ctxMaxTokens ||
+                      getMaxTokensForSubscription(subscription, { mode }),
+                    registerBackgroundWork: registerBackgroundRunWork,
+                  });
+                  await drainBackgroundRunWork();
+                }
               }
               writer.write({
                 type: "message-metadata",
@@ -6455,6 +6505,9 @@ export const agentLongTask = task({
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
+                        // The reset clears it. It belongs to this response if
+                        // it is saved below, else to the one that continues it.
+                        const preservedCheckpoint = state.latestInRunCompaction;
                         resetAgentStreamStateForRetry(state);
                         if (finishContinuation) {
                           state.finalMessages = [
@@ -6549,6 +6602,11 @@ export const agentLongTask = task({
                             omitTrailingStepStartAssistantMessage(
                               normalizedRetryMessages,
                             );
+                          state.latestInRunCompaction =
+                            carryCheckpointToNextResponse(preservedCheckpoint, {
+                              messageId: assistantMessageId,
+                              userId,
+                            });
                         } else {
                           usageTracker.prepareModelRetry(
                             getProviderRetryUsageOptions({
@@ -6572,6 +6630,7 @@ export const agentLongTask = task({
                             providerDisconnectContinuation ??
                             refusalContinuation)!.messages) {
                             if (message.role !== "assistant") continue;
+                            let preservedParts: UIMessage["parts"] | undefined;
                             await saveMessage({
                               chatId,
                               userId,
@@ -6591,7 +6650,30 @@ export const agentLongTask = task({
                               generationStartedAt: streamStartTime,
                               generationTimeMs:
                                 fallbackStartTime - streamStartTime,
+                              onPersistedParts: (parts) => {
+                                preservedParts = parts;
+                              },
                             });
+                            if (preservedCheckpoint && preservedParts) {
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: message.id,
+                                // Only this copy marks the checkpoint's place.
+                                rawParts:
+                                  summarizationTracker.processMessageForSave(
+                                    message,
+                                  ).parts,
+                                savedParts: preservedParts,
+                                checkpoint: preservedCheckpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundRunWork,
+                              });
+                            }
                           }
                         }
                         abliteratedTelemetry?.setMessageId(retryMessageId);
@@ -6805,6 +6887,10 @@ export const agentLongTask = task({
                                   : "provider_disconnect_continuation",
                                 finalRetryModel,
                               );
+                              // As above: it belongs to the response saved
+                              // below, and the reset clears it.
+                              const preservedCheckpoint =
+                                state.latestInRunCompaction;
                               // A refused Bedrock leg follows the refusal
                               // billing policy: only its own model usage is
                               // discarded. Earlier legs and disconnects stay
@@ -6826,6 +6912,8 @@ export const agentLongTask = task({
                                 .map((file) => file.fileId);
                               for (const message of nextContinuation.messages) {
                                 if (message.role !== "assistant") continue;
+                                let preservedParts:
+                                  UIMessage["parts"] | undefined;
                                 await saveMessage({
                                   chatId,
                                   userId,
@@ -6842,7 +6930,42 @@ export const agentLongTask = task({
                                   generationStartedAt: fallbackStartTime,
                                   generationTimeMs:
                                     finalRetryStartTime - fallbackStartTime,
+                                  onPersistedParts: (parts) => {
+                                    preservedParts = parts;
+                                  },
                                 });
+                                if (preservedCheckpoint && preservedParts) {
+                                  await persistLatestInRunCompactionAfterSave({
+                                    chatId,
+                                    savedMessageId: message.id,
+                                    rawParts:
+                                      summarizationTracker.processMessageForSave(
+                                        message,
+                                      ).parts,
+                                    savedParts: preservedParts,
+                                    checkpoint: preservedCheckpoint,
+                                    maxTokens:
+                                      ctxMaxTokens ||
+                                      getMaxTokensForSubscription(
+                                        subscription,
+                                        { mode },
+                                      ),
+                                    registerBackgroundWork:
+                                      registerBackgroundRunWork,
+                                  });
+                                }
+                              }
+                              // The failed leg left nothing to save it with.
+                              if (
+                                !nextContinuation.messages.some(
+                                  (message) => message.role === "assistant",
+                                )
+                              ) {
+                                state.latestInRunCompaction =
+                                  carryCheckpointToNextResponse(
+                                    preservedCheckpoint,
+                                    { messageId: retryMessageId, userId },
+                                  );
                               }
                               preFallbackCacheRead =
                                 usageTracker.cacheReadTokens;
@@ -7334,6 +7457,15 @@ export const agentLongTask = task({
                           ) {
                             continue;
                           }
+                          const useUpdateOnly =
+                            shouldUseUpdateOnlyForAbortedSave({
+                              isAborted,
+                              isUserInitiatedAbort,
+                            })
+                              ? true
+                              : undefined;
+                          let persistedAssistantParts:
+                            UIMessage["parts"] | undefined;
                           await saveMessage({
                             chatId,
                             userId,
@@ -7358,19 +7490,42 @@ export const agentLongTask = task({
                                   state.streamFinishReason === "stop",
                               ),
                             // A Trigger abort alone does not establish a user stop.
-                            updateOnly: shouldUseUpdateOnlyForAbortedSave({
-                              isAborted,
-                              isUserInitiatedAbort,
-                            })
-                              ? true
-                              : undefined,
+                            updateOnly: useUpdateOnly,
                             isHidden:
                               isAutoContinue && processed.role === "user"
                                 ? true
                                 : undefined,
+                            onPersistedParts:
+                              processed.role === "assistant" && !useUpdateOnly
+                                ? (parts) => {
+                                    persistedAssistantParts = parts;
+                                  }
+                                : undefined,
                           });
                           if (processed.role === "assistant") {
                             savedAssistantMessage = true;
+                            if (
+                              persistedAssistantParts &&
+                              state.latestInRunCompaction
+                            ) {
+                              const checkpoint = state.latestInRunCompaction;
+                              state.latestInRunCompaction = undefined;
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processed.id,
+                                rawParts: processed.parts,
+                                savedParts: persistedAssistantParts,
+                                checkpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundRunWork,
+                              });
+                              await drainBackgroundRunWork();
+                            }
                           }
                         }
 

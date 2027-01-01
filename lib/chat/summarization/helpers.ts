@@ -24,7 +24,11 @@ import {
   utf8ByteLength,
 } from "@/lib/token-utils";
 import { countTokensOnce } from "@/lib/token-count-cache";
-import { attachChatSummaryTranscript, saveChatSummary } from "@/lib/db/actions";
+import {
+  attachChatSummaryTranscript,
+  isRecentMessageSaved,
+  saveChatSummary,
+} from "@/lib/db/actions";
 import { SubscriptionTier, ChatMode, Todo } from "@/types";
 import type { Id } from "@/convex/_generated/dataModel";
 import { createPromptSerializationTools } from "@/lib/ai/tools/prompt-serialization";
@@ -80,6 +84,8 @@ export interface SummaryPersistenceMetadata {
   status: "completed";
   transcriptPath?: string;
   retainedTail?: RetainedTailMetadata;
+  /** Only for a run's own checkpoint: when the run read the chat. */
+  historyReadAt?: number;
 }
 
 /** The guard that returned before a durable summary was attempted. */
@@ -1141,6 +1147,19 @@ export const persistSummary = async (
     });
   } catch (error) {
     console.error("[Summarization] Failed to save summary:", error);
+  }
+};
+
+/** False when it cannot be read: a response is rarely saved by Stop alone. */
+export const wasResponseSaved = async (
+  chatId: string,
+  responses: { messageIds: string[]; userId: string },
+): Promise<boolean> => {
+  try {
+    return await isRecentMessageSaved({ chatId, ...responses });
+  } catch (error) {
+    console.error("[Summarization] Failed to look up a response:", error);
+    return false;
   }
 };
 

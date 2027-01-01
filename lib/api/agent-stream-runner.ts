@@ -202,6 +202,7 @@ import {
   type CompactModelMessagesInRunOptions,
   type InRunModelCompactionResult,
 } from "@/lib/chat/summarization";
+import type { InRunCompactionCheckpoint } from "@/lib/chat/summarization/in-run-persistence";
 import {
   isPreparedCompactionWindow,
   PreparedRollingCompaction,
@@ -530,6 +531,12 @@ export type AgentStreamState = {
   preSummarizationDroppedMessages?: UIMessage[];
   /** Raw UI messages captured before in-memory pruning, for transcript sidecars. */
   transcriptSourceMessages?: UIMessage[];
+  /**
+   * Latest accepted in-run compaction checkpoint from this stream attempt.
+   * Persisted to `chat_summaries` after `saveMessage` so 850 KB storage
+   * compaction does not discard early-phase discoveries across turns.
+   */
+  latestInRunCompaction?: InRunCompactionCheckpoint;
   /** Context-window usage data; updated after summarization and each step. */
   ctxUsage: { usedTokens: number; maxTokens: number };
   lastStepInputTokens: number;
@@ -674,6 +681,7 @@ export const resetAgentStreamStateForRetry = (
 ): void => {
   state.openRouterMetadata = {};
   state.lastStepInputTokens = 0;
+  state.latestInRunCompaction = undefined;
   state.budgetStepFinish = undefined;
   state.stoppedDueToStepLimit = false;
   state.streamFinishReason = undefined;
@@ -3888,6 +3896,7 @@ export async function createAgentStream(
                 state.ctxUsage = result.contextUsage;
               }
               state.finalMessages = result.summarizedMessages;
+              state.latestInRunCompaction = undefined;
               if (ctx.mode === "agent")
                 initialSourceDigests = providerRecoverySourceDigests(
                   await convertToModelMessagesWithSteers(state.finalMessages, {
@@ -4036,6 +4045,8 @@ export async function createAgentStream(
             let inRunResult: InRunModelCompactionResult | null = null;
             let compactedBase:
               Awaited<ReturnType<typeof buildCompactedRollingBase>> | undefined;
+            let preparedUncoveredStepCount = 0;
+            let preparedUncoveredToolCallIds: string[] = [];
             try {
               if (preparedOpportunity) {
                 const newMessages = preparedOpportunity.newMessages(
@@ -4088,6 +4099,27 @@ export async function createAgentStream(
                       inRunResult = adopted;
                       compactedBase = adoptedBase;
                       preparedOutcome = "adopted";
+                      preparedUncoveredStepCount = newMessages.filter(
+                        (msg) => msg.role === "assistant",
+                      ).length;
+                      const uncoveredIds: string[] = [];
+                      for (const msg of newMessages) {
+                        if (!Array.isArray(msg.content)) continue;
+                        for (const part of msg.content) {
+                          if (
+                            part &&
+                            typeof part === "object" &&
+                            "toolCallId" in part &&
+                            typeof (part as { toolCallId?: unknown })
+                              .toolCallId === "string"
+                          ) {
+                            uncoveredIds.push(
+                              (part as { toolCallId: string }).toolCallId,
+                            );
+                          }
+                        }
+                      }
+                      preparedUncoveredToolCallIds = [...new Set(uncoveredIds)];
                     }
                   }
                 }
@@ -4164,6 +4196,26 @@ export async function createAgentStream(
                   inRunResult.summarizationUsage,
                   ctx.usageTracker,
                 );
+                state.latestInRunCompaction = {
+                  checkpointText:
+                    inRunResult.checkpointText ?? inRunResult.summaryText,
+                  summaryText: inRunResult.summaryText,
+                  summarizationMarkerId: `summarization-status-${ctx.summarizationTracker.summarizationCount}`,
+                  atStep: steps.length,
+                  ...(preparedUncoveredStepCount > 0
+                    ? { uncoveredStepCount: preparedUncoveredStepCount }
+                    : {}),
+                  ...(preparedUncoveredToolCallIds.length > 0
+                    ? { uncoveredToolCallIds: preparedUncoveredToolCallIds }
+                    : {}),
+                  transcriptPath: inRunResult.transcriptPath,
+                  transcriptSavePromise: inRunResult.transcriptSavePromise,
+                  model:
+                    inRunResult.compactionModel ??
+                    inRunResult.summarizationUsage?.model,
+                  reason: inRunResult.compactionReason,
+                  historyReadAt: ctx.streamStartTime,
+                };
                 writeSummarizationCompleted(
                   ctx.writer,
                   ctx.summarizationTracker.summarizationCount,

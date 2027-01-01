@@ -172,6 +172,10 @@ import {
 } from "@/lib/chat/auxiliary-vision";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
 import {
+  carryCheckpointToNextResponse,
+  persistLatestInRunCompactionAfterSave,
+} from "@/lib/chat/summarization/in-run-persistence";
+import {
   hasVisibleAssistantContent,
   shouldSkipAbortedMessageSave,
   shouldUseUpdateOnlyForAbortedSave,
@@ -2362,6 +2366,9 @@ export const createChatHandler = () => {
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
+                        // The reset clears it. It belongs to this response if
+                        // it is saved below, else to the one that continues it.
+                        const preservedCheckpoint = state.latestInRunCompaction;
                         resetAgentStreamStateForRetry(state);
                         if (loopContinuation) {
                           state.finalMessages = [
@@ -2390,30 +2397,52 @@ export const createChatHandler = () => {
                             .map((file) => file.fileId);
                           for (const message of loopContinuation.messages) {
                             if (message.role !== "assistant") continue;
+                            const processed =
+                              summarizationTracker.processMessageForSave(
+                                message.id === loopRecoverySourceMessageId
+                                  ? markLoopRecoveryCheckpoint(
+                                      message,
+                                      retryMessageId,
+                                    )
+                                  : message,
+                              );
+                            let preservedParts:
+                              typeof processed.parts | undefined;
                             await observeFinish(
                               "save_message",
                               () =>
                                 saveMessage({
                                   chatId,
                                   userId,
-                                  message:
-                                    summarizationTracker.processMessageForSave(
-                                      message.id === loopRecoverySourceMessageId
-                                        ? markLoopRecoveryCheckpoint(
-                                            message,
-                                            retryMessageId,
-                                          )
-                                        : message,
-                                    ),
+                                  message: processed,
                                   extraFileIds: preservedFileIds,
                                   model: configuredModelId,
                                   mode,
                                   generationStartedAt: streamStartTime,
                                   generationTimeMs:
                                     fallbackStartTime - streamStartTime,
+                                  onPersistedParts: (parts) => {
+                                    preservedParts = parts;
+                                  },
                                 }),
                               "provider_retry",
                             );
+                            if (preservedCheckpoint && preservedParts) {
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processed.id,
+                                rawParts: processed.parts,
+                                savedParts: preservedParts,
+                                checkpoint: preservedCheckpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundStreamWork,
+                              });
+                            }
                           }
                         } else if (
                           emptyResponseContinuation ||
@@ -2450,6 +2479,11 @@ export const createChatHandler = () => {
                                 ],
                               },
                             ];
+                            state.latestInRunCompaction =
+                              carryCheckpointToNextResponse(
+                                preservedCheckpoint,
+                                { messageId: assistantMessageId, userId },
+                              );
                           }
                         } else if (shouldRetryWithVisionSummary) {
                           state.finalMessages = recoveredVisionMessages!;
@@ -2465,6 +2499,11 @@ export const createChatHandler = () => {
                             omitTrailingStepStartAssistantMessage(
                               imageRecovery.messages,
                             );
+                          state.latestInRunCompaction =
+                            carryCheckpointToNextResponse(preservedCheckpoint, {
+                              messageId: assistantMessageId,
+                              userId,
+                            });
                         } else {
                           // Ordinary failed-provider retries replace model usage;
                           // loop recovery and output-limit legs stay billed.
@@ -2754,6 +2793,8 @@ export const createChatHandler = () => {
                                           summarizationTracker.processMessageForSave(
                                             msg,
                                           );
+                                        let persistedRetryParts:
+                                          typeof processed.parts | undefined;
 
                                         const acknowledgement =
                                           await observeFinish(
@@ -2789,6 +2830,9 @@ export const createChatHandler = () => {
                                                       state.streamFinishReason ===
                                                         "stop",
                                                   ),
+                                                onPersistedParts: (parts) => {
+                                                  persistedRetryParts = parts;
+                                                },
                                               }),
                                             "provider_retry",
                                           );
@@ -2800,6 +2844,33 @@ export const createChatHandler = () => {
                                           )
                                         ) {
                                           finalAssistantSaved = true;
+                                        }
+                                        if (
+                                          persistedRetryParts &&
+                                          state.latestInRunCompaction
+                                        ) {
+                                          const checkpoint =
+                                            state.latestInRunCompaction;
+                                          state.latestInRunCompaction =
+                                            undefined;
+                                          await persistLatestInRunCompactionAfterSave(
+                                            {
+                                              chatId,
+                                              savedMessageId: processed.id,
+                                              rawParts: processed.parts,
+                                              savedParts: persistedRetryParts,
+                                              checkpoint,
+                                              maxTokens:
+                                                ctxMaxTokens ||
+                                                getMaxTokensForSubscription(
+                                                  subscription,
+                                                  { mode },
+                                                ),
+                                              registerBackgroundWork:
+                                                registerBackgroundStreamWork,
+                                            },
+                                          );
+                                          await drainBackgroundStreamWork();
                                         }
                                       }
                                       return finalAssistantSaved;
@@ -3342,6 +3413,15 @@ export const createChatHandler = () => {
                             // only patch existing messages (add files/usage), don't create new ones.
                             // Budget/provider/system aborts must insert partial work if no row exists.
                             let acknowledgement: unknown;
+                            const useUpdateOnly =
+                              shouldUseUpdateOnlyForAbortedSave({
+                                isAborted,
+                                isUserInitiatedAbort,
+                              })
+                                ? true
+                                : undefined;
+                            let persistedAssistantParts:
+                              typeof processedMessage.parts | undefined;
                             try {
                               acknowledgement = await observeFinish(
                                 "save_message",
@@ -3368,13 +3448,7 @@ export const createChatHandler = () => {
                                           state.streamFinishReason === "stop",
                                       ),
                                     userInitiatedAbort: isUserInitiatedAbort,
-                                    updateOnly:
-                                      shouldUseUpdateOnlyForAbortedSave({
-                                        isAborted,
-                                        isUserInitiatedAbort,
-                                      })
-                                        ? true
-                                        : undefined,
+                                    updateOnly: useUpdateOnly,
                                     isHidden:
                                       isAutoContinue &&
                                       processedMessage.role === "user"
@@ -3382,6 +3456,13 @@ export const createChatHandler = () => {
                                         : undefined,
                                     wasAborted: isAborted,
                                     wasPreemptiveTimeout: isPreemptiveAbort,
+                                    onPersistedParts:
+                                      processedMessage.role === "assistant" &&
+                                      !useUpdateOnly
+                                        ? (parts) => {
+                                            persistedAssistantParts = parts;
+                                          }
+                                        : undefined,
                                   }),
                                 "primary",
                               );
@@ -3435,6 +3516,29 @@ export const createChatHandler = () => {
                               )
                             ) {
                               finalAssistantSaved = true;
+                            }
+                            if (
+                              processedMessage.role === "assistant" &&
+                              persistedAssistantParts &&
+                              state.latestInRunCompaction
+                            ) {
+                              const checkpoint = state.latestInRunCompaction;
+                              state.latestInRunCompaction = undefined;
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processedMessage.id,
+                                rawParts: processedMessage.parts,
+                                savedParts: persistedAssistantParts,
+                                checkpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundStreamWork,
+                              });
+                              await drainBackgroundStreamWork();
                             }
                           }
                           return finalAssistantSaved;
