@@ -9,6 +9,13 @@ import { deleteAgentSteersForChat } from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
+import {
+  createLegacyFileRefScanBudget,
+  filterUnreferencedMessageFileIds,
+  reparentBranchedChildrenByParentId,
+  reparentBranchedChildrenOnDelete,
+  type LegacyFileRefScanBudget,
+} from "./lib/messageFileReferences";
 import { deleteModelHistory } from "./lib/modelHistoryHelpers";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
@@ -255,6 +262,7 @@ async function scheduleDeleteAllChatsBatch(
     delayMs?: number;
     skipChatIds?: string[];
     subagentWaitAttempt?: number;
+    attachedFileSweepCursor?: string | null;
   } = {},
 ) {
   await ctx.scheduler.runAfter(
@@ -268,6 +276,9 @@ async function scheduleDeleteAllChatsBatch(
       ...(options.subagentWaitAttempt
         ? { subagentWaitAttempt: options.subagentWaitAttempt }
         : {}),
+      ...(options.attachedFileSweepCursor !== undefined
+        ? { attachedFileSweepCursor: options.attachedFileSweepCursor }
+        : {}),
     },
   );
 }
@@ -279,6 +290,7 @@ async function scheduleDeleteChatDocumentBatch(
   options: {
     delayMs?: number;
     subagentWaitAttempt?: number;
+    resumeDeleteAllSweep?: boolean;
   } = {},
 ) {
   await ctx.scheduler.runAfter(
@@ -290,6 +302,7 @@ async function scheduleDeleteChatDocumentBatch(
       ...(options.subagentWaitAttempt
         ? { subagentWaitAttempt: options.subagentWaitAttempt }
         : {}),
+      ...(options.resumeDeleteAllSweep ? { resumeDeleteAllSweep: true } : {}),
     },
   );
 }
@@ -341,12 +354,26 @@ async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
 async function deleteMessageForChatDeletion(
   ctx: MutationCtx,
   message: Doc<"messages">,
-) {
-  // Copied messages reference the original task's files.
-  const fileIdsToDelete =
-    !message.source_message_id && message.file_ids?.length
-      ? [...new Set(message.file_ids)]
-      : [];
+  scanBudget?: LegacyFileRefScanBudget,
+): Promise<"deleted" | "more_work"> {
+  if (message.source_message_id) {
+    const reparent = await reparentBranchedChildrenOnDelete(
+      ctx,
+      message,
+      scanBudget,
+    );
+    if (reparent.hasMore) {
+      return "more_work";
+    }
+  }
+  const fileIdsToDelete = message.file_ids?.length
+    ? await filterUnreferencedMessageFileIds(
+        ctx,
+        message,
+        message.file_ids,
+        scanBudget,
+      )
+    : [];
   const [files, feedback] = await Promise.all([
     fileIdsToDelete.length > 0
       ? Promise.all(fileIdsToDelete.map((fileId) => ctx.db.get(fileId)))
@@ -368,6 +395,75 @@ async function deleteMessageForChatDeletion(
   }
 
   await deleteLoadedDocument(ctx.db, "messages", message);
+  return "deleted";
+}
+
+/**
+ * Once `deleteAllChats` has removed every chat and every message for a user,
+ * sweep any attached files (for example legacy files retained when a giant
+ * branch tree exceeded the per-mutation scan budget) and leftover reference
+ * rows. Unattached uploads (`is_attached: false`) are never touched.
+ */
+async function sweepOrphanedAttachedFilesAfterDeleteAll(
+  ctx: MutationCtx,
+  userId: string,
+  cursor: string | null,
+): Promise<{ hasMore: boolean; continueCursor?: string }> {
+  const anyMessage = await ctx.db
+    .query("messages")
+    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .first();
+  if (anyMessage) {
+    return { hasMore: false };
+  }
+
+  const staleRefs = await ctx.db
+    .query("message_file_refs")
+    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
+  for (const ref of staleRefs.slice(0, DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE)) {
+    await ctx.db.delete(ref._id);
+  }
+  if (staleRefs.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
+    return { hasMore: true, continueCursor: cursor ?? undefined };
+  }
+
+  if (cursor === null) {
+    const anyFile = await ctx.db
+      .query("files")
+      .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+      .first();
+    if (!anyFile) {
+      return { hasMore: false };
+    }
+  }
+
+  const page: {
+    page: Doc<"files">[];
+    isDone: boolean;
+    continueCursor: string;
+  } = await (
+    ctx.db
+      .query("files")
+      .withIndex("by_user_id", (q) => q.eq("user_id", userId)) as any
+  ).paginate({
+    cursor,
+    numItems: DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
+    maximumRowsRead: DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
+    maximumBytesRead: 2 * 1024 * 1024,
+  });
+
+  for (const file of page.page) {
+    if (!file.is_attached) continue;
+    await scheduleFileDeletion(ctx, file);
+    await fileCountAggregate.deleteIfExists(ctx, file);
+    await ctx.db.delete(file._id);
+  }
+
+  if (!page.isDone) {
+    return { hasMore: true, continueCursor: page.continueCursor };
+  }
+  return { hasMore: false };
 }
 
 async function deleteFindingsForChatBatch(
@@ -528,10 +624,19 @@ async function deleteChatDocument(
   ctx: MutationCtx,
   chat: Doc<"chats">,
   subagentWaitAttempt = 0,
+  resumeDeleteAllSweep = false,
 ) {
+  const continuationOpts = resumeDeleteAllSweep
+    ? { resumeDeleteAllSweep: true }
+    : undefined;
   await prepareChatForDeletion(ctx, chat);
   if (await deleteChatStateBatch(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
@@ -551,7 +656,12 @@ async function deleteChatDocument(
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
@@ -563,28 +673,53 @@ async function deleteChatDocument(
     .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
 
   if (messages.length > 0) {
+    const scanBudget = createLegacyFileRefScanBudget();
     for (const message of messages.slice(
       0,
       DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
     )) {
-      await deleteMessageForChatDeletion(ctx, message);
+      const result = await deleteMessageForChatDeletion(
+        ctx,
+        message,
+        scanBudget,
+      );
+      if (result === "more_work") {
+        await scheduleDeleteChatDocumentBatch(
+          ctx,
+          chat.id,
+          chat.user_id,
+          continuationOpts,
+        );
+        return;
+      }
     }
 
     if (messages.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
-      await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+      await scheduleDeleteChatDocumentBatch(
+        ctx,
+        chat.id,
+        chat.user_id,
+        continuationOpts,
+      );
       return;
     }
   }
 
   const subagentResult = await deleteSubagentDataForChat(ctx, chat.id);
   if (subagentResult === "more_work") {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
   if (subagentResult === "waiting_on_active") {
     await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id, {
       delayMs: getSubagentSettleDelayMs(subagentWaitAttempt),
       subagentWaitAttempt: subagentWaitAttempt + 1,
+      ...(resumeDeleteAllSweep ? { resumeDeleteAllSweep: true } : {}),
     });
     return;
   }
@@ -610,18 +745,54 @@ async function deleteChatDocument(
   }
 
   if (summaries.length > DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
   if (await deleteScopeBatch(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
   // Delete the chat itself
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
+
+  // When this chat was deferred from Delete all chats (due to an active
+  // subagent), resume the final orphan sweep once no chats remain.
+  if (resumeDeleteAllSweep) {
+    const remainingChat = await ctx.db
+      .query("chats")
+      .withIndex("by_user_and_updated", (q) => q.eq("user_id", chat.user_id))
+      .first();
+    if (!remainingChat) {
+      const hasRemainingRef = await ctx.db
+        .query("message_file_refs")
+        .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
+        .first();
+      const hasRemainingFile = hasRemainingRef
+        ? null
+        : await ctx.db
+            .query("files")
+            .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
+            .first();
+      if (hasRemainingRef || hasRemainingFile) {
+        await scheduleDeleteAllChatsBatch(ctx, chat.user_id, {
+          attachedFileSweepCursor: null,
+        });
+      }
+    }
+  }
 }
 
 async function deleteNextUserChatBatch(
@@ -630,17 +801,39 @@ async function deleteNextUserChatBatch(
   options: {
     skipChatIds?: string[];
     subagentWaitAttempt?: number;
+    /** Set (null to start) once only the final file sweep is left. */
+    attachedFileSweepCursor?: string | null;
   } = {},
 ) {
   const skipChatIds = options.skipChatIds ?? [];
   const skipSet = new Set(skipChatIds);
-  const candidates = await ctx.db
-    .query("chats")
-    .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
-    .take(skipSet.size + 1);
+  // The sweep only runs after every chat is gone, so a chat that exists by then
+  // is one the user started since. Never pick it up here.
+  const candidates =
+    options.attachedFileSweepCursor !== undefined
+      ? []
+      : await ctx.db
+          .query("chats")
+          .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
+          .take(skipSet.size + 1);
   const chat = candidates.find((candidate) => !skipSet.has(candidate.id));
 
   if (!chat) {
+    // A deferred chat is still here. It resumes the sweep when it finishes.
+    if (candidates.length > 0) {
+      return false;
+    }
+    const swept = await sweepOrphanedAttachedFilesAfterDeleteAll(
+      ctx,
+      userId,
+      options.attachedFileSweepCursor ?? null,
+    );
+    if (swept.hasMore) {
+      await scheduleDeleteAllChatsBatch(ctx, userId, {
+        attachedFileSweepCursor: swept.continueCursor ?? null,
+      });
+      return true;
+    }
     return false;
   }
 
@@ -680,8 +873,16 @@ async function deleteNextUserChatBatch(
     .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE);
 
   if (messages.length > 0) {
+    const scanBudget = createLegacyFileRefScanBudget();
     for (const message of messages) {
-      await deleteMessageForChatDeletion(ctx, message);
+      const result = await deleteMessageForChatDeletion(
+        ctx,
+        message,
+        scanBudget,
+      );
+      if (result === "more_work") {
+        break;
+      }
     }
 
     await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
@@ -714,6 +915,7 @@ async function deleteNextUserChatBatch(
       await scheduleDeleteChatDocumentBatch(ctx, chat.id, userId, {
         delayMs: getSubagentSettleDelayMs(0),
         subagentWaitAttempt: 1,
+        resumeDeleteAllSweep: true,
       });
       await scheduleDeleteAllChatsBatch(ctx, userId, {
         skipChatIds: [...skipChatIds, chat.id],
@@ -1818,6 +2020,7 @@ export const deleteChatForBackendBatch = internalMutation({
     chatId: v.string(),
     userId: v.string(),
     subagentWaitAttempt: v.optional(v.number()),
+    resumeDeleteAllSweep: v.optional(v.boolean()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -1849,7 +2052,12 @@ export const deleteChatForBackendBatch = internalMutation({
       return null;
     }
 
-    await deleteChatDocument(ctx, chat, args.subagentWaitAttempt ?? 0);
+    await deleteChatDocument(
+      ctx,
+      chat,
+      args.subagentWaitAttempt ?? 0,
+      args.resumeDeleteAllSweep ?? false,
+    );
     return null;
   },
 });
@@ -2053,11 +2261,32 @@ export const deleteAllChats = mutation({
   },
 });
 
+export const reparentDetachedBranchChildrenBatch = internalMutation({
+  args: {
+    userId: v.string(),
+    oldParentMessageId: v.string(),
+    newParentMessageId: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const result = await reparentBranchedChildrenByParentId(ctx, args);
+    if (result.hasMore) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.chats.reparentDetachedBranchChildrenBatch,
+        args,
+      );
+    }
+    return null;
+  },
+});
+
 export const deleteAllChatsBatch = internalMutation({
   args: {
     userId: v.string(),
     skipChatIds: v.optional(v.array(v.string())),
     subagentWaitAttempt: v.optional(v.number()),
+    attachedFileSweepCursor: v.optional(v.union(v.string(), v.null())),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -2067,6 +2296,7 @@ export const deleteAllChatsBatch = internalMutation({
       await deleteNextUserChatBatch(ctx, args.userId, {
         skipChatIds: args.skipChatIds,
         subagentWaitAttempt: args.subagentWaitAttempt,
+        attachedFileSweepCursor: args.attachedFileSweepCursor,
       });
       return null;
     } catch (error) {
