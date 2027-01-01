@@ -444,6 +444,7 @@ export function isContextUsageEnabled(
 
 export interface SummarizationStepResult {
   summarizationAttempted: boolean;
+  summarizationSkipReason?: import("@/lib/chat/summarization/helpers").SummarizationSkipReason;
   needsSummarization: boolean;
   summarizedMessages?: UIMessage[];
   contextUsage?: ContextUsageData;
@@ -482,6 +483,7 @@ export async function runSummarizationStep(options: {
 }): Promise<SummarizationStepResult> {
   const {
     summarizationAttempted,
+    summarizationSkipReason,
     needsSummarization,
     summarizedMessages,
     summarizationUsage,
@@ -515,7 +517,11 @@ export async function runSummarizationStep(options: {
   });
 
   if (!needsSummarization) {
-    return { summarizationAttempted, needsSummarization: false };
+    return {
+      summarizationAttempted,
+      ...(summarizationSkipReason && { summarizationSkipReason }),
+      needsSummarization: false,
+    };
   }
 
   const contextUsage = isContextUsageEnabled(options.subscription, options.mode)

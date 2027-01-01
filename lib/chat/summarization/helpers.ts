@@ -82,9 +82,15 @@ export interface SummaryPersistenceMetadata {
   retainedTail?: RetainedTailMetadata;
 }
 
+/** The guard that returned before a durable summary was attempted. */
+export type SummarizationSkipReason =
+  "no_messages" | "below_threshold" | "no_summarizable_head" | "missing_cutoff";
+
 export interface SummarizationResult {
   /** True only when summary generation was actually attempted. */
   summarizationAttempted: boolean;
+  /** Diagnostics only; absent once generation was attempted. */
+  summarizationSkipReason?: SummarizationSkipReason;
   needsSummarization: boolean;
   summarizedMessages: UIMessage[];
   cutoffMessageId: string | null;
@@ -94,8 +100,10 @@ export interface SummarizationResult {
 
 export const NO_SUMMARIZATION = (
   messages: UIMessage[],
+  skipReason?: SummarizationSkipReason,
 ): SummarizationResult => ({
   summarizationAttempted: false,
+  ...(skipReason && { summarizationSkipReason: skipReason }),
   needsSummarization: false,
   summarizedMessages: messages,
   cutoffMessageId: null,
