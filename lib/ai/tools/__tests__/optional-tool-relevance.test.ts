@@ -1,6 +1,6 @@
 const mockListReports = jest.fn();
 jest.mock("@/lib/db/actions", () => ({
-  listReports: () => mockListReports(),
+  listReports: (...args: unknown[]) => mockListReports(...args),
 }));
 
 import { shouldExposeFindingWorkflowTools } from "../optional-tool-relevance";
@@ -31,6 +31,8 @@ describe("optional tool relevance", () => {
       await expect(
         exposes([user("Scan https://app.example.test for IDOR")], isNewChat),
       ).resolves.toBe(false);
+      // A new chat has no findings, so it must not wait for a lookup.
+      expect(mockListReports).toHaveBeenCalledTimes(isNewChat ? 0 : 1);
     },
   );
 
@@ -58,6 +60,9 @@ describe("optional tool relevance", () => {
         user("The dev says they patched the invoice bug, can you confirm?"),
       ]),
     ).resolves.toBe(true);
+    expect(mockListReports).toHaveBeenCalledWith(
+      expect.objectContaining({ userId: "user-1", chatId: "chat-1" }),
+    );
   });
 
   it("omits them without failing the run when saved findings cannot be read", async () => {
