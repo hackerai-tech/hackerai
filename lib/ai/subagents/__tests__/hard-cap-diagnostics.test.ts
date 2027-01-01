@@ -399,6 +399,8 @@ describe("createSubagentHardCapMarker", () => {
       pty_record_drain_elapsed_ms: MARKER_AT_MS - ACTIVE_BUDGET_MS,
     });
     expect(fields).not.toHaveProperty("pty_record_oldest_open_save_age_ms");
+    // Both saves settled during this drain, but none is open behind them.
+    expect(JSON.stringify(fields)).not.toContain("pty_record_preceding_save");
     expect(JSON.stringify(fields)).not.toContain("private");
 
     releasePrunes[1]();
@@ -458,6 +460,8 @@ describe("createSubagentHardCapMarker", () => {
       pty_record_oldest_open_save_age_ms: 20_000,
       // The drain began after the 2 s that closing the session waits.
       pty_record_drain_elapsed_ms: 58_000,
+      pty_record_preceding_save_drain_overlap_ms: 38_000,
+      pty_record_preceding_save_outcome: "acknowledged",
     });
     expect(JSON.stringify(fields)).not.toContain("private");
 
@@ -476,23 +480,28 @@ describe("createSubagentHardCapMarker", () => {
       return run.emit.mock.calls[0][0];
     };
 
-    expect(
-      snapshotWith(() => ({
-        pendingCheckpoints: 1e9,
-        pendingPrunes: -1,
-        openSaves: 1e9,
-        openSavesWithQueuedCheckpoint: -1,
-        oldestOpenSaveAgeMs: 1_234.6,
-        drainElapsedMs: Infinity,
-      })),
-    ).toMatchObject({
+    const bounded = snapshotWith(() => ({
+      pendingCheckpoints: 1e9,
+      pendingPrunes: -1,
+      openSaves: 1e9,
+      openSavesWithQueuedCheckpoint: -1,
+      oldestOpenSaveAgeMs: 1_234.6,
+      drainElapsedMs: Infinity,
+      precedingSaveDrainOverlapMs: -0.6,
+      precedingSaveOutcome:
+        "private detail" as PtyRecordDrainCounts["precedingSaveOutcome"],
+    }));
+    expect(bounded).toMatchObject({
       pty_record_checkpoints_pending: 10_000,
       pty_record_prunes_pending: 0,
       pty_record_saves_open: 10_000,
       pty_record_saves_open_with_queued_checkpoint: 0,
       pty_record_oldest_open_save_age_ms: 1_235,
       pty_record_drain_elapsed_ms: null,
+      pty_record_preceding_save_drain_overlap_ms: 0,
+      pty_record_preceding_save_outcome: "other",
     });
+    expect(JSON.stringify(bounded)).not.toContain("private");
 
     const unreadable = snapshotWith(() => {
       throw new Error("private detail");
