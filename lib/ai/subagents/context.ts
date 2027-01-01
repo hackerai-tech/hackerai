@@ -4,6 +4,7 @@ import type {
   ToolSet,
   UIMessageStreamWriter,
 } from "ai";
+import { exceedsAbliterationImageLimit } from "@/lib/ai/abliteration-media";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
 import {
@@ -245,6 +246,9 @@ export function createSubagentModelContext(
       completedResponses = [];
       checkpointCreatedThisAttempt = false;
     },
+
+    /** Whether an attached or viewed image is in the canonical history. */
+    hasImages: (): boolean => exceedsAbliterationImageLimit(history, 0),
 
     resolveBudget,
 
