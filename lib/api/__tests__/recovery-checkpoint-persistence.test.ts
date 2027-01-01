@@ -14,34 +14,46 @@ jest.mock("@/lib/db/actions", () => ({
   saveChatSummary: (...args: unknown[]) => mockSaveChatSummary(...args),
 }));
 
-import { persistLatestInRunCompactionAfterSave } from "@/lib/chat/summarization/in-run-persistence";
+import {
+  carryCheckpointToNextResponse,
+  persistLatestInRunCompactionAfterSave,
+  type InRunCompactionCheckpoint,
+} from "@/lib/chat/summarization/in-run-persistence";
 
-/** Each caller's reset and the loop that saves the kept response, as written. */
-function recoverySaves(file: string): string[] {
+/**
+ * Each caller's reset with, as written, the loop that saves the kept response
+ * or the branches that choose what the next response continues from.
+ */
+function recoveryCode(file: string, part: "save" | "branches"): string[] {
   const source = ts.createSourceFile(
     file,
     fs.readFileSync(path.resolve(__dirname, file), "utf8"),
     ts.ScriptTarget.Latest,
     true,
   );
-  const saves: string[] = [];
-  const findLoop = (node: ts.Node): ts.Node | undefined =>
-    ts.isForOfStatement(node) &&
-    node.getText(source).includes("extraFileIds: preservedFileIds")
+  const found: string[] = [];
+  const findCode = (node: ts.Node): ts.Node | undefined =>
+    (
+      part === "save"
+        ? ts.isForOfStatement(node) &&
+          node.getText(source).includes("extraFileIds: preservedFileIds")
+        : ts.isIfStatement(node) &&
+          node.getText(source).includes("imageRecovery.messages")
+    )
       ? node
-      : ts.forEachChild(node, findLoop);
+      : ts.forEachChild(node, findCode);
   const visit = (node: ts.Node) => {
     if (ts.isBlock(node)) {
       const reset = node.statements.findIndex(
         (statement) =>
           statement.getText(source) === "resetAgentStreamStateForRetry(state);",
       );
-      const loop =
+      const code =
         reset < 0
           ? undefined
-          : node.statements.slice(reset).map(findLoop).find(Boolean);
-      if (loop)
-        saves.push(
+          : node.statements.slice(reset).map(findCode).find(Boolean);
+      if (code)
+        found.push(
           [
             ...node.statements
               .slice(0, reset + 1)
@@ -50,7 +62,7 @@ function recoverySaves(file: string): string[] {
                   statement.getText(source),
                 ),
               ),
-            loop,
+            code,
           ]
             .map((statement) => statement.getText(source))
             .join("\n"),
@@ -59,7 +71,7 @@ function recoverySaves(file: string): string[] {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return saves.map(
+  return found.map(
     (code) =>
       ts.transpileModule(code, {
         compilerOptions: { target: ts.ScriptTarget.ES2022 },
@@ -162,7 +174,7 @@ it.each(cases)(
     const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
     await new AsyncFunction(
       ...Object.keys(dependencies),
-      recoverySaves(file)[index],
+      recoveryCode(file, "save")[index],
     )(...Object.values(dependencies));
 
     // The checkpoint write needs the saved message it points to.
@@ -186,7 +198,96 @@ it.each(cases)(
 );
 
 it("covers every recovery that saves a kept response", () => {
-  expect(callers.map(([, file]) => recoverySaves(file).length)).toEqual(
+  expect(callers.map(([, file]) => recoveryCode(file, "save").length)).toEqual(
     callers.map(([, , count]) => count),
   );
 });
+
+it.each([
+  ["Ask", "../chat-handler.ts", "an empty answer", true],
+  ["Ask", "../chat-handler.ts", "rejected images", true],
+  ["Ask", "../chat-handler.ts", "a full replay", false],
+  ["Agent", "../../../trigger/agent-long.ts", "rejected images", true],
+  ["Agent", "../../../trigger/agent-long.ts", "a full replay", false],
+])(
+  "%s (%s) after %s: the next response gets the checkpoint of unsaved work it continues: %s",
+  async (_caller, file, cause, continues) => {
+    const state: Record<string, unknown> = {
+      finalMessages: [],
+      latestInRunCompaction: {
+        checkpointText: "CHECKPOINT",
+        summaryText: "CHECKPOINT",
+        summarizationMarkerId: marker.id,
+        atStep: 1,
+        uncoveredStepCount: 1,
+        uncoveredToolCallIds: ["before"],
+      },
+    };
+    const dependencies = {
+      state,
+      resetAgentStreamStateForRetry: (target: typeof state) => {
+        target.latestInRunCompaction = undefined;
+      },
+      carryCheckpointToNextResponse,
+      emptyResponseContinuation:
+        cause === "an empty answer"
+          ? {
+              messages: [kept],
+              preservedCompletedToolCount: 2,
+              preservedUnknownToolCount: 0,
+            }
+          : undefined,
+      shouldRetryWithoutImageToolResults: cause === "rejected images",
+      imageRecovery: { messages: [kept], omittedCount: 1 },
+      finishContinuation: undefined,
+      loopContinuation: undefined,
+      providerDisconnectContinuation: undefined,
+      refusalContinuation: undefined,
+      shouldRetryWithVisionSummary: false,
+      shouldRecoverAbliterationStreamError: false,
+      loopTriggeredRetry: false,
+      shouldRetryNonDurableOutputLimit: false,
+      getProviderRetryUsageOptions: () => ({}),
+      usageTracker: { prepareModelRetry: jest.fn() },
+      stripAgentLongHeartbeatParts: (message: UIMessage) => message,
+      omitTrailingStepStartAssistantMessage: (messages: UIMessage[]) =>
+        messages,
+      generateId: () => "continuation",
+      PROVIDER_DISCONNECT_CONTINUATION_PROMPT: "Continue",
+    };
+    const AsyncFunction = Object.getPrototypeOf(async () => {}).constructor;
+    await new AsyncFunction(
+      ...Object.keys(dependencies),
+      recoveryCode(file, "branches")[0],
+    )(...Object.values(dependencies));
+    expect(state.finalMessages).toHaveLength(
+      !continues ? 0 : cause === "an empty answer" ? 2 : 1,
+    );
+
+    const checkpoint = state.latestInRunCompaction as
+      InRunCompactionCheckpoint | undefined;
+    expect(checkpoint?.checkpointText).toBe(
+      continues ? "CHECKPOINT" : undefined,
+    );
+    if (!checkpoint) return;
+    // The next response shows the earlier badge too. None of its steps are in
+    // the checkpoint, so the next turn must read all of them.
+    const next = withMarker({ ...kept, id: "next-response" });
+    await persistLatestInRunCompactionAfterSave({
+      chatId: "chat",
+      savedMessageId: next.id,
+      rawParts: next.parts as UIMessage["parts"],
+      savedParts: next.parts as UIMessage["parts"],
+      checkpoint,
+      maxTokens: 200_000,
+    });
+    expect(mockSaveChatSummary).toHaveBeenCalledWith(
+      expect.objectContaining({
+        summaryUpToMessageId: "next-response",
+        metadata: expect.objectContaining({
+          retainedTail: expect.objectContaining({ start_part_index: 0 }),
+        }),
+      }),
+    );
+  },
+);

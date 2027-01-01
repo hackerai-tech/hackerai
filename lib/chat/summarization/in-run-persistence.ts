@@ -68,6 +68,21 @@ export interface InRunCompactionCheckpoint {
   reason?: SummaryPersistenceMetadata["reason"];
 }
 
+/**
+ * For a recovery that continues from a response without saving it: the next
+ * response keeps the checkpoint. Its steps all come after the checkpoint, so
+ * nothing marks a place inside it and all of it is retained.
+ */
+export const carryCheckpointToNextResponse = (
+  checkpoint: InRunCompactionCheckpoint | undefined,
+): InRunCompactionCheckpoint | undefined =>
+  checkpoint && {
+    ...checkpoint,
+    summarizationMarkerId: "",
+    uncoveredToolCallIds: undefined,
+    uncoveredStepCount: undefined,
+  };
+
 const NON_USEFUL_TAIL_TYPES = new Set([
   "step-start",
   "reasoning",

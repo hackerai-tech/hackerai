@@ -200,7 +200,30 @@ it.each([true, false])(
   },
 );
 
+/** The answer with the reply first, then `between`, then the instruction. */
+const replyFirst = (...between: unknown[]) =>
+  ({
+    ...answer,
+    parts: [answer.parts[0], answer.parts[3], ...between, answer.parts[2]],
+  }) as UIMessage;
+
+it("keeps the order of a reply and an instruction the Agent read one step later", async () => {
+  mockChat.messages[1] = replyFirst({ type: "step-start" }, text("AGENT"));
+  const { autoReview, checkScope } = await loadNextTurn();
+  expect(autoReview.complete).toBe(true);
+  for (const scope of [autoReview.text, checkScope!])
+    expect(scope.indexOf("Skip /exports too")).toBeGreaterThan(
+      scope.indexOf("Use the staging account"),
+    );
+});
+
 it.each<[string, () => void]>([
+  [
+    "an instruction may have been sent before the reply it is saved after",
+    () => {
+      mockChat.messages[1] = replyFirst();
+    },
+  ],
   [
     "the chat is longer than the history bound",
     () => {

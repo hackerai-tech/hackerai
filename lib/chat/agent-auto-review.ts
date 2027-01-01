@@ -219,7 +219,7 @@ const defaultApprovalCheckRunner = createModelRunner(
 /**
  * What the user wrote, in order: their messages, and the instructions and
  * wait_for_user replies saved inside the Agent's answers. Incomplete when
- * storage shortened or dropped any of those.
+ * storage shortened or dropped any of those, or when their order is unknown.
  */
 export const extractUserAuthoredMessages = (
   messages: UIMessage[],
@@ -235,9 +235,16 @@ export const extractUserAuthoredMessages = (
       authored.push(message);
       continue;
     }
+    let repliedInStep = false;
     for (const part of message.parts ?? []) {
+      if (part?.type === "step-start") repliedInStep = false;
       if (isUserWordsOmittedPart(part)) incomplete = true;
-      if (isAgentSteerPart(part)) add(part.id, part.data.text);
+      if (isAgentSteerPart(part)) {
+        // The Agent read it once the wait was over, but it may have been sent
+        // before the reply.
+        if (repliedInStep) incomplete = true;
+        add(part.id, part.data.text);
+      }
       if (part?.type !== "tool-wait_for_user") continue;
       const { state, output } = part as { state?: unknown; output?: unknown };
       if (
@@ -249,7 +256,10 @@ export const extractUserAuthoredMessages = (
         continue;
       }
       const reply = (output as { reply?: unknown } | undefined)?.reply;
-      if (typeof reply === "string") add("user-reply", reply);
+      if (typeof reply === "string") {
+        repliedInStep = true;
+        add("user-reply", reply);
+      }
     }
   }
   return { messages: authored, incomplete };

@@ -3150,7 +3150,10 @@ export async function getAuthorizationHistory({
         message.role === "assistant"
           ? {
               ...message,
-              parts: message.parts.filter(isUserWordsPart),
+              // Step boundaries tell in which order the user wrote them.
+              parts: message.parts.filter(
+                (part) => isUserWordsPart(part) || part.type === "step-start",
+              ),
             }
           : message,
       ),

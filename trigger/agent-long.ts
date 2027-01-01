@@ -295,7 +295,10 @@ import {
   createAgentRuntimeCheckpoint,
   resolveAgentRunFlag,
 } from "@/lib/chat/agent-runtime-checkpoint";
-import { persistLatestInRunCompactionAfterSave } from "@/lib/chat/summarization/in-run-persistence";
+import {
+  carryCheckpointToNextResponse,
+  persistLatestInRunCompactionAfterSave,
+} from "@/lib/chat/summarization/in-run-persistence";
 import {
   AGENT_BUDGET_FINISH_FLAG,
   finishAgentBudgetTurn,
@@ -6488,8 +6491,8 @@ export const agentLongTask = task({
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
-                        // The reset clears it, but it belongs to the response
-                        // saved below, not to the next one.
+                        // The reset clears it. It belongs to this response if
+                        // it is saved below, else to the one that continues it.
                         const preservedCheckpoint = state.latestInRunCompaction;
                         resetAgentStreamStateForRetry(state);
                         if (finishContinuation) {
@@ -6585,6 +6588,8 @@ export const agentLongTask = task({
                             omitTrailingStepStartAssistantMessage(
                               normalizedRetryMessages,
                             );
+                          state.latestInRunCompaction =
+                            carryCheckpointToNextResponse(preservedCheckpoint);
                         } else {
                           usageTracker.prepareModelRetry(
                             getProviderRetryUsageOptions({
