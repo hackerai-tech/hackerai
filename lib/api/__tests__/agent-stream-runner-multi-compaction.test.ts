@@ -4358,29 +4358,37 @@ describe("createAgentStream repeated compaction", () => {
           }
         });
 
-        it("stops the summary on cancellation without a fallback or budget warning", async () => {
-          const abortController = new AbortController();
-          const stopped = new DOMException("Stopped", "AbortError");
-          const { original, state, stream, step } =
-            await createOverBudgetStream({
-              abortController,
-              ensureSandbox: async () => ({
-                commands: { run: jest.fn(async () => undefined) },
-                files: { write: jest.fn(async () => undefined) },
-              }),
+        it.each(["rejects", "resolves"])(
+          "stops without saving or falling back when the summary %s after cancellation",
+          async (outcome) => {
+            const abortController = new AbortController();
+            const stopped = new DOMException("Stopped", "AbortError");
+            const { original, state, stream, step } =
+              await createOverBudgetStream({
+                abortController,
+                ensureSandbox: async () => ({
+                  commands: { run: jest.fn(async () => undefined) },
+                  files: { write: jest.fn(async () => undefined) },
+                }),
+              });
+            mockSummaryGenerateText.mockImplementation(async () => {
+              abortController.abort(stopped);
+              if (outcome === "rejects") throw stopped;
+              return {
+                text: summaryText,
+                finishReason: "stop",
+                usage: { inputTokens: 100, outputTokens: 10 },
+              };
             });
-          mockSummaryGenerateText.mockImplementation(async () => {
-            abortController.abort(stopped);
-            throw stopped;
-          });
 
-          await expect(stream.prepareStep(step)).rejects.toBe(stopped);
+            await expect(stream.prepareStep(step)).rejects.toBe(stopped);
 
-          expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
-          expect(mutation).not.toHaveBeenCalled();
-          expect(state.finalMessages).toEqual(original);
-          expect(budgetWarnings()).toHaveLength(0);
-        });
+            expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
+            expect(mutation).not.toHaveBeenCalled();
+            expect(state.finalMessages).toEqual(original);
+            expect(budgetWarnings()).toHaveLength(0);
+          },
+        );
 
         it("forces a summary one token over the hard budget but not at it", async () => {
           const prepareWith = async (words: number) => {
