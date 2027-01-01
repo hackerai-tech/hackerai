@@ -119,9 +119,9 @@ function Notice({ pending }: { pending: PendingRenewalSwitch }) {
     <section
       aria-label="Finish switching to Pro+"
       data-testid="finish-renewal-switch-notice"
-      className="mb-2 flex items-start gap-2.5 rounded-[22px] border border-black/8 bg-input-chat py-3 pr-1.5 pl-3.5 text-sm sm:items-center sm:py-2 sm:pr-2 dark:border-border"
+      className="@container mb-2 flex items-start gap-2.5 rounded-[22px] border border-black/8 bg-input-chat py-3 pr-1.5 pl-3.5 text-sm sm:py-2 sm:pr-2 dark:border-border"
     >
-      <div className="flex min-w-0 flex-1 flex-col items-start gap-2 sm:flex-row sm:items-center sm:gap-2.5">
+      <div className="flex min-w-0 flex-1 flex-col items-start gap-2 @xl:flex-row @xl:items-center @xl:gap-2.5">
         <p className="flex min-w-0 flex-1 flex-wrap gap-x-1 leading-5">
           <span className="text-foreground">Finish switching to Pro+.</span>
           <span className="text-muted-foreground">
@@ -130,7 +130,7 @@ function Notice({ pending }: { pending: PendingRenewalSwitch }) {
         </p>
         <Button
           size="sm"
-          className="h-8 shrink-0 px-3.5 text-[13px] sm:h-7 sm:px-3 sm:text-xs"
+          className="h-8 shrink-0 px-3.5 text-[13px] @xl:h-7 @xl:px-3 @xl:text-xs"
           disabled={opening}
           onClick={continueToCheckout}
         >
@@ -144,7 +144,7 @@ function Notice({ pending }: { pending: PendingRenewalSwitch }) {
         type="button"
         onClick={forgetRenewalSwitch}
         aria-label="Hide Pro+ checkout notice"
-        className="flex h-8 w-8 shrink-0 -translate-y-1.5 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none sm:h-7 sm:w-7 sm:translate-y-0"
+        className="flex h-8 w-8 shrink-0 -translate-y-1.5 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none @xl:h-7 @xl:w-7 @xl:translate-y-0 @xl:self-center"
       >
         <X aria-hidden="true" className="h-4 w-4" />
       </button>
