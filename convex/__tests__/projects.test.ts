@@ -55,6 +55,7 @@ const {
   createProject,
   deleteProject,
   getProjectThreads,
+  getRecentIdleProjectTasks,
   listProjects,
   pinProject,
   updateProject,
@@ -445,6 +446,59 @@ describe("projects", () => {
         }),
       ],
     });
+  });
+
+  it("returns only the user's recent tasks that are not running or waiting", async () => {
+    const now = Date.now();
+    const rows = [
+      { id: "finished", last_run_finished_at: now },
+      { id: "never-ran" },
+      { id: "asking", active_stream_id: "stream-1" },
+      { id: "working", active_trigger_run_id: "run-1" },
+      { id: "approval", active_agent_approval_pending: true },
+      { id: "question", active_agent_user_wait: { status: "waiting" } },
+      { id: "deleting", deletion_started_at: now },
+      { id: "dormant", last_run_finished_at: 1, update_time: 1 },
+      { id: "someone-else", user_id: "user-2", last_run_finished_at: now },
+      { id: "other-project", project_id: "project-2" },
+    ].map((row) => ({
+      user_id: "user-1",
+      project_id: "project-1",
+      title: "Private title",
+      update_time: now,
+      ...row,
+    }));
+    const ctx = {
+      auth: authenticated,
+      db: {
+        query: () => ({
+          withIndex: (_index: string, range: (q: unknown) => unknown) => {
+            let matches: Array<Record<string, unknown>> = rows;
+            const q = {
+              eq: (field: string, value: unknown) => {
+                matches = matches.filter((row) => row[field] === value);
+                return q;
+              },
+              gt: (field: string, value: number) => {
+                matches = matches.filter((row) => Number(row[field]) > value);
+                return q;
+              },
+            };
+            range(q);
+            return { order: () => ({ take: async () => matches }) };
+          },
+        }),
+      },
+    };
+
+    await expect(
+      getRecentIdleProjectTasks.handler(ctx as any, {
+        projectIds: ["project-1", "project-1"] as any,
+      }),
+    ).resolves.toEqual([
+      { id: "finished", project_id: "project-1", last_run_finished_at: now },
+      { id: "never-ran", project_id: "project-1" },
+    ]);
   });
 
   it("returns no tasks when the project is not owned by the user", async () => {
