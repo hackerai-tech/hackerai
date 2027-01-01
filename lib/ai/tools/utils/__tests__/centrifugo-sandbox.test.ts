@@ -4300,17 +4300,29 @@ describe("CentrifugoSandbox", () => {
 
         beforeEach(() => emitLog.mockClear());
 
+        // Holds the step just before publication until released.
+        const stallAuthorization = () => {
+          const authorization = deferred<string>();
+          jest
+            .mocked(authorizeDesktopOperation)
+            .mockReturnValueOnce(authorization.promise);
+          return () => authorization.resolve("b".repeat(64));
+        };
+
         // Publishes the probe and lets its deadline expire without a reply.
         const expireProbe = async ({
           generatedId = requestId,
           operationChannels = true,
           stall,
+          releaseAt,
           readyAt,
           replyState,
         }: {
           generatedId?: string;
           operationChannels?: boolean;
           stall?: () => () => void;
+          /** Releases `stall` before the deadline instead of after it. */
+          releaseAt?: number;
           readyAt?: number;
           replyState?: () => unknown;
         }) => {
@@ -4332,6 +4344,13 @@ describe("CentrifugoSandbox", () => {
           }
           reply.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
+          if (releaseAt !== undefined) {
+            await jest.advanceTimersByTimeAsync(releaseAt);
+            expect(fileStatPublishes()).toBe(0);
+            release?.();
+            await jest.advanceTimersByTimeAsync(0);
+            expect(fileStatPublishes()).toBe(1);
+          }
           if (readyAt !== undefined) {
             await jest.advanceTimersByTimeAsync(readyAt);
             reply.emit("publication", {
@@ -4339,11 +4358,13 @@ describe("CentrifugoSandbox", () => {
             });
           }
           // The deadline is unchanged whenever readiness arrives.
-          await jest.advanceTimersByTimeAsync(2999 - (readyAt ?? 0));
+          await jest.advanceTimersByTimeAsync(
+            2999 - (releaseAt ?? 0) - (readyAt ?? 0),
+          );
           expect(mirrored()).toEqual([]);
           await jest.advanceTimersByTimeAsync(1);
           if (readyAt !== undefined) expect(mirrored()).toHaveLength(1);
-          release?.();
+          if (releaseAt === undefined) release?.();
           // The existing 5s readiness timer is released after the probe.
           await jest.advanceTimersByTimeAsync(5000);
           const error = await pending;
@@ -4382,6 +4403,8 @@ describe("CentrifugoSandbox", () => {
                 ...timeoutAttributes,
                 sender_phase: "operation_ready",
                 sender_publication_started: true,
+                // When the wait began, not the 3s at which it expired.
+                sender_operation_ready_start_v1: "lt_1s",
                 sender_file_request_sha256: requestSha256,
               },
             },
@@ -4391,6 +4414,84 @@ describe("CentrifugoSandbox", () => {
           await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
           expect(fileStatPublishes()).toBe(1);
           expect(mirrored()).toHaveLength(1);
+        });
+
+        const readinessAttributes = {
+          ...timeoutAttributes,
+          sender_phase: "operation_ready",
+          sender_publication_started: true,
+          sender_file_request_sha256: requestSha256,
+        };
+
+        it.each<[number, string]>([
+          [999, "lt_1s"],
+          [1000, "lt_2s"],
+          [1999, "lt_2s"],
+          [2000, "gte_2s"],
+          [2999, "gte_2s"],
+        ])(
+          "buckets a readiness wait that begins at %ims",
+          async (releaseAt, bucket) => {
+            await expireProbe({ stall: stallAuthorization, releaseAt });
+
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...readinessAttributes,
+                sender_operation_ready_start_v1: bucket,
+              },
+            ]);
+            // OTLP-only; the console receipt keeps its fields.
+            expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(
+              "sender_operation_ready",
+            );
+          },
+        );
+
+        it.each<[string, () => number]>([
+          [
+            "throws",
+            () => {
+              throw new Error("PRIVATE_CLOCK_FAILURE");
+            },
+          ],
+          ["is not finite", () => Number.NaN],
+          ["runs backwards", () => 999],
+        ])(
+          "omits only the readiness wait timing if the clock %s",
+          async (_name, later) => {
+            const clock = jest
+              .spyOn(performance, "now")
+              .mockImplementation(later)
+              .mockImplementationOnce(() => 1000);
+            try {
+              await expireProbe({ replyState: () => "subscribed" });
+              expect(fileStatPublishes()).toBe(1);
+              expect(mirrored().map((entry) => entry.attributes)).toEqual([
+                {
+                  ...readinessAttributes,
+                  sender_operation_ready_subscription_v1: "subscribed",
+                },
+              ]);
+            } finally {
+              clock.mockRestore();
+            }
+          },
+        );
+
+        it("reads the readiness wait's reply subscription at expiry", async () => {
+          // Subscribed when the wait begins, resubscribing when it expires, and
+          // unsubscribed by cleanup before the mirror is emitted.
+          let state = "subscribed";
+          setTimeout(() => (state = "subscribing"), 2500);
+          await expireProbe({ replyState: () => state });
+
+          expect(mirrored().map((entry) => entry.attributes)).toEqual([
+            {
+              ...readinessAttributes,
+              sender_operation_ready_start_v1: "lt_1s",
+              sender_operation_ready_subscription_v1: "subscribing",
+            },
+          ]);
         });
 
         it("records the shared connection when a published probe gets no reply", async () => {
@@ -4517,6 +4618,40 @@ describe("CentrifugoSandbox", () => {
           },
         );
 
+        it.each<[string, () => unknown, string | undefined]>([
+          ["subscribed", () => "subscribed", "subscribed"],
+          ["unsubscribed", () => "unsubscribed", "unsubscribed"],
+          ["an unknown state", () => "PRIVATE_STATE", undefined],
+          ["a throwing read", throwingState, undefined],
+        ])(
+          "records only the readiness wait's reply subscription for %s",
+          async (_name, replyState, recorded) => {
+            const { sandbox } = await expireProbe({ replyState });
+
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...readinessAttributes,
+                sender_operation_ready_start_v1: "lt_1s",
+                ...(recorded && {
+                  sender_operation_ready_subscription_v1: recorded,
+                }),
+              },
+            ]);
+            // The read never changes the abort, cleanup or console receipt.
+            expect(fileStatPublishes()).toBe(1);
+            expect(mockSubscriptions[0].unsubscribe).toHaveBeenCalledTimes(1);
+            expect(mockClients).toHaveLength(1);
+            expect(mockClients[0].disconnect).toHaveBeenCalled();
+            expect(sandbox.supportsNativeFileRelay()).toBe(false);
+            expect(
+              JSON.stringify([receiverLog.mock.calls, emitLog.mock.calls]),
+            ).not.toContain("PRIVATE");
+            expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(
+              "sender_operation_ready",
+            );
+          },
+        );
+
         it.each([
           {
             name: "a shared response wait",
@@ -4524,20 +4659,24 @@ describe("CentrifugoSandbox", () => {
             phase: "response_wait",
           },
           {
-            name: "an isolated readiness wait",
-            options: {},
-            phase: "operation_ready",
+            name: "a deadline before publication",
+            options: { stall: stallAuthorization },
+            phase: "publish",
           },
         ])(
-          "omits the reply subscription for $name",
+          "omits isolated wait evidence for $name",
           async ({ options, phase }) => {
             await expireProbe({ ...options, replyState: () => "subscribed" });
 
             const [entry] = mirrored();
             expect(entry.attributes).toMatchObject({ sender_phase: phase });
-            expect(entry.attributes).not.toHaveProperty(
+            for (const field of [
+              "sender_operation_ready_start_v1",
+              "sender_operation_ready_subscription_v1",
+              "sender_response_wait_start_v1",
               "sender_response_wait_subscription_v1",
-            );
+            ])
+              expect(entry.attributes).not.toHaveProperty(field);
           },
         );
 
@@ -4550,15 +4689,7 @@ describe("CentrifugoSandbox", () => {
           },
           {
             name: "a deadline before publication",
-            options: {
-              stall: () => {
-                const authorization = deferred<string>();
-                jest
-                  .mocked(authorizeDesktopOperation)
-                  .mockReturnValueOnce(authorization.promise);
-                return () => authorization.resolve("b".repeat(64));
-              },
-            },
+            options: { stall: stallAuthorization },
             phase: "publish",
             published: false,
           },
@@ -4574,6 +4705,9 @@ describe("CentrifugoSandbox", () => {
                   ...timeoutAttributes,
                   sender_phase: phase,
                   sender_publication_started: published,
+                  ...(published && {
+                    sender_operation_ready_start_v1: "lt_1s",
+                  }),
                 },
               }),
             ]);
