@@ -126,6 +126,7 @@ import {
 import {
   LocalCommandRelayUnsubscribedError,
   LocalCommandDispatchError,
+  type LocalFileDispatchWait,
   LocalFileRequestError,
   NativePathResolutionError,
   type NativePathResolutionFailure,
@@ -1499,6 +1500,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       let requestDispatchStarted = false;
       let requestPublicationStarted = false;
       let uncertainReadiness = false;
+      // Observation only, read if the deadline expires on a published change.
+      let dispatchWait: LocalFileDispatchWait = "dispatch_pending";
       let receivedPayloadBytesEstimate = 0;
       let unmatchedPayloadBytesEstimate = 0;
       let trafficMetricRecorded = false;
@@ -1549,6 +1552,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         if (probe) probe.frozen = true;
         error.changeUnconfirmed =
           requestPublicationStarted && FILE_CHANGE_REQUESTS.has(input.type);
+        // Only the request deadline fails with "timeout".
+        if (error.changeUnconfirmed && error.failure === "timeout")
+          error.dispatchWait = dispatchWait;
         cleanup();
         reject(error);
       };
@@ -1732,6 +1738,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             }
             // The isolated branch has observed readiness. The shared branch
             // has completed its publish call and does not wait for readiness.
+            dispatchWait = isolated
+              ? "result_after_ready"
+              : "result_after_shared_publish";
             noteFileProbe(probe, {
               phase: "response_wait",
               responseWaitTransport: isolated
@@ -1750,6 +1759,8 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               // reply channel and deadline; never replay a write or append.
               uncertainReadiness =
                 error instanceof RelayOperationReadinessTimeout;
+              // A readiness timeout already has its own failure kind.
+              if (!uncertainReadiness) dispatchWait = "publish_unacknowledged";
               return;
             }
             fail(

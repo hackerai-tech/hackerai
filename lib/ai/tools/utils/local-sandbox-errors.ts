@@ -42,10 +42,29 @@ export type LocalFileRequestFailure =
   // A dispatch error does not establish whether the client received the request.
   | "dispatch_error";
 
+/**
+ * This server's own dispatch state when a published change reached its request
+ * deadline. None of these says the client received or applied the change.
+ * - dispatch_pending: the dispatch call had not returned.
+ * - publish_unacknowledged: a publish had an uncertain outcome (a timeout or
+ *   lost reply), so the original request was kept waiting.
+ * - result_after_ready: the isolated dispatch saw the readiness reply.
+ * - result_after_shared_publish: the shared-channel publish call resolved.
+ */
+export const LOCAL_FILE_DISPATCH_WAITS = [
+  "dispatch_pending",
+  "publish_unacknowledged",
+  "result_after_ready",
+  "result_after_shared_publish",
+] as const;
+export type LocalFileDispatchWait = (typeof LOCAL_FILE_DISPATCH_WAITS)[number];
+
 /** Records the local failure origin without classifying private error text. */
 export class LocalFileRequestError extends Error {
   /** A change was sent, but no reply says whether it was made. */
   changeUnconfirmed = false;
+  /** Only for an unconfirmed change's "timeout"; never a decision input. */
+  dispatchWait?: LocalFileDispatchWait;
 
   constructor(
     readonly failure: LocalFileRequestFailure,
