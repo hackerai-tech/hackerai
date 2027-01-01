@@ -338,6 +338,11 @@ redis.call(
 )
 redis.call("EXPIRE", bucketKey, ttl)
 
+-- A member admitted after the paid month ended was blocked without taking
+-- a vacant seat. Keep the departure mark, but do not give back a zero seat.
+local startedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt"))
+if periodEnd and startedAt and startedAt >= periodEnd then return 0 end
+
 local refreshed = not held and refreshesAt > 0 and now >= refreshesAt
 if refreshed or remaining >= seatPoints then return 0 end
 redis.call("HSET", seatsKey, ARGV[6], cjson.encode({

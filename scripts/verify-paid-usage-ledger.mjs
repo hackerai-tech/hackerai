@@ -1243,6 +1243,39 @@ try {
       assert.equal(team.left(user, february), 0);
     }
   });
+  await check(
+    "leaving while renewal is pending costs the next member no usage",
+    () => {
+      const team = teamOf("pending-removal");
+      team.renew("in_jan", start, january, ["pending-admin"]);
+      team.invite(["pending-admin"], start + day, 2);
+
+      // The invitee first tries to use the seat after the paid month closes.
+      const at = january + 60000;
+      team.take("pending-guest", at);
+      assert.equal(team.use("pending-guest", 1, at), false);
+      team.leave("pending-guest", at + 1000);
+
+      // A paid increase supersedes the renewal before its webhook arrives.
+      // Both original seats and the new prorated seat must still be usable.
+      team.take("pending-admin", at + 2000);
+      team.buy("in_extra", 1, 399990, february);
+      team.invite(["pending-admin"], at + 3000, 3);
+      team.take("pending-first", at + 4000);
+      team.invite(["pending-admin", "pending-first"], at + 5000, 3);
+      const offered = team.next("pending-last", at + 6000)[1];
+      team.take("pending-last", at + 6000);
+      const balances = ["pending-admin", "pending-first", "pending-last"].map(
+        (id) => team.left(id, at + 7000),
+      );
+      assert.equal(balances[2], offered);
+      assert.deepEqual(
+        balances.sort((a, b) => a - b),
+        [399990, seatPoints, seatPoints],
+      );
+      assert.equal(team.use("pending-last", 1, at + 8000), true);
+    },
+  );
   await check("a seat bought during the renewal records the new month", () => {
     const team = teamOf("seat-renewal");
     const at = january + 60000;
