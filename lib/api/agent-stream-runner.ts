@@ -3786,9 +3786,19 @@ export async function createAgentStream(
             const effectiveProjectionAuthoritative = hasPreSummarizationDropped
               ? false
               : projectionAuthoritative;
+            // The prepared request omits restored turns, so normally only the
+            // UI estimate of the merged history decides. That estimate also
+            // omits tool schemas: a projected send already over the hard
+            // budget must still force a summary. It stays non-authoritative,
+            // so it can never suppress the UI estimate.
+            const restoredHistoryInputPressure =
+              startupGateInputTokens !== undefined &&
+              startupGateInputTokens > activeContextBudget
+                ? startupGateInputTokens
+                : undefined;
             const effectiveDurablePreparedInputTokens =
               hasPreSummarizationDropped
-                ? undefined
+                ? restoredHistoryInputPressure
                 : durablePreparedInputTokens;
             const summarizationMessages = mergePreSummarizationDropped(
               state.finalMessages,

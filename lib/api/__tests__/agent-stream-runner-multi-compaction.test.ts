@@ -25,6 +25,7 @@ import {
   getSummarizationThresholdTokens,
   MAX_UNPRODUCTIVE_CONTEXT_COMPACTIONS_PER_STREAM,
 } from "@/lib/chat/summarization/constants";
+import { getCompactionSections } from "@/lib/chat/summarization/structured-summary";
 import { PLATFORM_AUTHORIZATION_ANNOTATION } from "@/lib/chat/platform-authorization";
 import {
   DEEPSEEK_1214_SLUG,
@@ -196,6 +197,8 @@ jest.mock("@/lib/ai/providers", () => ({
     modelName === "ask-model-free" ||
     modelName === "agent-model-free" ||
     modelName.startsWith("model-deepseek-v4"),
+  // Summary requests resolve here; generateText is the mocked boundary.
+  myProvider: { languageModel: (modelId: string) => ({ modelId }) },
   PDF_PARSER_ENGINE_HEADER: "x-hackerai-openrouter-pdf-parser-engine",
   PDF_PARSER_RECOVERY_HEADER: "x-hackerai-openrouter-pdf-parser-recovery",
 }));
@@ -4010,7 +4013,7 @@ describe("createAgentStream repeated compaction", () => {
         messages: [{ role: "user", content: largeText }],
       };
       // Run the actual guards; only the forwarding helper is mocked here.
-      const useRealDurableCheck = () =>
+      const installRealDurableCheck = () =>
         mockRunSummarizationStep.mockImplementationOnce(
           ({ messages, ctxMaxTokens, ...options }) =>
             jest
@@ -4029,7 +4032,7 @@ describe("createAgentStream repeated compaction", () => {
       };
 
       it("reports a skip on the prepared request when only a checkpoint is left", async () => {
-        useRealDurableCheck();
+        installRealDurableCheck();
         const { stream } = await createRouteAwareStream([
           uiMessage(
             "checkpoint",
@@ -4054,14 +4057,28 @@ describe("createAgentStream repeated compaction", () => {
         ]);
       });
 
-      it("reports restored history hiding an oversized projection, only for the check that skipped", async () => {
-        useRealDurableCheck();
-        const { state, stream } = await createRouteAwareStream([
-          uiMessage("initial", "Continue"),
-        ]);
+      it("reports a restored-history skip when only the final guard's larger system estimate is over budget, only for the check that skipped", async () => {
+        installRealDurableCheck();
+        // The final guard counts the caller's larger system prompt estimate.
+        // The startup projection counts the actual prompt and still fits.
+        const { state, stream } = await createRouteAwareStream(
+          [uiMessage("initial", "Continue")],
+          0,
+          { systemPromptTokens: 20_000 },
+        );
         state.preSummarizationDroppedMessages = [
           uiMessage("dropped", "Earlier request"),
         ];
+        const startupStep = {
+          steps: [],
+          stepNumber: 0,
+          messages: [
+            {
+              role: "user",
+              content: " ordinary".repeat(MAX_TOKENS_PAID - 10_000),
+            },
+          ],
+        };
 
         await expect(stream.prepareStep(startupStep)).rejects.toThrow(
           GUARD_MESSAGE,
@@ -4080,6 +4097,9 @@ describe("createAgentStream repeated compaction", () => {
         expect(skipped.context_budget_decision_input_tokens).toBeGreaterThan(
           threshold,
         );
+        expect(
+          skipped.context_budget_decision_input_tokens,
+        ).toBeLessThanOrEqual(MAX_TOKENS_PAID);
 
         // A retried step whose check throws observed no skip of its own.
         const error = jest.spyOn(console, "error").mockImplementation(() => {});
@@ -4149,6 +4169,302 @@ describe("createAgentStream repeated compaction", () => {
 
         await expect(stream.prepareStep(startupStep)).rejects.toBe(stopped);
         expect(budgetWarnings()).toHaveLength(0);
+      });
+
+      describe("with restored dropped turns", () => {
+        const mutation = jest.fn();
+        let getConvexClient: jest.SpyInstance;
+        const summaryText = getCompactionSections("agent")
+          .map((section) => `## ${section}\nGENERATED_CHECKPOINT`)
+          .join("\n\n");
+        const assistantMessage = (id: string, text: string): UIMessage => ({
+          ...uiMessage(id, text),
+          role: "assistant",
+        });
+        const startupGateTokens = () =>
+          jest
+            .mocked(phLogger.event)
+            .mock.calls.filter(
+              ([name]) => name === "agent_startup_summary_gate",
+            )
+            .at(-1)?.[1]?.startup_guard_input_tokens as number;
+
+        // The messages alone stay under the compaction threshold. The tool
+        // schemas sent with them put the request over the hard budget.
+        const toolSchemaWords = 30_000;
+        const createOverBudgetStream = async (
+          extraContext: Record<string, unknown> = {},
+        ) => {
+          const original = [
+            assistantMessage(
+              "retained",
+              `RETAINED_WORK${" ordinary".repeat(threshold - 16_000)}`,
+            ),
+            assistantMessage("recent", " ordinary".repeat(9_000)),
+            uiMessage("latest", "Continue the synthetic scan"),
+          ];
+          const { state, stream } = await createRouteAwareStream(original, 0, {
+            tools: {
+              synthetic_tool: {
+                description: " schema".repeat(toolSchemaWords),
+                inputSchema: jest
+                  .requireActual("ai")
+                  .jsonSchema({ type: "object", properties: {} }),
+              },
+            },
+            ...extraContext,
+          });
+          state.preSummarizationDroppedMessages = [
+            uiMessage("dropped", "DROPPED_SCOPE app.example.invalid"),
+          ];
+          installRealDurableCheck();
+          const step = { steps: [], stepNumber: 0, messages: stream.messages };
+          return { original, state, stream, step };
+        };
+
+        beforeEach(() => {
+          mutation.mockReset().mockResolvedValue(null);
+          getConvexClient = jest
+            .spyOn(require("@/lib/db/convex-client"), "getConvexClient")
+            .mockReturnValue({ mutation });
+          mockSummaryGenerateText.mockResolvedValue({
+            text: summaryText,
+            finishReason: "stop",
+            usage: { inputTokens: 100, outputTokens: 10 },
+          });
+        });
+
+        afterEach(() => {
+          getConvexClient.mockRestore();
+        });
+
+        it("summarizes the full restored history once when the prepared request is over the hard budget, then sends", async () => {
+          const { estimateSummaryInputTokens } = jest.requireActual(
+            "@/lib/chat/summarization/helpers",
+          );
+          const writeTranscript = jest.fn(async () => undefined);
+          const background: Promise<void>[] = [];
+          const summarizationTracker = {
+            hasSummarized: false,
+            summarizationCount: 0,
+            recordSummarization: jest.fn(() => {
+              summarizationTracker.hasSummarized = true;
+              summarizationTracker.summarizationCount++;
+            }),
+            recordSummarizationUsage: jest.fn(),
+          };
+          const { state, stream, step } = await createOverBudgetStream({
+            summarizationTracker,
+            ensureSandbox: async () => ({
+              commands: { run: jest.fn(async () => undefined) },
+              files: { write: writeTranscript },
+            }),
+            registerBackgroundWork: (work: Promise<void>) =>
+              background.push(work),
+          });
+
+          const prepared = await stream.prepareStep(step);
+
+          expect(startupGateTokens()).toBeGreaterThan(MAX_TOKENS_PAID);
+          const options = mockRunSummarizationStep.mock.calls[0][0];
+          expect(options.preparedInputTokens).toBe(startupGateTokens());
+          expect(options.preparedInputTokensAuthoritative).toBe(false);
+
+          // The summary request reads the dropped turn before retained work.
+          expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
+          const summarized = JSON.stringify(
+            mockSummaryGenerateText.mock.calls[0][0].messages,
+          );
+          expect(summarized.indexOf("DROPPED_SCOPE")).toBeGreaterThan(-1);
+          expect(summarized.indexOf("RETAINED_WORK")).toBeGreaterThan(
+            summarized.indexOf("DROPPED_SCOPE"),
+          );
+          await Promise.all(background);
+          const [, transcript] = writeTranscript.mock.calls[0] as unknown as [
+            string,
+            string,
+          ];
+          expect(
+            JSON.parse(transcript).map((message: UIMessage) => message.id),
+          ).toEqual(["dropped", "retained", "recent", "latest"]);
+          expect(mutation.mock.calls[0][1]).toMatchObject({
+            summaryUpToMessageId: "retained",
+          });
+
+          // The real final guard accepted the smaller request.
+          const sent = JSON.stringify(prepared.messages);
+          expect(sent).toContain("GENERATED_CHECKPOINT");
+          expect(sent).toContain("Continue the synthetic scan");
+          expect(sent).not.toContain("RETAINED_WORK");
+          expect(
+            estimateSummaryInputTokens(prepared.messages) + toolSchemaWords,
+          ).toBeLessThan(threshold);
+          expect(budgetWarnings()).toHaveLength(0);
+          expect(state.preSummarizationDroppedMessages).toBeUndefined();
+
+          // The next step continues from the checkpoint without another one.
+          const next = await stream.prepareStep({
+            steps: [{ toolResults: [] }],
+            stepNumber: 1,
+            messages: [
+              ...stream.messages,
+              { role: "assistant", content: "NEXT_STEP_RESULT" },
+            ],
+          });
+          expect(JSON.stringify(next.messages)).toContain(
+            "GENERATED_CHECKPOINT",
+          );
+          expect(JSON.stringify(next.messages)).toContain("NEXT_STEP_RESULT");
+          expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
+          expect(mockCompactModelMessagesInRun).not.toHaveBeenCalled();
+          expect(
+            summarizationTracker.recordSummarization,
+          ).toHaveBeenCalledTimes(1);
+        });
+
+        it("still refuses the oversized request when its summary fails", async () => {
+          const error = jest
+            .spyOn(console, "error")
+            .mockImplementation(() => {});
+          try {
+            const { original, state, stream, step } =
+              await createOverBudgetStream({
+                ensureSandbox: async () => {
+                  throw new Error("Sandbox unavailable");
+                },
+              });
+            mockSummaryGenerateText.mockRejectedValue(
+              new Error("Summary unavailable"),
+            );
+
+            await expect(stream.prepareStep(step)).rejects.toThrow(
+              GUARD_MESSAGE,
+            );
+
+            expect(mockRunSummarizationStep).toHaveBeenCalledTimes(1);
+            expect(mockSummaryGenerateText).toHaveBeenCalled();
+            expect(mutation).not.toHaveBeenCalled();
+            expect(state.finalMessages).toEqual(original);
+            const warnings = budgetWarnings();
+            expect(warnings).toEqual([
+              expect.objectContaining({
+                compaction_attempt_count: 1,
+                context_budget_decision_source: "durable_check",
+              }),
+            ]);
+            expectNoSkip(warnings[0]);
+          } finally {
+            error.mockRestore();
+          }
+        });
+
+        it("stops the summary on cancellation without a fallback or budget warning", async () => {
+          const abortController = new AbortController();
+          const stopped = new DOMException("Stopped", "AbortError");
+          const { original, state, stream, step } =
+            await createOverBudgetStream({
+              abortController,
+              ensureSandbox: async () => ({
+                commands: { run: jest.fn(async () => undefined) },
+                files: { write: jest.fn(async () => undefined) },
+              }),
+            });
+          mockSummaryGenerateText.mockImplementation(async () => {
+            abortController.abort(stopped);
+            throw stopped;
+          });
+
+          await expect(stream.prepareStep(step)).rejects.toBe(stopped);
+
+          expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
+          expect(mutation).not.toHaveBeenCalled();
+          expect(state.finalMessages).toEqual(original);
+          expect(budgetWarnings()).toHaveLength(0);
+        });
+
+        it("forces a summary one token over the hard budget but not at it", async () => {
+          const prepareWith = async (words: number) => {
+            const { state, stream } = await createRouteAwareStream(
+              [uiMessage("latest", "Continue")],
+              0,
+              {
+                // Both guards then count only the actual system prompt.
+                systemPromptTokens: 0,
+                ensureSandbox: async () => ({
+                  commands: { run: jest.fn(async () => undefined) },
+                  files: { write: jest.fn(async () => undefined) },
+                }),
+              },
+            );
+            state.preSummarizationDroppedMessages = [
+              uiMessage("dropped", "Earlier request"),
+            ];
+            installRealDurableCheck();
+            const prepared = await stream.prepareStep({
+              steps: [],
+              stepNumber: 0,
+              messages: [{ role: "user", content: " ordinary".repeat(words) }],
+            });
+            return {
+              sent: JSON.stringify(prepared.messages),
+              options: mockRunSummarizationStep.mock.lastCall![0],
+            };
+          };
+          await prepareWith(10);
+          const wordsAtBudget = MAX_TOKENS_PAID - (startupGateTokens() - 10);
+
+          const equal = await prepareWith(wordsAtBudget);
+          expect(startupGateTokens()).toBe(MAX_TOKENS_PAID);
+          expect(equal.options.preparedInputTokens).toBeUndefined();
+          expect(equal.sent).not.toContain("GENERATED_CHECKPOINT");
+          expect(mockSummaryGenerateText).not.toHaveBeenCalled();
+
+          const over = await prepareWith(wordsAtBudget + 1);
+          expect(startupGateTokens()).toBe(MAX_TOKENS_PAID + 1);
+          expect(over.options.preparedInputTokens).toBe(MAX_TOKENS_PAID + 1);
+          expect(over.sent).toContain("GENERATED_CHECKPOINT");
+          expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
+          expect(budgetWarnings()).toHaveLength(0);
+        });
+
+        it("still summarizes oversized restored history when the prepared request fits", async () => {
+          const { state, stream } = await createRouteAwareStream(
+            [uiMessage("latest", "Continue")],
+            0,
+            {
+              ensureSandbox: async () => ({
+                commands: { run: jest.fn(async () => undefined) },
+                files: { write: jest.fn(async () => undefined) },
+              }),
+            },
+          );
+          state.preSummarizationDroppedMessages = [
+            uiMessage("dropped", "DROPPED_SCOPE app.example.invalid"),
+            assistantMessage(
+              "dropped-work",
+              " ordinary".repeat(threshold + 1_000),
+            ),
+          ];
+          installRealDurableCheck();
+
+          const prepared = await stream.prepareStep({
+            steps: [],
+            stepNumber: 0,
+            messages: stream.messages,
+          });
+
+          expect(startupGateTokens()).toBeLessThan(threshold);
+          const options = mockRunSummarizationStep.mock.calls[0][0];
+          expect(options.preparedInputTokens).toBeUndefined();
+          expect(options.preparedInputTokensAuthoritative).toBe(false);
+          expect(mockSummaryGenerateText).toHaveBeenCalledTimes(1);
+          expect(
+            JSON.stringify(mockSummaryGenerateText.mock.calls[0][0].messages),
+          ).toContain("DROPPED_SCOPE");
+          expect(JSON.stringify(prepared.messages)).toContain(
+            "GENERATED_CHECKPOINT",
+          );
+        });
       });
     });
 
