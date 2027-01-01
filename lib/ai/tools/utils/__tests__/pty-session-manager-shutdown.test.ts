@@ -249,7 +249,10 @@ describe("terminal record work at response shutdown", () => {
   });
 
   /** A finished, removed command whose save and prune block until released. */
-  const finishBlockedCommand = async (manager: PtySessionManager) => {
+  const finishBlockedCommand = async (
+    manager: PtySessionManager,
+    saveRecord?: () => Promise<string>,
+  ) => {
     const save = deferred();
     const prune = deferred();
     const handle = createCommandSessionHandle({ kill: async () => true });
@@ -263,10 +266,12 @@ describe("terminal record work at response shutdown", () => {
       executionRecord: {
         sandboxInstance: "qa",
         artifactPaths: [],
-        save: async () => {
-          await save.promise;
-          return "/qa/record.json";
-        },
+        save:
+          saveRecord ??
+          (async () => {
+            await save.promise;
+            return "/qa/record.json";
+          }),
         // Like an already sent request, it does not settle when canceled.
         prune: () => prune.promise,
       },
@@ -282,6 +287,7 @@ describe("terminal record work at response shutdown", () => {
     await finishBlockedCommand(manager);
     manager.stopWaitingForRecords("drain");
     const first = await finishBlockedCommand(manager);
+    await jest.advanceTimersByTimeAsync(4_000);
     const second = await finishBlockedCommand(manager);
 
     let read: (() => PtyRecordDrainCounts) | undefined;
@@ -303,23 +309,28 @@ describe("terminal record work at response shutdown", () => {
       return { ...read?.(), closed };
     };
 
-    expect(await observe()).toEqual({
+    expect(await observe()).toMatchObject({
       pendingCheckpoints: 2,
       pendingPrunes: 2,
+      openSaves: 2,
+      oldestOpenSaveAgeMs: 4_020,
+      drainElapsedMs: 20,
       closed: false,
     });
     // The drain awaits the first command first; the second still counts.
     second.save.resolve();
-    expect(await observe()).toEqual({
+    expect(await observe()).toMatchObject({
       pendingCheckpoints: 1,
       pendingPrunes: 2,
+      openSaves: 1,
       closed: false,
     });
     first.save.resolve();
     second.prune.resolve();
-    expect(await observe()).toEqual({
+    expect(await observe()).toMatchObject({
       pendingCheckpoints: 0,
       pendingPrunes: 1,
+      openSaves: 0,
       closed: false,
     });
     first.prune.resolve();
@@ -347,8 +358,194 @@ describe("terminal record work at response shutdown", () => {
     expect(counts).toEqual([
       undefined,
       undefined,
-      { pendingCheckpoints: 0, pendingPrunes: 0 },
+      {
+        pendingCheckpoints: 0,
+        pendingPrunes: 0,
+        openSaves: 0,
+        openSavesWithQueuedCheckpoint: 0,
+        drainElapsedMs: 0,
+      },
     ]);
+  });
+
+  /** A running command with one blocked save, opened 5 s before shutdown. */
+  const closeDuringSave = async () => {
+    const manager = new PtySessionManager();
+    const saves: Array<{ status: string; finish: () => void }> = [];
+    const handle = createCommandSessionHandle({
+      kill: async () => {
+        handle.resolveExit(130);
+        return true;
+      },
+    });
+    const session = await manager.create("drain", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "printf QA",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save: async ({ status }) => {
+          const receipt = deferred();
+          saves.push({ status, finish: receipt.resolve });
+          await receipt.promise;
+          return "/qa/record.json";
+        },
+        prune: async () => {},
+        checkpointOnStart: false,
+      },
+    });
+    void manager.checkpoint(session);
+    await jest.advanceTimersByTimeAsync(5_000);
+    const drain: { read?: () => PtyRecordDrainCounts; closed: boolean } = {
+      closed: false,
+    };
+    const shutdown = manager
+      .closeAll("drain", {
+        onWait: (_phase, readRecordDrain) => {
+          drain.read = readRecordDrain;
+        },
+      })
+      .then(() => {
+        drain.closed = true;
+      });
+    // Closing the session waits 2 s for the save, then the drain begins.
+    await jest.advanceTimersByTimeAsync(10_000);
+    return { manager, saves, drain, shutdown };
+  };
+
+  it("resets the save age when a queued final write starts during the drain", async () => {
+    const { saves, drain, shutdown } = await closeDuringSave();
+    // A wall clock correction must not distort the ages.
+    jest.setSystemTime(Date.now() - 3_600_000);
+
+    expect(saves.map((save) => save.status)).toEqual(["running"]);
+    expect(drain.read?.()).toEqual({
+      pendingCheckpoints: 1,
+      pendingPrunes: 0,
+      openSaves: 1,
+      openSavesWithQueuedCheckpoint: 1,
+      oldestOpenSaveAgeMs: 15_000,
+      drainElapsedMs: 8_000,
+    });
+
+    saves[0].finish();
+    await jest.advanceTimersByTimeAsync(3_000);
+    expect(saves.map((save) => save.status)).toEqual(["running", "stopped"]);
+    expect(drain.read?.()).toEqual({
+      pendingCheckpoints: 1,
+      pendingPrunes: 0,
+      openSaves: 1,
+      openSavesWithQueuedCheckpoint: 0,
+      oldestOpenSaveAgeMs: 3_000,
+      drainElapsedMs: 11_000,
+    });
+
+    saves[1].finish();
+    await shutdown;
+    expect(drain.read?.()).toEqual({ pendingCheckpoints: 0, pendingPrunes: 0 });
+  });
+
+  it("stops reporting an open save once its computer is gone and the drain ends", async () => {
+    const { manager, saves, drain } = await closeDuringSave();
+    expect(drain.read?.()).toMatchObject({ openSaves: 1 });
+
+    manager.stopWaitingForRecords("drain");
+    expect(drain.read?.()).toMatchObject({
+      openSaves: 0,
+      openSavesWithQueuedCheckpoint: 0,
+    });
+    await jest.advanceTimersByTimeAsync(0);
+
+    expect(drain.closed).toBe(true);
+    expect(drain.read?.()).toEqual({ pendingCheckpoints: 0, pendingPrunes: 0 });
+    saves[0].finish();
+    await jest.advanceTimersByTimeAsync(0);
+    saves[1]?.finish();
+  });
+
+  it.each([
+    [
+      "throws",
+      () => {
+        throw new Error("save failed");
+      },
+    ],
+    ["rejects", () => Promise.reject(new Error("save failed"))],
+  ])("does not report a save that %s as open", async (_how, save) => {
+    const manager = new PtySessionManager();
+    const { prune } = await finishBlockedCommand(manager, save);
+    let read: (() => PtyRecordDrainCounts) | undefined;
+    const shutdown = manager.closeAll("drain", {
+      onWait: (_phase, readRecordDrain) => {
+        read = readRecordDrain;
+      },
+    });
+    await jest.advanceTimersByTimeAsync(10);
+
+    // The open prune keeps the drain, and so its reader, alive.
+    expect(read?.()).toEqual({
+      pendingCheckpoints: 0,
+      pendingPrunes: 1,
+      openSaves: 0,
+      openSavesWithQueuedCheckpoint: 0,
+      drainElapsedMs: 10,
+    });
+    prune.resolve();
+    await shutdown;
+  });
+
+  it("reports a queued checkpoint even if the unchanged record then needs no second save", async () => {
+    const manager = new PtySessionManager();
+    const receipt = deferred();
+    const prune = deferred();
+    const save = jest.fn(async () => {
+      await receipt.promise;
+      return "/qa/record.json";
+    });
+    const handle = createCommandSessionHandle({ kill: async () => true });
+    const session = await manager.create("drain", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "printf QA",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save,
+        prune: () => prune.promise,
+      },
+    });
+    handle.resolveExit(0);
+    await jest.advanceTimersByTimeAsync(10);
+    await manager.forget("drain", session.sessionId, { waitForRecord: false });
+    let read: (() => PtyRecordDrainCounts) | undefined;
+    const shutdown = manager.closeAll("drain", {
+      onWait: (_phase, readRecordDrain) => {
+        read = readRecordDrain;
+      },
+    });
+    await jest.advanceTimersByTimeAsync(10);
+    expect(read?.()).toMatchObject({
+      openSaves: 1,
+      openSavesWithQueuedCheckpoint: 1,
+    });
+
+    receipt.resolve();
+    await jest.advanceTimersByTimeAsync(10);
+    expect(read?.()).toMatchObject({
+      pendingCheckpoints: 0,
+      openSaves: 0,
+      openSavesWithQueuedCheckpoint: 0,
+    });
+    expect(save).toHaveBeenCalledTimes(1);
+    prune.resolve();
+    await shutdown;
   });
 });
 

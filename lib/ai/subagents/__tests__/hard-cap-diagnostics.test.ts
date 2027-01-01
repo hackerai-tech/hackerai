@@ -394,10 +394,74 @@ describe("createSubagentHardCapMarker", () => {
       pty_close_wait_phase: "record_drain",
       pty_record_checkpoints_pending: 0,
       pty_record_prunes_pending: 1,
+      pty_record_saves_open: 0,
+      pty_record_saves_open_with_queued_checkpoint: 0,
+      pty_record_drain_elapsed_ms: MARKER_AT_MS - ACTIVE_BUDGET_MS,
     });
+    expect(fields).not.toHaveProperty("pty_record_oldest_open_save_age_ms");
     expect(JSON.stringify(fields)).not.toContain("private");
 
     releasePrunes[1]();
+    await shutdown;
+  });
+
+  it("reports a final save that opened during the drain, after the save it was queued behind", async () => {
+    const run = startSyntheticRun();
+    run.enterRuntime();
+    await jest.advanceTimersByTimeAsync(ACTIVE_BUDGET_MS);
+
+    const manager = new PtySessionManager();
+    const releaseSaves: Array<() => void> = [];
+    const handle = createCommandSessionHandle({
+      kill: async () => {
+        handle.resolveExit(130);
+        return true;
+      },
+    });
+    const session = await manager.create("child-1", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "private-command",
+      executionRecord: {
+        sandboxInstance: "private-sandbox",
+        artifactPaths: [],
+        save: async () => {
+          await new Promise<void>((resolve) => releaseSaves.push(resolve));
+          return "/private/record.json";
+        },
+        prune: async () => {},
+        checkpointOnStart: false,
+      },
+    });
+    void manager.checkpoint(session);
+    run.enterCleanup("pty_sessions");
+    const shutdown = manager.closeAll("child-1", {
+      onWait: run.setPtyCloseWaitPhase,
+    });
+    await jest.advanceTimersByTimeAsync(40_000);
+    releaseSaves[0]();
+    await jest.advanceTimersByTimeAsync(
+      MARKER_AT_MS - ACTIVE_BUDGET_MS - 40_000,
+    );
+
+    expect(run.emit).toHaveBeenCalledTimes(1);
+    const fields = run.emit.mock.calls[0][0];
+    expect(fields).toMatchObject({
+      pty_close_wait_phase: "record_drain",
+      pty_record_checkpoints_pending: 1,
+      pty_record_prunes_pending: 0,
+      pty_record_saves_open: 1,
+      pty_record_saves_open_with_queued_checkpoint: 0,
+      pty_record_oldest_open_save_age_ms: 20_000,
+      // The drain began after the 2 s that closing the session waits.
+      pty_record_drain_elapsed_ms: 58_000,
+    });
+    expect(JSON.stringify(fields)).not.toContain("private");
+
+    releaseSaves[1]();
     await shutdown;
   });
 
@@ -413,10 +477,21 @@ describe("createSubagentHardCapMarker", () => {
     };
 
     expect(
-      snapshotWith(() => ({ pendingCheckpoints: 1e9, pendingPrunes: -1 })),
+      snapshotWith(() => ({
+        pendingCheckpoints: 1e9,
+        pendingPrunes: -1,
+        openSaves: 1e9,
+        openSavesWithQueuedCheckpoint: -1,
+        oldestOpenSaveAgeMs: 1_234.6,
+        drainElapsedMs: Infinity,
+      })),
     ).toMatchObject({
       pty_record_checkpoints_pending: 10_000,
       pty_record_prunes_pending: 0,
+      pty_record_saves_open: 10_000,
+      pty_record_saves_open_with_queued_checkpoint: 0,
+      pty_record_oldest_open_save_age_ms: 1_235,
+      pty_record_drain_elapsed_ms: null,
     });
 
     const unreadable = snapshotWith(() => {
@@ -428,8 +503,7 @@ describe("createSubagentHardCapMarker", () => {
       pty_close_wait_phase: "record_drain",
       active_budget_fired: true,
     });
-    expect(unreadable).not.toHaveProperty("pty_record_checkpoints_pending");
-    expect(unreadable).not.toHaveProperty("pty_record_prunes_pending");
+    expect(JSON.stringify(unreadable)).not.toContain("pty_record_");
     expect(JSON.stringify(unreadable)).not.toContain("private");
   });
 
@@ -450,8 +524,7 @@ describe("createSubagentHardCapMarker", () => {
       jest.advanceTimersByTime(MARKER_AT_MS);
       const fields = run.emit.mock.calls[0][0];
       expect(fields).toMatchObject({ cleanup_step: step });
-      expect(fields).not.toHaveProperty("pty_record_checkpoints_pending");
-      expect(fields).not.toHaveProperty("pty_record_prunes_pending");
+      expect(JSON.stringify(fields)).not.toContain("pty_record_");
       expect(read).not.toHaveBeenCalled();
     },
   );
