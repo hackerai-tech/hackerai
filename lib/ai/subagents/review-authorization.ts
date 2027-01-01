@@ -6,6 +6,9 @@ import {
 import { readOpenRunSteers } from "@/lib/chat/agent-steer-backend";
 import type { PersistedSubagent } from "@/lib/db/subagents";
 
+/** Longer than the save takes from reading the user's words to the new row. */
+const SAVE_WINDOW_MS = 5_000;
+
 /**
  * The user's words for a child's approval review: those saved when it was
  * created, then follow-ups the user has sent to the parent run since. The child
@@ -34,10 +37,11 @@ export const readSubagentAuthorizationContext = async (
     const savedTexts = new Set(saved.text.split(USER_INSTRUCTION_SEPARATOR));
     const later = open.filter(
       ({ text, createdAt }) =>
-        // One sent just before the row was created may have missed the save.
+        // One sent during the save may have missed it, even if its text repeats
+        // an earlier message. Adding one twice keeps the newest word last.
         !savedTexts.has(text.trim()) ||
         createdAt === undefined ||
-        createdAt >= row.created_at,
+        createdAt >= row.created_at - SAVE_WINDOW_MS,
     );
     if (later.length === 0) return saved;
     return extractAgentAutoReviewAuthorizationContext([], {

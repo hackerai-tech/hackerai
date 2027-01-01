@@ -12,7 +12,7 @@ jest.mock("@/lib/db/convex-client", () => ({
   }),
 }));
 
-const CREATED_AT = 10_000;
+const CREATED_AT = 100_000;
 const scope = "Test app.example.test only.";
 const earlier = "Staging is in scope.";
 const row = {
@@ -34,13 +34,14 @@ beforeEach(() => mockQuery.mockReset());
 
 it("adds follow-ups sent to the parent since the child was created", async () => {
   sent(
-    { id: "s1", text: earlier, createdAt: CREATED_AT - 500 },
-    { id: "s2", text: "Skip /admin.", createdAt: CREATED_AT - 1 },
-    { id: "s3", text: earlier, createdAt: CREATED_AT + 500 },
+    { id: "s1", text: earlier, createdAt: CREATED_AT - 60_000 },
+    { id: "s2", text: "Skip /admin.", createdAt: CREATED_AT - 20 },
+    // Repeats the first message, but is the user's latest word.
+    { id: "s3", text: scope, createdAt: CREATED_AT - 10 },
+    { id: "s4", text: "Skip /billing.", createdAt: CREATED_AT + 500 },
   );
   await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    // s1 is already saved. s2 missed the save. s3 repeats s1 but is newer.
-    text: words(scope, earlier, "Skip /admin.", earlier),
+    text: words(scope, earlier, "Skip /admin.", scope, "Skip /billing."),
     complete: true,
   });
   expect(mockQuery.mock.calls[0][1]).toMatchObject({
@@ -51,7 +52,7 @@ it("adds follow-ups sent to the parent since the child was created", async () =>
 });
 
 it("keeps the saved words unchanged when nothing new was sent", async () => {
-  sent({ id: "s1", text: earlier, createdAt: CREATED_AT - 500 });
+  sent({ id: "s1", text: earlier, createdAt: CREATED_AT - 60_000 });
   await expect(readSubagentAuthorizationContext(row)).resolves.toEqual(
     row.auto_review_authorization_context,
   );

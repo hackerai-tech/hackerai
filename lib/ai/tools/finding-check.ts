@@ -193,6 +193,8 @@ async function reserveAndStart(
   const { sandbox } = await getSandboxWithFallbackGuard({
     sandboxManager: context.sandboxManager,
   });
+  const autoReviewAuthorizationContext =
+    await config.readAutoReviewAuthorizationContext?.();
   if (abortSignal?.aborted) return refuse("aborted");
   const input = buildFindingValidationInput({
     report: {
@@ -232,8 +234,7 @@ async function reserveAndStart(
     permissionMode: config.permissionMode,
     approvalSessionId: config.approvalSessionId,
     autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
-    autoReviewAuthorizationContext:
-      await config.readAutoReviewAuthorizationContext?.(),
+    autoReviewAuthorizationContext,
     autoReviewConversationContext: config.autoReviewConversationContext,
     selectedModel: SUBAGENT_PAID_TEXT_MODEL,
     billingPolicy: config.billingPolicy,

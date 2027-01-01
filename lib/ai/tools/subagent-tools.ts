@@ -390,6 +390,8 @@ export const createDelegateTaskTool = (
           complexity: parsed.complexity,
         },
       );
+      const autoReviewAuthorizationContext =
+        await config.readAutoReviewAuthorizationContext?.();
       config.onBeforeReserve();
       const reservation = await reserveSubagent({
         subagentId: proposedSubagentId,
@@ -412,8 +414,7 @@ export const createDelegateTaskTool = (
         permissionMode: config.permissionMode,
         approvalSessionId: config.approvalSessionId,
         autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
-        autoReviewAuthorizationContext:
-          await config.readAutoReviewAuthorizationContext?.(),
+        autoReviewAuthorizationContext,
         autoReviewConversationContext: config.autoReviewConversationContext,
         capabilityBundles: parsed.capabilities,
         taskComplexity: parsed.complexity,
