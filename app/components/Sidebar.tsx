@@ -192,7 +192,7 @@ const MainSidebar: FC<{
         chatListData={chatListData}
         projectListData={projectListData}
       >
-        <div className="flex flex-col h-full w-full bg-sidebar border-r">
+        <div className="flex flex-col h-full w-full bg-sidebar border-r max-[28rem]:border-r-0">
           {/* Header with Actions */}
           <SidebarHeaderContent
             handleCloseSidebar={handleCloseSidebar}
