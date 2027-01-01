@@ -1,5 +1,7 @@
 import "@testing-library/jest-dom";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { FileUrlCacheProvider } from "@/app/contexts/FileUrlCacheContext";
+import { FileContentViewer } from "../../FileContentViewer";
 import { UserInputQuestionPanel } from "../UserInputQuestionPanel";
 
 const question = {
@@ -155,28 +157,29 @@ it("does not change an answer from number keys inside an open dialog", () => {
   expect(props.onSelect).not.toHaveBeenCalled();
 });
 
-it("does not answer behind an open file preview that leaves focus on the page", () => {
-  const { rerender } = render(
-    <>
+it("does not answer behind an open file preview that leaves focus on the page", async () => {
+  const page = (previewOpen: boolean) => (
+    <FileUrlCacheProvider getCachedUrl={() => null} setCachedUrl={jest.fn()}>
       <UserInputQuestionPanel {...props} />
       <button>report.md</button>
-      <div role="dialog" aria-modal="true" aria-label="report.md" />
-    </>,
+      <FileContentViewer
+        isOpen={previewOpen}
+        onClose={jest.fn()}
+        fileName="report.md"
+      />
+    </FileUrlCacheProvider>
   );
+  const { rerender } = render(page(true));
+  expect(
+    await screen.findByRole("dialog", { name: "Preview of report.md" }),
+  ).toBeInTheDocument();
   const file = screen.getByRole("button", { name: "report.md" });
   file.focus();
   fireEvent.keyDown(file, { key: "1" });
   expect(props.onSelect).not.toHaveBeenCalled();
 
-  rerender(
-    <>
-      <UserInputQuestionPanel {...props} />
-      <button>report.md</button>
-    </>,
-  );
-  fireEvent.keyDown(screen.getByRole("button", { name: "report.md" }), {
-    key: "1",
-  });
+  rerender(page(false));
+  fireEvent.keyDown(file, { key: "1" });
   expect(props.onSelect).toHaveBeenCalledWith("a");
 });
 
