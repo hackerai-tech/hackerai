@@ -1753,6 +1753,53 @@ export const closeFinding = mutation({
   },
 });
 
+/**
+ * Remove a deleted finding's cards from one message: the card at `source`, and
+ * every update card naming the finding. Shared chats freeze and order messages
+ * by `update_time`, so it must stay unchanged.
+ */
+async function scrubFindingCards(
+  ctx: MutationCtx,
+  args: {
+    messageId: string;
+    userId: string;
+    findingId: string;
+    source?: { chat_id: string; tool_call_id: string };
+  },
+) {
+  const message = await ctx.db
+    .query("messages")
+    .withIndex("by_message_id", (q) => q.eq("id", args.messageId))
+    .first();
+  if (!message || message.user_id !== args.userId) return;
+  const sourceToolCallId =
+    args.source?.chat_id === message.chat_id
+      ? args.source.tool_call_id
+      : undefined;
+  const parts = message.parts.filter(
+    (part: any) =>
+      !(
+        (sourceToolCallId !== undefined &&
+          part?.toolCallId === sourceToolCallId) ||
+        (part?.type === "tool-update_vulnerability_report" &&
+          part.input?.finding_id === args.findingId)
+      ),
+  );
+  if (parts.length !== message.parts.length) {
+    await ctx.db.patch(message._id, { parts });
+  }
+}
+
+/** One message per transaction: a finding can be updated in many large ones. */
+export const scrubFindingCardsFromMessage = internalMutation({
+  args: { messageId: v.string(), userId: v.string(), findingId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await scrubFindingCards(ctx, args);
+    return null;
+  },
+});
+
 export const deleteFinding = mutation({
   args: { findingId: v.string() },
   handler: async (ctx, args) => {
@@ -1771,23 +1818,28 @@ export const deleteFinding = mutation({
       });
     }
 
-    const message = await ctx.db
-      .query("messages")
-      .withIndex("by_message_id", (q) => q.eq("id", finding.message_id))
-      .first();
-    if (
-      message &&
-      message.user_id === identity.subject &&
-      message.chat_id === finding.chat_id
-    ) {
-      const scrubbedParts = message.parts.filter(
-        (part: any) => part?.toolCallId !== finding.tool_call_id,
+    await scrubFindingCards(ctx, {
+      messageId: finding.message_id,
+      userId: identity.subject,
+      findingId: finding.finding_id,
+      source: finding,
+    });
+    const updatedMessageIds = new Set(
+      [...(finding.correction_history ?? []), finding.last_update].flatMap(
+        (update) => (update ? [update.message_id] : []),
+      ),
+    );
+    updatedMessageIds.delete(finding.message_id);
+    for (const messageId of updatedMessageIds) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.findings.scrubFindingCardsFromMessage,
+        {
+          messageId,
+          userId: identity.subject,
+          findingId: finding.finding_id,
+        },
       );
-      if (scrubbedParts.length !== message.parts.length) {
-        await ctx.db.patch(message._id, {
-          parts: scrubbedParts,
-        });
-      }
     }
 
     await ctx.db.delete(finding._id);
@@ -1842,24 +1894,12 @@ export const deleteOccurrencesForFinding = internalMutation({
       .slice(0, OCCURRENCE_CLEANUP_BATCH_SIZE)
       .filter((row) => row.user_id === args.userId);
     for (const occ of ownedOccurrences) {
-      const message = await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", occ.message_id))
-        .first();
-      if (
-        message &&
-        message.user_id === args.userId &&
-        message.chat_id === occ.chat_id
-      ) {
-        const scrubbedParts = message.parts.filter(
-          (part: any) => part?.toolCallId !== occ.tool_call_id,
-        );
-        if (scrubbedParts.length !== message.parts.length) {
-          await ctx.db.patch(message._id, {
-            parts: scrubbedParts,
-          });
-        }
-      }
+      await scrubFindingCards(ctx, {
+        messageId: occ.message_id,
+        userId: args.userId,
+        findingId: args.findingId,
+        source: occ,
+      });
       await ctx.db.delete(occ._id);
     }
 

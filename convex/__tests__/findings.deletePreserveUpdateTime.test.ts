@@ -14,6 +14,7 @@ jest.mock("../_generated/api", () => ({
       syncChatFindingProject: "syncChatFindingProject",
       deleteOccurrencesForFinding: "deleteOccurrencesForFinding",
       reattachFindingChildChats: "reattachFindingChildChats",
+      scrubFindingCardsFromMessage: "scrubFindingCardsFromMessage",
     },
   },
 }));
@@ -54,9 +55,19 @@ jest.mock("../lib/utils", () => ({
 }));
 
 describe("finding deletion preserves message update_time for shared chats", () => {
-  it("keeps scrubbed assistant messages visible and chronologically ordered after deleteFinding and deleteOccurrencesForFinding", async () => {
-    const { deleteFinding, deleteOccurrencesForFinding } =
-      await import("../findings");
+  it("removes created and updated cards while messages stay visible and ordered in a frozen shared chat", async () => {
+    const {
+      deleteFinding,
+      deleteOccurrencesForFinding,
+      scrubFindingCardsFromMessage,
+    } = await import("../findings");
+    const updateCard = (toolCallId: string, findingId: string) => ({
+      type: "tool-update_vulnerability_report",
+      toolCallId,
+      state: "output-available",
+      input: { finding_id: findingId, expected_updated_at: 1 },
+      output: { success: true, finding_id: findingId, title: "IDOR" },
+    });
 
     const messages = [
       {
@@ -69,8 +80,12 @@ describe("finding deletion preserves message update_time for shared chats", () =
         update_time: 1_000,
         parts: [
           { type: "text", text: "Initial analysis before later turns." },
-          { type: "tool-save_finding", toolCallId: "tc-primary" },
-          { type: "tool-save_finding", toolCallId: "tc-kept" },
+          {
+            type: "tool-create_vulnerability_report",
+            toolCallId: "tc-primary",
+          },
+          updateCard("tc-same-turn-update", "finding-1"),
+          { type: "tool-create_vulnerability_report", toolCallId: "tc-kept" },
         ],
       },
       {
@@ -93,8 +108,45 @@ describe("finding deletion preserves message update_time for shared chats", () =
         update_time: 3_000,
         parts: [
           { type: "text", text: "Retest turn." },
-          { type: "tool-save_finding", toolCallId: "tc-occ" },
+          { type: "tool-create_vulnerability_report", toolCallId: "tc-occ" },
         ],
+      },
+      {
+        _id: "msg-doc-4",
+        _creationTime: 3_200,
+        id: "msg-4",
+        chat_id: "chat-1",
+        user_id: "user-1",
+        role: "assistant" as const,
+        update_time: 3_200,
+        parts: [
+          { type: "text", text: "First correction." },
+          updateCard("tc-update-1", "finding-1"),
+          updateCard("tc-other-update", "finding-2"),
+        ],
+      },
+      {
+        _id: "msg-doc-5",
+        _creationTime: 3_400,
+        id: "msg-5",
+        chat_id: "chat-1",
+        user_id: "user-1",
+        role: "assistant" as const,
+        update_time: 3_400,
+        parts: [
+          { type: "text", text: "Second correction." },
+          updateCard("tc-update-2", "finding-1"),
+        ],
+      },
+      {
+        _id: "msg-doc-foreign",
+        _creationTime: 3_500,
+        id: "msg-foreign",
+        chat_id: "chat-2",
+        user_id: "user-2",
+        role: "assistant" as const,
+        update_time: 3_500,
+        parts: [updateCard("tc-foreign", "finding-1")],
       },
     ];
     const findings = [
@@ -105,6 +157,10 @@ describe("finding deletion preserves message update_time for shared chats", () =
         chat_id: "chat-1",
         message_id: "msg-1",
         tool_call_id: "tc-primary",
+        correction_history: ["msg-1", "msg-4", "msg-5", "msg-foreign"].map(
+          (message_id) => ({ message_id }),
+        ),
+        last_update: { message_id: "msg-5", tool_call_id: "tc-update-2" },
       },
     ];
     const occurrences = [
@@ -180,29 +236,43 @@ describe("finding deletion preserves message update_time for shared chats", () =
     };
 
     const shareDate = 4_000;
+    const scheduled: Record<string, any> = {
+      deleteOccurrencesForFinding,
+      scrubFindingCardsFromMessage,
+    };
 
     await (deleteFinding as any).handler(ctx, { findingId: "finding-1" });
-    await (deleteOccurrencesForFinding as any).handler(ctx, {
-      findingId: "finding-1",
-      userId: "user-1",
-    });
+    for (const [, name, args] of ctx.scheduler.runAfter.mock.calls) {
+      await scheduled[name]?.handler(ctx, args);
+    }
 
-    // Both finding cards were scrubbed without advancing message update_time.
-    expect(messages[0].parts.map((p: any) => p.toolCallId ?? p.type)).toEqual([
-      "text",
-      "tc-kept",
+    // Only the deleted finding's cards are gone, and no update_time moved.
+    expect(
+      messages.map((m) => [
+        m.id,
+        m.update_time,
+        m.parts.map((p: any) => p.toolCallId ?? p.type),
+      ]),
+    ).toEqual([
+      ["msg-1", 1_000, ["text", "tc-kept"]],
+      ["msg-2", 2_000, ["text"]],
+      ["msg-3", 3_000, ["text"]],
+      ["msg-4", 3_200, ["text", "tc-other-update"]],
+      ["msg-5", 3_400, ["text"]],
+      ["msg-foreign", 3_500, ["tc-foreign"]],
     ]);
-    expect(messages[0].update_time).toBe(1_000);
-    expect(messages[2].parts.map((p: any) => p.toolCallId ?? p.type)).toEqual([
-      "text",
-    ]);
-    expect(messages[2].update_time).toBe(3_000);
 
-    // Frozen shared chat retains all 3 messages in original chronological order.
+    // The frozen shared chat keeps every message in its original order.
     const visible = await listVisibleSharedMessages(ctx, {
       id: "chat-1",
       share_date: shareDate,
     } as any);
-    expect(visible.map((m) => m.id)).toEqual(["msg-1", "msg-2", "msg-3"]);
+    expect(visible.map((m) => m.id)).toEqual([
+      "msg-1",
+      "msg-2",
+      "msg-3",
+      "msg-4",
+      "msg-5",
+    ]);
   });
 });
