@@ -20,9 +20,16 @@ function makeContext(
   {
     subagents = [],
     childHandoffs = {},
+    findingSources = [],
   }: {
     subagents?: Array<{ status: string }>;
     childHandoffs?: Record<string, unknown>;
+    /** Newest first. */
+    findingSources?: Array<{
+      user_id: string;
+      chat_id: string;
+      finding_count: number;
+    }>;
   } = {},
 ): QueryCtx & {
   queryCalls: Array<{
@@ -67,6 +74,15 @@ function makeContext(
             queryCalls.push(call);
             return {
               unique: jest.fn(async () => {
+                if (table === "finding_sources") {
+                  return (
+                    findingSources.find(
+                      (row) =>
+                        row.user_id === fields.user_id &&
+                        row.chat_id === fields.chat_id,
+                    ) ?? null
+                  );
+                }
                 if (table !== "agent_goals") return null;
                 return (
                   goalRows.find((row) => row.chatId === fields.chatId) ?? null
@@ -78,6 +94,14 @@ function makeContext(
                   return fields.agent_id === "parent"
                     ? browser
                     : (childHandoffs[String(fields.agent_id)] ?? null);
+                }),
+                take: jest.fn(async (limit: number) => {
+                  call.limit = limit;
+                  return table === "finding_sources"
+                    ? findingSources
+                        .filter((row) => row.user_id === fields.user_id)
+                        .slice(0, limit)
+                    : [];
                 }),
               })),
               take: jest.fn(async (limit: number) => {
@@ -262,6 +286,50 @@ describe("sidebar attention read model", () => {
       goal_needs_input: false,
       browser_needs_input: false,
     });
+  });
+
+  it("counts each task's own findings with one read per user", async () => {
+    const ctx = makeContext(null, null, {
+      findingSources: [
+        { user_id: "user-1", chat_id: "chat-2", finding_count: 3 },
+        { user_id: "user-2", chat_id: "chat-3", finding_count: 9 },
+      ],
+    });
+    const results = await getSidebarChatAttention(ctx, [
+      { id: "chat-1", user_id: "user-1" },
+      { id: "chat-2", user_id: "user-1" },
+      { id: "chat-3", user_id: "user-1" },
+    ] as Doc<"chats">[]);
+
+    expect(results.map((result) => result.finding_count)).toEqual([
+      undefined,
+      3,
+      undefined,
+    ]);
+    expect(
+      ctx.queryCalls.filter((call) => call.table === "finding_sources"),
+    ).toHaveLength(1);
+  });
+
+  it("still counts an older task's findings past the per-user read limit", async () => {
+    const ctx = makeContext(null, null, {
+      findingSources: Array.from({ length: 60 }, (_, i) => ({
+        user_id: "user-1",
+        chat_id: `chat-${i}`,
+        finding_count: i + 1,
+      })),
+    });
+    const results = await getSidebarChatAttention(ctx, [
+      { id: "chat-0", user_id: "user-1" },
+      { id: "chat-59", user_id: "user-1" },
+      { id: "chat-none", user_id: "user-1" },
+    ] as Doc<"chats">[]);
+
+    expect(results.map((result) => result.finding_count)).toEqual([
+      1,
+      60,
+      undefined,
+    ]);
   });
 
   it("skips all database reads for chats already marked for deletion", async () => {

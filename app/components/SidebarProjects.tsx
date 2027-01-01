@@ -18,6 +18,7 @@ import {
 } from "@/components/ui/tooltip";
 import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useMoveChatToProject } from "@/app/hooks/useProjects";
+import type { SidebarTaskRun } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
 import { formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { ProjectCreateDialog } from "./ProjectCreateDialog";
@@ -26,6 +27,7 @@ import { SIDEBAR_STICKY_HEADER_CLASS } from "./sidebar-sticky-header";
 
 interface SidebarProjectsProps {
   projects: Doc<"projects">[] | undefined;
+  recentTasksByProject?: ReadonlyMap<string, readonly SidebarTaskRun[]>;
   openProjectIds: ReadonlySet<string>;
   onProjectOpenChange: (projectId: string, open: boolean) => void;
   onCollapseProjects: (projectIds: readonly string[]) => void;
@@ -37,6 +39,7 @@ interface SidebarProjectsProps {
 
 export function SidebarProjects({
   projects,
+  recentTasksByProject,
   openProjectIds,
   onProjectOpenChange,
   onCollapseProjects,
@@ -160,6 +163,7 @@ export function SidebarProjects({
             <SidebarProjectItem
               key={project._id}
               project={project}
+              recentTasks={recentTasksByProject?.get(project._id)}
               open={openProjectIds.has(project._id)}
               onOpenChange={(open) => setProjectOpen(project._id, open)}
               onNewThread={() => handleNewThread(project)}

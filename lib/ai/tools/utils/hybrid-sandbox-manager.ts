@@ -3,12 +3,7 @@ import { CONNECTED_AGENT_BROWSER_GUIDANCE } from "@/lib/ai/browser-guidance";
 import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
 import { getE2BSandboxVersion } from "./e2b-sandbox-version";
 import { ChatSDKError } from "@/lib/errors";
-import {
-  Centrifuge,
-  type Subscription,
-  type SubscriptionErrorContext,
-} from "centrifuge";
-import { trackPresenceTraffic } from "@/lib/centrifugo/presence-traffic";
+import { probeLiveSandboxConnectionIds } from "@/lib/centrifugo/presence-probe";
 import {
   watchLocalRunConnection,
   type LocalRunConnectionWatch,
@@ -62,17 +57,10 @@ import {
   getPlatformDisplayName,
   normalizeSandboxPlatform,
 } from "./platform-utils";
-import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
-import { sandboxConnectionChannel } from "@/lib/centrifugo/types";
 import {
   LOCAL_SANDBOX_PRESENCE_GRACE_MS,
   LOCAL_SANDBOX_RETIRE_AFTER_MS,
-  presenceHasConnectionId,
 } from "@/lib/centrifugo/presence";
-import {
-  batchPresenceViaCentrifugoServerApi,
-  isCentrifugoServerApiConfigured,
-} from "@/lib/centrifugo/server-api";
 import { isExpectedAlreadyGoneCleanupError } from "@/lib/utils/cleanup-errors";
 import {
   ensureCloudSandboxConnection,
@@ -138,13 +126,6 @@ export { LOCAL_SANDBOX_PRESENCE_GRACE_MS };
 const LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS = 2_000;
 // A canceled run has five seconds for all of its remaining work.
 const EARLY_CONNECTION_RELEASE_WAIT_MS = 2_000;
-
-interface PresenceProbeResult {
-  reliable: boolean;
-  onlineConnectionIds: Set<string>;
-  durationMs: number;
-  error?: unknown;
-}
 
 interface PresenceFilterResult {
   availableConnections: ConnectionInfo[];
@@ -274,156 +255,6 @@ export function filterConnectionsByPresence(
   }
 
   return { availableConnections, staleConnections, retiredConnections };
-}
-
-async function queryLiveSandboxConnectionIds(
-  userId: string,
-  connectionIds: string[],
-  _chatId?: string,
-): Promise<PresenceProbeResult> {
-  if (connectionIds.length === 0) {
-    return {
-      reliable: true,
-      onlineConnectionIds: new Set(),
-      durationMs: 0,
-    };
-  }
-
-  if (isCentrifugoServerApiConfigured()) {
-    const start = Date.now();
-    try {
-      const channels = connectionIds.map((connectionId) =>
-        sandboxConnectionChannel(userId, connectionId),
-      );
-      const presenceByChannel = await batchPresenceViaCentrifugoServerApi(
-        channels,
-        { timeoutMs: LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS },
-      );
-      const onlineConnectionIds = new Set<string>();
-      for (const connectionId of connectionIds) {
-        const result = presenceByChannel.get(
-          sandboxConnectionChannel(userId, connectionId),
-        );
-        if (result && presenceHasConnectionId(result, connectionId)) {
-          onlineConnectionIds.add(connectionId);
-        }
-      }
-      return {
-        reliable: true,
-        onlineConnectionIds,
-        durationMs: Date.now() - start,
-      };
-    } catch (error) {
-      return {
-        reliable: false,
-        onlineConnectionIds: new Set(),
-        durationMs: Date.now() - start,
-        error,
-      };
-    }
-  }
-
-  const wsUrl = process.env.CENTRIFUGO_WS_URL;
-  if (!wsUrl) {
-    return {
-      reliable: false,
-      onlineConnectionIds: new Set(),
-      durationMs: 0,
-      error: new Error("CENTRIFUGO_WS_URL is not configured"),
-    };
-  }
-
-  const start = Date.now();
-  let client: Centrifuge | null = null;
-  const subscriptions: Subscription[] = [];
-  const finishTraffic: Array<() => void> = [];
-  const cleanups: Array<() => void> = [];
-
-  try {
-    const token = await generateCentrifugoToken(userId, 30);
-    client = new Centrifuge(wsUrl, { token, name: "hackerai-sandbox-manager" });
-    const onlineConnectionIds = new Set<string>();
-
-    const probes = connectionIds.map(
-      (connectionId) =>
-        new Promise<void>((resolve, reject) => {
-          const sub = client!.newSubscription(
-            sandboxConnectionChannel(userId, connectionId),
-          );
-          subscriptions.push(sub);
-          finishTraffic.push(trackPresenceTraffic(sub, "sandbox-manager"));
-
-          const timeout = setTimeout(() => {
-            cleanup();
-            reject(
-              new Error(
-                `Centrifugo presence timeout for connection ${connectionId}`,
-              ),
-            );
-          }, LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS);
-
-          const cleanup = () => {
-            clearTimeout(timeout);
-            sub.removeListener("subscribed", onSubscribed);
-            sub.removeListener("error", onError);
-          };
-          cleanups.push(cleanup);
-
-          const onSubscribed = async () => {
-            try {
-              const result = await sub.presence();
-              cleanup();
-              if (presenceHasConnectionId(result, connectionId)) {
-                onlineConnectionIds.add(connectionId);
-              }
-              resolve();
-            } catch (error) {
-              cleanup();
-              reject(error);
-            }
-          };
-
-          const onError = (ctx: SubscriptionErrorContext) => {
-            cleanup();
-            reject(
-              new Error(ctx.error?.message ?? "Centrifugo subscription error"),
-            );
-          };
-
-          sub.on("subscribed", onSubscribed);
-          sub.on("error", onError);
-          sub.subscribe();
-        }),
-    );
-
-    client.connect();
-    await Promise.all(probes);
-
-    return {
-      reliable: true,
-      onlineConnectionIds,
-      durationMs: Date.now() - start,
-    };
-  } catch (error) {
-    return {
-      reliable: false,
-      onlineConnectionIds: new Set(),
-      durationMs: Date.now() - start,
-      error,
-    };
-  } finally {
-    cleanups.forEach((cleanup) => cleanup());
-    finishTraffic.forEach((finish) => finish());
-    try {
-      for (const sub of subscriptions) {
-        sub.removeAllListeners();
-        sub.unsubscribe();
-      }
-      client?.disconnect();
-    } catch {
-      // Ignore cleanup failures.
-    }
-  }
 }
 
 export class HybridSandboxManager implements SandboxManager {
@@ -1045,10 +876,14 @@ export class HybridSandboxManager implements SandboxManager {
         return connections;
       }
 
-      const presence = await queryLiveSandboxConnectionIds(
+      const presence = await probeLiveSandboxConnectionIds(
         this.userID,
         connections.map((connection) => connection.connectionId),
-        this.chatId,
+        {
+          timeoutMs: LOCAL_SANDBOX_PRESENCE_TIMEOUT_MS,
+          clientName: "hackerai-sandbox-manager",
+          trafficSource: "sandbox-manager",
+        },
       );
       if (!presence.reliable) {
         lookup.presence = "unavailable";

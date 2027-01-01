@@ -6,6 +6,7 @@ import {
   within,
 } from "@testing-library/react";
 import { type ComponentProps, useState } from "react";
+import { hasOpenShortcutOverlay } from "@/lib/keyboard-shortcuts";
 import { ComputerWorkspace } from "../ComputerWorkspace";
 import { collectChatFiles } from "@/lib/workspace-preview/chat-files";
 import {
@@ -472,6 +473,22 @@ it.each([{ isComposing: true }, { keyCode: 229 }])(
     expect(onClose).toHaveBeenCalledTimes(1);
   },
 );
+
+it("is not a dialog while closed, so page shortcuts keep working", () => {
+  const { container, rerender } = render(<ComputerWorkspace {...props} />);
+  fireEvent.click(screen.getByRole("button", { name: "Expand sidebar" }));
+  expect(hasOpenShortcutOverlay()).toBe(true);
+
+  // Closing keeps the workspace mounted but hidden.
+  rerender(<ComputerWorkspace {...props} open={false} />);
+  expect(container.firstChild).not.toBeVisible();
+  expect(hasOpenShortcutOverlay()).toBe(false);
+
+  rerender(<ComputerWorkspace {...props} />);
+  expect(
+    screen.getByRole("dialog", { name: "Computer workspace" }),
+  ).toBeVisible();
+});
 
 it("retains the loaded workspace bytes when the live file changes and opens the new revision separately", async () => {
   let revision = "one";

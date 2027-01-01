@@ -144,20 +144,50 @@ function createCtx(identitySubject: string | null = OWNER) {
                 eq: (field: string, value: string) => unknown;
               }) => unknown,
             ) => {
-              let value: string | undefined;
+              const filters = new Map<string, string>();
               const q = {
-                eq: (_field: string, v: string) => {
-                  value = v;
+                eq: (field: string, v: string) => {
+                  filters.set(field, v);
                   return q;
                 },
               };
               build?.(q);
+              const matchedBySource = () =>
+                live().filter(
+                  (msg) =>
+                    msg.user_id === filters.get("user_id") &&
+                    (msg as any).source_message_id ===
+                      filters.get("source_message_id"),
+                );
               return {
                 // by_message_id lookup
                 first: async () =>
                   index === "by_message_id"
-                    ? (live().find((msg) => msg.id === value) ?? null)
+                    ? (live().find((msg) => msg.id === filters.get("id")) ??
+                      null)
                     : null,
+                take: async (limit: number) =>
+                  index === "by_user_source_message_id"
+                    ? matchedBySource().slice(0, limit)
+                    : [],
+                paginate: async ({
+                  cursor,
+                  numItems,
+                }: {
+                  cursor: string | null;
+                  numItems: number;
+                }) => {
+                  const rows =
+                    index === "by_user_source_message_id"
+                      ? matchedBySource()
+                      : [];
+                  const offset = Number(cursor ?? 0);
+                  return {
+                    page: rows.slice(offset, offset + numItems),
+                    isDone: offset + numItems >= rows.length,
+                    continueCursor: String(offset + numItems),
+                  };
+                },
                 // by_chat_id newest-first walk
                 order: () => ({
                   async *[Symbol.asyncIterator]() {

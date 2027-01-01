@@ -49,6 +49,7 @@ import {
   getOpenRouterProviderRoutingForModel,
   isAnthropicModel,
   myProvider,
+  supportsMultimodalToolResults,
 } from "@/lib/ai/providers";
 import type { ModelName } from "@/lib/ai/providers";
 import type { AbliteratedAssignment } from "@/lib/experiments/abliterated-model";
@@ -444,6 +445,7 @@ export function isContextUsageEnabled(
 
 export interface SummarizationStepResult {
   summarizationAttempted: boolean;
+  summarizationSkipReason?: import("@/lib/chat/summarization/helpers").SummarizationSkipReason;
   needsSummarization: boolean;
   summarizedMessages?: UIMessage[];
   contextUsage?: ContextUsageData;
@@ -482,6 +484,7 @@ export async function runSummarizationStep(options: {
 }): Promise<SummarizationStepResult> {
   const {
     summarizationAttempted,
+    summarizationSkipReason,
     needsSummarization,
     summarizedMessages,
     summarizationUsage,
@@ -515,7 +518,11 @@ export async function runSummarizationStep(options: {
   });
 
   if (!needsSummarization) {
-    return { summarizationAttempted, needsSummarization: false };
+    return {
+      summarizationAttempted,
+      ...(summarizationSkipReason && { summarizationSkipReason }),
+      needsSummarization: false,
+    };
   }
 
   const contextUsage = isContextUsageEnabled(options.subscription, options.mode)
@@ -1090,7 +1097,8 @@ const CONTENT_FILTER_RETRY_CANDIDATES = [
 /**
  * Pick a retry model that differs from the model OpenRouter actually served.
  * The served model can itself be an internal fallback, so the configured
- * primary model is not sufficient for this decision.
+ * primary model is not sufficient for this decision. A request with images
+ * skips the models that only read text.
  */
 export function getContentFilterRetryModel(
   modelName: ModelName,
@@ -1123,6 +1131,8 @@ export function getContentFilterRetryModel(
   ];
   const retryModel = candidates.find((candidate) => {
     if (paid && GLM_RECOVERY_MODEL_KEYS.has(candidate)) return false;
+    if (options.hasImageInputs && !supportsMultimodalToolResults(candidate))
+      return false;
     const candidateSlug = resolveSlug(candidate);
     return (
       candidateSlug !== undefined &&

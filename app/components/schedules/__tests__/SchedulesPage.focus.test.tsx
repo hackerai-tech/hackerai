@@ -118,3 +118,27 @@ it("returns to the row after cancelling a delete and to New schedule after delet
   await waitFor(() => expect(newSchedule()).toHaveFocus());
   expect(mockUpdate).toHaveBeenCalledWith("delete", expect.anything());
 });
+
+it("keeps the draft and refreshes the list when the schedule changed elsewhere", async () => {
+  const user = userEvent.setup();
+  render(<SchedulesPage />);
+  await chooseAction(user, "Edit");
+  await screen.findByRole("dialog", { name: "Edit schedule" });
+  await user.type(screen.getByLabelText("Name"), " draft");
+  mockUpdate.mockImplementation(async () => {
+    mockSchedules = [{ ...schedule, name: "Renamed elsewhere" }];
+    throw new Error("This schedule was changed somewhere else.");
+  });
+  await user.click(screen.getByRole("button", { name: /save/i }));
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This schedule was changed somewhere else.",
+  );
+  expect(screen.getByLabelText("Name")).toHaveValue("Weekly report draft");
+  expect(screen.getByText("Renamed elsewhere")).toBeInTheDocument();
+  expect(mockUpdate).toHaveBeenCalledWith(
+    "save",
+    schedule,
+    expect.objectContaining({ name: "Weekly report draft" }),
+  );
+});

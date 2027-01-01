@@ -12,6 +12,7 @@ import {
   getAbliterationHistoryEntry,
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
+import { internal } from "./_generated/api";
 import { query, mutation } from "./lib/serviceFunctions";
 import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
@@ -54,6 +55,13 @@ import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sa
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
 import { scheduleUntrackedFileObjectDeletion } from "./lib/fileDeletion";
+import {
+  createLegacyFileRefScanBudget,
+  filterUnreferencedMessageFileIds,
+  recordMessageFileRefs,
+  reparentBranchedChildrenOnDelete,
+  type LegacyFileRefScanBudget,
+} from "./lib/messageFileReferences";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import {
@@ -982,9 +990,17 @@ export const saveMessage = mutation({
             for (const file of files) {
               if (!file.is_attached) {
                 failureStage = "patch_existing_message_file_attachment";
-                await ctx.db.patch(file._id, { is_attached: true });
+                await ctx.db.patch(file._id, {
+                  is_attached: true,
+                });
               }
             }
+            await recordMessageFileRefs(ctx, {
+              userId: args.userId,
+              chatId: args.chatId,
+              messageId: args.id,
+              fileIds: newFileIds,
+            });
           }
         }
 
@@ -1261,8 +1277,18 @@ export const saveMessage = mutation({
       for (const file of newMessageFiles) {
         if (!file.is_attached) {
           failureStage = "patch_new_message_file_attachment";
-          await ctx.db.patch(file._id, { is_attached: true });
+          await ctx.db.patch(file._id, {
+            is_attached: true,
+          });
         }
+      }
+      if (fileIdsForSave && fileIdsForSave.length > 0) {
+        await recordMessageFileRefs(ctx, {
+          userId: args.userId,
+          chatId: args.chatId,
+          messageId: args.id,
+          fileIds: fileIdsForSave,
+        });
       }
 
       return null;
@@ -1841,16 +1867,24 @@ async function readTrailingResponseChain(
 }
 
 /**
- * Delete files a message no longer uses. A copied message only references the
- * original task's files, so those stay.
+ * Delete files a message no longer uses once no other surviving message in the
+ * same branch family still references them.
  */
 async function deleteMessageFiles(
   ctx: MutationCtx,
   message: Doc<"messages">,
   fileIds: Id<"files">[] = message.file_ids ?? [],
+  scanBudget?: LegacyFileRefScanBudget,
+  options?: { deletingMessage?: boolean; reparentIncomplete?: boolean },
 ): Promise<void> {
-  if (message.source_message_id) return;
-  for (const fileId of fileIds) {
+  const unreferencedFileIds = await filterUnreferencedMessageFileIds(
+    ctx,
+    message,
+    fileIds,
+    scanBudget,
+    options,
+  );
+  for (const fileId of unreferencedFileIds) {
     try {
       const file = await ctx.db.get(fileId);
       if (file) {
@@ -1862,6 +1896,28 @@ async function deleteMessageFiles(
       console.error(`Failed to delete file ${fileId}:`, error);
     }
   }
+}
+
+async function reparentBeforeInlineMessageDelete(
+  ctx: MutationCtx,
+  msg: Doc<"messages">,
+  scanBudget: LegacyFileRefScanBudget,
+): Promise<boolean> {
+  if (!msg.source_message_id) return false;
+  const reparent = await reparentBranchedChildrenOnDelete(ctx, msg, scanBudget);
+  if (reparent.hasMore) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.chats.reparentDetachedBranchChildrenBatch,
+      {
+        userId: msg.user_id,
+        oldParentMessageId: msg.id,
+        newParentMessageId: msg.source_message_id,
+      },
+    );
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1892,11 +1948,19 @@ async function deleteTrailingResponseChain(
   }
 
   // Delete files and messages
+  const scanBudget = createLegacyFileRefScanBudget();
   for (const msg of messagesToDelete) {
+    const reparentIncomplete = await reparentBeforeInlineMessageDelete(
+      ctx,
+      msg,
+      scanBudget,
+    );
     await deleteMessageFiles(
       ctx,
       msg,
       msg.file_ids?.filter((fileId) => !protectedFileIds.has(fileId)),
+      scanBudget,
+      reparentIncomplete ? { reparentIncomplete: true } : undefined,
     );
     if (msg.feedback_id) {
       try {
@@ -3203,7 +3267,7 @@ export const branchChat = mutation({
           parts: msg.parts,
           content: msg.content,
           file_ids: msg.file_ids,
-          source_message_id: msg.id,
+          source_message_id: msg.source_message_id ?? msg.id,
           is_hidden: msg.is_hidden,
           is_browser_handoff: msg.is_browser_handoff,
           update_time: Date.now(),
@@ -3216,6 +3280,14 @@ export const branchChat = mutation({
           trigger_run_id: msg.trigger_run_id,
           usage: msg.usage,
         });
+        if (msg.file_ids?.length) {
+          await recordMessageFileRefs(ctx, {
+            userId: user.subject,
+            chatId: newChatId,
+            messageId: newMessageId,
+            fileIds: msg.file_ids,
+          });
+        }
       }
 
       // Copy summary from original chat if it covers the copied messages
@@ -3259,7 +3331,10 @@ async function replaceEditedQuestion(
     filesToDelete = currentFileIds;
   }
 
-  await deleteMessageFiles(ctx, message, filesToDelete);
+  const scanBudget = createLegacyFileRefScanBudget();
+  await deleteMessageFiles(ctx, message, filesToDelete, scanBudget, {
+    deletingMessage: false,
+  });
 
   // Build new parts: text + remaining file parts
   const newParts: any[] = [];
@@ -3303,7 +3378,18 @@ async function replaceEditedQuestion(
   ]);
 
   for (const msg of messages) {
-    await deleteMessageFiles(ctx, msg);
+    const reparentIncomplete = await reparentBeforeInlineMessageDelete(
+      ctx,
+      msg,
+      scanBudget,
+    );
+    await deleteMessageFiles(
+      ctx,
+      msg,
+      msg.file_ids ?? [],
+      scanBudget,
+      reparentIncomplete ? { reparentIncomplete: true } : undefined,
+    );
 
     if (msg.feedback_id) {
       try {

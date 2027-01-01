@@ -131,7 +131,9 @@ const SidebarHistory: React.FC<SidebarHistoryProps> = ({
             isStreaming={chatStatus.isStreaming}
             isAwaitingApproval={!!chat.active_agent_approval_pending}
             needsInputReason={chatStatus.needsInputReason}
+            updatedAt={chat.update_time}
             lastRunFinishedAt={chat.last_run_finished_at}
+            findingCount={chat.finding_count}
           />
         );
       })}

@@ -1,5 +1,6 @@
 import type { ModelMessage } from "ai";
 import { safeCountTokens } from "@/lib/token-utils";
+import type { SummarizationSkipReason } from "./helpers";
 
 /**
  * Failure-only projection breakdown for `agent_context_budget_exceeded`.
@@ -17,8 +18,24 @@ export const CONTEXT_BUDGET_PROJECTION_DIAGNOSTIC_VERSION = 1;
 /** UTF-16 code units; checked before tokenization so a huge body is never tokenized. */
 export const CONTEXT_BUDGET_DIAGNOSTIC_MAX_CHARS = 1_048_576;
 
+/**
+ * Set only after the durable check returned without attempting a summary. It
+ * lives on the decision, so replacing or resetting the decision clears it.
+ * `restored_history` means the check measured restored dropped turns with the
+ * UI estimate and never received the decision's `inputTokens`.
+ */
+export type ContextBudgetSummarySkip = {
+  reason: SummarizationSkipReason;
+  input: "prepared_request" | "restored_history";
+};
+
 export type ContextBudgetDecision =
-  | { source: "durable_check" | "rolling_check"; inputTokens: number }
+  | {
+      source: "durable_check";
+      inputTokens: number;
+      summarySkip?: ContextBudgetSummarySkip;
+    }
+  | { source: "rolling_check"; inputTokens: number }
   | { source: "not_evaluated" };
 
 export const CONTEXT_BUDGET_DECISION_NOT_EVALUATED: ContextBudgetDecision =
@@ -32,6 +49,8 @@ export type ContextBudgetProjectionDiagnostics = {
   context_budget_step_index?: number;
   context_budget_decision_source: ContextBudgetDecision["source"];
   context_budget_decision_input_tokens?: number;
+  context_budget_summary_skip_reason?: ContextBudgetSummarySkip["reason"];
+  context_budget_summary_skip_input?: ContextBudgetSummarySkip["input"];
   context_budget_prepared_message_tokens?: number;
   context_budget_system_tokens?: number;
   context_budget_without_file_annotations_status: WithoutFileAnnotationsStatus;
@@ -561,6 +580,8 @@ export function buildContextBudgetProjectionDiagnostics({
     source !== "not_evaluated"
       ? finiteCount((decision as { inputTokens?: unknown }).inputTokens)
       : undefined;
+  const summarySkip =
+    decision?.source === "durable_check" ? decision.summarySkip : undefined;
   const preparedTokens = finiteCount(preparedMessageTokens);
   const withoutAnnotations = measureWithoutFileAnnotations({
     preparedMessages,
@@ -593,6 +614,10 @@ export function buildContextBudgetProjectionDiagnostics({
     context_budget_decision_source: source,
     ...(decisionInputTokens !== undefined && {
       context_budget_decision_input_tokens: decisionInputTokens,
+    }),
+    ...(summarySkip && {
+      context_budget_summary_skip_reason: summarySkip.reason,
+      context_budget_summary_skip_input: summarySkip.input,
     }),
     ...(preparedTokens !== undefined && {
       context_budget_prepared_message_tokens: preparedTokens,

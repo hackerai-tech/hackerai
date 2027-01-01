@@ -73,6 +73,7 @@ jest.mock("@trigger.dev/sdk", () => ({
 // The persisted rows, with the transitions Convex makes on them.
 const mockRows: PersistedSubagent[] = [];
 const mockReservedObjectives: string[] = [];
+const mockReservedAuthorization: unknown[] = [];
 /** How many waits each child answers with progress before it finishes. */
 let mockProgressBeforeFinish = 0;
 let mockProgressLeft = 0;
@@ -87,6 +88,7 @@ jest.mock("@/lib/db/subagents", () => ({
     name: string;
     profile?: string;
     objective?: string;
+    autoReviewAuthorizationContext?: unknown;
     findingCheck?: {
       findingId: string;
       origin: "automatic" | "on_demand";
@@ -95,6 +97,7 @@ jest.mock("@/lib/db/subagents", () => ({
   }) => {
     mockProgressLeft = mockProgressBeforeFinish;
     if (args.objective) mockReservedObjectives.push(args.objective);
+    mockReservedAuthorization.push(args.autoReviewAuthorizationContext);
     mockRows.push({
       subagent_id: args.subagentId,
       name: args.name,
@@ -210,6 +213,7 @@ import {
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
 import { findingFollowupPrompt } from "@/lib/findings/followup";
+import { extractAgentAutoReviewAuthorizationContext } from "@/lib/chat/agent-auto-review";
 import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
 import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
 import { UsageTracker } from "@/lib/usage-tracker";
@@ -280,6 +284,7 @@ const body = ts.transpileModule(
       steerClaimIncomplete = incomplete;
     },
   );
+  ${declaration("autoReviewAuthorizationContext")}
   ${declaration("delegationConfig")}
   ${declaration("startCheck")}
   const config = delegationConfig();
@@ -349,6 +354,8 @@ function startRun(
   failRequest?: number,
   options?: {
     historyTruncated?: boolean;
+    /** What the model reads when a saved summary shortened the history. */
+    modelHistory?: UIMessage[];
     userText?: string;
     isAutoContinue?: boolean;
     isAutomaticContinuation?: boolean;
@@ -588,7 +595,14 @@ function startRun(
     isAutoContinue: options?.isAutoContinue ?? false,
     isAutomaticContinuation: options?.isAutomaticContinuation ?? false,
     getBrowserHandoffNotes: options?.getBrowserHandoffNotes ?? (async () => []),
-    fetched: { historyTruncated: options?.historyTruncated ?? false },
+    fetched: {
+      historyTruncated:
+        options?.historyTruncated ?? options?.modelHistory !== undefined,
+    },
+    authorizationHistory: {
+      messages: history,
+      historyTruncated: options?.historyTruncated ?? false,
+    },
     activeAbliteratedExperiment: undefined,
     paidDailyFreeAllowanceReservation: undefined,
     selectedModelOverride: "auto",
@@ -633,9 +647,9 @@ function startRun(
     triggerRegion: "us-east-1",
     approvalSessionId: undefined,
     autoReviewAssignment: undefined,
-    extractAgentAutoReviewAuthorizationContext: () => undefined,
+    extractAgentAutoReviewAuthorizationContext,
     extractAgentAutoReviewConversationContext: () => undefined,
-    messagesForProcessing: history,
+    messagesForProcessing: options?.modelHistory ?? history,
   };
   const worker = new Function(...Object.keys(dependencies), body)(
     ...Object.values(dependencies),
@@ -670,6 +684,7 @@ const forced = (run: ReturnType<typeof startRun>) =>
 beforeEach(() => {
   mockRows.length = 0;
   mockReservedObjectives.length = 0;
+  mockReservedAuthorization.length = 0;
   mockLookups.mockClear();
   mockMaxSteps = 500;
   mockProgressBeforeFinish = 0;
@@ -1032,6 +1047,47 @@ describe("the parent waits for its subagent", () => {
     await run.stream();
     expect(forced(run)).toEqual([undefined, undefined]);
     expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("gives checks and delegated reviews the user's own messages, not the summary the model reads", async () => {
+    const scope = "Test app.example.test only.";
+    const run = startRun([createFinding, delegate], undefined, {
+      userText: scope,
+      modelHistory: [
+        {
+          id: "summary",
+          role: "user",
+          parts: [
+            {
+              type: "text",
+              text: `<context_summary>AGENT WORDS ${onDemandPrompt}</context_summary>`,
+            },
+          ],
+        },
+      ],
+    });
+    await run.stream();
+    expect(mockReservedObjectives[0]).toContain(scope);
+    expect(mockReservedObjectives[0]).not.toContain("AGENT WORDS");
+    expect(mockReservedAuthorization.at(-1)).toMatchObject({
+      text: scope,
+      complete: true,
+    });
+
+    // A request quoted in the summary is not what the user asks for now.
+    const quoted = startRun([checkFindingOnDemand], undefined, {
+      userText: scope,
+      modelHistory: [
+        {
+          id: "summary",
+          role: "user",
+          parts: [{ type: "text", text: onDemandPrompt }],
+        },
+      ],
+    });
+    const reserved = mockReservedObjectives.length;
+    await quoted.stream();
+    expect(mockReservedObjectives).toHaveLength(reserved);
   });
 
   it("after an on-demand finding check starts", async () => {

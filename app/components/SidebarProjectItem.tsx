@@ -50,9 +50,14 @@ import {
 } from "@/app/contexts/DesktopWorkflow";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { usePinProject, useUnpinProject } from "@/app/hooks/useProjects";
+import {
+  useHasUnreadSidebarTask,
+  type SidebarTaskRun,
+} from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import { ProjectDeleteDialog } from "./ProjectDeleteDialog";
 import { ProjectEditDialog } from "./ProjectEditDialog";
 import { SidebarProjectThreads } from "./SidebarProjectThreads";
+import { useOptionalSidebarSelectedChatId } from "./SidebarSelectedChatContext";
 import {
   type SidebarChatDragData,
   type SidebarChatDropData,
@@ -61,6 +66,7 @@ import { SIDEBAR_STICKY_HEADER_CLASS } from "./sidebar-sticky-header";
 
 interface SidebarProjectItemProps {
   project: Doc<"projects">;
+  recentTasks?: readonly SidebarTaskRun[];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onNewThread: () => void;
@@ -69,6 +75,7 @@ interface SidebarProjectItemProps {
 
 export function SidebarProjectItem({
   project,
+  recentTasks,
   open,
   onOpenChange,
   onNewThread,
@@ -83,6 +90,10 @@ export function SidebarProjectItem({
   const isMobile = useIsMobile();
   const { enabled: desktopEnabled } = useDesktopWorkflow();
   const desktopInteractions = desktopEnabled && !isMobile;
+  const selectedChatId = useOptionalSidebarSelectedChatId();
+  const hasUnreadTask = useHasUnreadSidebarTask(recentTasks, selectedChatId);
+  // An open project shows the dot on the task itself.
+  const showUnreadDot = !open && hasUnreadTask;
   const pinProject = usePinProject();
   const unpinProject = useUnpinProject();
   const dropData: SidebarChatDropData = {
@@ -241,7 +252,7 @@ export function SidebarProjectItem({
             }
             type="button"
             className="flex h-full min-w-0 flex-1 items-center gap-2 rounded-lg text-left text-sm text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
-            aria-label={`${open ? "Collapse" : "Expand"} project ${project.name}`}
+            aria-label={`${open ? "Collapse" : "Expand"} project ${project.name}${showUnreadDot ? ", with unread result" : ""}`}
           >
             {project.folder_path ? (
               <Tooltip>
@@ -263,13 +274,24 @@ export function SidebarProjectItem({
           </button>
         </CollapsibleTrigger>
 
+        {/* Shares the last action's place, which appears on hover or focus. */}
+        {showUnreadDot ? (
+          <span
+            className="pointer-events-none absolute right-0.5 flex h-8 w-8 items-center justify-end pe-2 transition-opacity group-hover/project:opacity-0 group-has-[:focus-visible]/project:opacity-0 touch-device:static touch-device:w-auto touch-device:pe-0 touch-device:!opacity-100"
+            data-testid="project-unread-indicator"
+            aria-hidden="true"
+          >
+            <span className="size-2 rounded-full bg-blue-400" />
+          </span>
+        ) : null}
+
         <DropdownMenu open={isMenuOpen} onOpenChange={setIsMenuOpen}>
           <DropdownMenuTrigger asChild>
             <Button
               type="button"
               variant="ghost"
               size="icon"
-              className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 data-[state=open]:opacity-100 touch-device:!opacity-100"
+              className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-has-[:focus-visible]/project:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 data-[state=open]:opacity-100 touch-device:!opacity-100"
               aria-label={`Project options for ${project.name}`}
             >
               <Ellipsis className="size-[18px]" />
@@ -292,7 +314,7 @@ export function SidebarProjectItem({
           type="button"
           variant="ghost"
           size="icon"
-          className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-focus-within/project:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 touch-device:!opacity-100"
+          className="size-8 shrink-0 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/project:opacity-100 group-has-[:focus-visible]/project:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 touch-device:!opacity-100"
           onClick={onNewThread}
           aria-label={`New task in ${project.name}`}
         >

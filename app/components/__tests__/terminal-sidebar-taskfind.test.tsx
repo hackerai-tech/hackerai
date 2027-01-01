@@ -123,4 +123,68 @@ describe("Terminal guidance, sidebar resize, and TaskFind", () => {
     fireEvent.change(input, { target: { value: "Beta" } });
     expect(screen.getByRole("status")).toHaveTextContent("1 of 1");
   });
+
+  it("finds a phrase as it reads on screen when part of it is formatted", () => {
+    const text = [
+      "First, run the **build** command and open `report.md` *again*.",
+      "See [the setup guide](https://example.com/setup) for",
+      "details. Keep ***both* files**, ~~not one~~, and __never__ edit",
+      "snake_case_name or 2 * 3 * 4.",
+    ].join("\n");
+    render(
+      <TaskFind
+        messages={
+          [
+            { id: "m1", role: "assistant", parts: [{ type: "text", text }] },
+          ] as unknown as ChatMessage[]
+        }
+        reveal={() => true}
+        highlight={jest.fn()}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const find = (value: string) => {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+      return screen.getByRole("status").textContent;
+    };
+
+    for (const phrase of [
+      "run the build command",
+      "open report.md again.",
+      "see the setup guide for details",
+      "keep both files, not one, and never edit",
+      // The text as written still matches.
+      "**build**",
+      "https://example.com/setup",
+      "snake_case_name or 2 * 3 * 4",
+    ])
+      expect([phrase, find(phrase)]).toEqual([phrase, "1 of 1"]);
+    for (const phrase of ["snakecasename", "2 3 4"])
+      expect([phrase, find(phrase)]).toEqual([phrase, "No matches"]);
+  });
+
+  it("searches the formatted text of a reply that is still streaming", () => {
+    const textPart = { type: "text", text: "Alpha **Beta**" };
+    render(
+      <TaskFind
+        messages={
+          [
+            { id: "m1", role: "assistant", parts: [textPart] },
+          ] as unknown as ChatMessage[]
+        }
+        reveal={() => true}
+        highlight={jest.fn()}
+      />,
+    );
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    const find = (value: string) => {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+      return screen.getByRole("status").textContent;
+    };
+    expect(find("Alpha Beta")).toBe("1 of 1");
+
+    textPart.text = "Alpha **Gamma**";
+    expect(find("Alpha Gamma")).toBe("1 of 1");
+    expect(find("Alpha Beta")).toBe("No matches");
+  });
 });

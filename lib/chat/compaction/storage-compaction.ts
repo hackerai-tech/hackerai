@@ -1,4 +1,5 @@
 import type { UIMessage } from "ai";
+import { isAgentSteerPart } from "@/lib/chat/agent-steer";
 import { collectSandboxDeliveryReceipts } from "@/lib/chat/sandbox-attachment-links";
 
 /**
@@ -62,6 +63,21 @@ const STORAGE_COMPACTED_REASONING_PREFIX =
   "[Earlier reasoning compacted for storage]\n\n";
 const COMPACT_PLACEHOLDER_PATTERN =
   /^\[(Terminal|File|Match|Search|Files|URL|Tool): .+\]$/;
+
+/** Left in an answer when storage dropped something the user wrote in it. */
+const USER_WORDS_OMITTED_PART = { type: "data-user-words-omitted", data: {} };
+
+export const isUserWordsOmittedPart = (part: { type: string }): boolean =>
+  part?.type === USER_WORDS_OMITTED_PART.type;
+
+/** The parts of an answer that tell what the user wrote while it was produced. */
+export const isUserWordsPart = (part: { type: string }): boolean =>
+  isAgentSteerPart(part) ||
+  part?.type === "tool-wait_for_user" ||
+  isUserWordsOmittedPart(part);
+
+export const isShortenedForStorage = (text: string): boolean =>
+  text.includes(STORAGE_COMPACTED_STRING_SUFFIX);
 
 const utf8Encoder = new TextEncoder();
 
@@ -1357,14 +1373,22 @@ export function compactMessageForStorage<T extends UIMessage>(
   }
 
   if (afterSizeBytes > softLimitBytes) {
+    const omittedPart = USER_WORDS_OMITTED_PART as UIMessage["parts"][number];
+    const userWordsCount = parts.filter(isUserWordsPart).length;
     const hardLimitResult = enforceStorageByteLimit(
       parts,
-      softLimitBytes,
+      userWordsCount > 0
+        ? softLimitBytes - estimateSizeBytes([omittedPart])
+        : softLimitBytes,
       estimateSizeBytes,
     );
     parts = hardLimitResult.parts;
     prunedCount += hardLimitResult.compactedCount;
     afterSizeBytes = hardLimitResult.afterSizeBytes;
+    if (parts.filter(isUserWordsPart).length < userWordsCount) {
+      parts = [omittedPart, ...parts];
+      afterSizeBytes = estimateSizeBytes(parts);
+    }
   }
 
   const compacted =

@@ -1,25 +1,12 @@
 import { withServiceQueryRecovery } from "@/lib/db/service-query-recovery.node";
 import { NextRequest, NextResponse } from "next/server";
-import {
-  Centrifuge,
-  type Subscription,
-  type SubscriptionErrorContext,
-} from "centrifuge";
-import { trackPresenceTraffic } from "@/lib/centrifugo/presence-traffic";
 import { getUserID } from "@/lib/auth/get-user-id";
-import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
 import { createServiceConvexClient } from "@/lib/db/service-client";
 import { api } from "@/convex/_generated/api";
 import { phLogger } from "@/lib/posthog/server";
-import { sandboxConnectionChannel } from "@/lib/centrifugo/types";
-import {
-  LOCAL_SANDBOX_RETIRE_AFTER_MS,
-  presenceHasConnectionId,
-} from "@/lib/centrifugo/presence";
-import {
-  batchPresenceViaCentrifugoServerApi,
-  isCentrifugoServerApiConfigured,
-} from "@/lib/centrifugo/server-api";
+import { LOCAL_SANDBOX_RETIRE_AFTER_MS } from "@/lib/centrifugo/presence";
+import { probeLiveSandboxConnectionIds } from "@/lib/centrifugo/presence-probe";
+import { isCentrifugoServerApiConfigured } from "@/lib/centrifugo/server-api";
 
 async function handlePresence(request: NextRequest) {
   let userId: string;
@@ -66,130 +53,26 @@ async function handlePresence(request: NextRequest) {
     });
   }
 
-  const onlineConnectionIds = new Set<string>();
-  let presenceReliable = false;
-
-  const probeStart = Date.now();
-  if (useServerApi) {
-    try {
-      const channels = connections.map((connection) =>
-        sandboxConnectionChannel(userId, connection.connectionId),
-      );
-      const presenceByChannel = await batchPresenceViaCentrifugoServerApi(
-        channels,
-        { timeoutMs: 5000 },
-      );
-      for (const connection of connections) {
-        const result = presenceByChannel.get(
-          sandboxConnectionChannel(userId, connection.connectionId),
-        );
-        if (
-          result &&
-          presenceHasConnectionId(result, connection.connectionId)
-        ) {
-          onlineConnectionIds.add(connection.connectionId);
-        }
-      }
-      presenceReliable = true;
-    } catch (err) {
-      phLogger.warn("sandbox_presence_probe_unavailable", {
-        event: "sandbox.presence_probe_unavailable",
-        userId,
-        connection_count: connections.length,
-        online_connection_count: onlineConnectionIds.size,
-        duration_ms: Date.now() - probeStart,
-        error: err,
-      });
-    }
-  } else {
-    let client: Centrifuge | null = null;
-    const subscriptions: Subscription[] = [];
-    const finishTraffic: Array<() => void> = [];
-    const cleanups: Array<() => void> = [];
-    try {
-      const token = await generateCentrifugoToken(userId, 30);
-      client = new Centrifuge(wsUrl!, {
-        token,
-        name: "hackerai-presence-route",
-      });
-
-      const probes = connections.map(
-        (connection) =>
-          new Promise<void>((resolve, reject) => {
-            const sub = client!.newSubscription(
-              sandboxConnectionChannel(userId, connection.connectionId),
-            );
-            subscriptions.push(sub);
-            finishTraffic.push(trackPresenceTraffic(sub, "presence-route"));
-
-            const timeout = setTimeout(() => {
-              cleanup();
-              reject(
-                new Error(
-                  `Centrifugo presence timeout for connection ${connection.connectionId}`,
-                ),
-              );
-            }, 5000);
-
-            const cleanup = () => {
-              clearTimeout(timeout);
-              sub.removeListener("subscribed", onSubscribed);
-              sub.removeListener("error", onError);
-            };
-            cleanups.push(cleanup);
-
-            const onSubscribed = async () => {
-              try {
-                const result = await sub.presence();
-                if (presenceHasConnectionId(result, connection.connectionId)) {
-                  onlineConnectionIds.add(connection.connectionId);
-                }
-                cleanup();
-                resolve();
-              } catch (e) {
-                cleanup();
-                reject(e);
-              }
-            };
-
-            const onError = (ctx: SubscriptionErrorContext) => {
-              cleanup();
-              reject(
-                new Error(
-                  ctx.error?.message ?? "Centrifugo subscription error",
-                ),
-              );
-            };
-
-            sub.on("subscribed", onSubscribed);
-            sub.on("error", onError);
-            sub.subscribe();
-          }),
-      );
-
-      client.connect();
-      await Promise.all(probes);
-      presenceReliable = true;
-    } catch (err) {
-      phLogger.warn("sandbox_presence_probe_unavailable", {
-        event: "sandbox.presence_probe_unavailable",
-        userId,
-        connection_count: connections.length,
-        online_connection_count: onlineConnectionIds.size,
-        duration_ms: Date.now() - probeStart,
-        error: err,
-      });
-    } finally {
-      cleanups.forEach((cleanup) => cleanup());
-      finishTraffic.forEach((finish) => finish());
-      for (const sub of subscriptions) {
-        sub.removeAllListeners();
-        sub.unsubscribe();
-      }
-      if (client) {
-        client.disconnect();
-      }
-    }
+  const presence = await probeLiveSandboxConnectionIds(
+    userId,
+    connections.map((connection) => connection.connectionId),
+    {
+      timeoutMs: 5000,
+      clientName: "hackerai-presence-route",
+      trafficSource: "presence-route",
+      preservePartialOnFailure: true,
+    },
+  );
+  const { onlineConnectionIds, reliable: presenceReliable } = presence;
+  if (!presenceReliable) {
+    phLogger.warn("sandbox_presence_probe_unavailable", {
+      event: "sandbox.presence_probe_unavailable",
+      userId,
+      connection_count: connections.length,
+      online_connection_count: onlineConnectionIds.size,
+      duration_ms: presence.durationMs,
+      error: presence.error,
+    });
   }
 
   // Mark each connection with live presence status

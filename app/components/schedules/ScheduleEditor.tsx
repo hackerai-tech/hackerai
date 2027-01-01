@@ -98,9 +98,10 @@ export function ScheduleEditor({
   const [interval, setInterval] = useState(
     current?.type === "interval" ? String(current.minutes) : "1440",
   );
-  const [date, setDate] = useState(
+  const [initialDate] = useState(() =>
     current?.type === "once" ? localDateTime(current.at) : "",
   );
+  const [date, setDate] = useState(initialDate);
   const [zones] = useState(() => timeZoneOptions(zone));
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -120,6 +121,9 @@ export function ScheduleEditor({
         };
       else if (cadence === "interval")
         timing = { type: "interval", minutes: Number(interval) };
+      // The field shows minutes only, so an untouched date keeps its exact time.
+      else if (current?.type === "once" && date === initialDate)
+        timing = current;
       else timing = { type: "once", at: new Date(date).getTime() };
       await onSave({ name, timing, ...(agent && { prompt }) });
       onClose();

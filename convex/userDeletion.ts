@@ -29,6 +29,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "engagement_scope_events",
     "engagement_scopes",
     "messages",
+    "message_file_refs",
     "files",
     "file_upload_reservations",
     "feedback",
@@ -585,6 +586,11 @@ async function cleanupUserDataForUser(
     "by_user_id",
     (q) => q.eq("user_id", userId),
   );
+  const messageFileRefsBatch = await collectByIndexBatch<
+    Doc<"message_file_refs">
+  >(ctx, budget, "message_file_refs", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
   const taskOutcomeSurveysBatch = await collectByIndexBatch<
     Doc<"task_outcome_surveys">
   >(ctx, budget, "task_outcome_surveys", "by_user_id", (q) =>
@@ -842,6 +848,7 @@ async function cleanupUserDataForUser(
     agentGoalsBatch,
     agentQueueSettingsBatch,
     filesBatch,
+    messageFileRefsBatch,
     findingsBatch,
     findingReportSchedulesBatch,
     findingSourcesBatch,
@@ -1026,6 +1033,13 @@ async function cleanupUserDataForUser(
   );
   await deleteDocs(ctx, stats, "chats", chatsReadyToDelete, mode);
   await deleteDocs(ctx, stats, "projects", projects, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "message_file_refs",
+    messageFileRefsBatch.docs,
+    mode,
+  );
   await deleteFiles(ctx, stats, files, mode);
   // Deleting unconfirmed files releases their linked upload_reservation_id via
   // contentDeletionGuard; only collect and sweep remaining orphan reservations

@@ -401,6 +401,22 @@ function seedTables(userId = "user_123", otherUserId = "user_other"): Tables {
         is_attached: false,
       },
     ],
+    message_file_refs: [
+      {
+        _id: "file-ref-user",
+        user_id: userId,
+        file_id: "file-user",
+        message_id: "msg-1",
+        chat_id: "chat-1",
+      },
+      {
+        _id: "file-ref-other",
+        user_id: otherUserId,
+        file_id: "file-other",
+        message_id: "msg-other",
+        chat_id: "chat-other-id",
+      },
+    ],
     notes: [
       { _id: "note-user", user_id: userId, note_id: "note-1" },
       { _id: "note-other", user_id: otherUserId, note_id: "note-2" },
@@ -1307,6 +1323,8 @@ describe("userDeletion", () => {
     ).toBeTruthy();
     expect(row(tables, "feedback", "feedback-other")).toBeTruthy();
     expect(row(tables, "files", "file-other")).toBeTruthy();
+    expect(row(tables, "message_file_refs", "file-ref-user")).toBeUndefined();
+    expect(row(tables, "message_file_refs", "file-ref-other")).toBeTruthy();
     expect(row(tables, "subscription_pauses", "pause-user")).toBeUndefined();
     expect(row(tables, "subscription_pauses", "pause-other")).toBeTruthy();
     expect(

@@ -274,7 +274,10 @@ export function ReferralRewardDialog({
                 </span>
               </>
             ) : error ? (
-              <div className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive">
+              <div
+                role="alert"
+                className="rounded-lg border border-destructive/25 bg-destructive/5 p-3 text-sm text-destructive"
+              >
                 {error}
               </div>
             ) : program ? (

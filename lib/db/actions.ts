@@ -40,6 +40,7 @@ import {
 } from "@/lib/token-utils";
 import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 import { compactMessageForStorage } from "@/lib/chat/compaction/prune-tool-outputs";
+import { isUserWordsPart } from "@/lib/chat/compaction/storage-compaction";
 import type {
   AgentToolApprovalPendingRequest,
   SubscriptionTier,
@@ -897,6 +898,27 @@ const getMessagesPageForBackendWithRetry = async ({
   }
 };
 
+/** Whether one of the chat's latest messages has one of these IDs. */
+export async function isRecentMessageSaved({
+  chatId,
+  userId,
+  messageIds,
+}: {
+  chatId: string;
+  userId: string;
+  messageIds: string[];
+}): Promise<boolean> {
+  const { page } = await getMessagesPageForBackendWithRetry({
+    chatId,
+    userId,
+    paginationOpts: { numItems: 5, cursor: null },
+    regenerate: false,
+    newMessagesCount: 0,
+    retryBudget: { used: 0 },
+  });
+  return page.some((message) => messageIds.includes(message.id));
+}
+
 async function queryChatDocumentWithRetry<T>(
   operation: "chats.getChatById" | "chats.getChatStatusForBackend",
   queryRef:
@@ -1544,6 +1566,7 @@ export async function saveMessage({
   wasPreemptiveTimeout,
   userInitiatedAbort,
   abliterationRouting,
+  onPersistedParts,
 }: {
   chatId: string;
   userId: string;
@@ -1569,6 +1592,8 @@ export async function saveMessage({
   wasPreemptiveTimeout?: boolean;
   userInitiatedAbort?: boolean;
   abliterationRouting?: AbliterationRoutingMarker;
+  /** Optional observer called with the exact storage-compacted parts after save succeeds. */
+  onPersistedParts?: (parts: UIMessagePart<any, any>[]) => void;
 }) {
   let userTextLoneSurrogate: boolean | undefined;
   let fixedParts = message.parts;
@@ -1740,6 +1765,13 @@ export async function saveMessage({
             );
           } catch {
             // Diagnostics must never retry or fail an acknowledged mutation.
+          }
+        }
+        if (result !== "stale_run" && onPersistedParts) {
+          try {
+            onPersistedParts(partsForSave);
+          } catch {
+            // Optional persistence observer must never fail a saved message.
           }
         }
         return result;
@@ -2124,6 +2156,14 @@ const truncateMessagesToTokenLimitCached = (
   return result;
 };
 
+// Adaptive paginated backfill: keep page 1 at 24 messages for typical
+// chats, then ramp subsequent pages (64, 96) within bounded message,
+// page, byte, and token caps so long short-message histories load intact.
+const HISTORY_BACKFILL_PAGE_SIZES = [24, 64, 96] as const;
+const MAX_PAGES = 8;
+const MAX_HISTORY_MESSAGES = 400;
+const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
+
 /**
  * Rehydrate persisted history within the request's context budget. Paginated
  * regeneration excludes new client messages. Empty paginated
@@ -2226,14 +2266,6 @@ export async function getMessagesByChatId({
         const latestSummary = chat?.latest_summary_id
           ? await getLatestSummary({ chatId })
           : null;
-
-        // Adaptive paginated backfill: keep page 1 at 24 messages for typical
-        // chats, then ramp subsequent pages (64, 96) within bounded message,
-        // page, byte, and token caps so long short-message histories load intact.
-        const HISTORY_BACKFILL_PAGE_SIZES = [24, 64, 96] as const;
-        const MAX_PAGES = 8;
-        const MAX_HISTORY_MESSAGES = 400;
-        const MAX_HISTORY_BYTES = 16 * 1024 * 1024;
 
         const prepareChronologicalCandidate = (
           savedMessagesDesc: UIMessage[],
@@ -3069,6 +3101,101 @@ export async function getMessagesByChatId({
   };
 }
 
+/**
+ * The messages that may authorize work in an Agent run. A saved summary, such
+ * as the checkpoint of the previous run, replaces the older ones in the model's
+ * history with the Agent's own words. Then read what the user wrote from the
+ * saved messages instead, within the bounds of the model history.
+ * `historyTruncated` stays true unless the whole chat was read.
+ */
+export async function getAuthorizationHistory({
+  chatId,
+  userId,
+  regenerate = false,
+  hasSummary,
+  modelHistory,
+}: {
+  chatId: string;
+  userId: string;
+  regenerate?: boolean;
+  hasSummary: boolean;
+  modelHistory: { messages: UIMessage[]; historyTruncated: boolean };
+}): Promise<{ messages: UIMessage[]; historyTruncated: boolean }> {
+  if (!hasSummary || !modelHistory.historyTruncated) return modelHistory;
+  try {
+    const retryBudget = { used: 0 };
+    const savedDesc: SavedHistoryMessage[] = [];
+    let cursor: string | null = null;
+    let fetchedBytes = 0;
+    let complete = false;
+    for (let pageIndex = 0; pageIndex < MAX_PAGES; pageIndex++) {
+      const remaining = MAX_HISTORY_MESSAGES - savedDesc.length;
+      const { page, isDone, continueCursor }: MessagesPageForBackendResult =
+        await getMessagesPageForBackendWithRetry({
+          chatId,
+          userId,
+          paginationOpts: {
+            numItems: Math.min(
+              HISTORY_BACKFILL_PAGE_SIZES[
+                Math.min(pageIndex, HISTORY_BACKFILL_PAGE_SIZES.length - 1)
+              ],
+              // One extra row tells a chat at the cap from a longer one.
+              remaining + 1,
+            ),
+            cursor,
+          },
+          mode: "agent",
+          regenerate,
+          newMessagesCount: 0,
+          retryBudget,
+        });
+      savedDesc.push(...page.slice(0, remaining));
+      fetchedBytes += utf8ByteLength(JSON.stringify(page));
+      if (isDone) {
+        complete = page.length <= remaining;
+        break;
+      }
+      cursor = continueCursor;
+      if (
+        !cursor ||
+        savedDesc.length >= MAX_HISTORY_MESSAGES ||
+        fetchedBytes >= MAX_HISTORY_BYTES
+      )
+        break;
+    }
+    const saved = noteStoppedRequests(savedDesc.reverse(), false);
+    // The answer being replaced is not part of the regenerated turn.
+    while (regenerate && saved.at(-1)?.role === "assistant") saved.pop();
+    return {
+      messages: saved.map((message) =>
+        message.role === "assistant"
+          ? {
+              ...message,
+              // Step boundaries tell in which order the user wrote them.
+              parts: message.parts.filter(
+                (part) => isUserWordsPart(part) || part.type === "step-start",
+              ),
+            }
+          : message,
+      ),
+      historyTruncated: !complete,
+    };
+  } catch (error) {
+    logChatMessagePreparationFailure(
+      "chat_authorization_history_fetch_failed",
+      "warn",
+      {
+        chat_id: chatId,
+        user_id: userId,
+        error_name: error instanceof Error ? error.name : typeof error,
+        error_message: truncateDiagnosticString(stringifyError(error)),
+        db_retry_reason: getRetryableReadErrorReason(error),
+      },
+    );
+    return modelHistory;
+  }
+}
+
 /** Unlike `getUserCustomization`, a failed read throws instead of looking unset. */
 export async function readUserCustomization({ userId }: { userId: string }) {
   return getConvexClient().query(
@@ -3360,6 +3487,7 @@ export async function saveChatSummary({
     error?: string;
     transcriptPath?: string;
     retainedTail?: RetainedTailMetadata;
+    historyReadAt?: number;
   };
 }) {
   try {

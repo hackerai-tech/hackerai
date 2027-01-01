@@ -28,6 +28,7 @@ import {
 import { hasActiveSuspensionForUser } from "@/lib/suspensions";
 import { BILLING_ERRORS } from "@/lib/billing/billing-errors";
 import { subscriptionTierFromPrice } from "@/lib/billing/current-subscription";
+import { priceBillingInterval } from "@/lib/billing/subscription-mrr";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   resolvePendingUltraUpgrade,
@@ -356,16 +357,34 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
     let planType: SubscriptionTier = "free";
     let currentPeriodStart: number | null = null; // unix seconds
     let currentPeriodEnd: number | null = null; // unix seconds
+    let nextInvoiceDate: number | null = null; // unix seconds
     let nextInvoiceAmountEstimate = targetAmount * quantity; // will be adjusted below
     let proratedAmount = targetAmount * quantity; // actual prorated charge for remaining time
 
     if (subscriptions.data.length > 0) {
       const subscription = subscriptions.data[0];
-      const currentPrice = subscription.items.data[0]?.price;
+      const currentItem = subscription.items.data[0];
+      const currentPrice = currentItem?.price;
 
-      // cycle dates (unchanged when switching plan)
-      currentPeriodStart = (subscription as any).current_period_start ?? null;
-      currentPeriodEnd = (subscription as any).current_period_end ?? null;
+      // Stripe moved the billing period from the subscription to its items.
+      currentPeriodStart =
+        currentItem?.current_period_start ??
+        (subscription as any).current_period_start ??
+        null;
+      currentPeriodEnd =
+        currentItem?.current_period_end ??
+        (subscription as any).current_period_end ??
+        null;
+      // Changing the billing interval restarts the cycle at payment, so the
+      // current period end is no longer the next invoice date. The plan change
+      // keeps a planned cancellation, so that subscription has no next invoice.
+      if (
+        !subscription.cancel_at_period_end &&
+        !subscription.cancel_at &&
+        priceBillingInterval(currentPrice) === priceBillingInterval(targetPrice)
+      ) {
+        nextInvoiceDate = currentPeriodEnd;
+      }
 
       // Product names can be shared by Pro and Pro+. Prefer the price.
       const priceTier = subscriptionTierFromPrice(currentPrice);
@@ -802,7 +821,7 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
       // Cycle information (dates are unix seconds)
       currentPeriodStart,
       currentPeriodEnd,
-      nextInvoiceDate: currentPeriodEnd,
+      nextInvoiceDate,
       nextInvoiceAmount: Number(nextInvoiceAmountEstimate.toFixed(2)),
     });
   } catch (error: unknown) {

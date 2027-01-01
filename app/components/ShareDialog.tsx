@@ -161,7 +161,9 @@ export const ShareDialog = ({
         {error && (
           <div className="px-6 py-8">
             <div className="space-y-4">
-              <p className="text-sm text-destructive text-center">{error}</p>
+              <p role="alert" className="text-sm text-destructive text-center">
+                {error}
+              </p>
               <Button
                 onClick={async () => {
                   setError("");

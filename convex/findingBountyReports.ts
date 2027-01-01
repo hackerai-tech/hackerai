@@ -1,10 +1,16 @@
 import { v, type Infer } from "convex/values";
 import { internalMutation, mutation, query } from "./lib/serviceFunctions";
 import { internal } from "./_generated/api";
-import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
+import type { MutationCtx } from "./lib/serviceFunctions";
 import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
-import { authorizeFinding } from "./findingAgentRetests";
+import {
+  authorizeFinding,
+  FINDING_FOLLOW_UP_MAX_ID_LENGTH as MAX_ID_LENGTH,
+  findingFollowUpFailure as failure,
+  hasValidFindingFollowUpProvenance,
+  type FindingFollowUpReadCtx as ReadCtx,
+} from "./lib/findingFollowUp";
 import {
   bountyDecisionValidator,
   bountyStoredSecretValidator,
@@ -20,18 +26,10 @@ export const MAX_STORED_BOUNTY_REPORT_BYTES = 900 * 1024;
  * well inside what one transaction may read.
  */
 export const BOUNTY_REPORT_DELETE_BATCH_ROWS = 4;
-const MAX_ID_LENGTH = 128;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 
-type ReadCtx = Pick<QueryCtx, "db">;
 type StoredSecret = Infer<typeof bountyStoredSecretValidator>;
 type Report = Doc<"finding_bounty_reports">;
-
-const failure = <E extends string>(error: E, message: string) => ({
-  success: false as const,
-  error,
-  message,
-});
 
 const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
 
@@ -167,11 +165,7 @@ export const composeForBackend = mutation({
   ),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
-    if (
-      !args.assistantMessageId ||
-      args.assistantMessageId.length > MAX_ID_LENGTH ||
-      (args.triggerRunId?.length ?? 0) > MAX_ID_LENGTH
-    )
+    if (!hasValidFindingFollowUpProvenance(args))
       return failure("not_found", "Report provenance is unavailable.");
     const access = await authorizeFinding(
       ctx,

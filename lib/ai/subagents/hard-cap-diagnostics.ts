@@ -7,6 +7,12 @@
  * persists anything, and swallows every failure.
  */
 
+import type {
+  PtyCloseWaitPhase,
+  PtyRecordDrainCounts,
+  PtyRecordSaveOutcome,
+} from "@/lib/ai/tools/utils/pty-session-manager";
+
 /** Emit this long before the compute cap so the log can export before kill. */
 export const SUBAGENT_HARD_CAP_MARKER_LEAD_MS = 60_000;
 // Compute time can trail wall time across suspended waits. Re-check instead of
@@ -58,6 +64,23 @@ const CLEANUP_STEPS: ReadonlySet<string> = new Set([
   "analytics_flush",
 ]);
 
+// A record, so that a wait added to closeAll cannot be forgotten here.
+const PTY_CLOSE_WAIT_PHASES: ReadonlySet<string> = new Set(
+  Object.keys({
+    pending_creations: true,
+    session_close: true,
+    record_drain: true,
+  } satisfies Record<PtyCloseWaitPhase, true>),
+);
+
+const PTY_RECORD_SAVE_OUTCOMES: ReadonlySet<string> = new Set(
+  Object.keys({
+    acknowledged: true,
+    unacknowledged: true,
+    thrown: true,
+  } satisfies Record<PtyRecordSaveOutcome, true>),
+);
+
 // Closed label sets shared with the subagent memory checkpoints.
 export {
   RUNTIME_STAGES as SUBAGENT_RUNTIME_STAGES,
@@ -72,6 +95,10 @@ export type SubagentHardCapState =
       generationWaitPhase?: SubagentGenerationWaitPhase;
       resultAccepted: boolean;
       cleanupStep?: string;
+      /** Latest wait entered by the cleanup's own closeAll call. */
+      ptyCloseWaitPhase?: PtyCloseWaitPhase;
+      /** Read only when the snapshot reports that call's record drain. */
+      readPtyRecordDrain?: () => PtyRecordDrainCounts;
       activeBudgetFiredAtMs?: number;
       activeBudgetFiredStage?: string;
       activeElapsedMs: number;
@@ -101,6 +128,52 @@ const boundedCount = (value: number) =>
   Number.isFinite(value)
     ? Math.min(10_000, Math.max(0, Math.trunc(value)))
     : null;
+
+const optionalField = <T extends number | string>(
+  name: string,
+  value: T | undefined,
+  bound: (value: T) => number | string | null,
+) => (value === undefined ? {} : { [name]: bound(value) });
+
+/** What the record drain waits for now. A failed read only omits the fields. */
+const recordDrainFields = (read: (() => PtyRecordDrainCounts) | undefined) => {
+  if (!read) return {};
+  try {
+    const counts = read();
+    return {
+      pty_record_checkpoints_pending: boundedCount(counts.pendingCheckpoints),
+      pty_record_prunes_pending: boundedCount(counts.pendingPrunes),
+      ...optionalField("pty_record_saves_open", counts.openSaves, boundedCount),
+      ...optionalField(
+        "pty_record_saves_open_with_queued_checkpoint",
+        counts.openSavesWithQueuedCheckpoint,
+        boundedCount,
+      ),
+      ...optionalField(
+        "pty_record_oldest_open_save_age_ms",
+        counts.oldestOpenSaveAgeMs,
+        boundedMs,
+      ),
+      ...optionalField(
+        "pty_record_drain_elapsed_ms",
+        counts.drainElapsedMs,
+        boundedMs,
+      ),
+      ...optionalField(
+        "pty_record_preceding_save_drain_overlap_ms",
+        counts.precedingSaveDrainOverlapMs,
+        boundedMs,
+      ),
+      ...optionalField(
+        "pty_record_preceding_save_outcome",
+        counts.precedingSaveOutcome,
+        (outcome) => closed(outcome, PTY_RECORD_SAVE_OUTCOMES),
+      ),
+    };
+  } catch {
+    return {};
+  }
+};
 
 /** Run totals and the latest provider call's pending state at sample time. */
 export const subagentGenerationProgress = (
@@ -207,6 +280,13 @@ export function createSubagentHardCapMarker({
       (state.runtimeStage === "generation" || acceptedResultWait) &&
       typeof waitPhase === "string" &&
       GENERATION_WAIT_PHASES.has(waitPhase);
+    // The label outlives its closeAll call, so later steps must not report it.
+    const ptyWaitPhase = state.ptyCloseWaitPhase;
+    const reportPtyWaitPhase =
+      state.lifecyclePhase === "cleanup" &&
+      state.cleanupStep === "pty_sessions" &&
+      typeof ptyWaitPhase === "string" &&
+      PTY_CLOSE_WAIT_PHASES.has(ptyWaitPhase);
     return {
       ...base,
       hard_cap_phase:
@@ -219,6 +299,10 @@ export function createSubagentHardCapMarker({
       runtime_stage: closed(state.runtimeStage, RUNTIME_STAGES),
       ...(reportWaitPhase ? { generation_wait_phase: waitPhase } : {}),
       cleanup_step: closed(state.cleanupStep, CLEANUP_STEPS),
+      ...(reportPtyWaitPhase ? { pty_close_wait_phase: ptyWaitPhase } : {}),
+      ...(reportPtyWaitPhase && ptyWaitPhase === "record_drain"
+        ? recordDrainFields(state.readPtyRecordDrain)
+        : {}),
       active_budget_fired: fired,
       active_budget_fired_stage: closed(
         state.activeBudgetFiredStage,
