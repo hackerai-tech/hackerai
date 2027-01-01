@@ -28,11 +28,8 @@ export function closedBeforeExpiry(
 }
 
 /**
- * The reminder for a `checkout.session.expired` event, or null when the
- * session is not an unpaid new subscription started from /api/subscribe.
- * The app URL is the success URL's origin, so each deployment links back to
- * itself. A session closed early was replaced or withdrawn, not abandoned: it
- * only passes on a promotions decline, which applies to the whole account.
+ * A session expiry can cancel pending verification mail or record a decline.
+ * Sessions closed early only pass on account-wide promotions declines.
  */
 export function checkoutRecoveryRequest(
   session: Stripe.Checkout.Session,

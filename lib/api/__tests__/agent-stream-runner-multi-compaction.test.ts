@@ -4002,6 +4002,156 @@ describe("createAgentStream repeated compaction", () => {
       );
     });
 
+    describe("startup summary skip", () => {
+      const largeText = " ordinary".repeat(MAX_TOKENS_PAID + 10_000);
+      const startupStep = {
+        steps: [],
+        stepNumber: 0,
+        messages: [{ role: "user", content: largeText }],
+      };
+      // Run the actual guards; only the forwarding helper is mocked here.
+      const useRealDurableCheck = () =>
+        mockRunSummarizationStep.mockImplementationOnce(
+          ({ messages, ctxMaxTokens, ...options }) =>
+            jest
+              .requireActual("@/lib/chat/summarization")
+              .checkAndSummarizeIfNeeded({
+                ...options,
+                uiMessages: messages,
+                maxTokensOverride: ctxMaxTokens,
+              }),
+        );
+      const expectNoSkip = (warning: unknown) => {
+        expect(warning).not.toHaveProperty(
+          "context_budget_summary_skip_reason",
+        );
+        expect(warning).not.toHaveProperty("context_budget_summary_skip_input");
+      };
+
+      it("reports a skip on the prepared request when only a checkpoint is left", async () => {
+        useRealDurableCheck();
+        const { stream } = await createRouteAwareStream([
+          uiMessage(
+            "checkpoint",
+            "<context_summary>Prior checkpoint</context_summary>",
+          ),
+        ]);
+
+        await expect(stream.prepareStep(startupStep)).rejects.toThrow(
+          GUARD_MESSAGE,
+        );
+
+        expect(
+          mockRunSummarizationStep.mock.calls[0][0].preparedInputTokens,
+        ).toBeGreaterThan(threshold);
+        expect(budgetWarnings()).toEqual([
+          expect.objectContaining({
+            compaction_attempt_count: 0,
+            context_budget_decision_source: "durable_check",
+            context_budget_summary_skip_reason: "no_messages",
+            context_budget_summary_skip_input: "prepared_request",
+          }),
+        ]);
+      });
+
+      it("reports restored history hiding an oversized projection, only for the check that skipped", async () => {
+        useRealDurableCheck();
+        const { state, stream } = await createRouteAwareStream([
+          uiMessage("initial", "Continue"),
+        ]);
+        state.preSummarizationDroppedMessages = [
+          uiMessage("dropped", "Earlier request"),
+        ];
+
+        await expect(stream.prepareStep(startupStep)).rejects.toThrow(
+          GUARD_MESSAGE,
+        );
+        expect(
+          mockRunSummarizationStep.mock.calls[0][0].preparedInputTokens,
+        ).toBeUndefined();
+        const [skipped] = budgetWarnings();
+        expect(skipped).toMatchObject({
+          compaction_attempt_count: 0,
+          context_budget_decision_source: "durable_check",
+          context_budget_summary_skip_reason: "below_threshold",
+          context_budget_summary_skip_input: "restored_history",
+        });
+        // The decision field reports the projection the check never received.
+        expect(skipped.context_budget_decision_input_tokens).toBeGreaterThan(
+          threshold,
+        );
+
+        // A retried step whose check throws observed no skip of its own.
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        try {
+          mockRunSummarizationStep.mockRejectedValueOnce(
+            new Error("Check unavailable"),
+          );
+          await expect(stream.prepareStep(startupStep)).rejects.toThrow(
+            GUARD_MESSAGE,
+          );
+        } finally {
+          error.mockRestore();
+        }
+
+        // Neither does a retry that attempted a summary and failed.
+        mockRunSummarizationStep.mockResolvedValueOnce({
+          summarizationAttempted: true,
+          needsSummarization: false,
+        });
+        await expect(stream.prepareStep(startupStep)).rejects.toThrow(
+          GUARD_MESSAGE,
+        );
+
+        // A later step makes its own rolling decision.
+        mockCompactModelMessagesInRun.mockResolvedValue(null);
+        await expect(
+          stream.prepareStep({
+            steps: [{ toolResults: [] }],
+            stepNumber: 1,
+            messages: [
+              ...startupStep.messages,
+              { role: "user", content: "Continue" },
+            ],
+          }),
+        ).rejects.toThrow(GUARD_MESSAGE);
+
+        const [, threw, attempted, later] = budgetWarnings();
+        expect(threw).toMatchObject({
+          compaction_attempt_count: 0,
+          context_budget_decision_source: "durable_check",
+        });
+        expectNoSkip(threw);
+        expect(attempted).toMatchObject({
+          compaction_attempt_count: 1,
+          context_budget_decision_source: "durable_check",
+        });
+        expectNoSkip(attempted);
+        expect(later).toMatchObject({
+          context_budget_step_index: 1,
+          context_budget_decision_source: "rolling_check",
+        });
+        expectNoSkip(later);
+      });
+
+      it("propagates cancellation during the check without a budget warning", async () => {
+        const abortController = new AbortController();
+        const { stream } = await createRouteAwareStream(
+          [uiMessage("initial", "Continue")],
+          0,
+          { abortController },
+        );
+        const stopped = new DOMException("Stopped", "AbortError");
+        mockRunSummarizationStep.mockImplementationOnce(async () => {
+          abortController.abort();
+          throw stopped;
+        });
+
+        await expect(stream.prepareStep(startupStep)).rejects.toBe(stopped);
+        expect(budgetWarnings()).toHaveLength(0);
+      });
+    });
+
     it("gates the startup summary on the pruned ordinary send and records one bounded comparison", async () => {
       const startupGateEvents = () =>
         jest
@@ -11632,6 +11782,7 @@ describe("cache-aligned rolling compaction prefix PDF annotation reuse", () => {
 
 describe("prepared rolling compaction", () => {
   const DS = "model-deepseek-v4.1-flash-1214-pro";
+  const TRIGGER_RUN_ID = "run_cm4x7k2p90001v8l3q5w9z6bt";
   const summaryUsage = { inputTokens: 452_000, outputTokens: 900 };
   const toolTurn = (id: string, output: string): ModelMessage[] => [
     {
@@ -11876,7 +12027,7 @@ describe("prepared rolling compaction", () => {
         text: "PREPARED",
         usage: summaryUsage,
       });
-      const run = await setup();
+      const run = await setup({ triggerRunId: TRIGGER_RUN_ID });
       await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
       await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
       expect(mockGetPreparedPromptVariant).toHaveBeenCalledWith("user", "pro");
@@ -11885,8 +12036,10 @@ describe("prepared rolling compaction", () => {
       );
       const [[, runId]] = mockReportPreparedCompactionStart.mock.calls;
       expect(mockReportPreparedCompactionStart.mock.calls).toEqual([
-        ["user", runId, promptVariant],
+        ["user", runId, promptVariant, TRIGGER_RUN_ID],
       ]);
+      expect(runId).toBe(run.state.compactionRunId);
+      expect(runId).not.toBe(TRIGGER_RUN_ID);
       expect(mockExposePreparedPrompt.mock.calls).toEqual([
         ["user", promptVariant, runId],
       ]);
@@ -11918,14 +12071,16 @@ describe("prepared rolling compaction", () => {
         text: "PREPARED",
         usage: summaryUsage,
       });
-      const run = await setup();
+      const run = await setup({ triggerRunId: TRIGGER_RUN_ID });
       await run.step(run.stream, toolTurn("old", OLD_OUTPUT));
       await run.step(run.stream, toolTurn("eligible", "A"), warm(450_000));
       expect(mockGeneratePreparedRollingSummary).toHaveBeenCalledTimes(1);
       expect(
         mockGeneratePreparedRollingSummary.mock.calls[0][0],
       ).not.toHaveProperty("promptVariant");
-      expect(mockReportPreparedCompactionStart).toHaveBeenCalledTimes(1);
+      expect(mockReportPreparedCompactionStart.mock.calls).toEqual([
+        ["user", run.state.compactionRunId, undefined, TRIGGER_RUN_ID],
+      ]);
       expect(mockExposePreparedPrompt).not.toHaveBeenCalled();
       await run.step(run.stream, toolTurn("demand", "B"), warm(490_000));
       await Promise.all(run.background);
@@ -12025,6 +12180,7 @@ describe("prepared rolling compaction", () => {
     expect(mockReportPreparedCompactionStart).toHaveBeenCalledWith(
       "user",
       expect.any(String),
+      undefined,
       undefined,
     );
     expect(run.tracker.recordSummarization).not.toHaveBeenCalled();

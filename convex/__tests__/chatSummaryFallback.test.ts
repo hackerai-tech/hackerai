@@ -1300,6 +1300,105 @@ describe("checkAndInvalidateSummary via deleteLastAssistantMessage", () => {
     });
   });
 
+  it("skips a previous_summaries fallback whose retained_tail.start_message_id is being deleted", async () => {
+    const assistantMsg = makeAssistantMessage({
+      id: "msg-deleted-tail",
+      _creationTime: 2000,
+    });
+    const chatDoc = makeChatDoc();
+    const summaryDoc = makeSummaryDoc({
+      summary_up_to_message_id: "msg-deleted-tail",
+      previous_summaries: [
+        {
+          summary_text: "tainted-fallback",
+          summary_up_to_message_id: "msg-prev-1",
+          retained_tail: makeRetainedTail({
+            start_message_id: "msg-deleted-tail",
+            start_part_index: 1,
+          }),
+        },
+        {
+          summary_text: "clean-fallback",
+          summary_up_to_message_id: "msg-prev-0",
+        },
+      ],
+    });
+
+    const msgById: Record<string, any> = {
+      "msg-deleted-tail": assistantMsg,
+      "msg-prev-1": {
+        _id: "prev-1-doc",
+        id: "msg-prev-1",
+        _creationTime: 1500,
+      },
+      "msg-prev-0": {
+        _id: "prev-0-doc",
+        id: "msg-prev-0",
+        _creationTime: 1000,
+      },
+    };
+
+    mockCtx.db.query.mockImplementation((table: string) => {
+      if (table === "model_history") {
+        return {
+          withIndex: jest.fn().mockReturnValue({
+            unique: jest.fn<any>().mockResolvedValue(null),
+          }),
+        };
+      }
+      if (table === "messages") {
+        return {
+          withIndex: jest.fn((indexName: string, predicate?: any) => {
+            if (indexName === "by_chat_id") {
+              return {
+                order: jest.fn().mockImplementation(() => ({
+                  async *[Symbol.asyncIterator]() {
+                    yield assistantMsg;
+                  },
+                })),
+              };
+            }
+            if (indexName === "by_message_id") {
+              let queriedId = "";
+              predicate?.({
+                eq: (_field: string, val: string) => {
+                  queriedId = val;
+                },
+              });
+              return {
+                first: jest
+                  .fn<any>()
+                  .mockResolvedValue(msgById[queriedId] ?? null),
+              };
+            }
+            throw new Error(`Unexpected messages index ${indexName}`);
+          }),
+        };
+      }
+      if (table === "chats") {
+        return {
+          withIndex: jest.fn().mockReturnValue({
+            first: jest.fn<any>().mockResolvedValue(chatDoc),
+          }),
+        };
+      }
+      throw new Error(`Unexpected table ${table}`);
+    });
+    mockCtx.db.get.mockResolvedValue(summaryDoc);
+
+    const { deleteLastAssistantMessage } = await import("../messages");
+
+    await deleteLastAssistantMessage.handler(mockCtx, { chatId: CHAT_ID });
+
+    expect(mockCtx.db.patch).toHaveBeenCalledWith(SUMMARY_DOC_ID, {
+      summary_text: "clean-fallback",
+      summary_up_to_message_id: "msg-prev-0",
+      summary_up_to_message_creation_time: 1000,
+      retained_tail: undefined,
+      previous_summaries: [],
+    });
+  });
+
   it("should preserve retained tail metadata when promoting a previous summary", async () => {
     const assistantMsg = makeAssistantMessage({ _creationTime: 2000 });
     const chatDoc = makeChatDoc();

@@ -1295,7 +1295,9 @@ const RunStatus = ({
         <p className="mt-2 text-xs text-destructive">{child.failure_reason}</p>
       ) : null}
       {cancelError && (
-        <p className="mt-2 text-xs text-destructive">{cancelError}</p>
+        <p role="alert" className="mt-2 text-xs text-destructive">
+          {cancelError}
+        </p>
       )}
     </div>
   );

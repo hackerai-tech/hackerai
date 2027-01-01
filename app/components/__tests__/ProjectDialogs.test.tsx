@@ -191,6 +191,16 @@ describe("project management dialogs", () => {
     });
   });
 
+  it("says that the notes of a deleted project stay in Settings", () => {
+    render(
+      <ProjectDeleteDialog project={project} open onOpenChange={jest.fn()} />,
+    );
+
+    expect(
+      screen.getByText(/Notes from this project stay in Settings\./),
+    ).toBeInTheDocument();
+  });
+
   it.each([
     ["leaves the deleted project", "project-1", true, null, "/"],
     ["stays in another project", "project-2", true, "project-2", null],

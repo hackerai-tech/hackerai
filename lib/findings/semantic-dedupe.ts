@@ -4,6 +4,7 @@ import { myProvider, resolveAgentTierToProviderKey } from "@/lib/ai/providers";
 import { buildProviderOptions } from "@/lib/api/chat-stream-helpers";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import { createFinding, getFindingDedupeContext } from "@/lib/db/actions";
+import { isConvexOutcomeUnknownError } from "@/lib/db/convex-client";
 import { createFindingDedupeKey } from "./validation";
 import {
   findingComparisonSummary,
@@ -102,6 +103,28 @@ export async function compareFindingDuplicate(
   }
 }
 
+/**
+ * A lost reply does not say whether the finding was saved. Repeating the call
+ * once settles it: the backend returns the finding this tool call already saved.
+ */
+async function saveFinding(args: CreateArgs, abortSignal?: AbortSignal) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      return await createFinding(args);
+    } catch (error) {
+      if (!isConvexOutcomeUnknownError(error)) throw error;
+      abortSignal?.throwIfAborted();
+    }
+  }
+  return {
+    success: false as const,
+    error: "general" as const,
+    retryable: true as const,
+    message:
+      "The save could not be confirmed, so the finding may already exist. Retry the same report once. If the retry says it is a duplicate, it was saved.",
+  };
+}
+
 export async function createFindingWithDedupe(
   args: CreateArgs,
   options: ComparisonOptions = {},
@@ -122,11 +145,14 @@ export async function createFindingWithDedupe(
       options,
     );
     options.abortSignal?.throwIfAborted();
-    const result = await createFinding({
-      ...args,
-      comparisonSnapshot: findingDedupeVersions(context.candidates),
-      ...(duplicateId ? { semanticDuplicateId: duplicateId } : {}),
-    });
+    const result = await saveFinding(
+      {
+        ...args,
+        comparisonSnapshot: findingDedupeVersions(context.candidates),
+        ...(duplicateId ? { semanticDuplicateId: duplicateId } : {}),
+      },
+      options.abortSignal,
+    );
     if (result.success || result.error !== "comparison_stale") return result;
   }
   return {

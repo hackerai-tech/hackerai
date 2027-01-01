@@ -2223,12 +2223,12 @@ export const useChatHandlers = ({
       return;
     }
 
-    // Delete the trailing response chain and clear summaries that may include
-    // that deleted work, so regeneration starts from the original request.
+    // Delete the trailing response chain; Convex invalidates or rolls back
+    // any summary that overlaps the deleted messages while keeping valid
+    // pre-cutoff summaries intact.
     if (chainAssistantIds.length > 0) {
       await deleteLastAssistantMessage({
         chatId,
-        resetSummary: true,
         todos: cleanedTodos,
       });
     }
@@ -2375,7 +2375,6 @@ export const useChatHandlers = ({
       if (chainAssistantIds.length > 0) {
         await deleteLastAssistantMessage({
           chatId,
-          resetSummary: true,
           todos: cleanedTodos,
         });
       }

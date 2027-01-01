@@ -14,6 +14,7 @@ import {
 } from "@/lib/abuse/new-payer-risk";
 import {
   NEW_PAYER_REVIEW_VERSION,
+  newPayerReviewContext,
   newPayerReviewEventLabels,
   reviewNewPayer,
 } from "@/lib/abuse/new-payer-review";
@@ -197,6 +198,12 @@ export const newPayerRiskScoreTask = schemaTask({
         excerpt.truncated ||
         review.promptBudgetReached ||
         messagesIncluded < excerpt.messages.length,
+      // Diagnostic only; every protection still uses the flags above.
+      review_context: newPayerReviewContext({
+        read: excerpt.context,
+        readTruncated: excerpt.truncated,
+        prompt: review.promptContext,
+      }),
     });
     await phLogger.flush();
 

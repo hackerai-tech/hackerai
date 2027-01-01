@@ -1,7 +1,11 @@
 import React from "react";
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { SWRConfig } from "swr";
-import { useFindingReports } from "../useFindingReports";
+import {
+  updateFindingReport,
+  useFindingReports,
+  type ReportSchedule,
+} from "../useFindingReports";
 
 jest.mock("@workos-inc/authkit-nextjs/components", () => ({
   useAuth: () => ({ user: { id: "user-1" } }),
@@ -27,6 +31,33 @@ describe("useFindingReports", () => {
     jest.useRealTimers();
     global.fetch = originalFetch;
     jest.restoreAllMocks();
+  });
+
+  it("sends what an edit started from, so a newer version is not overwritten", async () => {
+    const timing = { type: "interval" as const, minutes: 360 };
+    const opened = {
+      id: "task-1",
+      name: "Recon",
+      timing,
+      prompt: "Check example.com",
+      state: "active",
+      nextAt: null,
+      runs: [],
+    } as unknown as ReportSchedule;
+
+    await updateFindingReport("save", opened, {
+      name: "Recon",
+      timing,
+      prompt: "Check api.example.com",
+    });
+
+    const [, init] = jest.mocked(global.fetch).mock.calls[0];
+    expect(JSON.parse(String(init?.body))).toMatchObject({
+      action: "save",
+      id: "task-1",
+      base: { name: "Recon", timing, prompt: "Check example.com" },
+      prompt: "Check api.example.com",
+    });
   });
 
   it("fetches /api/schedules for an authenticated user by default and suppresses requests when enabled is false", async () => {

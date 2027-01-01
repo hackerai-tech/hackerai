@@ -252,6 +252,47 @@ describe("new payer risk task review receipt", () => {
     });
   });
 
+  it.each([
+    ["assistant_only", "assistant_only"],
+    // A deployment that predates the field.
+    [undefined, "unknown"],
+  ])(
+    "reports a truncated read's context %s as %s without relaxing any hold",
+    async (context, expected) => {
+      convex.query
+        .mockResolvedValueOnce({
+          usedBeforePaying: false,
+          firstDayCostDollars: 30,
+          firstDayChats: 2,
+          truncated: false,
+        })
+        .mockResolvedValueOnce({
+          messages: [
+            { role: "user", text: MESSAGE },
+            { role: "assistant", text: "Synthetic assistant reply." },
+          ],
+          truncated: true,
+          ...(context ? { context } : {}),
+        });
+      await task.run(payload, options());
+      const event = jest
+        .mocked(phLogger.event)
+        .mock.calls.find(([name]) => name === "new_payer_ai_reviewed")?.[1];
+      expect(event).toMatchObject({
+        review_context: expected,
+        messages_truncated: true,
+        review_shadow_disposition: "manual_review",
+      });
+      // Whole user text still reads as partial everywhere that acts.
+      expect(classifyNewPayerConfirmation).not.toHaveBeenCalled();
+      expect(called()).toEqual(["newPayerReviews:record"]);
+      expect(convex.mutation.mock.calls[0][1]).toMatchObject({
+        coverage: "partial",
+      });
+      expect(convex.mutation.mock.calls[0][1]).not.toHaveProperty("context");
+    },
+  );
+
   it.each(["test", "replay", "wrong environment"])(
     "does not request archives on %s",
     async (reason) => {
@@ -647,7 +688,7 @@ describe("new payer risk task automatic explanation", () => {
       },
       {
         idempotencyKey: {
-          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v9",
+          key: "new-payer-explain:in_synthetic1:new-payer-review-explain-v10",
           options: { scope: "global" },
         },
       },

@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { Doc } from "@/convex/_generated/dataModel";
+import { markSidebarTaskVisited } from "@/lib/utils/client-storage";
 import {
   type SidebarChatDragData,
   type SidebarChatDropData,
@@ -96,6 +97,44 @@ describe("SidebarProjectItem", () => {
     );
 
     expect(screen.getByText(name)).toHaveAttribute("dir", "auto");
+  });
+
+  it("shows a dot while closed until the finished task inside is opened", () => {
+    window.localStorage.clear();
+    markSidebarTaskVisited("read", 300);
+    markSidebarTaskVisited("finished", 100);
+    const props = {
+      project,
+      recentTasks: [
+        { id: "read", last_run_finished_at: 200 },
+        { id: "finished", last_run_finished_at: 200 },
+      ],
+      onOpenChange: jest.fn(),
+      onNewThread: jest.fn(),
+      onDropChat: jest.fn<() => Promise<void>>().mockResolvedValue(undefined),
+    };
+    const { rerender } = render(<SidebarProjectItem {...props} open={false} />);
+    expect(screen.getByTestId("project-unread-indicator")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", {
+        name: "Expand project Acme, with unread result",
+      }),
+    ).toBeInTheDocument();
+
+    // Once open, the task row carries the dot.
+    rerender(<SidebarProjectItem {...props} open />);
+    expect(
+      screen.queryByTestId("project-unread-indicator"),
+    ).not.toBeInTheDocument();
+
+    rerender(<SidebarProjectItem {...props} open={false} />);
+    act(() => markSidebarTaskVisited("finished", 300));
+    expect(
+      screen.queryByTestId("project-unread-indicator"),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Expand project Acme" }),
+    ).toBeInTheDocument();
   });
 
   it("unmounts the thread list when collapsed so pagination resets", () => {

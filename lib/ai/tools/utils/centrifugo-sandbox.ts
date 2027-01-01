@@ -88,6 +88,7 @@ import {
   type FileListResultMessage,
 } from "@/lib/centrifugo/types";
 import { presenceHasConnectionId } from "@/lib/centrifugo/presence";
+import { CentrifugoServerApiError } from "@/lib/centrifugo/server-api";
 import {
   estimateRelayPayloadBytes,
   recordRelayReceivedBytes,
@@ -126,6 +127,8 @@ import {
 import {
   LocalCommandRelayUnsubscribedError,
   LocalCommandDispatchError,
+  type LocalFileDispatchWait,
+  type LocalFilePublishUncertainty,
   LocalFileRequestError,
   NativePathResolutionError,
   type NativePathResolutionFailure,
@@ -1499,6 +1502,10 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       let requestDispatchStarted = false;
       let requestPublicationStarted = false;
       let uncertainReadiness = false;
+      // Observation only, read if the deadline expires on a published change.
+      let dispatchWait: LocalFileDispatchWait = "dispatch_pending";
+      let publishUncertainty: LocalFilePublishUncertainty | undefined;
+      let publishHttpStatus: number | undefined;
       let receivedPayloadBytesEstimate = 0;
       let unmatchedPayloadBytesEstimate = 0;
       let trafficMetricRecorded = false;
@@ -1549,6 +1556,12 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         if (probe) probe.frozen = true;
         error.changeUnconfirmed =
           requestPublicationStarted && FILE_CHANGE_REQUESTS.has(input.type);
+        // Only the request deadline fails with "timeout".
+        if (error.changeUnconfirmed && error.failure === "timeout") {
+          error.dispatchWait = dispatchWait;
+          error.publishUncertainty = publishUncertainty;
+          error.publishHttpStatus = publishHttpStatus;
+        }
         cleanup();
         reject(error);
       };
@@ -1732,6 +1745,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
             }
             // The isolated branch has observed readiness. The shared branch
             // has completed its publish call and does not wait for readiness.
+            dispatchWait = isolated
+              ? "result_after_ready"
+              : "result_after_shared_publish";
             noteFileProbe(probe, {
               phase: "response_wait",
               responseWaitTransport: isolated
@@ -1750,6 +1766,25 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               // reply channel and deadline; never replay a write or append.
               uncertainReadiness =
                 error instanceof RelayOperationReadinessTimeout;
+              // A readiness timeout already has its own failure kind.
+              if (!uncertainReadiness) {
+                dispatchWait = "publish_unacknowledged";
+                if (error instanceof CentrifugoServerApiError) {
+                  try {
+                    publishUncertainty = error.uncertainStage;
+                    if (publishUncertainty === "http_5xx") {
+                      const status: unknown = Object.getOwnPropertyDescriptor(
+                        error,
+                        "status",
+                      )?.value;
+                      if (typeof status === "number")
+                        publishHttpStatus = status;
+                    }
+                  } catch {
+                    // Optional diagnostics must not interrupt the original wait.
+                  }
+                } else publishUncertainty = "non_server_api";
+              }
               return;
             }
             fail(
@@ -1876,6 +1911,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               publicationStarted: commandPublicationStarted,
               publishCompleted: Boolean(tPublished),
               firstMessageObserved: Boolean(tFirstMessage),
+              publishUncertainty: diagnostics.publishUncertainty(),
               ...(clientError && { clientError }),
             });
           fail(rejection);
@@ -2847,6 +2883,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
                     err instanceof RelayOperationReadinessTimeout
                       ? "operation_ready_timeout"
                       : "publish_timeout",
+                    err,
                   );
                   if (cancelRequested || opts?.signal?.aborted) publishCancel();
                   return;

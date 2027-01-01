@@ -226,13 +226,22 @@ const emptyChatsPage = () => ({
 async function getMessageCreationTimeById(
   ctx: MutationCtx,
   messageId: string,
+  expectedChatId?: string,
 ): Promise<number | null> {
   const message = await ctx.db
     .query("messages")
     .withIndex("by_message_id", (q) => q.eq("id", messageId))
     .first();
 
-  return message?._creationTime ?? null;
+  if (!message) return null;
+  if (
+    expectedChatId !== undefined &&
+    typeof message.chat_id === "string" &&
+    message.chat_id !== expectedChatId
+  ) {
+    return null;
+  }
+  return message._creationTime;
 }
 
 const SUBAGENT_SETTLE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
@@ -3009,6 +3018,41 @@ export const deleteAllChatsForUser = mutation({
   },
 });
 
+async function isSameCutoffRetainedTailAdvance(
+  ctx: MutationCtx,
+  chatId: string,
+  summaryUpToMessageId: string,
+  cutoffCreationTime: number,
+  previousTail: RetainedTailDoc | undefined,
+  incomingTail: RetainedTailDoc | undefined,
+): Promise<boolean> {
+  if (!previousTail || previousTail.start_message_id !== summaryUpToMessageId) {
+    return false;
+  }
+
+  if (!incomingTail) {
+    return true;
+  }
+
+  if (incomingTail.start_message_id === summaryUpToMessageId) {
+    return (
+      Number.isFinite(incomingTail.start_part_index) &&
+      Number.isFinite(previousTail.start_part_index) &&
+      incomingTail.start_part_index > previousTail.start_part_index
+    );
+  }
+
+  const incomingTailCreationTime = await getMessageCreationTimeById(
+    ctx,
+    incomingTail.start_message_id,
+    chatId,
+  );
+  return (
+    incomingTailCreationTime !== null &&
+    incomingTailCreationTime >= cutoffCreationTime
+  );
+}
+
 /**
  * Save conversation summary for a chat (backend only, agent mode)
  * Optimized: stores summary in separate table and references ID in chat
@@ -3115,13 +3159,25 @@ export const saveLatestSummary = mutation({
               oldSummary.summary_up_to_message_id,
             ));
 
+          const isSameCutoffMessage =
+            previousSummaryCutoffCreationTime !== null &&
+            incomingCutoffCreationTime === previousSummaryCutoffCreationTime &&
+            args.summaryUpToMessageId === oldSummary.summary_up_to_message_id;
+          const isSameCutoffAdvance =
+            isSameCutoffMessage &&
+            (await isSameCutoffRetainedTailAdvance(
+              ctx,
+              args.chatId,
+              args.summaryUpToMessageId,
+              incomingCutoffCreationTime,
+              oldSummary.retained_tail,
+              args.metadata?.retainedTail,
+            ));
+
           const isStaleSummary =
             previousSummaryCutoffCreationTime !== null &&
             (incomingCutoffCreationTime < previousSummaryCutoffCreationTime ||
-              (incomingCutoffCreationTime ===
-                previousSummaryCutoffCreationTime &&
-                args.summaryUpToMessageId ===
-                  oldSummary.summary_up_to_message_id));
+              (isSameCutoffMessage && !isSameCutoffAdvance));
 
           if (isStaleSummary) {
             convexLogger.info("chat_summary_stale_save_skipped", {
@@ -3284,7 +3340,10 @@ export const attachLatestSummaryTranscript = mutation({
     const summary = await ctx.db.get(chat.latest_summary_id);
     if (
       !summary ||
-      summary.summary_up_to_message_id !== args.summaryUpToMessageId
+      summary.summary_up_to_message_id !== args.summaryUpToMessageId ||
+      summary.transcript_path !== undefined ||
+      summary.summary_text.length === 0 ||
+      !args.summaryText.startsWith(summary.summary_text)
     ) {
       return false;
     }

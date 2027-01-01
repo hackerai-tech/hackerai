@@ -9,6 +9,7 @@ import type { AnySandbox } from "@/types";
 import {
   checkpointCommandContext,
   checkpointCloudErrorContext,
+  checkpointLocalFileTimeoutContext,
   checkpointNativeFilesystemErrorContext,
   PersistenceError,
   persistenceCommandError,
@@ -17,6 +18,7 @@ import {
   LocalFileRequestError,
   NativePathResolutionError,
 } from "../local-sandbox-errors";
+import { IncompleteFileWriteError } from "../incomplete-file-write";
 
 it.each(["Mkdir", "Open", "Write", "Flush"])(
   "projects the fixed %s primitive without native private text",
@@ -675,6 +677,296 @@ describe("unconfirmed terminal checkpoint diagnostics", () => {
       expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE_");
     },
   );
+
+  /** The adapter sets changeUnconfirmed once a change's publication starts. */
+  const localFileError = (
+    failure: LocalFileRequestError["failure"],
+    changeUnconfirmed: unknown,
+  ) =>
+    Object.assign(new LocalFileRequestError(failure, "PRIVATE timed out"), {
+      changeUnconfirmed,
+    });
+
+  it.each([
+    ["timeout", false, "request_before_publication"],
+    ["timeout", true, "request_publication_started"],
+    ["readiness_timeout", false, "readiness_before_publication"],
+    ["readiness_timeout", true, "readiness_publication_started"],
+  ] as const)(
+    "separates a local %s with publication started=%s on the existing warning",
+    async (failure, started, phase) => {
+      const { store, write } = failingStore(
+        localFileError(failure, started),
+        true,
+      );
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(session.recordPersistenceFailed).toBe(true);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledWith(
+        "terminal_record_checkpoint_unconfirmed",
+        expect.objectContaining({
+          reason: "save_unacknowledged",
+          failure_category: "timeout",
+          checkpoint_failure_origin: "local_file_request",
+          checkpoint_backend: "local",
+          checkpoint_transport: "native_file",
+          local_file_timeout_phase_v1: phase,
+        }),
+      );
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    },
+  );
+
+  it.each([
+    ["cloud backend", localFileError("timeout", true), false],
+    ["other local failure", localFileError("dispatch_error", true), true],
+    ["malformed marker", localFileError("timeout", "PRIVATE_MARKER"), true],
+    [
+      "untyped lookalike",
+      Object.assign(new Error("PRIVATE timed out"), {
+        failure: "timeout",
+        changeUnconfirmed: true,
+      }),
+      true,
+    ],
+    [
+      "chunked write",
+      new IncompleteFileWriteError(0, 2, "write", {
+        cause: localFileError("timeout", true),
+      }),
+      true,
+    ],
+  ])("omits the local timeout phase for a %s", async (_case, error, local) => {
+    const { store, write } = failingStore(error, local);
+    const { manager, session } = await fixture(store.save, undefined, store);
+    await manager.checkpoint(session);
+    expect(session.recordPersistenceFailed).toBe(true);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls[0][1]).toHaveProperty("failure_category");
+    expect(info.mock.calls[0][1]).not.toHaveProperty(
+      "local_file_timeout_phase_v1",
+    );
+    expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+  });
+
+  it("omits an inapplicable or unreadable final wait but keeps the timeout phase", async () => {
+    const withWait = (
+      failure: LocalFileRequestError["failure"],
+      started: boolean,
+      dispatchWait: unknown,
+    ) => Object.assign(localFileError(failure, started), { dispatchWait });
+    const getter = jest.fn(() => "result_after_ready");
+    const accessor = Object.defineProperty(
+      localFileError("timeout", true),
+      "dispatchWait",
+      { get: getter },
+    );
+    const throwing = new Proxy(localFileError("timeout", true), {
+      getOwnPropertyDescriptor(target, property) {
+        if (property === "dispatchWait") throw new Error("PRIVATE_TRAP");
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    for (const [error, phase] of [
+      [
+        withWait("timeout", true, "PRIVATE_WAIT"),
+        "request_publication_started",
+      ],
+      [accessor, "request_publication_started"],
+      [throwing, "request_publication_started"],
+      [
+        withWait("timeout", false, "result_after_ready"),
+        "request_before_publication",
+      ],
+      [
+        withWait("readiness_timeout", true, "result_after_ready"),
+        "readiness_publication_started",
+      ],
+      [withWait("dispatch_error", true, "result_after_ready"), undefined],
+    ] as const) {
+      info.mockClear();
+      const { store } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(info).toHaveBeenCalledTimes(1);
+      const fields = info.mock.calls[0][1];
+      expect(fields?.local_file_timeout_phase_v1).toBe(phase);
+      expect(fields).not.toHaveProperty("local_file_timeout_wait_v1");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it("omits an inapplicable or unreadable publish uncertainty but keeps the wait", async () => {
+    const unacknowledged = (
+      publishUncertainty?: unknown,
+      dispatchWait = "publish_unacknowledged",
+    ) =>
+      Object.assign(localFileError("timeout", true), {
+        dispatchWait,
+        ...(publishUncertainty === undefined ? {} : { publishUncertainty }),
+      });
+    const getter = jest.fn(() => "http_5xx");
+    const accessor = Object.defineProperty(
+      unacknowledged(),
+      "publishUncertainty",
+      { get: getter },
+    );
+    const throwing = new Proxy(unacknowledged("http_5xx"), {
+      getOwnPropertyDescriptor(target, property) {
+        if (property === "publishUncertainty") throw new Error("PRIVATE_TRAP");
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    for (const [error, wait] of [
+      [unacknowledged(), "publish_unacknowledged"],
+      [unacknowledged("PRIVATE_STAGE"), "publish_unacknowledged"],
+      [accessor, "publish_unacknowledged"],
+      [throwing, "publish_unacknowledged"],
+      [unacknowledged("http_5xx", "result_after_ready"), "result_after_ready"],
+    ] as const) {
+      info.mockClear();
+      const { store } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(info).toHaveBeenCalledTimes(1);
+      const fields = info.mock.calls[0][1];
+      expect(fields).toMatchObject({
+        local_file_timeout_phase_v1: "request_publication_started",
+        local_file_timeout_wait_v1: wait,
+      });
+      expect(fields).not.toHaveProperty("local_file_publish_uncertainty_v1");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  const publishFailure = (fields: Record<string, unknown> = {}) =>
+    Object.assign(localFileError("timeout", true), {
+      dispatchWait: "publish_unacknowledged",
+      publishUncertainty: "http_5xx",
+      ...fields,
+    });
+
+  it("omits a missing, malformed or unreadable publish status but keeps the other fields", async () => {
+    const getter = jest.fn(() => 503);
+    const accessor = Object.defineProperty(
+      publishFailure(),
+      "publishHttpStatus",
+      { get: getter },
+    );
+    const throwing = new Proxy(publishFailure({ publishHttpStatus: 503 }), {
+      getOwnPropertyDescriptor(target, property) {
+        if (property === "publishHttpStatus") throw new Error("PRIVATE_TRAP");
+        return Reflect.getOwnPropertyDescriptor(target, property);
+      },
+    });
+    for (const error of [
+      publishFailure(),
+      ...[499, 600, 503.5, NaN, "503", "PRIVATE_STATUS"].map(
+        (publishHttpStatus) => publishFailure({ publishHttpStatus }),
+      ),
+      accessor,
+      throwing,
+    ]) {
+      info.mockClear();
+      const { store, write } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(write).toHaveBeenCalledTimes(1);
+      expect(info).toHaveBeenCalledTimes(1);
+      const fields = info.mock.calls[0][1];
+      expect(fields).toMatchObject({
+        local_file_timeout_wait_v1: "publish_unacknowledged",
+        local_file_publish_uncertainty_v1: "http_5xx",
+        checkpoint_record_size_band_v1: "up_to_8_kib",
+      });
+      expect(fields).not.toHaveProperty("local_file_publish_http_status_v1");
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another uncertainty", { publishUncertainty: "response_timeout" }],
+    ["an unknown uncertainty", { publishUncertainty: "PRIVATE_STAGE" }],
+    ["another wait", { dispatchWait: "result_after_ready" }],
+    ["an unpublished change", { changeUnconfirmed: false }],
+  ])(
+    "omits the publish status and size band for %s",
+    (_case, fields: Record<string, unknown>) => {
+      const context = checkpointLocalFileTimeoutContext(
+        publishFailure({ publishHttpStatus: 503, ...fields }),
+        1,
+      );
+      expect(context).toHaveProperty("local_file_timeout_phase_v1");
+      expect(context).not.toHaveProperty("local_file_publish_http_status_v1");
+      expect(context).not.toHaveProperty("checkpoint_record_size_band_v1");
+    },
+  );
+
+  it.each([
+    [1, "up_to_8_kib"],
+    [8 * 1024, "up_to_8_kib"],
+    [8 * 1024 + 1, "over_8_to_32_kib"],
+    [32 * 1024, "over_8_to_32_kib"],
+    [32 * 1024 + 1, "over_32_to_128_kib"],
+    [128 * 1024, "over_32_to_128_kib"],
+    [128 * 1024 + 1, "over_128_kib"],
+    [undefined, undefined],
+    [0, undefined],
+    [-1, undefined],
+    [1.5, undefined],
+    [NaN, undefined],
+    [Infinity, undefined],
+  ])("reports %s record bytes only as the size band %s", (bytes, band) => {
+    // Exact fields: the byte count itself must never be reported.
+    expect(
+      checkpointLocalFileTimeoutContext(
+        publishFailure({ publishHttpStatus: 599 }),
+        bytes,
+      ),
+    ).toStrictEqual({
+      local_file_timeout_phase_v1: "request_publication_started",
+      local_file_timeout_wait_v1: "publish_unacknowledged",
+      local_file_publish_uncertainty_v1: "http_5xx",
+      local_file_publish_http_status_v1: 599,
+      ...(band && { checkpoint_record_size_band_v1: band }),
+    });
+  });
+
+  it("keeps the existing timeout fields when the publication marker is unreadable", async () => {
+    const getter = jest.fn(() => true);
+    const accessor = Object.defineProperty(
+      new LocalFileRequestError("timeout", "PRIVATE_TIMEOUT"),
+      "changeUnconfirmed",
+      { get: getter },
+    );
+    const throwing = new Proxy(localFileError("timeout", true), {
+      getOwnPropertyDescriptor() {
+        throw new Error("PRIVATE_TRAP");
+      },
+    });
+    for (const error of [accessor, throwing]) {
+      info.mockClear();
+      const { store } = failingStore(error, true);
+      const { manager, session } = await fixture(store.save, undefined, store);
+      await manager.checkpoint(session);
+      expect(info).toHaveBeenCalledTimes(1);
+      expect(info.mock.calls[0][1]).toMatchObject({
+        failure_category: "timeout",
+        checkpoint_failure_origin: "local_file_request",
+      });
+      expect(info.mock.calls[0][1]).not.toHaveProperty(
+        "local_file_timeout_phase_v1",
+      );
+      expect(JSON.stringify(info.mock.calls)).not.toContain("PRIVATE");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
 
   it("omits private or inapplicable phases without invoking diagnostic getters", () => {
     const error = new PersistenceError(

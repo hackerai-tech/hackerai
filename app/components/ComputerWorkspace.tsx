@@ -296,7 +296,7 @@ export function ComputerWorkspace({
   const [expanded, setExpanded] = useState(false);
   const overlay = useComputerSidebarOverlay();
   const phone = useMediaQuery(PHONE_QUERY);
-  const fullscreen = expanded && !overlay;
+  const fullscreen = open && expanded && !overlay;
   const frame = useRef<HTMLDivElement>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
   const tabMenuAnchor = useRef<HTMLElement | null>(null);
@@ -677,7 +677,7 @@ export function ComputerWorkspace({
   }, [active, open, prefix, overlay, phonePreview]);
 
   useEffect(() => {
-    if (!open || !fullscreen) return;
+    if (!fullscreen) return;
     const previous =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -686,7 +686,7 @@ export function ComputerWorkspace({
     return () => {
       if (previous?.isConnected) previous.focus();
     };
-  }, [open, fullscreen]);
+  }, [fullscreen]);
 
   useEffect(() => {
     const strip = tabStrip.current;

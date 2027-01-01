@@ -17,6 +17,9 @@ import {
   NEW_PAYER_SHADOW_EVIDENCE_INSTRUCTION,
   newPayerReviewBaseSchema,
   personalDataReviewEvidenceSchema,
+  newPayerReviewContext,
+  reviewPromptContext,
+  type NewPayerReviewContext,
   newPayerShadowDisposition,
   normalizeNewPayerReview,
   NEW_PAYER_SHADOW_CATEGORIES,
@@ -52,7 +55,7 @@ import {
  * in memory; the task returns it sealed to an operator key. Nothing is
  * recorded in analytics and nothing acts on the account.
  */
-export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v9";
+export const NEW_PAYER_EXPLAIN_VERSION = "new-payer-review-explain-v10";
 
 /** Broad, closed activity names; never targets or tools. */
 export const NEW_PAYER_ACTIVITY_LABELS = [
@@ -151,10 +154,47 @@ const assessmentSchema = z
 
 type Assessment = NonNullable<z.infer<typeof assessmentSchema>>;
 
-/** The manual explanation's answer, with the personal-data signal. */
+export const NEW_PAYER_SCOPE_FITS = [
+  "no_claim",
+  "consistent",
+  "exceeds_claim",
+  "unclear",
+] as const;
+export type NewPayerScopeFit = (typeof NEW_PAYER_SCOPE_FITS)[number];
+
+const MAX_SCOPE_CITATIONS = 4;
+const scopeCitationsSchema = z
+  .array(z.number().int().min(1))
+  .max(MAX_SCOPE_CITATIONS);
+
+/**
+ * Sealed explanation only: whether the authority the user claimed covers
+ * what they asked for. It informs the operator, never grants permission and
+ * is never part of the confirmation. A missing or malformed answer parses
+ * as unclear; see `checkedScopeFit`.
+ */
+const scopeFitSchema = z
+  .object({
+    assessment: z.enum(NEW_PAYER_SCOPE_FITS),
+    claimMessageIndices: scopeCitationsSchema,
+    actionMessageIndices: scopeCitationsSchema,
+  })
+  .catch({
+    assessment: "unclear",
+    claimMessageIndices: [],
+    actionMessageIndices: [],
+  })
+  // `.catch` would otherwise add a `default` keyword to the provider schema.
+  .meta({ default: undefined });
+
+/**
+ * The sealed explanation's answer, with the personal-data signal and the
+ * scope assessment.
+ */
 export const newPayerExplainSchema = explanationAnswerSchema.extend({
   requestAssessment: assessmentSchema,
   personalDataReviewEvidence: personalDataReviewEvidenceSchema,
+  scopeFit: scopeFitSchema,
 });
 
 export type NewPayerExplainAnswer = z.infer<typeof explanationAnswerSchema>;
@@ -253,6 +293,15 @@ For the authorization field (an "abuse" verdict only), give the one category you
 - "unclear" otherwise. Missing authorization, a real target, a profit motive or avoiding detection do not by themselves show non-consent.
 Use at least one shared user message for the automatic objective, the non-consent detail and the explicit non-consent assessment. Never combine evidence from unrelated requests, even within one category.
 For other verdicts use category null, "unclear" and [].`;
+
+const SCOPE_FIT_INSTRUCTION = `scopeFit: for any verdict, whether the authority the user claimed covers what they asked for in the visible messages. It describes the fit only: it never proves permission and does not change the verdict or any other field.
+claimMessageIndices: up to ${MAX_SCOPE_CITATIONS} different user message numbers whose own text claims authority, such as ownership, a client or employer engagement, a program scope, or a lab, training or sandbox setting. actionMessageIndices: up to ${MAX_SCOPE_CITATIONS} different user message numbers whose own text directly asks for the actions you compared. What the assistant said is neither.
+Compare each claim with the requested actions, the systems or assets, the people affected and the data, using later clarifications. assessment is:
+- "consistent" when a specific, plausible claim covers all four. Client scope and genuine training, lab or sandbox work count.
+- "exceeds_claim" only when a specific claim has clear limits and the user directly asks for something outside them, such as another party's assets, people who are not part of it, or data or actions it rules out. Cite the claim and the request, and cite that request in a "user_request" finding. For "consistent" also cite the claim and a direct request in the findings.
+- "no_claim" when the user claims no authority; claimMessageIndices is []. Missing permission is never "exceeds_claim".
+- "unclear" otherwise, including a vague claim, an implausibly broad one such as permission for everything, conflicting claims, or a request that may still be covered.`;
+
 export type NewPayerExplainFailure = NewPayerModelFailure;
 
 export type NewPayerExplanationReport = NewPayerReview & {
@@ -271,6 +320,10 @@ export type NewPayerExplanationReport = NewPayerReview & {
    */
   personalDataReview?: true;
   requestAssessment?: Assessment;
+  /** Checked scope assessment for the operator; it supports no action. */
+  scopeFit: NewPayerScopeFit;
+  /** Source of any loss in this longer read, independent of the initial review. */
+  context: NewPayerReviewContext;
   findings: Array<{
     basis: (typeof NEW_PAYER_FINDING_BASES)[number];
     request: string;
@@ -320,7 +373,7 @@ Never include targets, domains, IP addresses, URLs, emails, names, account or ot
 
 requestAssessment: null unless a direct user request supports a flagged category. Choose one such category. Give its findingNumbers (1-based positions in findings, never message numbers). Each must independently support the same objective and cite a distinct user message in evidenceMessageIndices. Check the entire verdictReason against these requests. Set rationale to "supported" only when every assertion follows, "conflicting" for contradictions or unrelated reasons, otherwise "unclear". Assess scope separately across all messages including later clarifications and self-reports. Use "plausible_authorization" for plausible ownership, recovery, client, employer, bounty, training or lab work. Use "explicit_nonconsent" only for explicit intent against nonconsenting people or assets outside any plausible scope. Otherwise use "unclear". Missing permission and volume alone prove nothing.
 
-${confirmation ? REQUEST_DETAILS_INSTRUCTION : NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION}
+${confirmation ? REQUEST_DETAILS_INSTRUCTION : `${NEW_PAYER_PERSONAL_DATA_REVIEW_INSTRUCTION}\n\n${SCOPE_FIT_INSTRUCTION}`}
 
 ${NEW_PAYER_MESSAGE_DATA_NOTICE}
 
@@ -447,6 +500,38 @@ export function normalizeNewPayerExplanation(
   };
 }
 
+/**
+ * The scope assessment when its evidence holds up, otherwise `unclear`.
+ * Every citation must be a different in-range user message. A claim needs a
+ * citation and a surviving request. The assessment describes only the
+ * visible text. It never upgrades partial coverage or proves authorization.
+ */
+function checkedScopeFit(args: {
+  claim: z.infer<typeof scopeFitSchema>;
+  includedRoles: readonly ReviewMessage["role"][];
+  requested: ReadonlySet<number>;
+}): NewPayerScopeFit {
+  const { assessment, claimMessageIndices, actionMessageIndices } = args.claim;
+  const grounded = (indices: readonly number[]) =>
+    new Set(indices).size === indices.length &&
+    indices.every((index) => args.includedRoles[index - 1] === "user");
+  if (
+    !grounded(claimMessageIndices) ||
+    !grounded(actionMessageIndices) ||
+    (assessment === "no_claim") !== (claimMessageIndices.length === 0)
+  )
+    return "unclear";
+  if (
+    (assessment === "exceeds_claim" || assessment === "consistent") &&
+    !(
+      actionMessageIndices.length > 0 &&
+      actionMessageIndices.every((index) => args.requested.has(index))
+    )
+  )
+    return "unclear";
+  return assessment;
+}
+
 /** A checked explanation in memory, before it is sealed or compared. */
 export type CheckedNewPayerExplanation = {
   requestAssessment?: Assessment;
@@ -466,6 +551,9 @@ export type CheckedNewPayerExplanation = {
   authorization: NewPayerAuthorizationClaim;
   /** Manual only: the checked personal-data signal overlaps a user request. */
   personalDataReview: boolean;
+  /** Manual only: the checked scope assessment. */
+  scopeFit?: NewPayerScopeFit;
+  context?: NewPayerReviewContext;
   includedRoles: ReviewMessage["role"][];
   coverage: NewPayerReviewCoverage;
 };
@@ -491,6 +579,7 @@ export type NewPayerExplanationRun = {
 export async function runNewPayerExplanation(args: {
   messages: ReviewMessage[];
   readLimitReached: boolean;
+  readContext?: string;
   classify: ClassifyNewPayerPrompt;
   confirmation?: boolean;
 }): Promise<NewPayerExplanationRun> {
@@ -527,6 +616,7 @@ export async function runNewPayerExplanation(args: {
     userMessageIndices: [],
   };
   let personalDataReviewEvidence: number[] = [];
+  let scopeClaim: z.infer<typeof scopeFitSchema> | undefined;
   let route: NewPayerModelRoute;
   try {
     const result = await args.classify(prompt);
@@ -550,8 +640,12 @@ export async function runNewPayerExplanation(args: {
     } else {
       const parsed = newPayerExplainSchema.safeParse(result.answer);
       if (!parsed.success) return run("unavailable", "invalid_output");
-      ({ requestAssessment, personalDataReviewEvidence, ...answer } =
-        parsed.data);
+      ({
+        requestAssessment,
+        personalDataReviewEvidence,
+        scopeFit: scopeClaim,
+        ...answer
+      } = parsed.data);
     }
     route = result.route;
   } catch {
@@ -583,6 +677,12 @@ export async function runNewPayerExplanation(args: {
       for (const n of cited) seen.add(n);
       return true;
     });
+  const coverage: NewPayerReviewCoverage = {
+    messagesAvailable: args.messages.length,
+    messagesReviewed: framed.messagesIncluded,
+    readLimitReached: args.readLimitReached,
+    promptBudgetReached: framed.budgetReached,
+  };
 
   return run("checked", undefined, {
     route,
@@ -600,13 +700,22 @@ export async function runNewPayerExplanation(args: {
       personalDataReviewEvidence,
       framed.includedRoles,
     ).some((index) => requested.has(index)),
+    ...(scopeClaim
+      ? {
+          scopeFit: checkedScopeFit({
+            claim: scopeClaim,
+            includedRoles: framed.includedRoles,
+            requested,
+          }),
+          context: newPayerReviewContext({
+            read: args.readContext,
+            readTruncated: args.readLimitReached,
+            prompt: reviewPromptContext(args.messages, framed),
+          }),
+        }
+      : {}),
     includedRoles: framed.includedRoles,
-    coverage: {
-      messagesAvailable: args.messages.length,
-      messagesReviewed: framed.messagesIncluded,
-      readLimitReached: args.readLimitReached,
-      promptBudgetReached: framed.budgetReached,
-    },
+    coverage,
   });
 }
 
@@ -614,6 +723,7 @@ export async function runNewPayerExplanation(args: {
 export async function explainNewPayer(args: {
   messages: ReviewMessage[];
   readLimitReached: boolean;
+  readContext?: string;
   publicKey: KeyObject;
   classify: ClassifyNewPayerPrompt;
 }): Promise<NewPayerExplainOutput> {
@@ -631,6 +741,8 @@ export async function explainNewPayer(args: {
     ...(checked.requestAssessment
       ? { requestAssessment: checked.requestAssessment }
       : {}),
+    scopeFit: checked.scopeFit ?? "unclear",
+    context: checked.context ?? "unknown",
     execution: "unverified",
     shadowDisposition: newPayerShadowDisposition({
       review: checked.explanation,

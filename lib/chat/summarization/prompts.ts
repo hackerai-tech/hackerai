@@ -122,9 +122,11 @@ export const ASK_SUMMARIZATION_PROMPT =
 
 export const AGENT_RESUME_PREAMBLE =
   "A previous security agent session produced the following assessment summary. " +
-  "Continue the assessment from where it left off. Do NOT repeat completed work " +
-  "or re-attempt failed approaches unless you have a specific new technique. " +
-  "Prioritize the Next Steps section. Respect all User Directives.\n\n";
+  "The user's newest message comes first: if it asks for something else, or stops " +
+  "or narrows this work, do that instead, and leave stopped work alone until the " +
+  "user asks for it again. Otherwise continue from where it left off, starting " +
+  "with Next Steps. Do NOT repeat completed work or re-attempt failed approaches " +
+  "unless you have a specific new technique. Respect all User Directives.\n\n";
 
 export const isContextSummaryText = (text: string): boolean =>
   (text.startsWith("<context_summary>\n") ||

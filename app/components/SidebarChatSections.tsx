@@ -35,6 +35,8 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { usePinChat, useUnpinChat } from "@/app/hooks/useChats";
+import { useRecentIdleProjectTasks } from "@/app/hooks/useProjects";
+import type { SidebarTaskRun } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
 import {
   getOpenSidebarProjectIdsSnapshot,
@@ -217,6 +219,20 @@ export function SidebarChatSections({
     () => projects?.filter((project) => project.pinned_at == null),
     [projects],
   );
+  const projectIds = useMemo(
+    () => projects?.map((project) => project._id) ?? [],
+    [projects],
+  );
+  const recentIdleTasks = useRecentIdleProjectTasks(projectIds);
+  const recentTasksByProject = useMemo(() => {
+    const byProject = new Map<string, SidebarTaskRun[]>();
+    for (const task of recentIdleTasks ?? []) {
+      const tasks = byProject.get(task.project_id);
+      if (tasks) tasks.push(task);
+      else byProject.set(task.project_id, [task]);
+    }
+    return byProject;
+  }, [recentIdleTasks]);
   const hasPinnedItems =
     pinnedChats.length > 0 || (pinnedProjects?.length ?? 0) > 0;
 
@@ -315,6 +331,7 @@ export function SidebarChatSections({
             />
             <SidebarProjects
               projects={pinnedProjects}
+              recentTasksByProject={recentTasksByProject}
               openProjectIds={openProjectIds}
               onProjectOpenChange={handleProjectOpenChange}
               onCollapseProjects={handleCollapseProjects}
@@ -325,6 +342,7 @@ export function SidebarChatSections({
 
         <SidebarProjects
           projects={unpinnedProjects}
+          recentTasksByProject={recentTasksByProject}
           openProjectIds={openProjectIds}
           onProjectOpenChange={handleProjectOpenChange}
           onCollapseProjects={handleCollapseProjects}

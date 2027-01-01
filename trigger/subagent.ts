@@ -194,7 +194,11 @@ import {
   subagentOutcomeEventUuid,
 } from "@/lib/analytics/subagents";
 import { phLogger } from "@/lib/posthog/server";
-import { ptySessionManager } from "@/lib/ai/tools/utils/pty-session-manager";
+import {
+  ptySessionManager,
+  type PtyCloseWaitPhase,
+  type PtyRecordDrainCounts,
+} from "@/lib/ai/tools/utils/pty-session-manager";
 import {
   extractErrorDetails,
   getUserFriendlyProviderError,
@@ -756,6 +760,8 @@ export const subagentTask = task({
       .set("activeModel", activeModelName);
     let hardCapLifecyclePhase: "runtime" | "cleanup" = "runtime";
     let hardCapCleanupStep: string | undefined;
+    let ptyCloseWaitPhase: PtyCloseWaitPhase | undefined;
+    let readPtyRecordDrain: (() => PtyRecordDrainCounts) | undefined;
     // Labels the generation loop's pending outer await for the cap snapshot.
     let generationWaitPhase: SubagentGenerationWaitPhase | undefined;
     readHardCapState = () => {
@@ -766,6 +772,8 @@ export const subagentTask = task({
         generationWaitPhase,
         resultAccepted: resultValue !== undefined,
         cleanupStep: hardCapCleanupStep,
+        ptyCloseWaitPhase,
+        readPtyRecordDrain,
         activeBudgetFiredAtMs,
         activeBudgetFiredStage,
         activeElapsedMs: activeRuntimeBudget.getElapsedTimeMs(),
@@ -2898,7 +2906,12 @@ export const subagentTask = task({
         cancellationCleanup.delete(ctx.run.id);
         hardCapCleanupStep = "pty_sessions";
         await ptySessionManager
-          .closeAll(row.subagent_id)
+          .closeAll(row.subagent_id, {
+            onWait: (phase, readRecordDrain) => {
+              ptyCloseWaitPhase = phase;
+              readPtyRecordDrain = readRecordDrain;
+            },
+          })
           .catch(() => undefined);
         hardCapCleanupStep = "browser_sessions";
         await cleanupBrowserSessions();

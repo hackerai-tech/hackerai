@@ -1162,6 +1162,11 @@ describe("uploadSandboxFileToConvex", () => {
 
   describe("Desktop native attempt publication at the receiver deadline", () => {
     const field = "desktop_native_attempt_publication_started_v1";
+    const stageField = "dispatch_uncertain_stage_v1";
+    const publishUncertainty = {
+      [stageField]: "http_5xx",
+      dispatch_uncertain_http_status_v1: 500,
+    } as const;
 
     function receiverFailure(
       receiver: Partial<AttachmentCommandReceiver> = {},
@@ -1308,8 +1313,57 @@ describe("uploadSandboxFileToConvex", () => {
       },
     );
 
+    test.each<
+      [string, Partial<AttachmentCommandReceiver>, boolean, object | undefined]
+    >([
+      ["a published Desktop deadline", {}, true, publishUncertainty],
+      [
+        "an unpublished deadline",
+        { publicationStarted: false },
+        true,
+        undefined,
+      ],
+      ["another receiver reason", { reason: "disconnected" }, true, undefined],
+      ["a remote connection", {}, false, undefined],
+    ])(
+      "scopes the publish uncertainty for %s",
+      async (_, receiver, desktop, expected) => {
+        const { onTransferAttemptFailure, result } = startUpload(
+          receiverFailure({ publishUncertainty, ...receiver }),
+          { desktop },
+        );
+        await expect(result).rejects.toThrow("private-receiver-failure");
+        const [failure] = onTransferAttemptFailure.mock.lastCall!;
+        if (expected) expect(failure).toMatchObject(expected);
+        else
+          for (const key of Object.keys(publishUncertainty))
+            expect(failure).not.toHaveProperty(key);
+      },
+    );
+
+    test("drops an earlier receiver's publish uncertainty from a reused rejection", async () => {
+      const error = receiverFailure({ publishUncertainty });
+      recordAttachmentCommandReceiver(error, {
+        reason: "deadline",
+        connectedObserved: true,
+        subscribedObserved: true,
+        publicationStarted: true,
+        publishCompleted: true,
+        firstMessageObserved: false,
+      });
+      const { onTransferAttemptFailure, result } = startUpload(error);
+      await expect(result).rejects.toBe(error);
+      const [failure] = onTransferAttemptFailure.mock.lastCall!;
+      expect(failure).toHaveProperty(field, true);
+      for (const key of Object.keys(publishUncertainty))
+        expect(failure).not.toHaveProperty(key);
+    });
+
     test("does not attribute a failed fallback command to the native attempt", async () => {
-      const fallbackError = receiverFailure({}, "private-fallback-failure");
+      const fallbackError = receiverFailure(
+        { publishUncertainty },
+        "private-fallback-failure",
+      );
       const { onTransferAttemptFailure, result } = startUpload(
         receiverFailure({ publicationStarted: false }),
         { windows: false, fallbackError },
@@ -1323,6 +1377,8 @@ describe("uploadSandboxFileToConvex", () => {
         { transfer_attempt_kind: "command", sandbox_type: "desktop" },
       ]);
       expect(failures[1]).not.toHaveProperty(field);
+      for (const failure of failures)
+        expect(failure).not.toHaveProperty(stageField);
     });
   });
 

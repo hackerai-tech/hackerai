@@ -5,6 +5,7 @@ import {
 import { findingComparisonSummary } from "../dedupe-context";
 import { generateText } from "ai";
 import { createFinding, getFindingDedupeContext } from "@/lib/db/actions";
+import { ChatSDKError } from "@/lib/errors";
 import type { CreateVulnerabilityReportInput } from "../validation";
 
 jest.mock("ai", () => ({
@@ -56,6 +57,11 @@ const args = {
 const model = jest.mocked(generateText);
 const save = jest.mocked(createFinding);
 const load = jest.mocked(getFindingDedupeContext);
+// The shape the database layer throws when a reply never arrives.
+const lostReply = () =>
+  new ChatSDKError("bad_request:database", "fetch failed", {
+    db_outcome_unknown: true,
+  });
 const result = (duplicate_id: string | null, confidence = "high") =>
   ({
     output: { duplicate_id, confidence },
@@ -216,6 +222,44 @@ it("bounds retries when the comparison keeps changing", async () => {
   });
   expect(model).toHaveBeenCalledTimes(2);
   expect(save).toHaveBeenCalledTimes(2);
+});
+it("repeats the identical save once when its reply is lost", async () => {
+  model.mockResolvedValue(result(null));
+  save.mockRejectedValueOnce(lostReply());
+
+  expect(await createFindingWithDedupe(args)).toEqual({
+    success: true,
+    finding_id: "new",
+  });
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1]).toEqual(save.mock.calls[0]);
+});
+it("says the finding may exist when both replies are lost", async () => {
+  model.mockResolvedValue(result(null));
+  save.mockRejectedValue(lostReply());
+
+  expect(await createFindingWithDedupe(args)).toMatchObject({
+    success: false,
+    retryable: true,
+    message: expect.stringContaining("may already exist"),
+  });
+  expect(save).toHaveBeenCalledTimes(2);
+});
+it.each([
+  ["the backend refused the save", new Error("Access denied"), false],
+  ["the user stopped the run", lostReply(), true],
+])("does not repeat the save when %s", async (_case, error, stopped) => {
+  const controller = new AbortController();
+  model.mockResolvedValue(result(null));
+  save.mockImplementation(async () => {
+    if (stopped) controller.abort();
+    throw error;
+  });
+
+  await expect(
+    createFindingWithDedupe(args, { abortSignal: controller.signal }),
+  ).rejects.toThrow();
+  expect(save).toHaveBeenCalledTimes(1);
 });
 it("does not fall back to a write when reading the authorized context fails", async () => {
   load.mockRejectedValue(new Error("unavailable"));

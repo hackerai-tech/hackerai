@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import { api } from "@/convex/_generated/api";
@@ -45,13 +45,22 @@ export const CustomizeHackerAIDialog = ({
     open ? {} : "skip",
   );
 
-  // Load existing customization data
+  // Fields typed in since the dialog opened.
+  const editedFields = useRef(new Set<string>());
   useEffect(() => {
-    if (userCustomization) {
-      setNickname(userCustomization.nickname || "");
+    if (!open) editedFields.current.clear();
+  }, [open]);
+
+  // The saved record can refresh while the dialog is open, for example after a
+  // reconnect. Update only the fields the user has not typed in.
+  useEffect(() => {
+    if (!userCustomization) return;
+    const edited = editedFields.current;
+    if (!edited.has("nickname")) setNickname(userCustomization.nickname || "");
+    if (!edited.has("occupation"))
       setOccupation(userCustomization.occupation || "");
+    if (!edited.has("additional-info"))
       setAdditionalInfo(userCustomization.additional_info || "");
-    }
   }, [userCustomization]);
 
   const handleSave = async () => {
@@ -126,7 +135,10 @@ export const CustomizeHackerAIDialog = ({
                 id="nickname"
                 placeholder="Nickname"
                 value={nickname}
-                onChange={(e) => setNickname(e.target.value)}
+                onChange={(e) => {
+                  editedFields.current.add(e.target.id);
+                  setNickname(e.target.value);
+                }}
                 className={`flex w-full rounded-md border ${isNicknameOverLimit ? "border-red-500" : "border-input"} bg-transparent px-3 py-2 text-sm shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-none`}
                 maxRows={1}
               />
@@ -144,7 +156,10 @@ export const CustomizeHackerAIDialog = ({
                 id="occupation"
                 placeholder="Pentester, bug bounty hunter, etc."
                 value={occupation}
-                onChange={(e) => setOccupation(e.target.value)}
+                onChange={(e) => {
+                  editedFields.current.add(e.target.id);
+                  setOccupation(e.target.value);
+                }}
                 className={`flex w-full rounded-md border ${isOccupationOverLimit ? "border-red-500" : "border-input"} bg-transparent px-3 py-2 text-sm shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-none`}
                 maxRows={1}
               />
@@ -164,7 +179,10 @@ export const CustomizeHackerAIDialog = ({
                 id="additional-info"
                 placeholder="Security interests, preferred methodologies, compliance requirements"
                 value={additionalInfo}
-                onChange={(e) => setAdditionalInfo(e.target.value)}
+                onChange={(e) => {
+                  editedFields.current.add(e.target.id);
+                  setAdditionalInfo(e.target.value);
+                }}
                 className={`flex w-full rounded-md border ${isAdditionalInfoOverLimit ? "border-red-500" : "border-input"} bg-transparent px-3 py-2 text-sm shadow-xs placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 resize-none`}
                 minRows={3}
                 maxRows={6}

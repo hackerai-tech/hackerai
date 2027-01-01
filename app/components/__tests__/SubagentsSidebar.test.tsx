@@ -1709,9 +1709,11 @@ describe("SubagentsSidebar", () => {
     );
 
     resolveFetch({ ok: false });
-    expect(
-      await screen.findByText("Could not cancel this subagent. Try again."),
-    ).toBeVisible();
+    const failure = await screen.findByRole("alert");
+    expect(failure).toBeVisible();
+    expect(failure).toHaveTextContent(
+      "Could not cancel this subagent. Try again.",
+    );
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled(),
     );

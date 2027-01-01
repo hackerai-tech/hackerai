@@ -1,6 +1,11 @@
 "use client";
 
-import { useConvexAuth, useMutation, usePaginatedQuery } from "convex/react";
+import {
+  useConvexAuth,
+  useMutation,
+  usePaginatedQuery,
+  useQuery,
+} from "convex/react";
 import { api } from "@/convex/_generated/api";
 import type { Id } from "@/convex/_generated/dataModel";
 import { useMutationAuthDiagnostic } from "@/app/hooks/useMutationAuthDiagnostic";
@@ -33,6 +38,16 @@ export const useProjectThreads = (
     api.projects.getProjectThreads,
     shouldFetch && !isLoading && isAuthenticated ? { projectId } : "skip",
     { initialNumItems: 5 },
+  );
+};
+
+export const useRecentIdleProjectTasks = (projectIds: Id<"projects">[]) => {
+  const { isLoading, isAuthenticated } = useConvexAuth();
+  return useQuery(
+    api.projects.getRecentIdleProjectTasks,
+    projectIds.length > 0 && !isLoading && isAuthenticated
+      ? { projectIds }
+      : "skip",
   );
 };
 

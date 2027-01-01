@@ -96,13 +96,14 @@ export const usePricingDialog = (subscription?: SubscriptionTier) => {
         previousPricingOpenRef.current = shouldShow;
       }
 
-      // Don't show pricing dialog for ultra/team users
-      if (shouldShow && (subscription === "ultra" || subscription === "team")) {
-        // Clear the hash
+      // Team plans are managed in Settings; Ultra can still switch to annual.
+      if (shouldShow && subscription === "team") {
+        const url = new URL(window.location.href);
+        clearPricingContextParams(url);
         window.history.replaceState(
           null,
           document.title || "",
-          window.location.pathname + window.location.search,
+          `${url.pathname}${url.search}`,
         );
         setShowPricing(false);
         return;
@@ -167,8 +168,8 @@ export const usePricingDialog = (subscription?: SubscriptionTier) => {
   };
 
   const openPricing = () => {
-    // Don't allow opening pricing for ultra/team users
-    if (subscription === "ultra" || subscription === "team") {
+    // Don't allow opening pricing for team users
+    if (subscription === "team") {
       return;
     }
 

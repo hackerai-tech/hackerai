@@ -889,7 +889,7 @@ const handleSubscribe = async (req: NextRequest) => {
           : stripe.checkout.sessions.create(params);
       try {
         // Stripe shows a promotions checkbox only where opt-in is required.
-        // Declining it suppresses the abandoned-checkout reminder.
+        // A recorded decline suppresses lifecycle reminders across checkouts.
         session = await create({
           ...sessionParams,
           consent_collection: { promotions: "auto" },

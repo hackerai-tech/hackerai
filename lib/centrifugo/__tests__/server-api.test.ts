@@ -115,6 +115,9 @@ describe("Centrifugo HTTP Server API client", () => {
         expect(caught).toBeInstanceOf(CentrifugoServerApiError);
         expect(caught).toMatchObject({ status, timedOut: false });
         expect(isCentrifugoPublishTimeout(caught)).toBe(uncertain);
+        expect((caught as CentrifugoServerApiError).uncertainStage).toBe(
+          uncertain ? "http_5xx" : undefined,
+        );
         expect(cancel).toHaveBeenCalledTimes(1);
       },
     );
@@ -132,6 +135,7 @@ describe("Centrifugo HTTP Server API client", () => {
       ).rejects.toMatchObject({
         name: "CentrifugoServerApiError",
         apiCode: 102,
+        uncertainStage: undefined,
       });
     });
 
@@ -154,7 +158,33 @@ describe("Centrifugo HTTP Server API client", () => {
       }
 
       expect(caught).toBeInstanceOf(CentrifugoServerApiError);
-      expect(caught).toMatchObject({ code: 1, timedOut: true });
+      expect(caught).toMatchObject({
+        code: 1,
+        timedOut: true,
+        uncertainStage: "request_timeout",
+      });
+      expect(isCentrifugoPublishTimeout(caught)).toBe(true);
+    });
+
+    it("separates a deadline reached while reading the response from a request timeout", async () => {
+      (global.fetch as jest.Mock).mockResolvedValue({
+        ok: true,
+        json: async () => {
+          throw new DOMException("The operation timed out.", "TimeoutError");
+        },
+      });
+
+      const caught = await publishViaCentrifugoServerApi(
+        "sandbox:connection:c1#u1",
+        { type: "file_write" },
+      ).catch((error: unknown) => error);
+
+      expect(caught).toBeInstanceOf(CentrifugoServerApiError);
+      expect(caught).toMatchObject({
+        code: 1,
+        timedOut: true,
+        uncertainStage: "response_timeout",
+      });
       expect(isCentrifugoPublishTimeout(caught)).toBe(true);
     });
 
@@ -201,7 +231,11 @@ describe("Centrifugo HTTP Server API client", () => {
       }
 
       expect(caught).toBeInstanceOf(CentrifugoServerApiError);
-      expect(caught).toMatchObject({ code: 1, timedOut: false });
+      expect(caught).toMatchObject({
+        code: 1,
+        timedOut: false,
+        uncertainStage: "response_unreadable",
+      });
       expect(isCentrifugoPublishTimeout(caught)).toBe(true);
     });
 
@@ -238,7 +272,11 @@ describe("Centrifugo HTTP Server API client", () => {
         }
 
         expect(caught).toBeInstanceOf(CentrifugoServerApiError);
-        expect(caught).toMatchObject({ code: 1, timedOut: false });
+        expect(caught).toMatchObject({
+          code: 1,
+          timedOut: false,
+          uncertainStage: "request_transport",
+        });
         expect(isCentrifugoPublishTimeout(caught)).toBe(true);
       },
     );
@@ -288,7 +326,11 @@ describe("Centrifugo HTTP Server API client", () => {
         }
 
         expect(caught).toBeInstanceOf(CentrifugoServerApiError);
-        expect(caught).toMatchObject({ code: undefined, timedOut: false });
+        expect(caught).toMatchObject({
+          code: undefined,
+          timedOut: false,
+          uncertainStage: undefined,
+        });
         expect(isCentrifugoPublishTimeout(caught)).toBe(false);
       },
     );

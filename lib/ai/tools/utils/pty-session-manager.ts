@@ -141,6 +141,17 @@ export interface CreateSessionOpts {
   };
 }
 
+/** The three waits of closeAll, in order. Content-free and closed. */
+export type PtyCloseWaitPhase =
+  "pending_creations" | "session_close" | "record_drain";
+
+/** Operations one closeAll's record drain still waits for. Content-free. */
+export type PtyRecordDrainCounts = {
+  pendingCheckpoints: number;
+  /** Retention work. Shutdown already canceled it, but it has not settled. */
+  pendingPrunes: number;
+};
+
 /** Stop came before the request was sent, so nothing ran. */
 export class StoppedBeforeRequestError extends Error {
   constructor() {
@@ -676,11 +687,32 @@ export class PtySessionManager {
    * `waitForLateSaves: false` leaves saves behind an already returned result
    * open. They stay owned here, so only a caller that has a later closeAll
    * before its process can stop may pass it.
+   *
+   * `onWait` is called synchronously right before each wait of this call, even
+   * if that wait has nothing to do. It only observes: its errors are ignored.
+   * For `record_drain` it also receives a synchronous reader of what this drain
+   * is waiting for at the time of the read; afterwards the reader returns zeros.
    */
   async closeAll(
     chatId: string,
-    options?: { waitForLateSaves?: boolean },
+    options?: {
+      waitForLateSaves?: boolean;
+      onWait?: (
+        phase: PtyCloseWaitPhase,
+        readRecordDrain?: () => PtyRecordDrainCounts,
+      ) => void;
+    },
   ): Promise<void> {
+    const observeWait = (
+      phase: PtyCloseWaitPhase,
+      readRecordDrain?: () => PtyRecordDrainCounts,
+    ) => {
+      try {
+        options?.onWait?.(phase, readRecordDrain);
+      } catch {
+        // Diagnostics must not change shutdown.
+      }
+    };
     const sessions = Array.from(this.chats.get(chatId)?.values() ?? []);
     const pending = [...(this.pendingCreates.get(chatId) ?? [])];
     const groups = new Set([
@@ -689,6 +721,7 @@ export class PtySessionManager {
     ]);
     // Include only factories admitted before this drain. Later responses own
     // their own creations, even if those factories finish first.
+    observeWait("pending_creations");
     const created = await Promise.allSettled(pending);
     for (const result of created) {
       if (result.status === "fulfilled") {
@@ -702,14 +735,29 @@ export class PtySessionManager {
     for (const work of groups) {
       for (const controller of work.retention) controller.abort();
     }
+    observeWait("session_close");
     const results = await Promise.allSettled(
       sessions.map((s) => this.killAndRemove(s, "closeAll")),
     );
-    await this.drainRecordWork(
+    let draining: Iterable<RecordWork> =
       options?.waitForLateSaves === false
         ? [...groups].filter((work) => !work.finished)
-        : groups,
-    );
+        : groups;
+    observeWait("record_drain", () => {
+      const counts = { pendingCheckpoints: 0, pendingPrunes: 0 };
+      for (const work of draining) {
+        if (work.computerGone.signal.aborted) continue;
+        counts.pendingCheckpoints += work.checkpoints.size;
+        counts.pendingPrunes += work.pending.size - work.checkpoints.size;
+      }
+      return counts;
+    });
+    try {
+      await this.drainRecordWork(draining);
+    } finally {
+      // A kept reader must not keep finished sessions and their output alive.
+      draining = [];
+    }
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
   }

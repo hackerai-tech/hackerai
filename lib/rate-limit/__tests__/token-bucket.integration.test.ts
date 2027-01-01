@@ -419,8 +419,40 @@ describe("token-bucket async functions", () => {
         expect(mockEvalFn.mock.calls[1][2][8]).toBe(
           monthlyPeriodEnd ? Math.ceil(resetAtMs / 1000) * 1000 : 0,
         );
+        expect(mockEvalFn.mock.calls[1][2][11]).toBe(600_000);
       },
     );
+
+    it("passes full target cycle allocation as nextCycleAllocation for annual tier upgrades", async () => {
+      const resetAtMs = Date.now() + 3 * 24 * 60 * 60 * 1000;
+      mockEvalFn
+        .mockResolvedValueOnce(
+          tierChangeState({
+            oldTier: "pro",
+            oldPlanMax: 250_000,
+            targetTier: "ultra",
+            cycleAllocation: 250_000,
+            remaining: 50_000,
+            resetAtMs,
+          }),
+        )
+        .mockResolvedValueOnce([1, 225_000]);
+      const { applyProratedTierChangeBucket } = getIsolatedModule();
+
+      const result = await applyProratedTierChangeBucket("user-123", "ultra", {
+        identity: { ...identity, targetTier: "ultra" },
+        proratedRatio: 0.1,
+      });
+
+      expect(result).toMatchObject({
+        cycleAllocation: 425_000,
+        remainingCredits: 225_000,
+      });
+      const evalArgs = mockEvalFn.mock.calls[1][2];
+      // periodEndMs = 0 (annual timer refill), nextCycleAllocation = full Ultra (2,000,000)
+      expect(evalArgs[8]).toBe(0);
+      expect(evalArgs[11]).toBe(2_000_000);
+    });
 
     it("does not create credits when no tier-change state exists", async () => {
       mockEvalFn.mockResolvedValueOnce(null);
