@@ -376,8 +376,11 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
         (subscription as any).current_period_end ??
         null;
       // Changing the billing interval restarts the cycle at payment, so the
-      // current period end is no longer the next invoice date.
+      // current period end is no longer the next invoice date. The plan change
+      // keeps a planned cancellation, so that subscription has no next invoice.
       if (
+        !subscription.cancel_at_period_end &&
+        !subscription.cancel_at &&
         priceBillingInterval(currentPrice) === priceBillingInterval(targetPrice)
       ) {
         nextInvoiceDate = currentPeriodEnd;

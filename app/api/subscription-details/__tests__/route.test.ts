@@ -809,34 +809,48 @@ describe("POST /api/subscription-details", () => {
     {
       scenario: "from the item when the subscription has none",
       itemPeriod: currentPeriod,
-      subscriptionPeriod: {},
+      subscriptionFields: {},
       interval: "month",
       nextInvoiceDate: 1_802_592_000,
     },
     {
       scenario: "from the item over a different subscription period",
       itemPeriod: currentPeriod,
-      subscriptionPeriod: stalePeriod,
+      subscriptionFields: stalePeriod,
       interval: "month",
       nextInvoiceDate: 1_802_592_000,
     },
     {
       scenario: "from the subscription when the item has none",
       itemPeriod: {},
-      subscriptionPeriod: currentPeriod,
+      subscriptionFields: currentPeriod,
       interval: "month",
       nextInvoiceDate: 1_802_592_000,
     },
     {
       scenario: "without a next invoice date when annual restarts the cycle",
       itemPeriod: currentPeriod,
-      subscriptionPeriod: {},
+      subscriptionFields: {},
       interval: "year",
+      nextInvoiceDate: null,
+    },
+    {
+      scenario: "without a next invoice date when it cancels at period end",
+      itemPeriod: currentPeriod,
+      subscriptionFields: { cancel_at_period_end: true },
+      interval: "month",
+      nextInvoiceDate: null,
+    },
+    {
+      scenario: "without a next invoice date when it has a cancellation date",
+      itemPeriod: currentPeriod,
+      subscriptionFields: { cancel_at: 1_802_592_000 },
+      interval: "month",
       nextInvoiceDate: null,
     },
   ])(
     "returns the current period $scenario",
-    async ({ itemPeriod, subscriptionPeriod, interval, nextInvoiceDate }) => {
+    async ({ itemPeriod, subscriptionFields, interval, nextInvoiceDate }) => {
       mockListPrices.mockResolvedValueOnce({
         data: [
           {
@@ -867,7 +881,7 @@ describe("POST /api/subscription-details", () => {
                 },
               ],
             },
-            ...subscriptionPeriod,
+            ...subscriptionFields,
           },
         ],
       } as never);
