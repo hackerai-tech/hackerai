@@ -170,7 +170,13 @@ describe.each([
     // Only expose names available to this handler. A copied guard from the
     // other path must fail here instead of silently reading a permissive stub.
     ...(source === agent
-      ? { activeGoal: undefined, budgetTerminal: () => false, state: {} }
+      ? {
+          activeGoal: undefined,
+          budgetTerminal: () => false,
+          state: {},
+          triggerSignal: { aborted: false },
+          cancellationReporting: { canceling: false },
+        }
       : { mode: "agent", isAgentMode }),
     autoContinueStopSource: getAgentAutoContinueStopSource({
       finishReason: "context-limit",

@@ -5356,6 +5356,11 @@ export const agentLongTask = task({
                 !activeGoal &&
                 !budgetTerminal() &&
                 !state.stoppedDueToElapsedTimeout &&
+                !state.stoppedDueToBudgetExhaustion &&
+                !state.stoppedDueToAgentRunSpendCap &&
+                // A cancel can arrive while the finish is billing or saving.
+                !triggerSignal.aborted &&
+                !cancellationReporting.canceling &&
                 autoContinueStopSource &&
                 !isAutomaticContinuation
               ) {

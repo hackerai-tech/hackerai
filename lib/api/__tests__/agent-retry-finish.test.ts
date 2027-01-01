@@ -55,6 +55,7 @@ async function finish({
   parts = [text],
   aborted = false,
   cancelled = false,
+  whileBilling,
   files = [],
   state: stateOverrides = {},
   ...overrides
@@ -62,6 +63,7 @@ async function finish({
   parts?: unknown[];
   aborted?: boolean;
   cancelled?: boolean;
+  whileBilling?: "trigger signal" | "cancel hook";
   files?: { fileId: string }[];
   state?: Record<string, unknown>;
   activeGoal?: object;
@@ -81,6 +83,9 @@ async function finish({
   const updateChat = jest.fn();
   const nothing = () => undefined;
   const signal = { aborted: cancelled };
+  const cancellationReporting = createAgentCancellationReporting({
+    posthog: null,
+  } as never);
   const scope: Record<string, unknown> = {
     // What decides the save and the continuation.
     state,
@@ -91,9 +96,11 @@ async function finish({
     getAgentAutoContinueStopSource,
     writeAutoContinue,
     stripAgentLongHeartbeatParts,
-    cancellationReporting: createAgentCancellationReporting({
-      captureRequested: nothing,
-    } as never),
+    cancellationReporting,
+    deductAccumulatedUsage: async () => {
+      if (whileBilling === "trigger signal") signal.aborted = true;
+      if (whileBilling === "cancel hook") cancellationReporting.begin();
+    },
     isTerminalProviderStreamError: (value: typeof state) =>
       value.providerError != null || value.streamFinishReason === "error",
     triggerSignal: signal,
@@ -165,7 +172,6 @@ async function finish({
         "captureAgentCompletionAnalytics",
         "captureToolCalls",
         "classifyAgentRetryFinalization",
-        "deductAccumulatedUsage",
         "drainBackgroundRunWork",
         "endLocalConnectionWatch",
         "getMaxTokensForSubscription",
@@ -244,15 +250,26 @@ describe("automatic continuation after a recovery leg", () => {
     ["this run is already a continuation", { isAutomaticContinuation: true }],
     ["a goal decides what runs next", { activeGoal: {} }],
     ["the budget ended the run", { budgetTerminal: () => true }],
-    [
-      "the time limit was reached along with the context limit",
-      {
-        state: {
-          stoppedDueToElapsedTimeout: true,
-          stoppedDueToTokenExhaustion: true,
-        },
-      },
-    ],
+    ...(
+      [
+        ["time limit", "stoppedDueToElapsedTimeout"],
+        ["budget", "stoppedDueToBudgetExhaustion"],
+        ["spend cap", "stoppedDueToAgentRunSpendCap"],
+      ] as const
+    ).map(
+      ([limit, flag]) =>
+        [
+          `the ${limit} was reached along with the context limit`,
+          { state: { [flag]: true, stoppedDueToTokenExhaustion: true } },
+        ] as const,
+    ),
+    ...(["trigger signal", "cancel hook"] as const).map(
+      (whileBilling) =>
+        [
+          `the user cancels while usage is billed (${whileBilling})`,
+          { whileBilling },
+        ] as const,
+    ),
     [
       "the computer was lost",
       { manualResumeFinishReason: () => "local-connection-lost" },
