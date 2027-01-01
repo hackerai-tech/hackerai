@@ -4,6 +4,7 @@ import {
   checkpointFailureOrigin,
   checkpointCommandContext,
   checkpointCloudErrorContext,
+  checkpointLocalFileTimeoutContext,
   checkpointNativeFilesystemErrorContext,
   type CheckpointFailureOrigin,
   type PersistenceFailureCategory,
@@ -517,6 +518,9 @@ export function createTerminalRecordStore(
                       : "native_file",
                     checkpoint_backend: local ? "local" : "cloud",
                     ...checkpointCommandContext(error),
+                    ...(local && !ownerOnlyPosix
+                      ? checkpointLocalFileTimeoutContext(error)
+                      : {}),
                     ...(nativeFilesystemFailure
                       ? checkpointNativeFilesystemErrorContext(
                           error,
