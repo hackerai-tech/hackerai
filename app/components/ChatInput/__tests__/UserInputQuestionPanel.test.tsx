@@ -155,6 +155,31 @@ it("does not change an answer from number keys inside an open dialog", () => {
   expect(props.onSelect).not.toHaveBeenCalled();
 });
 
+it("does not answer behind an open file preview that leaves focus on the page", () => {
+  const { rerender } = render(
+    <>
+      <UserInputQuestionPanel {...props} />
+      <button>report.md</button>
+      <div role="dialog" aria-modal="true" aria-label="report.md" />
+    </>,
+  );
+  const file = screen.getByRole("button", { name: "report.md" });
+  file.focus();
+  fireEvent.keyDown(file, { key: "1" });
+  expect(props.onSelect).not.toHaveBeenCalled();
+
+  rerender(
+    <>
+      <UserInputQuestionPanel {...props} />
+      <button>report.md</button>
+    </>,
+  );
+  fireEvent.keyDown(screen.getByRole("button", { name: "report.md" }), {
+    key: "1",
+  });
+  expect(props.onSelect).toHaveBeenCalledWith("a");
+});
+
 it("leaves number keys to a focused select or menu", () => {
   render(
     <>

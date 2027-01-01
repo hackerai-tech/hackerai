@@ -28,7 +28,10 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
-import { isShortcutTargetBlocked } from "@/lib/keyboard-shortcuts";
+import {
+  hasOpenShortcutOverlay,
+  isShortcutTargetBlocked,
+} from "@/lib/keyboard-shortcuts";
 function PlainQuestionText({ content }: { content: string }) {
   return (
     <p dir="auto" className="whitespace-pre-wrap">
@@ -122,6 +125,8 @@ export function UserInputQuestionPanel({
       )
         return;
       if (!/^[1-9]$/.test(event.key)) return;
+      // An open file preview covers the question but leaves focus behind it.
+      if (hasOpenShortcutOverlay()) return;
       const option = question.options[Number(event.key) - 1];
       if (option) {
         event.preventDefault();
