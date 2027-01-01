@@ -150,7 +150,7 @@ function start({
     directGlmVisionEnabled: false,
     sandboxContext: undefined,
     agentPermissionMode: "full_access",
-    genericDelegationEnabled: false,
+    delegationAvailable: false,
     cloudSandboxProvider: "e2b",
   };
   return new Function(...Object.keys(dependencies), body)(
