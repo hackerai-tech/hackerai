@@ -1,7 +1,9 @@
 import {
+  getAttachmentCommandPublishUncertainty,
   getAttachmentDownloadFailureContext,
   recordAttachmentDownloadFailure,
 } from "../attachment-download-diagnostics";
+import { uploadSandboxFileToConvex } from "../sandbox-file-uploader";
 import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   createTerminalRecordStore,
@@ -90,6 +92,14 @@ import {
 } from "@/lib/centrifugo/desktop-file-errors";
 
 jest.mock("server-only", () => ({}), { virtual: true });
+jest.mock("@/convex/s3Utils", () => ({
+  generateS3UploadUrl: jest.fn(async () => ({
+    uploadUrl: "https://s3.example/PRIVATE_UPLOAD",
+    s3Key: "PRIVATE_KEY",
+    storageLocation: { region: "us-west-2", bucket: "test-bucket" },
+  })),
+}));
+jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
 jest.mock("@/lib/centrifugo/traffic", () => ({
   ...jest.requireActual("@/lib/centrifugo/traffic"),
   recordRelayReceivedBytes: jest.fn(),
@@ -489,6 +499,10 @@ describe("CentrifugoSandbox", () => {
         retryable: false,
       });
       expect((await result).message).toContain("Command timeout after 45000ms");
+      // Neither a readiness timeout nor an untyped error names a stage.
+      expect(
+        getAttachmentCommandPublishUncertainty(await result),
+      ).toBeUndefined();
       expect(control.publish).toHaveBeenCalledTimes(1);
       expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
       expect(jest.getTimerCount()).toBe(0);
@@ -882,6 +896,102 @@ describe("CentrifugoSandbox", () => {
           expect(record.dispatch_uncertain_http_status_v1).toBe(status);
         }
         expect(JSON.stringify(records)).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each<[string, number | undefined, () => Promise<Response>]>([
+      ["http_5xx", 500, httpStatus(500)],
+      ["request_timeout", undefined, () => Promise.reject(timeoutError())],
+    ])(
+      "reports %s (HTTP status %s) on the transfer event of a Desktop upload that reached its deadline",
+      async (stage, status, publish) => {
+        const logs = (["warn", "error"] as const).map((level) =>
+          jest.spyOn(console, level).mockImplementation(() => {}),
+        );
+        try {
+          process.env.NEXT_PUBLIC_CONVEX_URL = "https://convex.example";
+          process.env.CONVEX_SERVICE_ROLE_KEY = "service-key";
+          const otherCalls = global.fetch;
+          global.fetch = jest.fn((url: string | URL | Request) =>
+            String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+          ) as typeof fetch;
+          const sandbox = createSandbox({
+            isDesktop: true,
+            capabilities: {
+              commands: true,
+              files: true,
+              operationChannels: true,
+            },
+            osInfo: {
+              platform: "win32",
+              arch: "x64",
+              release: "10.0.22631",
+              hostname: "WIN-DEV",
+            },
+          });
+          // Leave the upload itself as the only command.
+          Object.assign(sandbox, {
+            shellKind: "cmd",
+            httpClient: "curl",
+            curlCaps: {
+              retryAllErrors: false,
+              retryConnrefused: false,
+              sslNoRevoke: false,
+            },
+          });
+          sandbox.files.stat = jest.fn(async () => ({
+            kind: "file",
+            sizeBytes: 12,
+          })) as never;
+          const run = sandbox.commands.run;
+          const rejections: unknown[] = [];
+          sandbox.commands.run = (...args: Parameters<typeof run>) =>
+            run(...args).catch((error: unknown) => {
+              rejections.push(error);
+              throw error;
+            });
+          const onTransferAttemptFailure = jest.fn();
+          const upload = uploadSandboxFileToConvex({
+            sandbox,
+            userId: "user-1",
+            fullPath: "C:\\PRIVATE\\report.txt",
+            onTransferAttemptFailure,
+          }).catch((error: unknown) => error);
+          for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+            await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions[0];
+          reply.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(154_999);
+          expect(onTransferAttemptFailure).not.toHaveBeenCalled();
+          await jest.advanceTimersByTimeAsync(1);
+
+          const error = await upload;
+          expect(rejections).toHaveLength(1);
+          expect(error).toBe(rejections[0]);
+          expect(error).toMatchObject({ dispatched: true, retryable: false });
+          expect(publishCalls()).toHaveLength(1);
+          expect(reply.publish).not.toHaveBeenCalled();
+          expect(mockClients).toHaveLength(1);
+
+          expect(onTransferAttemptFailure).toHaveBeenCalledTimes(1);
+          const [failure] = onTransferAttemptFailure.mock.lastCall!;
+          expect(failure).toMatchObject({
+            transfer_attempt_kind: "native",
+            sandbox_type: "desktop",
+            desktop_native_attempt_publication_started_v1: true,
+            dispatch_uncertain_stage_v1: stage,
+          });
+          expect(failure.dispatch_uncertain_http_status_v1).toBe(status);
+          expect(JSON.stringify(failure)).not.toMatch(
+            /PRIVATE|conn-1|cmd-test|Centrifugo/,
+          );
+          // Attachment events export this context whole; it must not grow.
+          expect(
+            Object.keys(getAttachmentDownloadFailureContext(error)!),
+          ).not.toContain("dispatch_uncertain_stage_v1");
+        } finally {
+          for (const log of logs) log.mockRestore();
+        }
       },
     );
   });

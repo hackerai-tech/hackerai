@@ -194,6 +194,11 @@ describe("receiver diagnostics", () => {
           dispatch_uncertain_reason: reason,
         });
       expect(JSON.stringify(records)).not.toContain("PRIVATE");
+      // The receiver hands on exactly what it logged, also after cleanup.
+      expect({ ...diagnostics.publishUncertainty() }).toEqual({
+        [STAGE]: records[2][STAGE],
+        [STATUS]: records[2][STATUS],
+      });
       return records.slice(1);
     };
 

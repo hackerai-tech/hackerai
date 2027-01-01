@@ -24,8 +24,10 @@ import {
 import { logger } from "@/lib/logger";
 import {
   cloudUploadCurl35Hint,
+  getAttachmentCommandPublishUncertainty,
   getAttachmentDownloadFailureContext,
 } from "./attachment-download-diagnostics";
+import type { PublishUncertainty } from "@/lib/centrifugo/receiver-diagnostics";
 import {
   getLocalFileRequestFailure,
   isDesktopCurlLoaderFailure,
@@ -112,21 +114,24 @@ export type GeneratedFileTransferAttemptFailure = ReturnType<
    * deadline: whether that command's publication had begun. The command may be
    * a setup probe. Delivery, execution and PUT outcomes remain unknown. */
   desktop_native_attempt_publication_started_v1?: boolean;
-};
+} & PublishUncertainty; // Only beside a `true` above, as its receiver logged it.
 
 /** Only the exact rejection's own receiver record; anything else is absent. */
-function deadlinePublicationStarted(
+function deadlinePublication(
   error: unknown,
 ): Pick<
   GeneratedFileTransferAttemptFailure,
-  "desktop_native_attempt_publication_started_v1"
+  "desktop_native_attempt_publication_started_v1" | keyof PublishUncertainty
 > {
   const context = getAttachmentDownloadFailureContext(error);
   const started = context?.attachment_command_receiver_publication_started;
   return context?.attachment_command_receiver_version === 1 &&
     context.attachment_command_receiver_reason === "deadline" &&
     typeof started === "boolean"
-    ? { desktop_native_attempt_publication_started_v1: started }
+    ? {
+        desktop_native_attempt_publication_started_v1: started,
+        ...getAttachmentCommandPublishUncertainty(error),
+      }
     : {};
 }
 
@@ -622,7 +627,7 @@ async function uploadGeneratedFileFromSandboxToUrl(args: {
           ...curl35,
           ...(kind === "native" &&
             sandboxType === "desktop" &&
-            deadlinePublicationStarted(error)),
+            deadlinePublication(error)),
         }),
       ).catch(() => {
         // Optional analytics must not replace the upload's result or error.

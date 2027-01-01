@@ -1911,6 +1911,7 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
               publicationStarted: commandPublicationStarted,
               publishCompleted: Boolean(tPublished),
               firstMessageObserved: Boolean(tFirstMessage),
+              publishUncertainty: diagnostics.publishUncertainty(),
               ...(clientError && { clientError }),
             });
           fail(rejection);
