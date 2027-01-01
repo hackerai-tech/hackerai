@@ -2824,6 +2824,35 @@ async function isSameCutoffRetainedTailAdvance(
 }
 
 /**
+ * An answer's own checkpoint covers only what its run read. A message the user
+ * sent while it ran can be stored before the answer, and the next turn, which
+ * reloads from the answer on, would then never see it.
+ */
+async function hidesUnreadUserMessage(
+  ctx: MutationCtx,
+  cutoff: Doc<"messages">,
+  retainedTail: RetainedTailDoc | undefined,
+): Promise<boolean> {
+  const startedAt = cutoff.generation_started_at;
+  if (cutoff.role !== "assistant" || startedAt === undefined) return false;
+  // A summary made when a later turn starts has read that message.
+  if (retainedTail && retainedTail.start_message_id !== cutoff.id) return false;
+  const unread = await ctx.db
+    .query("messages")
+    .withIndex("by_chat_id", (q) =>
+      q
+        .eq("chat_id", cutoff.chat_id)
+        .gt("_creationTime", startedAt)
+        .lt("_creationTime", cutoff._creationTime),
+    )
+    .filter((q) =>
+      q.and(q.eq(q.field("role"), "user"), q.neq(q.field("is_hidden"), true)),
+    )
+    .first();
+  return unread !== null;
+}
+
+/**
  * Save conversation summary for a chat (backend only, agent mode)
  * Optimized: stores summary in separate table and references ID in chat
  */
@@ -2875,13 +2904,32 @@ export const saveLatestSummary = mutation({
         return null;
       }
 
-      const incomingCutoffCreationTime = await getMessageCreationTimeById(
-        ctx,
-        args.summaryUpToMessageId,
-      );
+      const cutoffMessage = await ctx.db
+        .query("messages")
+        .withIndex("by_message_id", (q) =>
+          q.eq("id", args.summaryUpToMessageId),
+        )
+        .first();
 
-      if (incomingCutoffCreationTime === null) {
+      if (!cutoffMessage) {
         convexLogger.warn("chat_summary_cutoff_missing", {
+          service: "convex",
+          environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV,
+          chat_id: args.chatId,
+          summary_up_to_message_id: args.summaryUpToMessageId,
+        });
+        return null;
+      }
+      const incomingCutoffCreationTime = cutoffMessage._creationTime;
+
+      if (
+        await hidesUnreadUserMessage(
+          ctx,
+          cutoffMessage,
+          args.metadata?.retainedTail,
+        )
+      ) {
+        convexLogger.info("chat_summary_unread_message_save_skipped", {
           service: "convex",
           environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV,
           chat_id: args.chatId,
