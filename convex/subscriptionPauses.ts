@@ -3,6 +3,7 @@ import { v } from "convex/values";
 import type { Doc } from "./_generated/dataModel";
 import { validateServiceKey } from "./lib/utils";
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
+import { hasActiveBillingSuspension } from "./lib/billingSuspension";
 import {
   DELETION_COORDINATED_RESUME_CLAIM_VERSION,
   PAUSE_RESUME_MAX_ATTEMPTS,
@@ -494,6 +495,29 @@ export const claimResume = mutation({
     const chargeAttempts = chargeAttemptCount(row);
     if (!args.manual) {
       if (row.resume_at > args.now) return null;
+      if (await hasActiveBillingSuspension(ctx.db, row.user_id)) {
+        const replayUntil = resumeReplayUntil(row);
+        if (replayUntil !== undefined && args.now < replayUntil) {
+          // Keep a live saved-card create key recoverable by cron if the
+          // suspension lifts within its replay window, while deferring it out
+          // of the front of the due queue.
+          await ctx.db.patch(row._id, {
+            status: origin,
+            resume_at: Math.max(row.resume_at, args.now + 60 * 60 * 1000),
+            ...releasedClaimFields,
+            last_resume_error: "account_suspended",
+            updated_at: args.now,
+          });
+          return null;
+        }
+        await ctx.db.patch(row._id, {
+          status: "resume_failed",
+          ...releasedClaimFields,
+          last_resume_error: "account_suspended",
+          updated_at: args.now,
+        });
+        return null;
+      }
       if (origin === "resume_failed") {
         // A terminal failure is never re-enabled automatically. Return an
         // abandoned manual claim to it so it no longer looks in flight.

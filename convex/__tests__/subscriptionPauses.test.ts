@@ -35,11 +35,21 @@ jest.mock("../lib/userDeletionFence", () => ({
   isUserDeletionFenced: jest.fn(async () => false),
 }));
 
+jest.mock("../lib/billingSuspension", () => ({
+  hasActiveBillingSuspension: jest.fn(async () => false),
+}));
+
 const mockIsUserDeletionFenced = jest.requireMock<{
   isUserDeletionFenced: jest.MockedFunction<
     (db: unknown, userId: string) => Promise<boolean>
   >;
 }>("../lib/userDeletionFence").isUserDeletionFenced;
+
+const mockHasActiveBillingSuspension = jest.requireMock<{
+  hasActiveBillingSuspension: jest.MockedFunction<
+    (db: unknown, userId: string) => Promise<boolean>
+  >;
+}>("../lib/billingSuspension").hasActiveBillingSuspension;
 
 type Row = Record<string, any>;
 
@@ -834,6 +844,126 @@ describe("subscription pause lifecycle", () => {
     expect(rows[0].resume_claimed_at).toBeUndefined();
     expect(rows[0].resume_claim_version).toBeUndefined();
     expect(rows[0].resume_side_effect_authorized_at).toBeUndefined();
+  });
+
+  it("moves a due automatic pause to resume_failed instead of claiming when the user is suspended", async () => {
+    const { claimResume } = await import("../subscriptionPauses");
+    const rows = [
+      pauseRow({
+        status: "paused",
+        resume_claimed_at: undefined,
+      }),
+    ];
+    const db = buildDb(rows);
+    mockHasActiveBillingSuspension.mockResolvedValueOnce(true);
+
+    await expect(
+      (claimResume as any).handler(
+        { db },
+        { serviceKey: "k", pauseId: "pause_1", now: 5_000, maxAttempts: 3 },
+      ),
+    ).resolves.toBeNull();
+    expect(rows[0]).toMatchObject({
+      status: "resume_failed",
+      last_resume_error: "account_suspended",
+      updated_at: 5_000,
+    });
+    expect(rows[0].resume_claimed_at).toBeUndefined();
+  });
+
+  it("does not retire a future-dated pause for a suspended user before resume_at is due", async () => {
+    const { claimResume } = await import("../subscriptionPauses");
+    const rows = [
+      pauseRow({
+        status: "paused",
+        resume_at: 10_000,
+        resume_claimed_at: undefined,
+      }),
+    ];
+    const db = buildDb(rows);
+    mockHasActiveBillingSuspension.mockResolvedValue(true);
+    try {
+      await expect(
+        (claimResume as any).handler(
+          { db },
+          { serviceKey: "k", pauseId: "pause_1", now: 5_000, maxAttempts: 3 },
+        ),
+      ).resolves.toBeNull();
+      expect(mockHasActiveBillingSuspension).not.toHaveBeenCalled();
+      expect(rows[0]).toMatchObject({
+        status: "paused",
+        resume_at: 10_000,
+      });
+    } finally {
+      mockHasActiveBillingSuspension.mockResolvedValue(false);
+    }
+  });
+
+  it("defers a suspended pause with a live saved-card create key instead of retiring it early", async () => {
+    const { claimResume } = await import("../subscriptionPauses");
+    const rows = [
+      pauseRow({
+        status: "resuming",
+        resume_claim_origin_status: "paused",
+        resume_claimed_at: 1_000,
+        resume_at: 2_000,
+        resume_create_key: "pause-resume-cron:pause_1:1",
+        resume_create_requested_at: 1_000,
+      }),
+    ];
+    const db = buildDb(rows);
+    mockHasActiveBillingSuspension.mockResolvedValueOnce(true);
+
+    const now = 20 * 60 * 1000;
+    await expect(
+      (claimResume as any).handler(
+        { db },
+        { serviceKey: "k", pauseId: "pause_1", now, maxAttempts: 3 },
+      ),
+    ).resolves.toBeNull();
+    expect(rows[0]).toMatchObject({
+      status: "paused",
+      resume_at: now + 60 * 60 * 1000,
+      resume_create_key: "pause-resume-cron:pause_1:1",
+      last_resume_error: "account_suspended",
+      updated_at: now,
+    });
+    expect(rows[0].resume_claimed_at).toBeUndefined();
+  });
+
+  it("still authorizes already-paid pause reconciliation even if a suspension starts after payment", async () => {
+    const { authorizeResumeSideEffect } = await import("../subscriptionPauses");
+    const rows = [
+      pauseRow({
+        status: "resuming",
+        resume_claimed_at: 5_000,
+        resume_claim_version: 2,
+        resume_attempt_count: 1,
+      }),
+    ];
+    const db = buildDb(rows);
+    mockHasActiveBillingSuspension.mockResolvedValue(true);
+    try {
+      await expect(
+        (authorizeResumeSideEffect as any).handler(
+          { db },
+          {
+            serviceKey: "k",
+            pauseId: "pause_1",
+            resumeClaimedAt: 5_000,
+            resumeAttemptCount: 1,
+            authorizedAt: 5_001,
+          },
+        ),
+      ).resolves.toBe(true);
+      expect(mockHasActiveBillingSuspension).not.toHaveBeenCalled();
+      expect(rows[0]).toMatchObject({
+        status: "resuming",
+        resume_side_effect_authorized_at: 5_001,
+      });
+    } finally {
+      mockHasActiveBillingSuspension.mockResolvedValue(false);
+    }
   });
 
   it("only exposes the caller's own active pause", async () => {
