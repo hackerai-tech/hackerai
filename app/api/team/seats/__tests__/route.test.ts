@@ -47,7 +47,12 @@ jest.mock("../../../stripe", () => ({
   stripe: {
     subscriptions: { list: jest.fn(), update: jest.fn() },
     prices: { retrieve: jest.fn() },
-    invoices: { createPreview: jest.fn(), list: jest.fn() },
+    invoices: {
+      createPreview: jest.fn(),
+      list: jest.fn(),
+      retrieve: jest.fn(),
+      finalizeInvoice: jest.fn(),
+    },
     invoiceItems: { list: jest.fn(), update: jest.fn() },
   },
 }));
@@ -132,6 +137,13 @@ const mockAcquireLock = acquireTeamInvitationLock as jest.MockedFunction<
 >;
 const mockListInvoices = stripe.invoices.list as jest.MockedFunction<
   typeof stripe.invoices.list
+>;
+const mockRetrieveInvoice = stripe.invoices.retrieve as jest.MockedFunction<
+  typeof stripe.invoices.retrieve
+>;
+const mockFinalizeInvoice = stripe.invoices
+  .finalizeInvoice as jest.MockedFunction<
+  typeof stripe.invoices.finalizeInvoice
 >;
 const mockAddSeats = addTeamSeats as jest.MockedFunction<typeof addTeamSeats>;
 const mockGetVacantSeats = getVacantSeats as jest.MockedFunction<
@@ -225,6 +237,8 @@ describe("/api/team/seats", () => {
       recurring: { interval: "month" },
     } as never);
     mockUpdateSubscription.mockResolvedValue({ latest_invoice: null } as never);
+    mockRetrieveInvoice.mockReset();
+    mockFinalizeInvoice.mockReset();
   });
 
   afterEach(() => {
@@ -583,4 +597,158 @@ describe("/api/team/seats", () => {
       }
     },
   );
+
+  it("POST uses subscription item current_period_end instead of drifting anchor calculation", async () => {
+    mockListSubscriptions.mockResolvedValue({
+      data: [
+        {
+          id: "sub_team",
+          billing_cycle_anchor: PERIOD_START - 31 * DAY_SECONDS,
+          default_payment_method: null,
+          items: {
+            data: [
+              {
+                id: "si_team",
+                quantity: SUBSCRIBED_SEATS,
+                current_period_start: PERIOD_START,
+                current_period_end: PERIOD_END,
+                price: { id: "price_team" },
+              },
+            ],
+          },
+        },
+      ],
+    } as never);
+    mockCreatePreview.mockResolvedValue({
+      amount_due: 2_667,
+      starting_balance: 0,
+      total: 2_667,
+      lines: {
+        data: [
+          {
+            amount: 2_667,
+            discount_amounts: [{ amount: 0 }],
+            period: { start: NOW_SECONDS },
+          },
+        ],
+      },
+    } as never);
+
+    const response = await POST(request(7));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      isIncrease: true,
+      currentPeriodEnd: PERIOD_END,
+    });
+  });
+
+  it("PATCH seat increase expands invoice payments payment_intent (Stripe v22) when paid", async () => {
+    mockUpdateSubscription.mockResolvedValue({
+      id: "sub_team",
+      latest_invoice: "in_seat_add_paid",
+    } as never);
+    mockRetrieveInvoice.mockResolvedValue({
+      id: "in_seat_add_paid",
+      status: "paid",
+      hosted_invoice_url: "https://invoice.stripe.com/i/paid",
+    } as never);
+
+    const response = await PATCH(request(8));
+
+    expect(mockRetrieveInvoice).toHaveBeenCalledWith("in_seat_add_paid", {
+      expand: ["payments.data.payment.payment_intent"],
+    });
+    expect(mockFinalizeInvoice).not.toHaveBeenCalled();
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      success: true,
+      message: "Successfully added 2 seats. Your new total is 8 seats.",
+      newQuantity: 8,
+    });
+  });
+
+  it("PATCH seat increase finalizes draft invoice and detects requires_action via invoice.payments", async () => {
+    mockUpdateSubscription.mockResolvedValue({
+      id: "sub_team",
+      latest_invoice: "in_seat_add_3ds",
+    } as never);
+    mockRetrieveInvoice.mockResolvedValue({
+      id: "in_seat_add_3ds",
+      status: "draft",
+      hosted_invoice_url: "https://invoice.stripe.com/i/draft",
+    } as never);
+    mockFinalizeInvoice.mockResolvedValue({
+      id: "in_seat_add_3ds",
+      status: "open",
+      hosted_invoice_url: "https://invoice.stripe.com/i/3ds",
+      payments: {
+        data: [
+          {
+            is_default: true,
+            payment: {
+              type: "payment_intent",
+              payment_intent: {
+                id: "pi_seat_add_3ds",
+                status: "requires_action",
+              },
+            },
+          },
+        ],
+      },
+    } as never);
+
+    const response = await PATCH(request(7));
+
+    expect(mockRetrieveInvoice).toHaveBeenCalledWith("in_seat_add_3ds", {
+      expand: ["payments.data.payment.payment_intent"],
+    });
+    expect(mockFinalizeInvoice).toHaveBeenCalledWith("in_seat_add_3ds", {
+      expand: ["payments.data.payment.payment_intent"],
+    });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      success: false,
+      requiresPayment: true,
+      invoiceUrl: "https://invoice.stripe.com/i/3ds",
+      message:
+        "Payment requires additional authentication. Please complete the verification.",
+    });
+  });
+
+  it("PATCH seat increase returns payment attention response for unpaid invoice without requires_action", async () => {
+    mockUpdateSubscription.mockResolvedValue({
+      id: "sub_team",
+      latest_invoice: "in_seat_add_open",
+    } as never);
+    mockRetrieveInvoice.mockResolvedValue({
+      id: "in_seat_add_open",
+      status: "open",
+      hosted_invoice_url: "https://invoice.stripe.com/i/open",
+      payments: {
+        data: [
+          {
+            is_default: true,
+            payment: {
+              type: "payment_intent",
+              payment_intent: {
+                id: "pi_seat_add_open",
+                status: "requires_payment_method",
+              },
+            },
+          },
+        ],
+      },
+    } as never);
+
+    const response = await PATCH(request(7));
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      success: false,
+      requiresPayment: true,
+      invoiceUrl: "https://invoice.stripe.com/i/open",
+      message: "Payment requires attention. Please complete payment.",
+    });
+  });
 });
