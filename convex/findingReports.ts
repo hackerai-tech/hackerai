@@ -203,6 +203,14 @@ export const save = mutation({
     userConfirmed: v.optional(v.boolean()),
     /** For a new Agent task: the chat its runs continue. */
     chatId: v.optional(v.string()),
+    /** What the edit form opened with, so a save cannot undo a newer one. */
+    base: v.optional(
+      v.object({
+        name: v.string(),
+        timing: reportTiming,
+        prompt: v.optional(v.string()),
+      }),
+    ),
   },
   returns: idField.id,
   handler: async (ctx, args) => {
@@ -214,6 +222,15 @@ export const save = mutation({
       : null;
     if (existing?.state === "archived")
       throw new ConvexError("This schedule is archived.");
+    const isSaved = (values: Pick<typeof args, "name" | "timing" | "prompt">) =>
+      existing?.name === values.name &&
+      existing.prompt === values.prompt &&
+      sameScheduleTiming(existing.timing, values.timing);
+    // Sending a save again, for example after a lost response, is no conflict.
+    if (existing && args.base && !isSaved(args.base) && !isSaved(args))
+      throw new ConvexError(
+        "This schedule was changed somewhere else. Copy your text, then close and reopen Edit.",
+      );
     // The kind is fixed when a schedule is created.
     const isAgent = existing
       ? existing.prompt !== undefined
