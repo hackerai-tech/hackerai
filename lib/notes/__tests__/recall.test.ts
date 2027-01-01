@@ -697,6 +697,23 @@ describe("notes recall after the user moves to another target", () => {
       ["zulu-note"],
     ],
     [
+      "a client named late in the latest turn",
+      [
+        "Test shop.example.com invoice export authorization roles",
+        "Please review the authentication flow and session handling for Zulu Bank next",
+      ],
+      ["zulu-note"],
+    ],
+    [
+      "a client whose name the bounded search cannot reach",
+      [
+        "Test shop.example.com",
+        "Zulu Bank next please",
+        `${longFollowUp}, covering mobile, desktop and partner clients`,
+      ],
+      [],
+    ],
+    [
       "a client without saved notes",
       ["Test shop.example.com", "Now switch to Umbrella Corp", "continue"],
       [],
@@ -730,6 +747,14 @@ describe("notes recall after the user moves to another target", () => {
       "a client named more than six turns ago",
       [
         "Now switch to Umbrella Corp",
+        ...Array.from({ length: 7 }, (_, i) => `step ${i}`),
+      ],
+      [],
+    ],
+    [
+      "a client named more than six turns ago without switch wording",
+      [
+        "Zulu Bank next please",
         ...Array.from({ length: 7 }, (_, i) => `step ${i}`),
       ],
       [],

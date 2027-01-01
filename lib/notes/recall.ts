@@ -205,18 +205,16 @@ function getRecallTurns(
       continue;
     const priorText = extractPlainUserText(message);
     if (!priorText || isSyntheticSummaryUserMessage(priorText)) continue;
-    // Past the limit, keep looking only to learn whether the target changed.
-    if (priorTurns < MAX_PRIOR_RECALL_USER_TURNS) {
-      const nextLength = appendBoundedContextPart(
-        turns,
-        currentLength,
-        priorText,
-      );
-      // A turn left out for its size may name a client, so stop there.
-      if (nextLength === currentLength) return turns;
-      currentLength = nextLength;
-      priorTurns += 1;
-    }
+    // A turn left out may name a client, so nothing older applies, goal included.
+    if (priorTurns >= MAX_PRIOR_RECALL_USER_TURNS) return turns;
+    const nextLength = appendBoundedContextPart(
+      turns,
+      currentLength,
+      priorText,
+    );
+    if (nextLength === currentLength) return turns;
+    currentLength = nextLength;
+    priorTurns += 1;
     if (setsTarget(priorText)) return turns;
   }
 
@@ -440,7 +438,6 @@ export function serializeRecalledNotes(
 
 const SEARCH_MAX_TERMS = 16;
 const SEARCH_MAX_CHARS = 400;
-const SEARCH_LATEST_TURN_WORDS = 8;
 
 /**
  * Bounded retrieval query: the task's unique words in order, including
@@ -471,19 +468,31 @@ export function searchTextFor(taskText: string): string {
 }
 
 /**
- * Search order for a task that inherits earlier turns: the start of the latest
- * turn, then the earlier turns, then the rest. A long follow-up would otherwise
- * use up the query before a client named one turn earlier is searched.
+ * Query for a task that inherits earlier turns, newest first. Keywords come
+ * before filler words, which would otherwise use up the query before a client
+ * named one turn earlier is searched.
  */
-function searchTextForTurns([latest, ...prior]: readonly string[]): string {
-  const words = latest.split(/\s+/);
+function searchTextForTurns(turns: readonly string[]): string {
+  const text = turns.join(" ");
   return searchTextFor(
-    [
-      ...words.slice(0, SEARCH_LATEST_TURN_WORDS),
-      ...prior,
-      ...words.slice(SEARCH_LATEST_TURN_WORDS),
-    ].join(" "),
+    turns.length > 1 ? [...termsOf(text), text].join(" ") : text,
   );
+}
+
+/**
+ * The turns up to the first one whose keywords did not all fit in the query.
+ * That turn may name a saved label the lookup could not return, so nothing
+ * older applies.
+ */
+function getCheckedTurns(
+  turns: readonly string[],
+  searchText: string,
+): readonly string[] {
+  const searched = new Set(searchText.split(" "));
+  const unchecked = turns.findIndex((turn) =>
+    [...termsOf(turn)].some((term) => !searched.has(term)),
+  );
+  return unchecked < 0 ? turns : turns.slice(0, unchecked + 1);
 }
 
 /**
@@ -503,14 +512,15 @@ export async function buildRelevantNotesSection({
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
   let result: RelevantNotesSection;
+  const turns = scope.turns ?? [scope.taskText];
+  const searchText = searchTextForTurns(turns);
   try {
     const candidates = await Promise.race([
       getNoteRecallCandidates({
         userId,
         projectId: scope.projectId,
         targets: extractTaskTargets(scope.taskText),
-        searchText:
-          searchTextForTurns(scope.turns ?? [scope.taskText]) || undefined,
+        searchText: searchText || undefined,
       }),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -519,8 +529,9 @@ export async function buildRelevantNotesSection({
         }, RECALL_TIMEOUT_MS);
       }),
     ]);
+    const checked = getCheckedTurns(turns, searchText);
     result = serializeRecalledNotes(
-      selectRecallCandidates(candidates, scope.taskText, scope.turns),
+      selectRecallCandidates(candidates, checked.join("\n"), checked),
       candidates.length,
     );
   } catch (error) {
