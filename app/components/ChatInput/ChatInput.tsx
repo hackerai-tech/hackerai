@@ -18,6 +18,7 @@ import {
 import { useCommittedRef } from "@/app/hooks/useLatestRef";
 import { useNextActions } from "@/app/hooks/useNextActions";
 import type { CompletedPredictionTurn } from "@/lib/chat/next-actions/contracts";
+import { FinishRenewalSwitchNotice } from "../FinishRenewalSwitch";
 import { RegionalSubscriptionGate } from "../RegionalSubscriptionGate";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import {
@@ -337,7 +338,16 @@ export const ChatInput = (props: ChatInputProps) => {
         !!editingQueuedMessageId
       }
     >
-      <ChatInputContent {...props} />
+      <ChatInputContent
+        {...props}
+        // Not in fallbackHeader: the gate shows its own card for this.
+        topNotice={
+          <>
+            {props.topNotice}
+            <FinishRenewalSwitchNotice />
+          </>
+        }
+      />
     </RegionalSubscriptionGate>
   );
 };

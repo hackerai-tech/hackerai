@@ -13,6 +13,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useCommittedRef } from "@/app/hooks/useLatestRef";
+import { rememberRenewalSwitch } from "@/app/hooks/usePendingRenewalSwitch";
 import { useUpgrade } from "@/app/hooks/useUpgrade";
 import {
   downgradeSubscription,
@@ -120,6 +121,8 @@ export function RenewalSwitchDialog() {
       }
       if (!isCurrent()) return;
       setPhase("checkout");
+      // This dialog can be closed, and the app outlives a browser checkout.
+      rememberRenewalSwitch(request.scope, offer);
       markSubscriptionStatusDirty();
       void request.onChanged().catch(() => {});
       void startCheckout();

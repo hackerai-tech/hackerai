@@ -20,6 +20,7 @@ import {
   rememberCheckoutNavigation,
 } from "@/lib/billing/checkout-navigation-guard";
 import { markSubscriptionStatusDirty } from "@/lib/billing/client";
+import { forgetRenewalSwitch } from "./usePendingRenewalSwitch";
 import { openSubscriptionCheckout } from "./useTauri";
 
 // Keep a tab's upgrade ownership across pricing dialog remounts. Server routes
@@ -247,6 +248,8 @@ export const useUpgrade = () => {
             plan: selectedPlan,
             startedAt: Date.now(),
           });
+          // Another plan replaces an accepted Pro+ switch, and its checkout.
+          if (selectedPlan !== "pro-plus-monthly-plan") forgetRenewalSwitch();
           if (openedInBrowser) {
             diagnostics.openedInExternalBrowser();
           }
