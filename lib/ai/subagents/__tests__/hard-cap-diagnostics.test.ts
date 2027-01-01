@@ -4,6 +4,7 @@ import { createCommandSessionHandle } from "@/lib/ai/tools/utils/command-session
 import {
   PtySessionManager,
   type PtyCloseWaitPhase,
+  type PtyRecordDrainCounts,
 } from "@/lib/ai/tools/utils/pty-session-manager";
 import {
   createSubagentHardCapMarker,
@@ -40,6 +41,7 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
   let resultAccepted = false;
   let cleanupStep: string | undefined;
   let ptyCloseWaitPhase: PtyCloseWaitPhase | undefined;
+  let readPtyRecordDrain: (() => PtyRecordDrainCounts) | undefined;
   const budget = createActiveRuntimeBudget({
     maxDurationMs: ACTIVE_BUDGET_MS,
     onExceeded: () => {
@@ -74,6 +76,7 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
         resultAccepted,
         cleanupStep,
         ptyCloseWaitPhase,
+        readPtyRecordDrain,
         activeBudgetFiredAtMs: firedAt,
         activeBudgetFiredStage: firedStage,
         activeElapsedMs: budget.getElapsedTimeMs(),
@@ -120,8 +123,12 @@ function startSyntheticRun(options: { computeMs?: () => number } = {}) {
     setCleanupStep: (step: string) => {
       cleanupStep = step;
     },
-    setPtyCloseWaitPhase: (phase: PtyCloseWaitPhase) => {
+    setPtyCloseWaitPhase: (
+      phase: PtyCloseWaitPhase,
+      readRecordDrain?: () => PtyRecordDrainCounts,
+    ) => {
       ptyCloseWaitPhase = phase;
+      readPtyRecordDrain = readRecordDrain;
     },
   };
 }
@@ -330,6 +337,124 @@ describe("createSubagentHardCapMarker", () => {
     await jest.advanceTimersByTimeAsync(0);
     await shutdown;
   });
+
+  it("reports the record work still open at the snapshot, not at the start of the drain", async () => {
+    const run = startSyntheticRun();
+    run.enterRuntime();
+    await jest.advanceTimersByTimeAsync(ACTIVE_BUDGET_MS);
+
+    const manager = new PtySessionManager();
+    const releaseSaves: Array<() => void> = [];
+    const releasePrunes: Array<() => void> = [];
+    for (let i = 0; i < 2; i++) {
+      const handle = createCommandSessionHandle({ kill: async () => true });
+      const session = await manager.create("child-1", {
+        createHandle: async () => handle,
+        cols: 120,
+        rows: 30,
+        kind: "command",
+        sandboxIdentity: "e2b",
+        originalCommand: "private-command",
+        executionRecord: {
+          sandboxInstance: "private-sandbox",
+          artifactPaths: [],
+          save: async () => {
+            await new Promise<void>((resolve) => releaseSaves.push(resolve));
+            return "/private/record.json";
+          },
+          prune: () =>
+            new Promise<void>((resolve) => releasePrunes.push(resolve)),
+        },
+      });
+      handle.resolveExit(0);
+      await manager.forget("child-1", session.sessionId, {
+        waitForRecord: false,
+      });
+    }
+    run.enterCleanup("pty_sessions");
+    let closed = false;
+    const shutdown = manager
+      .closeAll("child-1", { onWait: run.setPtyCloseWaitPhase })
+      .then(() => {
+        closed = true;
+      });
+    await jest.advanceTimersByTimeAsync(30_000);
+    for (const release of releaseSaves) release();
+    releasePrunes[0]();
+    await jest.advanceTimersByTimeAsync(
+      MARKER_AT_MS - ACTIVE_BUDGET_MS - 30_000,
+    );
+
+    expect(closed).toBe(false);
+    expect(run.emit).toHaveBeenCalledTimes(1);
+    const fields = run.emit.mock.calls[0][0];
+    expect(fields).toMatchObject({
+      hard_cap_phase: "cleanup",
+      cleanup_step: "pty_sessions",
+      pty_close_wait_phase: "record_drain",
+      pty_record_checkpoints_pending: 0,
+      pty_record_prunes_pending: 1,
+    });
+    expect(JSON.stringify(fields)).not.toContain("private");
+
+    releasePrunes[1]();
+    await shutdown;
+  });
+
+  it("bounds the record work counts and keeps the snapshot when they cannot be read", () => {
+    const snapshotWith = (read: () => PtyRecordDrainCounts) => {
+      const run = startSyntheticRun();
+      run.enterRuntime();
+      run.enterCleanup("pty_sessions");
+      run.setPtyCloseWaitPhase("record_drain", read);
+      jest.advanceTimersByTime(MARKER_AT_MS);
+      expect(run.emit).toHaveBeenCalledTimes(1);
+      return run.emit.mock.calls[0][0];
+    };
+
+    expect(
+      snapshotWith(() => ({ pendingCheckpoints: 1e9, pendingPrunes: -1 })),
+    ).toMatchObject({
+      pty_record_checkpoints_pending: 10_000,
+      pty_record_prunes_pending: 0,
+    });
+
+    const unreadable = snapshotWith(() => {
+      throw new Error("private detail");
+    });
+    expect(unreadable).toMatchObject({
+      hard_cap_phase: "cleanup",
+      cleanup_step: "pty_sessions",
+      pty_close_wait_phase: "record_drain",
+      active_budget_fired: true,
+    });
+    expect(unreadable).not.toHaveProperty("pty_record_checkpoints_pending");
+    expect(unreadable).not.toHaveProperty("pty_record_prunes_pending");
+    expect(JSON.stringify(unreadable)).not.toContain("private");
+  });
+
+  it.each([
+    ["cleanup", "pty_sessions", "session_close"],
+    ["cleanup", "browser_sessions", "record_drain"],
+    ["runtime", "pty_sessions", "record_drain"],
+  ] as const)(
+    "does not read record work during %s / %s / %s",
+    (lifecycle, step, phase) => {
+      const run = startSyntheticRun();
+      run.enterRuntime();
+      if (lifecycle === "cleanup") run.enterCleanup(step);
+      else run.setCleanupStep(step);
+      const read = jest.fn(() => ({ pendingCheckpoints: 1, pendingPrunes: 1 }));
+      run.setPtyCloseWaitPhase(phase, read);
+
+      jest.advanceTimersByTime(MARKER_AT_MS);
+      const fields = run.emit.mock.calls[0][0];
+      expect(fields).toMatchObject({ cleanup_step: step });
+      expect(fields).not.toHaveProperty("pty_record_checkpoints_pending");
+      expect(fields).not.toHaveProperty("pty_record_prunes_pending");
+      expect(read).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     // The label stays set after closeAll returns; it must not look current.

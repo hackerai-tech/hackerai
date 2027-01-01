@@ -2,6 +2,7 @@ import { createCommandSessionHandle } from "../command-session-handle";
 import {
   PtySessionManager,
   type PtyCloseWaitPhase,
+  type PtyRecordDrainCounts,
 } from "../pty-session-manager";
 
 const deferred = () => {
@@ -245,6 +246,109 @@ describe("terminal record work at response shutdown", () => {
     expect(run.saved).toEqual(["stopped"]);
     expect(run.manager.list("blocked")).toEqual([]);
     await run.created;
+  });
+
+  /** A finished, removed command whose save and prune block until released. */
+  const finishBlockedCommand = async (manager: PtySessionManager) => {
+    const save = deferred();
+    const prune = deferred();
+    const handle = createCommandSessionHandle({ kill: async () => true });
+    const session = await manager.create("drain", {
+      createHandle: async () => handle,
+      cols: 120,
+      rows: 30,
+      kind: "command",
+      sandboxIdentity: "e2b",
+      originalCommand: "printf QA",
+      executionRecord: {
+        sandboxInstance: "qa",
+        artifactPaths: [],
+        save: async () => {
+          await save.promise;
+          return "/qa/record.json";
+        },
+        // Like an already sent request, it does not settle when canceled.
+        prune: () => prune.promise,
+      },
+    });
+    handle.resolveExit(0);
+    await manager.forget("drain", session.sessionId, { waitForRecord: false });
+    return { save, prune };
+  };
+
+  it("counts the saves and prunes its own record drain still waits for, as they settle", async () => {
+    const manager = new PtySessionManager();
+    // Left open: the drain does not wait for a computer that is gone.
+    await finishBlockedCommand(manager);
+    manager.stopWaitingForRecords("drain");
+    const first = await finishBlockedCommand(manager);
+    const second = await finishBlockedCommand(manager);
+
+    let read: (() => PtyRecordDrainCounts) | undefined;
+    let closed = false;
+    const shutdown = manager
+      .closeAll("drain", {
+        onWait: (_phase, readRecordDrain) => {
+          read = readRecordDrain;
+        },
+      })
+      .then(() => {
+        closed = true;
+      });
+    await jest.advanceTimersByTimeAsync(10);
+    // Left open: work of a later response is not part of this drain.
+    await finishBlockedCommand(manager);
+    const observe = async () => {
+      await jest.advanceTimersByTimeAsync(10);
+      return { ...read?.(), closed };
+    };
+
+    expect(await observe()).toEqual({
+      pendingCheckpoints: 2,
+      pendingPrunes: 2,
+      closed: false,
+    });
+    // The drain awaits the first command first; the second still counts.
+    second.save.resolve();
+    expect(await observe()).toEqual({
+      pendingCheckpoints: 1,
+      pendingPrunes: 2,
+      closed: false,
+    });
+    first.save.resolve();
+    second.prune.resolve();
+    expect(await observe()).toEqual({
+      pendingCheckpoints: 0,
+      pendingPrunes: 1,
+      closed: false,
+    });
+    first.prune.resolve();
+    expect(await observe()).toEqual({
+      pendingCheckpoints: 0,
+      pendingPrunes: 0,
+      closed: true,
+    });
+    await shutdown;
+  });
+
+  it("does not count late saves that this close leaves open", async () => {
+    const manager = new PtySessionManager();
+    await finishBlockedCommand(manager);
+
+    const counts: Array<PtyRecordDrainCounts | undefined> = [];
+    await manager.closeAll("drain", {
+      waitForLateSaves: false,
+      onWait: (_phase, readRecordDrain) => {
+        counts.push(readRecordDrain?.());
+      },
+    });
+
+    // Only the record drain, the last of the three waits, has a reader.
+    expect(counts).toEqual([
+      undefined,
+      undefined,
+      { pendingCheckpoints: 0, pendingPrunes: 0 },
+    ]);
   });
 });
 

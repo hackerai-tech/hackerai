@@ -145,6 +145,13 @@ export interface CreateSessionOpts {
 export type PtyCloseWaitPhase =
   "pending_creations" | "session_close" | "record_drain";
 
+/** Operations one closeAll's record drain still waits for. Content-free. */
+export type PtyRecordDrainCounts = {
+  pendingCheckpoints: number;
+  /** Retention work. Shutdown already canceled it, but it has not settled. */
+  pendingPrunes: number;
+};
+
 /** Stop came before the request was sent, so nothing ran. */
 export class StoppedBeforeRequestError extends Error {
   constructor() {
@@ -683,17 +690,25 @@ export class PtySessionManager {
    *
    * `onWait` is called synchronously right before each wait of this call, even
    * if that wait has nothing to do. It only observes: its errors are ignored.
+   * For `record_drain` it also receives a synchronous reader of what this drain
+   * is waiting for at the time of the read; afterwards the reader returns zeros.
    */
   async closeAll(
     chatId: string,
     options?: {
       waitForLateSaves?: boolean;
-      onWait?: (phase: PtyCloseWaitPhase) => void;
+      onWait?: (
+        phase: PtyCloseWaitPhase,
+        readRecordDrain?: () => PtyRecordDrainCounts,
+      ) => void;
     },
   ): Promise<void> {
-    const observeWait = (phase: PtyCloseWaitPhase) => {
+    const observeWait = (
+      phase: PtyCloseWaitPhase,
+      readRecordDrain?: () => PtyRecordDrainCounts,
+    ) => {
       try {
-        options?.onWait?.(phase);
+        options?.onWait?.(phase, readRecordDrain);
       } catch {
         // Diagnostics must not change shutdown.
       }
@@ -724,12 +739,25 @@ export class PtySessionManager {
     const results = await Promise.allSettled(
       sessions.map((s) => this.killAndRemove(s, "closeAll")),
     );
-    observeWait("record_drain");
-    await this.drainRecordWork(
+    let draining: Iterable<RecordWork> =
       options?.waitForLateSaves === false
         ? [...groups].filter((work) => !work.finished)
-        : groups,
-    );
+        : groups;
+    observeWait("record_drain", () => {
+      const counts = { pendingCheckpoints: 0, pendingPrunes: 0 };
+      for (const work of draining) {
+        if (work.computerGone.signal.aborted) continue;
+        counts.pendingCheckpoints += work.checkpoints.size;
+        counts.pendingPrunes += work.pending.size - work.checkpoints.size;
+      }
+      return counts;
+    });
+    try {
+      await this.drainRecordWork(draining);
+    } finally {
+      // A kept reader must not keep finished sessions and their output alive.
+      draining = [];
+    }
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
   }
