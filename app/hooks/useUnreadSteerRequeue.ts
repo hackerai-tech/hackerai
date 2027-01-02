@@ -9,11 +9,11 @@ import { markQueuedHere } from "./useServerMessageQueue";
 
 const MAX_WITHDRAW_RETRIES = 5;
 
-// Steers this tab sent. Their send times use this browser's clock, so only
-// they can be ordered against the local queue or this visit's start.
-const steersSentHere = new Set<string>();
-export const rememberSteerSentHere = (steerId: string) => {
-  steersSentHere.add(steerId);
+// When the user sent each steer from this tab. `sentAt` can be much earlier: a
+// queued message keeps its queue time so that it returns to the same place.
+const steersSentHere = new Map<string, number>();
+export const rememberSteerSentHere = (steerId: string, at = Date.now()) => {
+  steersSentHere.set(steerId, at);
 };
 
 // Runs the user stopped in this tab. Their unread steers come back held,
@@ -124,10 +124,11 @@ export function useUnreadSteerRequeue({
       const visitStartedAt =
         visit.current.chatId === chatId ? visit.current.startedAt : Infinity;
       for (const steer of withdrawn) {
+        const sentHereAt = steersSentHere.get(steer.id);
         const sendsAgain =
-          steersSentHere.has(steer.id) &&
+          sentHereAt !== undefined &&
           !stoppedRuns.has(steer.runId) &&
-          steer.sentAt >= visitStartedAt;
+          sentHereAt >= visitStartedAt;
         if (sendsAgain) markQueuedHere(steer.id);
         if (
           !analyticsUserId ||
