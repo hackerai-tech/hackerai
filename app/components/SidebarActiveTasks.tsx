@@ -11,6 +11,12 @@ const COLLAPSED_TASK_LIMIT = 5;
 const countTasksNeedingUser = (tasks: readonly ActiveTask[]) =>
   tasks.filter((task) => getSidebarChatStatus(task).needsInputReason).length;
 
+/** A model can think for a while before its first step. */
+const getDetail = (task: ActiveTask) =>
+  task.detail ??
+  task.project_name ??
+  (task.run_started_at === undefined ? "" : "Thinking");
+
 /** What a closed Active section still says, such as "2 need you · 1 working". */
 export function SidebarActiveTasksSummary({
   tasks,
@@ -75,7 +81,7 @@ export function SidebarActiveTasks({
             updatedAt={task.update_time}
             lastRunFinishedAt={task.last_run_finished_at}
             findingCount={task.finding_count}
-            activeDetail={task.detail ?? task.project_name ?? ""}
+            activeDetail={getDetail(task)}
             runStartedAt={task.run_started_at}
           />
         );

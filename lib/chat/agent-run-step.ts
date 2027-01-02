@@ -34,9 +34,7 @@ export function getAgentRunStep(
   toolName: string,
   input: unknown,
 ): string | undefined {
-  const note = ownString(input, "brief");
-  if (note) return note.replace(/\.$/, "");
-  return FALLBACK_STEPS[toolName];
+  return ownString(input, "brief") ?? FALLBACK_STEPS[toolName];
 }
 
 const MIN_INTERVAL_MS = 5_000;

@@ -21,9 +21,15 @@ const activeTaskValidator = v.object({
   detail: v.optional(v.string()),
 });
 
-/** One line of plain text, cut to what a sidebar row and its tooltip can use. */
+/**
+ * One line of plain text, cut to what a sidebar row and its tooltip can use.
+ * It reads as a label, so a sentence's final period goes.
+ */
 function toDetail(text: string | undefined): string | undefined {
-  const line = text?.replace(/\s+/g, " ").trim();
+  const line = text
+    ?.replace(/\s+/g, " ")
+    .trim()
+    .replace(/(?<!\.)\.$/, "");
   if (!line) return undefined;
   return line.length > DETAIL_MAX_LENGTH
     ? `${line.slice(0, DETAIL_MAX_LENGTH - 1).trimEnd()}…`

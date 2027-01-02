@@ -13,7 +13,7 @@ describe("getAgentRunStep", () => {
     expect(
       getAgentRunStep("run_terminal_cmd", {
         command: "dig example.test",
-        brief: " Checking DNS for 3 hosts. ",
+        brief: " Checking DNS for 3 hosts ",
       }),
     ).toBe("Checking DNS for 3 hosts");
     expect(getAgentRunStep("run_terminal_cmd", { command: "id" })).toBe(

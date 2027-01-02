@@ -278,6 +278,21 @@ describe("SidebarChatSections", () => {
     ).not.toBeInTheDocument();
     expect(screen.getByTestId("section-chat-task-chat")).toBeInTheDocument();
 
+    // Before its first step a run has started, so say so.
+    mockActiveTasks = [
+      {
+        _id: "new-run",
+        id: "new-run",
+        title: "New run",
+        active_trigger_run_id: "run",
+        run_started_at: 1,
+      },
+    ];
+    rerender(<SidebarChatSections {...props} chats={[...chats]} />);
+    expect(screen.getByTestId("active-task-new-run")).toHaveTextContent(
+      "Thinking",
+    );
+
     mockActiveTasks = [];
     rerender(<SidebarChatSections {...props} chats={[...chats]} />);
     expect(

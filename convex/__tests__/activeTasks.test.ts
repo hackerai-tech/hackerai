@@ -180,7 +180,7 @@ describe("getActiveTasks", () => {
   it.each([
     [
       "the Agent's reason",
-      { justification: "Send one\n test request", operation: "file_edit" },
+      { justification: "Send one\n test request.", operation: "file_edit" },
       "Send one test request",
     ],
     [
