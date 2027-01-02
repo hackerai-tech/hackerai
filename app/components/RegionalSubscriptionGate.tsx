@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import { useGlobalStateCoreCompat } from "@/app/contexts/sidebar-selectors";
 import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
+import { usePendingRenewalSwitch } from "@/app/hooks/usePendingRenewalSwitch";
 import { useUpgrade } from "@/app/hooks/useUpgrade";
 import { redirectToPricing } from "@/app/hooks/usePricingDialog";
 import { Button } from "@/components/ui/button";
@@ -26,8 +27,17 @@ import {
   type ProMonthlyPricePresentation,
 } from "@/lib/pricing/pro-monthly";
 import { PRICING } from "@/lib/pricing/config";
+import { FinishRenewalSwitchCard } from "./FinishRenewalSwitch";
 
 const FOCUS_RECHECK_MIN_INTERVAL_MS = 60_000;
+
+const comparePlans = () =>
+  redirectToPricing({
+    source: "regional_subscription_first",
+    surface: "composer",
+    from_tier: "free",
+    reason: "subscription_required",
+  });
 
 function SubscriptionOffer({
   assignment,
@@ -174,14 +184,7 @@ function SubscriptionOffer({
           <Button
             variant="outline"
             disabled={upgradeLoading}
-            onClick={() =>
-              redirectToPricing({
-                source: "regional_subscription_first",
-                surface: "composer",
-                from_tier: "free",
-                reason: "subscription_required",
-              })
-            }
+            onClick={comparePlans}
           >
             Compare plans
           </Button>
@@ -205,7 +208,7 @@ export function RegionalSubscriptionGate({
   running: boolean;
   fallbackHeader?: ReactNode;
 }) {
-  const { user } = useAuth();
+  const { user, organizationId } = useAuth();
   const {
     subscription,
     isCheckingProPlan,
@@ -213,6 +216,9 @@ export function RegionalSubscriptionGate({
   } = useGlobalStateCoreCompat();
   const routePresentation = useOptionalChatRoutePresentation();
   const userId = user?.id;
+  const pendingSwitch = usePendingRenewalSwitch(
+    userId ? `${userId}:${organizationId ?? ""}` : null,
+  );
   const eligible =
     regionalSubscriptionFirstPossible &&
     !!userId &&
@@ -348,7 +354,14 @@ export function RegionalSubscriptionGate({
     return (
       <div className="mx-auto max-h-[calc(100dvh-4rem)] w-full max-w-[800px] overflow-y-auto bg-background">
         {fallbackHeader}
-        <SubscriptionOffer assignment={assignment} />
+        {pendingSwitch ? (
+          <FinishRenewalSwitchCard
+            pending={pendingSwitch}
+            onComparePlans={comparePlans}
+          />
+        ) : (
+          <SubscriptionOffer assignment={assignment} />
+        )}
       </div>
     );
   return children;

@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
+import { rememberRenewalSwitch } from "@/app/hooks/usePendingRenewalSwitch";
 import { getFunctionName } from "convex/server";
 import {
   describe,
@@ -2822,6 +2823,53 @@ describe("ChatInput - Integration Tests", () => {
         screen.queryByTestId("agent-approval-prompt"),
       ).not.toBeInTheDocument();
     });
+
+    it.each([
+      [
+        "the notice above the message box",
+        null,
+        "finish-renewal-switch-notice",
+      ],
+      [
+        "only the card where a plan is needed to chat",
+        { variant: "test", country: "IN" },
+        "finish-renewal-switch",
+      ],
+    ])(
+      "reminds a Desktop customer of an unpaid Pro+ switch with %s",
+      async (_label, assignment, shown) => {
+        jest.mocked(isTauriEnvironment).mockReturnValue(true);
+        jest.mocked(useAuth).mockReturnValue({
+          user: { id: "user_123" },
+          entitlements: [],
+        } as unknown as ReturnType<typeof useAuth>);
+        mockSandboxState = { subscription: "free", isCheckingProPlan: false };
+        mockFetch.mockResolvedValue({
+          ok: true,
+          json: async () => ({ assignment }),
+        });
+        act(() =>
+          rememberRenewalSwitch("user_123:", {
+            targetPlan: "pro-plus-monthly-plan",
+            targetAmountDollars: 60,
+            currency: "usd",
+          }),
+        );
+        try {
+          render(
+            <TestWrapper>
+              <ChatInput onSubmit={mockOnSubmit} status="ready" />
+            </TestWrapper>,
+          );
+          expect(await screen.findByTestId(shown)).toBeVisible();
+          expect(
+            screen.getAllByRole("button", { name: "Continue to checkout" }),
+          ).toHaveLength(1);
+        } finally {
+          window.localStorage.clear();
+        }
+      },
+    );
 
     it("restores the approval prompt when stopping the Agent fails", async () => {
       const failedStop = jest.fn(async () => false);
