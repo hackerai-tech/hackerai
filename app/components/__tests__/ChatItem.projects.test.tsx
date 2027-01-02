@@ -475,6 +475,33 @@ describe("ChatItem project actions", () => {
     },
   );
 
+  it.each([{ isComposing: true }, { keyCode: 229 }])(
+    "keeps the rename open when Escape dismisses an IME candidate (%o)",
+    async (composition) => {
+      const user = userEvent.setup();
+      render(<ChatItem id="chat-1" title="Recon notes" />);
+      const input = await openRenameDialog(user);
+      await user.clear(input);
+      await user.type(input, "Exploit chain");
+
+      fireEvent.keyDown(input, { key: "Escape", ...composition });
+
+      expect(
+        screen.getByRole("dialog", { name: "Rename Task" }),
+      ).toBeInTheDocument();
+      expect(input).toHaveValue("Exploit chain");
+
+      fireEvent.keyDown(input, { key: "Escape" });
+
+      await waitFor(() =>
+        expect(
+          screen.queryByRole("dialog", { name: "Rename Task" }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(mockRenameChat).not.toHaveBeenCalled();
+    },
+  );
+
   it("uses compact side padding for standard and project chat rows", () => {
     render(
       <>
@@ -985,6 +1012,25 @@ describe("ChatItem desktop interactions", () => {
     expect(mockRouterPush).not.toHaveBeenCalled();
     expect(row()).toHaveFocus();
   });
+
+  it.each([{ isComposing: true }, { keyCode: 229 }])(
+    "keeps the inline rename open when Escape dismisses an IME candidate (%o)",
+    async (composition) => {
+      const user = userEvent.setup();
+      render(<ChatItem id="chat-1" title="Target notes" />);
+
+      fireEvent.focus(row());
+      fireEvent.keyDown(row(), { key: "F2" });
+      const input = screen.getByRole("textbox", { name: "Task name" });
+      await user.type(input, " draft");
+      const typed = (input as HTMLInputElement).value;
+      fireEvent.keyDown(input, { key: "Escape", ...composition });
+
+      expect(screen.getByRole("textbox", { name: "Task name" })).toHaveValue(
+        typed,
+      );
+    },
+  );
 });
 
 describe("ChatItem delete navigation", () => {
