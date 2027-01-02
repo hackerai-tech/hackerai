@@ -655,6 +655,22 @@ it("preserves evidence, patches and closure in Markdown, including embedded code
   expect(report).not.toContain(finding.message_id);
 });
 
+it("wraps a long link in the reason a finding was closed", () => {
+  const closure_context = `See https://example.com/${"a".repeat(200)}`;
+  render(
+    <FindingDetail
+      finding={{
+        ...finding,
+        status: "closed",
+        closure_reason: "already_fixed",
+        closure_context,
+        closed_at: 2,
+      }}
+    />,
+  );
+  expect(screen.getByText(closure_context)).toHaveClass("break-words");
+});
+
 it("shows and exports saved verification gaps without calling them checked", () => {
   const warning = "The evidence service was unavailable.";
   const saved = {

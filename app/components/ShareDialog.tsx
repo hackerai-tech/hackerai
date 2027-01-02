@@ -275,7 +275,7 @@ export const ShareDialog = ({
                                     } overflow-hidden`}
                                   >
                                     {isUser ? (
-                                      <div className="whitespace-pre-wrap">
+                                      <div className="whitespace-pre-wrap break-words">
                                         {nonFileParts.map(
                                           (part: any, partIndex: number) => (
                                             <MessagePartHandler

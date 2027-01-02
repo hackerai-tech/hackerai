@@ -1043,7 +1043,7 @@ export function FindingDetail({
                     ) : null}
                   </div>
                 </div>
-                <p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-foreground">
+                <p className="mt-3 whitespace-pre-wrap break-words text-sm leading-6 text-foreground">
                   {finding.closure_context}
                 </p>
               </section>
