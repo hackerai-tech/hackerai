@@ -126,7 +126,9 @@ describe("getActiveTasks", () => {
           active_trigger_run_id: "run",
           active_agent_user_wait: {
             status: "waiting",
-            questions: [{ header: "Which account to use" }],
+            questions: [
+              { header: "Account", question: "Which account should I use?" },
+            ],
           },
         }),
         chat("goal"),
@@ -156,7 +158,7 @@ describe("getActiveTasks", () => {
         task.run_started_at,
       ]),
     ).toEqual([
-      ["question", "Which account to use", undefined, 50],
+      ["question", "Which account should I use?", undefined, 50],
       ["goal", "Goal needs your reply", undefined, undefined],
       ["newer", undefined, undefined, 200],
       ["older", "Listing mutations", "Acme API review", 100],

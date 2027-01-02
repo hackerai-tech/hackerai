@@ -69,8 +69,9 @@ function describeTask(
   if (chat.active_agent_approval_pending)
     return describeApproval(chat.active_agent_approval_request, step);
   if (chat.active_agent_user_wait?.status === "waiting")
+    // Not its header, a topic that often repeats the task's title.
     return (
-      toDetail(chat.active_agent_user_wait.questions?.[0]?.header) ??
+      toDetail(chat.active_agent_user_wait.questions?.[0]?.question) ??
       "Needs your reply"
     );
   if (attention.goal_needs_input) return "Goal needs your reply";
