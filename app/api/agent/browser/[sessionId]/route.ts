@@ -97,6 +97,7 @@ async function resolveSession(
       userId,
       sessionId,
       allowEnded,
+      forViewer: true,
     },
   );
   return session ? { session, userId } : null;

@@ -3,7 +3,10 @@ import { mutation, query } from "./lib/serviceFunctions";
 import { v, ConvexError } from "convex/values";
 import { paginationOptsValidator } from "convex/server";
 import { validateServiceKey } from "./lib/utils";
-import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import {
+  assertUserCanAccessChatHistory,
+  isUserBlockedFromChatHistory,
+} from "./lib/suspensionGuards";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -1074,7 +1077,10 @@ export const getUserNotesPaginated = query({
   },
   handler: async (ctx, args) => {
     const identity = await ctx.auth.getUserIdentity();
-    if (!identity) {
+    if (
+      !identity ||
+      (await isUserBlockedFromChatHistory(ctx, identity.subject))
+    ) {
       return {
         page: [],
         isDone: true,

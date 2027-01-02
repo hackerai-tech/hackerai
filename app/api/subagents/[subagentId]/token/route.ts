@@ -3,6 +3,7 @@ import { NextRequest, NextResponse } from "next/server";
 
 import { getUserID } from "@/lib/auth/get-user-id";
 import { getOwnedSubagent } from "@/lib/db/subagents";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 import { AGENT_UI_STREAM_ID } from "@/trigger/stream-ids";
 
 export const maxDuration = 30;
@@ -30,7 +31,10 @@ export async function POST(
 
   let child: Awaited<ReturnType<typeof getOwnedSubagent>>;
   try {
-    child = await getOwnedSubagent(subagentId, userId);
+    [child] = await Promise.all([
+      getOwnedSubagent(subagentId, userId),
+      assertUserCanAccessChatHistory(userId, { retryNetworkFailure: true }),
+    ]);
   } catch {
     return NextResponse.json({ error: "Subagent not found" }, { status: 404 });
   }

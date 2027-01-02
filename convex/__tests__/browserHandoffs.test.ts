@@ -56,6 +56,7 @@ function fixture() {
     agent_goals: [],
     agent_steers: [],
     messages: [],
+    user_suspensions: [],
   };
   const ctx = {
     auth: { getUserIdentity: async () => ({ subject: "owner" }) },

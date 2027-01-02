@@ -7,6 +7,7 @@ import {
   mutation,
   query,
   type MutationCtx,
+  type QueryCtx,
 } from "./lib/serviceFunctions";
 import { validateServiceKey } from "./lib/utils";
 import {
@@ -1797,18 +1798,25 @@ export const getMessagesForBackend = query({
   },
 });
 
+/** The signed-in user, or null when signed out or without history access. */
+async function historyReaderId(ctx: QueryCtx): Promise<string | null> {
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) return null;
+  return (await isUserBlockedFromChatHistory(ctx, identity.subject))
+    ? null
+    : identity.subject;
+}
+
 export const listForParentMessage = query({
   args: { parentMessageId: v.string() },
   returns: v.array(subagentSummaryValidator),
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return [];
+    const userId = await historyReaderId(ctx);
+    if (!userId) return [];
     const rows = await ctx.db
       .query("subagent_runs")
       .withIndex("by_user_and_parent_message", (q) =>
-        q
-          .eq("user_id", identity.subject)
-          .eq("parent_message_id", args.parentMessageId),
+        q.eq("user_id", userId).eq("parent_message_id", args.parentMessageId),
       )
       .order("desc")
       .take(MAX_SUBAGENTS_PER_PARENT_RUN);
@@ -1820,13 +1828,13 @@ export const getOwned = query({
   args: { subagentId: v.string() },
   returns: v.union(subagentSummaryValidator, v.null()),
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return null;
+    const userId = await historyReaderId(ctx);
+    if (!userId) return null;
     const row = await ctx.db
       .query("subagent_runs")
       .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
       .first();
-    return row?.user_id === identity.subject ? toSummary(row) : null;
+    return row?.user_id === userId ? toSummary(row) : null;
   },
 });
 
@@ -1834,13 +1842,13 @@ export const getTabSummaryOwned = query({
   args: { subagentId: v.string() },
   returns: v.union(subagentTabSummaryValidator, v.null()),
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return null;
+    const userId = await historyReaderId(ctx);
+    if (!userId) return null;
     const row = await ctx.db
       .query("subagent_runs")
       .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
       .first();
-    if (!row || row.user_id !== identity.subject) return null;
+    if (!row || row.user_id !== userId) return null;
     return {
       subagent_id: row.subagent_id,
       title: row.name ?? row.candidate?.title ?? "Subagent",
@@ -1853,13 +1861,13 @@ export const getMessagesOwned = query({
   args: { subagentId: v.string() },
   returns: v.array(subagentClientMessageValidator),
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return [];
+    const userId = await historyReaderId(ctx);
+    if (!userId) return [];
     const run = await ctx.db
       .query("subagent_runs")
       .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
       .first();
-    if (!run || run.user_id !== identity.subject) return [];
+    if (!run || run.user_id !== userId) return [];
     const rows = await ctx.db
       .query("subagent_messages")
       .withIndex("by_subagent_and_created_at", (q) =>
@@ -1890,13 +1898,13 @@ export const getMessagesOwnedPaginated = query({
     ),
   }),
   handler: async (ctx, args) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) return emptySubagentMessagesPage();
+    const userId = await historyReaderId(ctx);
+    if (!userId) return emptySubagentMessagesPage();
     const run = await ctx.db
       .query("subagent_runs")
       .withIndex("by_subagent_id", (q) => q.eq("subagent_id", args.subagentId))
       .first();
-    if (!run || run.user_id !== identity.subject) {
+    if (!run || run.user_id !== userId) {
       return emptySubagentMessagesPage();
     }
     const result = await ctx.db

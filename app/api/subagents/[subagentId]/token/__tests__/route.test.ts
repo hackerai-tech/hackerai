@@ -26,6 +26,12 @@ jest.mock("@/lib/db/subagents", () => ({
   getOwnedSubagent: (...args: unknown[]) => getOwnedSubagent(...args),
 }));
 
+const assertUserCanAccessChatHistory = jest.fn<any>();
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanAccessChatHistory: (...args: unknown[]) =>
+    assertUserCanAccessChatHistory(...args),
+}));
+
 const { POST } = require("../route") as typeof import("../route");
 
 describe("subagent realtime token route", () => {
@@ -34,6 +40,7 @@ describe("subagent realtime token route", () => {
     getUserID.mockResolvedValue("user-1");
     getOwnedSubagent.mockResolvedValue({ trigger_run_id: "child-run-1" });
     createPublicToken.mockResolvedValue("scoped-token");
+    assertUserCanAccessChatHistory.mockResolvedValue(undefined);
   });
 
   it("mints a short-lived read token for exactly the owned child run", async () => {
@@ -64,6 +71,17 @@ describe("subagent realtime token route", () => {
     });
 
     expect(response.status).toBe(404);
+    expect(createPublicToken).not.toHaveBeenCalled();
+  });
+
+  it("does not mint a token without history access", async () => {
+    assertUserCanAccessChatHistory.mockRejectedValue(new Error("no access"));
+    const response = await POST({} as any, {
+      params: Promise.resolve({ subagentId: "sa_1" }),
+    });
+
+    expect(response.status).toBe(404);
+    expect(assertUserCanAccessChatHistory.mock.calls[0][0]).toBe("user-1");
     expect(createPublicToken).not.toHaveBeenCalled();
   });
 

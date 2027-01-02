@@ -15,7 +15,10 @@ import {
   scheduleUntrackedFileObjectDeletion,
 } from "./lib/fileDeletion";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
-import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
+import {
+  assertUserCanAccessChatHistory,
+  isUserBlockedFromChatHistory,
+} from "./lib/suspensionGuards";
 
 // Maximum storage per user: 10 GB
 const MAX_STORAGE_BYTES = 10 * 1024 * 1024 * 1024; // 10737418240 bytes
@@ -271,7 +274,7 @@ export const getTextFileContentForCurrentUser = query({
   handler: async (ctx, args) => {
     const user = await ctx.auth.getUserIdentity();
 
-    if (!user) {
+    if (!user || (await isUserBlockedFromChatHistory(ctx, user.subject))) {
       return args.fileIds.map(() => null);
     }
 
@@ -396,14 +399,23 @@ const toFileForStorageLookup = (file: Doc<"files"> | null) => {
 
 /**
  * Internal query to get a file by ID
- * Used by actions that need to verify file existence and ownership
+ * Used by actions that need to verify file existence and ownership.
+ * Pass `readerId` when a signed-in user asks, so history access is checked in
+ * the same read.
  */
 export const getFileById = internalQuery({
   args: {
     fileId: v.id("files"),
+    readerId: v.optional(v.string()),
   },
   returns: fileForStorageLookupValidator,
   handler: async (ctx, args) => {
+    if (
+      args.readerId !== undefined &&
+      (await isUserBlockedFromChatHistory(ctx, args.readerId))
+    ) {
+      return null;
+    }
     const file = await ctx.db.get(args.fileId);
     return toFileForStorageLookup(file);
   },
@@ -412,13 +424,21 @@ export const getFileById = internalQuery({
 /**
  * Internal query to get files by ID in one action system call.
  * Used by URL-generation actions to avoid one ctx.runQuery per file.
+ * `readerId` works as in getFileById.
  */
 export const getFilesByIds = internalQuery({
   args: {
     fileIds: v.array(v.id("files")),
+    readerId: v.optional(v.string()),
   },
   returns: v.array(fileForStorageLookupValidator),
   handler: async (ctx, args) => {
+    if (
+      args.readerId !== undefined &&
+      (await isUserBlockedFromChatHistory(ctx, args.readerId))
+    ) {
+      return args.fileIds.map(() => null);
+    }
     const files = await Promise.all(
       args.fileIds.map((fileId) => ctx.db.get(fileId)),
     );
