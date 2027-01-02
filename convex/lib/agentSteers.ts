@@ -26,6 +26,34 @@ export async function settleSteer(
 }
 
 /**
+ * Keeps what the user told a run another way, such as a reply to its question,
+ * beside its steers. Settled from the start: no run claims it and it never
+ * returns to the queue.
+ */
+export async function recordRunUserWords(
+  ctx: MutationCtx,
+  words: {
+    id: string;
+    chatId: string;
+    userId: string;
+    runId: string;
+    text: string;
+  },
+) {
+  const now = Date.now();
+  await ctx.db.insert("agent_steers", {
+    id: words.id,
+    chat_id: words.chatId,
+    user_id: words.userId,
+    run_id: words.runId,
+    text: words.text,
+    created_at: now,
+    saved_at: now,
+    settled_at: now,
+  });
+}
+
+/**
  * Chat deletion removes steers with the rest of the chat's content. True
  * when it deleted any, so the caller ends the transaction and deletes again
  * before anything else.

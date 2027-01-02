@@ -403,6 +403,51 @@ export const peekPendingForBackend = query({
 });
 
 /**
+ * What the user has told the chat's active run, oldest first: steers it has or
+ * has not read, replies to its questions and browser takeover notes. Like the
+ * reads above, it reads the chat only when there is something to return. Not
+ * `complete` when some of it is missing.
+ */
+export const listRunUserWordsForBackend = query({
+  args: {
+    serviceKey: v.string(),
+    userId: v.string(),
+    chatId: v.string(),
+    runId: v.string(),
+  },
+  returns: v.object({
+    words: v.array(v.object({ text: v.string(), createdAt: v.number() })),
+    complete: v.boolean(),
+  }),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const rows = await ctx.db
+      .query("agent_steers")
+      .withIndex("by_run_and_settled", (q) => q.eq("run_id", args.runId))
+      .take(AGENT_STEER_SCAN_LIMIT + 1);
+    if (rows.length === 0) return { words: [], complete: true };
+    const chat = await getOwnedChat(ctx, args.chatId, args.userId);
+    if (!chat || chat.active_trigger_run_id !== args.runId)
+      return { words: [], complete: false };
+    const said = rows
+      .filter(
+        (row) =>
+          row.chat_id === args.chatId &&
+          row.user_id === args.userId &&
+          row.edit_id === undefined &&
+          row.withdrawn_at === undefined,
+      )
+      .sort((a, b) => a.created_at - b.created_at);
+    return {
+      words: said.map((row) => ({ text: row.text, createdAt: row.created_at })),
+      // A reply accepted by an older web server was recorded without its text.
+      complete:
+        rows.length <= AGENT_STEER_SCAN_LIMIT && said.every((row) => row.text),
+    };
+  },
+});
+
+/**
  * The owning run reads steers before a model step. The run never deletes a
  * row: a claim whose response was lost returns the same steer on the next
  * step. Saving the response that shows a steer retires its row

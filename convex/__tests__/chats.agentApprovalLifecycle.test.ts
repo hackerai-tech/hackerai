@@ -100,7 +100,8 @@ const makeCtx = (
       : { withIndex },
   );
   const patch = jest.fn<any>().mockResolvedValue(undefined);
-  return { ctx: { db: { query, patch } } as any, patch };
+  const insert = jest.fn<any>().mockResolvedValue("new-row");
+  return { ctx: { db: { query, patch, insert } } as any, patch, insert };
 };
 
 const { enqueue } =
@@ -355,8 +356,8 @@ describe("Agent approval lifecycle guards", () => {
     });
   });
 
-  it("accepts only one reply to a current user wait", async () => {
-    const { ctx, patch } = makeCtx({
+  it("accepts a reply to a current user wait and records its text for the run", async () => {
+    const { ctx, patch, insert } = makeCtx({
       _id: "chat-doc-1",
       user_id: "user-1",
       active_trigger_run_id: "run-1",
@@ -376,8 +377,19 @@ describe("Agent approval lifecycle guards", () => {
         toolCallId: "tool-1",
         replyId: "reply-1",
         replyHash: "hash-1",
+        text: "No, not that host.",
       }),
     ).resolves.toBe("claimed");
+    expect(insert).toHaveBeenCalledWith(
+      "agent_steers",
+      expect.objectContaining({
+        chat_id: "chat-1",
+        user_id: "user-1",
+        run_id: "run-1",
+        text: "No, not that host.",
+        settled_at: expect.any(Number),
+      }),
+    );
     expect(patch).toHaveBeenCalledWith(
       "chat-doc-1",
       expect.objectContaining({
@@ -390,7 +402,7 @@ describe("Agent approval lifecycle guards", () => {
   });
 
   it("rejects a different reply after the first delivery is claimed", async () => {
-    const { ctx, patch } = makeCtx({
+    const { ctx, patch, insert } = makeCtx({
       _id: "chat-doc-1",
       user_id: "user-1",
       active_trigger_run_id: "run-1",
@@ -412,9 +424,11 @@ describe("Agent approval lifecycle guards", () => {
         toolCallId: "tool-1",
         replyId: "reply-2",
         replyHash: "hash-2",
+        text: "Another answer.",
       }),
     ).resolves.toBe("busy");
     expect(patch).not.toHaveBeenCalled();
+    expect(insert).not.toHaveBeenCalled();
   });
 
   it("only releases the approval prompt owned by the caller", async () => {

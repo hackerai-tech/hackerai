@@ -25,23 +25,33 @@ const row = {
     { followUps: [scope, earlier] },
   ),
 };
-const words = (...texts: string[]) => texts.join(USER_INSTRUCTION_SEPARATOR);
-const sent = (
-  ...steers: Array<{ id: string; text: string; createdAt: number }>
-) => mockQuery.mockResolvedValue({ steers, needsClaim: false });
+const joined = (...texts: string[]) => texts.join(USER_INSTRUCTION_SEPARATOR);
+const word = (text: string, sinceCreated: number) => ({
+  text,
+  createdAt: CREATED_AT + sinceCreated,
+});
+const told = (words: Array<ReturnType<typeof word>>, complete = true) =>
+  mockQuery.mockResolvedValue({ words, complete });
 
 beforeEach(() => mockQuery.mockReset());
 
-it("adds follow-ups sent to the parent since the child was created", async () => {
-  sent(
-    { id: "s1", text: earlier, createdAt: CREATED_AT - 60_000 },
-    { id: "s2", text: "Skip /admin.", createdAt: CREATED_AT - 20 },
+it("adds what the user told the run since the child was created", async () => {
+  told([
+    word(earlier, -60_000),
+    // Sent during the save, so the child was created without it.
+    word("Skip /admin.", -20),
     // Repeats the first message, but is the user's latest word.
-    { id: "s3", text: scope, createdAt: CREATED_AT - 10 },
-    { id: "s4", text: "Skip /billing.", createdAt: CREATED_AT + 500 },
-  );
+    word(scope, 10),
+    word("No, leave /billing alone.", 500),
+  ]);
   await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    text: words(scope, earlier, "Skip /admin.", scope, "Skip /billing."),
+    text: joined(
+      scope,
+      earlier,
+      "Skip /admin.",
+      scope,
+      "No, leave /billing alone.",
+    ),
     complete: true,
   });
   expect(mockQuery.mock.calls[0][1]).toMatchObject({
@@ -51,39 +61,53 @@ it("adds follow-ups sent to the parent since the child was created", async () =>
   });
 });
 
-it("keeps the saved words unchanged when nothing new was sent", async () => {
-  sent({ id: "s1", text: earlier, createdAt: CREATED_AT - 60_000 });
-  await expect(readSubagentAuthorizationContext(row)).resolves.toEqual(
-    row.auto_review_authorization_context,
-  );
+it("keeps the saved words unchanged when the user said nothing new", async () => {
+  for (const words of [[], [word(earlier, -60_000)], [word(earlier, -5)]]) {
+    told(words);
+    await expect(readSubagentAuthorizationContext(row)).resolves.toEqual(
+      row.auto_review_authorization_context,
+    );
+  }
 });
 
-it("keeps the saved words when the newest one was sent just before the save", async () => {
-  sent({ id: "s1", text: earlier, createdAt: CREATED_AT - 100 });
-  await expect(readSubagentAuthorizationContext(row)).resolves.toEqual(
-    row.auto_review_authorization_context,
-  );
-});
-
-it("is incomplete when a follow-up could be older or newer than the last saved words", async () => {
-  // Either the saved first message, or a repeat of it sent during the save.
-  sent({ id: "s1", text: scope, createdAt: CREATED_AT - 100 });
+it("puts a word the save never had before the newer saved one", async () => {
+  // For example a note the user left in another helper's browser.
+  told([word("Skip /admin.", -60_000), word(earlier, -30_000)]);
   await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    text: words(scope, earlier),
+    text: joined(scope, "Skip /admin.", earlier),
+    complete: true,
+  });
+});
+
+it("is incomplete when a word could be older or newer than the last saved one", async () => {
+  // Either the saved first message, or a repeat of it that the save missed.
+  told([word(scope, -100)]);
+  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
     complete: false,
   });
 });
 
-it("is incomplete, so the user is asked, when follow-ups cannot be read", async () => {
-  mockQuery.mockRejectedValue(new Error("fetch failed"));
+it.each([
+  [
+    "the backend does not have this read yet",
+    () =>
+      mockQuery.mockRejectedValue(
+        new Error(
+          "Could not find public function for 'agentSteers:listRunUserWordsForBackend'.",
+        ),
+      ),
+  ],
+  ["some of them are missing", () => told([], false)],
+])("is incomplete, so the user is asked, when %s", async (_case, arrange) => {
+  arrange();
   await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    text: words(scope, earlier),
+    text: joined(scope, earlier),
     complete: false,
   });
 });
 
 it("stays incomplete when the child was saved without the user's words", async () => {
-  sent({ id: "s1", text: "Go ahead.", createdAt: CREATED_AT + 1 });
+  told([word("Go ahead.", 1)]);
   await expect(
     readSubagentAuthorizationContext({
       ...row,

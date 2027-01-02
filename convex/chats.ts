@@ -5,7 +5,10 @@ import {
 import { userInputQuestionsValidator } from "./lib/userInputQuestions";
 import { userInputQuestionsSchema } from "../lib/chat/user-input-questions";
 import { syncGoalInputTiming } from "./lib/goalInputTiming";
-import { deleteAgentSteersForChat } from "./lib/agentSteers";
+import {
+  deleteAgentSteersForChat,
+  recordRunUserWords,
+} from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
@@ -2665,6 +2668,8 @@ export const claimAgentUserWaitReply = mutation({
     toolCallId: v.string(),
     replyId: v.string(),
     replyHash: v.string(),
+    /** Absent from a web server older than this field. */
+    text: v.optional(v.string()),
   },
   returns: v.union(
     v.literal("claimed"),
@@ -2703,6 +2708,12 @@ export const claimAgentUserWaitReply = mutation({
         replyId: args.replyId,
         replyHash: args.replyHash,
       },
+    });
+    // With the claim, so helpers see the reply before this run resumes.
+    await recordRunUserWords(ctx, {
+      ...args,
+      id: args.replyId,
+      text: args.text ?? "",
     });
     return "claimed" as const;
   },

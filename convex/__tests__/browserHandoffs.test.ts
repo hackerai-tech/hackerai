@@ -48,11 +48,13 @@ function fixture() {
         user_id: "owner",
         chat_id: "chat",
         trigger_run_id: "run-child",
+        parent_trigger_run_id: "run-parent",
         status: "running",
       },
     ],
     browser_handoffs: [],
     agent_goals: [],
+    agent_steers: [],
     messages: [],
   };
   const ctx = {
@@ -613,6 +615,15 @@ it.each(["parent", "child"])(
       requestId: "11111111-1111-4111-8111-111111111111",
       note: "STOP! Only inspect /LAB?X=YES&Y=no. café 日本語 😀",
     });
+    // Every helper of the run reads it, whichever browser it was left in.
+    expect(rows.agent_steers).toEqual([
+      expect.objectContaining({
+        run_id: "run-parent",
+        user_id: "owner",
+        text: rows.messages[0].content,
+        settled_at: expect.any(Number),
+      }),
+    ]);
     await register(agentId, runId, "b".repeat(32));
     expect(await browser.getForBackend.handler(ctx as never, scope)).toBeNull();
     expect(

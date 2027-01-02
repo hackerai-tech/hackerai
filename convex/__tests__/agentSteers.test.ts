@@ -23,8 +23,12 @@ const queue =
   require("../queuedMessages") as typeof import("../queuedMessages");
 const { retireQueuedMessage } =
   require("../lib/queuedMessages") as typeof import("../lib/queuedMessages");
-const { deleteAgentSteersForChat, retireSavedSteers, withoutWithdrawnSteers } =
-  require("../lib/agentSteers") as typeof import("../lib/agentSteers");
+const {
+  deleteAgentSteersForChat,
+  recordRunUserWords,
+  retireSavedSteers,
+  withoutWithdrawnSteers,
+} = require("../lib/agentSteers") as typeof import("../lib/agentSteers");
 
 type Row = Record<string, unknown> & { _id: string };
 
@@ -1201,6 +1205,104 @@ describe("editing unread steers and queued messages", () => {
       expect.objectContaining({ id: "q", text: "original" }),
     ]);
     expect(owner.rows.queued_messages[0].edit_id).toBeUndefined();
+  });
+
+  it("returns everything the user told the active run, in order, only to its owner", async () => {
+    const f = fixture();
+    const read = (args: { userId?: string; runId?: string } = {}) =>
+      steers.listRunUserWordsForBackend.handler(
+        f.ctx as never,
+        {
+          serviceKey: "service-key",
+          userId: "owner",
+          chatId: "chat",
+          runId: "run-1",
+          ...args,
+        } as never,
+      ) as Promise<{
+        words: Array<{ text: string; createdAt: number }>;
+        complete: boolean;
+      }>;
+    const now = jest.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(1_000);
+      await f.create("read", "Skip /admin.");
+      now.mockReturnValue(2_000);
+      await recordRunUserWords(f.ctx as never, {
+        id: "reply",
+        chatId: "chat",
+        userId: "owner",
+        runId: "run-1",
+        text: "No, not that host.",
+      });
+      now.mockReturnValue(3_000);
+      await f.create("unread", "Only look at /api.");
+      await f.create("removed", "Never mind.");
+      await f.change({ id: "removed", action: "remove" });
+      // A saved response shows the first one, so no open read returns it.
+      await retireSavedSteers(f.ctx as never, {
+        chatId: "chat",
+        userId: "owner",
+        parts: [
+          {
+            type: "data-agent-steer",
+            id: "read",
+            data: { id: "read", text: "Skip /admin." },
+          },
+        ],
+      });
+    } finally {
+      now.mockRestore();
+    }
+    await expect(read()).resolves.toEqual({
+      words: [
+        { text: "Skip /admin.", createdAt: 1_000 },
+        { text: "No, not that host.", createdAt: 2_000 },
+        { text: "Only look at /api.", createdAt: 3_000 },
+      ],
+      complete: true,
+    });
+    // The recorded reply is not a steer: no run claims it, no queue gets it.
+    await expect(f.claim()).resolves.toEqual([
+      expect.objectContaining({ id: "unread" }),
+    ]);
+
+    await expect(read({ userId: "someone-else" })).resolves.toEqual({
+      words: [],
+      complete: false,
+    });
+    f.rows.chats[0].active_trigger_run_id = "run-2";
+    await expect(read()).resolves.toEqual({ words: [], complete: false });
+    await expect(read({ runId: "run-2" })).resolves.toEqual({
+      words: [],
+      complete: true,
+    });
+  });
+
+  it.each([
+    ["a reply was recorded without its text", [""]],
+    ["the run has more than one read returns", Array(101).fill("More.")],
+  ])("reports the user's words as incomplete when %s", async (_case, texts) => {
+    const f = fixture();
+    for (const [index, text] of texts.entries())
+      await recordRunUserWords(f.ctx as never, {
+        id: `reply-${index}`,
+        chatId: "chat",
+        userId: "owner",
+        runId: "run-1",
+        text,
+      });
+    await expect(
+      steers.listRunUserWordsForBackend.handler(
+        f.ctx as never,
+        {
+          serviceKey: "service-key",
+          userId: "owner",
+          chatId: "chat",
+          runId: "run-1",
+        } as never,
+      ),
+    ).resolves.toMatchObject({ complete: false });
   });
 
   it("peekPendingForBackend and claimForBackend skip reading chats when no pending steers exist", async () => {

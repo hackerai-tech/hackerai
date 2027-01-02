@@ -27,7 +27,7 @@ export const setActiveAgentUserWait = (
   });
 
 export const claimAgentUserWaitReply = (
-  input: WaitIdentity & { replyId: string; replyHash: string },
+  input: WaitIdentity & { replyId: string; replyHash: string; text: string },
 ) =>
   getConvexClient().mutation(api.chats.claimAgentUserWaitReply, {
     serviceKey: serviceKey(),

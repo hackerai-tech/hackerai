@@ -3123,7 +3123,8 @@ export default defineSchema({
     sent_at: v.optional(v.number()),
     /** Set when the run reads it. */
     claimed_at: v.optional(v.number()),
-    /** Settled: a saved response shows it. Kept briefly as a tombstone. */
+    /** Settled: a saved response shows it, or it was not sent as a steer
+     * (`recordRunUserWords`). Kept briefly as a tombstone. */
     saved_at: v.optional(v.number()),
     /** Settled: returned to the client's queue; later saves drop it. */
     withdrawn_at: v.optional(v.number()),
