@@ -255,8 +255,9 @@ const RECALL_STOPWORDS = new Set(
 // Vowel signs and other marks belong to the word around them in Hindi, Bengali
 // or Tamil. Thai, Lao, Khmer and Burmese are written without spaces, so their
 // marks still separate pieces; joining them would make one word of a sentence.
+// Emoji marks, such as the two after the 1 in a keycap, are not part of a word.
 const WORD_CHAR =
-  "(?:[\\p{L}\\p{N}]|(?![\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}])\\p{M})";
+  "(?:[\\p{L}\\p{N}]|(?![\\p{Me}\\uFE00-\\uFE0F\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}])\\p{M})";
 const WORD = new RegExp(`[\\p{L}\\p{N}]${WORD_CHAR}*`, "gu");
 
 /** The lowercase words that note retrieval and scoring compare. */

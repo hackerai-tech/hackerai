@@ -461,6 +461,9 @@ describe("words with combining marks", () => {
 
   it("does not search for an emoji's invisible marks", () => {
     expect(recall.searchTextFor("⚠️ check login")).toBe("check login");
+    expect(recall.searchTextFor("1\uFE0F\u20E3 check login")).toBe(
+      "1 check login",
+    );
   });
 });
 
