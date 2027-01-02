@@ -3,6 +3,13 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSWRConfig } from "swr";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "sonner";
 import { openCreditCheckout } from "@/app/hooks/useTauri";
@@ -70,6 +77,8 @@ export const TeamExtraUsageSection = () => {
   const [showSpendingLimitDialog, setShowSpendingLimitDialog] = useState(false);
   const [showAutoReloadDialog, setShowAutoReloadDialog] = useState(false);
   const [memberDialog, setMemberDialog] = useState<Member | null>(null);
+  const editButtonsRef = useRef(new Map<string, HTMLButtonElement>());
+  const editedMemberIdRef = useRef<string | null>(null);
   const capturedBuyCtaImpressionRef = useRef(false);
   const checkoutOpenedInBrowserRef = useRef(false);
   const latestLoadRef = useRef(0);
@@ -123,6 +132,17 @@ export const TeamExtraUsageSection = () => {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Closing the member form returns focus to the Edit button that opened it.
+  // A save disables the button and redraws the list, so wait until it is ready.
+  useEffect(() => {
+    if (memberDialog) {
+      editedMemberIdRef.current = memberDialog.userId;
+    } else if (!loading && !busy && editedMemberIdRef.current) {
+      editButtonsRef.current.get(editedMemberIdRef.current)?.focus();
+      editedMemberIdRef.current = null;
+    }
+  }, [memberDialog, loading, busy]);
 
   // Desktop finishes checkout in the system browser. Refresh the pool when
   // the admin returns so the purchased balance shows without a reload.
@@ -498,6 +518,11 @@ export const TeamExtraUsageSection = () => {
                         </p>
                       </div>
                       <Button
+                        ref={(element) => {
+                          if (element)
+                            editButtonsRef.current.set(m.userId, element);
+                          else editButtonsRef.current.delete(m.userId);
+                        }}
                         variant="outline"
                         size="sm"
                         onClick={() => setMemberDialog(m)}
@@ -609,70 +634,71 @@ const MemberSpendLimitDialog = ({
     `${member.firstName} ${member.lastName}`.trim() || member.email;
 
   return (
-    <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/50"
-      role="dialog"
-      aria-modal="true"
-      aria-label={`Edit limits for ${displayName}`}
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open) onClose();
+      }}
     >
-      <form
-        onSubmit={handleSubmit}
-        className="bg-background rounded-lg shadow-lg p-6 w-full max-w-md flex flex-col gap-4"
-      >
-        <div>
-          <h3 className="text-base font-medium">Edit limits — {displayName}</h3>
-          <p className="text-sm text-muted-foreground mt-1">
-            Currently ${member.monthlySpentDollars.toFixed(2)} spent this month
-            from the team pool.
-          </p>
-        </div>
+      <DialogContent className="sm:max-w-md">
+        <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <DialogHeader>
+            <DialogTitle className="[overflow-wrap:anywhere]">
+              Edit limits for {displayName}
+            </DialogTitle>
+            <DialogDescription>
+              Currently ${member.monthlySpentDollars.toFixed(2)} spent this
+              month from the team pool.
+            </DialogDescription>
+          </DialogHeader>
 
-        <label className="flex flex-col gap-1.5">
-          <span className="text-sm">Monthly spending limit (USD)</span>
-          <input
-            type="number"
-            inputMode="decimal"
-            min="0"
-            step="1"
-            value={limitInput}
-            onChange={(e) => setLimitInput(e.target.value)}
-            placeholder="No limit"
-            disabled={isLoading}
-            className="border rounded-md px-3 py-2 text-sm bg-background"
-          />
-          <span className="text-xs text-muted-foreground">
-            Leave blank for no per-member cap.
-          </span>
-        </label>
+          <label className="flex flex-col gap-1.5">
+            <span className="text-sm">Monthly spending limit (USD)</span>
+            <input
+              type="number"
+              inputMode="decimal"
+              min="0"
+              step="0.01"
+              value={limitInput}
+              onChange={(e) => setLimitInput(e.target.value)}
+              placeholder="No limit"
+              disabled={isLoading}
+              className="border rounded-md px-3 py-2 text-sm bg-background"
+            />
+            <span className="text-xs text-muted-foreground">
+              Leave blank for no per-member cap.
+            </span>
+          </label>
 
-        <label className="flex items-center gap-3">
-          <Switch
-            checked={!disabled}
-            onCheckedChange={(checked) => setDisabled(!checked)}
-            disabled={isLoading}
-            aria-label="Allow this member to use team extra usage"
-          />
-          <span className="text-sm">
-            {disabled
-              ? "Blocked from team extra usage"
-              : "Can use team extra usage"}
-          </span>
-        </label>
+          <label className="flex items-center gap-3">
+            <Switch
+              checked={!disabled}
+              onCheckedChange={(checked) => setDisabled(!checked)}
+              disabled={isLoading}
+              aria-label="Allow this member to use team extra usage"
+            />
+            <span className="text-sm">
+              {disabled
+                ? "Blocked from team extra usage"
+                : "Can use team extra usage"}
+            </span>
+          </label>
 
-        <div className="flex justify-end gap-2 mt-2">
-          <Button
-            type="button"
-            variant="ghost"
-            onClick={onClose}
-            disabled={isLoading}
-          >
-            Cancel
-          </Button>
-          <Button type="submit" disabled={isLoading}>
-            Save
-          </Button>
-        </div>
-      </form>
-    </div>
+          <div className="flex justify-end gap-2 mt-2">
+            <Button
+              type="button"
+              variant="ghost"
+              onClick={onClose}
+              disabled={isLoading}
+            >
+              Cancel
+            </Button>
+            <Button type="submit" disabled={isLoading}>
+              Save
+            </Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 };

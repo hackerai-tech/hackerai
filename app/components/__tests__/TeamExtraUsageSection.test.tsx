@@ -7,6 +7,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { TeamExtraUsageSection } from "../TeamExtraUsageSection";
 
 const mockOpenUrl = jest.fn();
@@ -204,52 +205,150 @@ describe("TeamExtraUsageSection Desktop checkout", () => {
   });
 });
 
-it("reopens a member's saved limit unchanged", async () => {
-  // The switch in the member form measures itself; jsdom has no observer.
-  global.ResizeObserver = class {
-    observe() {}
-    unobserve() {}
-    disconnect() {}
-  };
-  const user = userEvent.setup();
-  const fetchMock = jest.fn(async () => ({
-    ok: true,
-    json: async () => ({
-      pool: {
-        enabled: true,
-        balanceDollars: 5,
-        autoReloadEnabled: false,
-        monthlySpentDollars: 0,
-      },
-      members: [
-        {
-          userId: "user_1",
-          email: "member@example.com",
-          firstName: "Sam",
-          lastName: "",
-          role: "member",
-          // How a saved $25 reads back from whole points.
-          monthlyLimitDollars: 24.9999,
+describe("member spending limits", () => {
+  const fetchMock = jest.fn();
+
+  beforeEach(() => {
+    // The switch in the member form measures itself; jsdom has no observer.
+    global.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+    fetchMock.mockReset().mockImplementation(async () => ({
+      ok: true,
+      json: async () => ({
+        pool: {
+          enabled: true,
+          balanceDollars: 5,
+          autoReloadEnabled: false,
           monthlySpentDollars: 0,
-          disabled: false,
         },
-      ],
-    }),
-  }));
-  global.fetch = fetchMock as unknown as typeof fetch;
-
-  render(<TeamExtraUsageSection />);
-  await user.click(
-    await screen.findByRole("button", { name: "Edit limits for Sam" }),
-  );
-  await user.click(screen.getByRole("button", { name: "Save" }));
-
-  await waitFor(() =>
-    expect(fetchMock).toHaveBeenCalledWith(
-      "/api/team/extra-usage/members/user_1",
-      expect.objectContaining({
-        body: JSON.stringify({ monthlyLimitDollars: 25, disabled: false }),
+        members: [
+          {
+            userId: "user_1",
+            email: "member@example.com",
+            firstName: "Sam",
+            lastName: "",
+            role: "member",
+            // How a saved $25 reads back from whole points.
+            monthlyLimitDollars: 24.9999,
+            monthlySpentDollars: 0,
+            disabled: false,
+          },
+        ],
       }),
-    ),
+    }));
+    global.fetch = fetchMock;
+  });
+
+  const openMemberForm = async (user: ReturnType<typeof userEvent.setup>) => {
+    await user.click(
+      await screen.findByRole("button", { name: "Edit limits for Sam" }),
+    );
+    return screen.getByRole("dialog", { name: "Edit limits for Sam" });
+  };
+  // Keyboard users go on from the member they were editing.
+  const expectFocusOnEdit = () =>
+    waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Edit limits for Sam" }),
+      ).toHaveFocus(),
+    );
+  const expectSavedLimit = (monthlyLimitDollars: number) =>
+    waitFor(() =>
+      expect(fetchMock).toHaveBeenCalledWith(
+        "/api/team/extra-usage/members/user_1",
+        expect.objectContaining({
+          body: JSON.stringify({ monthlyLimitDollars, disabled: false }),
+        }),
+      ),
+    );
+
+  it("reopens a member's saved limit unchanged", async () => {
+    const user = userEvent.setup();
+    render(<TeamExtraUsageSection />);
+    await openMemberForm(user);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await expectSavedLimit(25);
+  });
+
+  it("saves a limit with cents", async () => {
+    const user = userEvent.setup();
+    render(<TeamExtraUsageSection />);
+    await openMemberForm(user);
+    const limit = screen.getByRole("spinbutton", {
+      name: /Monthly spending limit/,
+    });
+    await user.clear(limit);
+    await user.type(limit, "12.50");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+
+    await expectSavedLimit(12.5);
+    await expectFocusOnEdit();
+  });
+
+  it.each([
+    ["succeeds", { ok: true }],
+    ["fails", { ok: false, json: async () => ({ error: "Failed" }) }],
+  ])(
+    "returns to Edit after leaving the form during a save that %s",
+    async (_label, response) => {
+      const user = userEvent.setup();
+      render(<TeamExtraUsageSection />);
+      await openMemberForm(user);
+      let finishSave: (response: unknown) => void = () => {};
+      fetchMock.mockImplementationOnce(
+        () => new Promise((resolve) => (finishSave = resolve)),
+      );
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await act(async () => finishSave(response));
+
+      await expectFocusOnEdit();
+    },
   );
+
+  it.each([
+    [
+      "Escape",
+      (user: ReturnType<typeof userEvent.setup>) => user.keyboard("{Escape}"),
+    ],
+    [
+      "Cancel",
+      (user: ReturnType<typeof userEvent.setup>) =>
+        user.click(screen.getByRole("button", { name: "Cancel" })),
+    ],
+    [
+      "a click outside",
+      (user: ReturnType<typeof userEvent.setup>) => {
+        const backdrops = document.querySelectorAll(
+          '[data-slot="dialog-overlay"]',
+        );
+        return user.click(backdrops[backdrops.length - 1]);
+      },
+    ],
+  ])("closes only the member form on %s", async (_label, leave) => {
+    const user = userEvent.setup();
+    const onSettingsOpenChange = jest.fn();
+    render(
+      <Dialog open onOpenChange={onSettingsOpenChange}>
+        <DialogContent aria-describedby={undefined}>
+          <DialogTitle>Settings</DialogTitle>
+          <TeamExtraUsageSection />
+        </DialogContent>
+      </Dialog>,
+    );
+    const form = await openMemberForm(user);
+
+    await leave(user);
+
+    expect(form).not.toBeInTheDocument();
+    expect(onSettingsOpenChange).not.toHaveBeenCalled();
+    expect(screen.getByRole("dialog", { name: "Settings" })).toBeVisible();
+    await expectFocusOnEdit();
+  });
 });
