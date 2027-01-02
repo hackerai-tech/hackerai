@@ -464,6 +464,8 @@ describe("words with combining marks", () => {
     expect(recall.searchTextFor("1\uFE0F\u20E3 check login")).toBe(
       "1 check login",
     );
+    // The same for a mark that only picks a form of a Chinese character.
+    expect(recall.searchTextFor("漢字漢\u{E0100}")).toBe("漢字漢");
   });
 });
 
