@@ -1308,13 +1308,20 @@ export const cancelForBackend = mutation({
     ) {
       return false;
     }
+    const now = Date.now();
     await endRun(ctx, row, {
       status: "canceled",
       summary: "Subagent was canceled.",
       cancel_reason: args.reason,
       failure_code: args.reason,
-      completed_at: Date.now(),
-      updated_at: Date.now(),
+      // The parent's own cancel call already tells it this child ended. Without
+      // these marks it would have to wait for the same news before answering.
+      ...(args.reason === "parent_requested" && {
+        parent_result_consumed_at: now,
+        parent_notified_at: now,
+      }),
+      completed_at: now,
+      updated_at: now,
     });
     return true;
   },

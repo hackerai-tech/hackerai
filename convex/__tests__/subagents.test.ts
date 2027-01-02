@@ -4,6 +4,7 @@ import {
   SUBAGENT_MAX_DURATION_SECONDS,
   SUBAGENT_WATCHDOG_GRACE_SECONDS,
 } from "../../lib/ai/subagents/contracts";
+import { summarizeParentSubagentSettlement } from "../../lib/ai/subagents/parent-settlement";
 
 jest.mock("../lib/serviceFunctions", () => ({
   internalMutation: jest.fn((config: unknown) => config),
@@ -1349,6 +1350,69 @@ describe("subagent finalization", () => {
       }),
     );
   });
+
+  it.each([
+    // The parent's own cancel call already returned this outcome.
+    ["parent_requested", 0],
+    // Nobody has told the parent about these yet.
+    ["user_canceled_child", 1],
+    ["wall_time_limit", 1],
+  ])(
+    "after %s, leaves %i results for the parent to read",
+    async (reason, count) => {
+      const row: any = {
+        _id: "subagent-doc",
+        subagent_id: "sa_1",
+        name: "Recon",
+        user_id: "user-1",
+        chat_id: "chat-1",
+        parent_trigger_run_id: "parent-run",
+        trigger_run_id: "child-run",
+        status: "running",
+        created_at: 1,
+      };
+      const ctx = {
+        db: {
+          query: jest.fn(() => ({
+            withIndex: jest.fn(() => ({
+              first: jest.fn<any>().mockResolvedValue(row),
+              order: jest.fn(() => ({
+                take: jest.fn<any>().mockResolvedValue([row]),
+              })),
+            })),
+          })),
+          patch: jest.fn(async (_id: string, value: object) => {
+            Object.assign(row, value);
+          }),
+        },
+      } as any;
+
+      await expect(
+        cancelForBackend.handler(ctx, {
+          serviceKey: "service-key",
+          subagentId: "sa_1",
+          userId: "user-1",
+          triggerRunId: "child-run",
+          reason,
+        }),
+      ).resolves.toBe(true);
+      expect(row).toMatchObject({ status: "canceled", cancel_reason: reason });
+
+      const next = await claimNextTerminalForParentBackend.handler(ctx, {
+        serviceKey: "service-key",
+        userId: "user-1",
+        chatId: "chat-1",
+        parentTriggerRunId: "parent-run",
+        deliveryClaimId: "claim-1",
+      });
+      expect(next.pendingDeliveryCount).toBe(count);
+      expect(next.terminal?.subagent_id).toBe(count ? "sa_1" : undefined);
+      // The Agent run refuses to finish while it counts undelivered results.
+      expect(summarizeParentSubagentSettlement([row]).undeliveredCount).toBe(
+        count,
+      );
+    },
+  );
 
   it("attaches the Trigger id without reviving a terminal child", async () => {
     const patch = jest.fn<any>().mockResolvedValue(undefined);
