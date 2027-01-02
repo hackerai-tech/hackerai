@@ -1,7 +1,9 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
 /**
  * Shows a sonner toast after a user returns from Stripe Checkout for extra
@@ -11,14 +13,18 @@ import { toast } from "sonner";
  * land with a matching pending param while the webhook completes the credit.
  *
  * Strips the params from the URL after firing so a reload doesn't re-show it.
+ * Waits for a signed-in user, and leaves the URL untouched until then.
  * Reads directly from window.location to match the existing page pattern and
  * avoid forcing a Suspense boundary via next/navigation's useSearchParams.
  */
 export function ExtraUsagePurchaseToast() {
+  const router = useRouter();
+  const { user } = useAuth();
+  const signedIn = Boolean(user);
   const firedRef = useRef(false);
 
   useEffect(() => {
-    if (firedRef.current) return;
+    if (!signedIn || firedRef.current) return;
 
     const url = new URL(window.location.href);
     const isTeamPurchase =
@@ -62,14 +68,10 @@ export function ExtraUsagePurchaseToast() {
     url.searchParams.delete("team-extra-usage-purchased");
     url.searchParams.delete("team-extra-usage-pending");
     url.searchParams.delete("amount");
-    // Preserve Next.js App Router's internal history state (routing tree,
-    // scroll restoration) — passing {} would clobber it.
-    window.history.replaceState(
-      window.history.state,
-      "",
-      url.pathname + url.search + url.hash,
-    );
-  }, []);
+    // Go through the router: it keeps its own copy of the URL and would put
+    // the params back on its next update, such as a session refresh.
+    router.replace(url.pathname + url.search + url.hash, { scroll: false });
+  }, [signedIn, router]);
 
   return null;
 }

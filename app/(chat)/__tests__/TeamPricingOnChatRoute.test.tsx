@@ -51,10 +51,6 @@ jest.mock("@/app/hooks/usePentestgptMigration", () => ({
   usePentestgptMigration: () => ({ isMigrating: false, migrate: jest.fn() }),
 }));
 
-jest.mock("@/app/components/extra-usage", () => ({
-  ExtraUsagePurchaseToast: () => null,
-}));
-
 jest.mock("@/app/contexts/ChatRoutePresentationContext", () => ({
   ChatRoutePresentationProvider: ({
     children,
