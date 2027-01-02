@@ -392,7 +392,6 @@ function FindingsPageContent() {
     setSelection({ scope: selectionScope, active: false, ids: NO_SELECTION });
   }
   const isSelecting = selection.scope === selectionScope && selection.active;
-  const selectedIds = isSelecting ? selection.ids : NO_SELECTION;
   const setSelectedIds = (ids: string[]) =>
     setSelection({ scope: selectionScope, active: true, ids });
   const setSelecting = (active: boolean) =>
@@ -630,17 +629,30 @@ function FindingsPageContent() {
         ? SEVERITIES
         : SEVERITIES.filter((value) => counts.active_by_severity[value] > 0);
 
-  const selectedIdSet = new Set(selectedIds);
   const loadedIds = findings.map((finding) => finding.finding_id);
-  const selectedLoadedCount = loadedIds.filter((id) =>
-    selectedIdSet.has(id),
-  ).length;
+  const loadedIdSet = new Set(loadedIds);
+  // A selected finding can leave the list: closed, deleted or past the pages
+  // loaded after a new sort. Only listed rows count as selected or exported;
+  // the others stay in selection.ids in case they are loaded again.
+  const selectedIds = isSelecting
+    ? selection.ids.filter((id) => loadedIdSet.has(id))
+    : NO_SELECTION;
+  const selectedIdSet = new Set(selectedIds);
   const allLoadedSelected =
-    loadedIds.length > 0 && selectedLoadedCount === loadedIds.length;
+    loadedIds.length > 0 && selectedIds.length === loadedIds.length;
+  // The limit covers rows that are not loaded too, after the checked ones, so
+  // loading them never goes over it or swaps a checked row for another.
+  const setCheckedIds = (ids: string[]) =>
+    setSelectedIds(
+      [...ids, ...selection.ids.filter((id) => !loadedIdSet.has(id))].slice(
+        0,
+        MAX_SELECTED_FINDINGS,
+      ),
+    );
 
   const toggleFindingSelection = (findingId: string) => {
     if (selectedIdSet.has(findingId)) {
-      setSelectedIds(selectedIds.filter((id) => id !== findingId));
+      setCheckedIds(selectedIds.filter((id) => id !== findingId));
       return;
     }
     if (selectedIds.length >= MAX_SELECTED_FINDINGS) {
@@ -649,18 +661,17 @@ function FindingsPageContent() {
       );
       return;
     }
-    setSelectedIds([...selectedIds, findingId]);
+    setCheckedIds([...selectedIds, findingId]);
   };
 
   const toggleLoadedSelection = () => {
     if (allLoadedSelected) {
-      const loadedIdSet = new Set(loadedIds);
-      setSelectedIds(selectedIds.filter((id) => !loadedIdSet.has(id)));
+      setCheckedIds(NO_SELECTION);
       return;
     }
     const unselected = loadedIds.filter((id) => !selectedIdSet.has(id));
     const room = Math.max(0, MAX_SELECTED_FINDINGS - selectedIds.length);
-    setSelectedIds([...selectedIds, ...unselected.slice(0, room)]);
+    setCheckedIds([...selectedIds, ...unselected.slice(0, room)]);
     if (unselected.length > room) {
       toast.warning(
         `Selection is limited to ${MAX_SELECTED_FINDINGS} findings. The first ${MAX_SELECTED_FINDINGS} are selected.`,
@@ -1230,7 +1241,7 @@ function FindingsPageContent() {
                             ref={(element) => {
                               if (element) {
                                 element.indeterminate =
-                                  selectedLoadedCount > 0 && !allLoadedSelected;
+                                  selectedIds.length > 0 && !allLoadedSelected;
                               }
                             }}
                             checked={allLoadedSelected}

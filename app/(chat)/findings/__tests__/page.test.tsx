@@ -744,6 +744,139 @@ describe("FindingsPage", () => {
     ).toBeNull();
   });
 
+  describe("selected findings that leave the list", () => {
+    const second = { ...mockFinding, finding_id: "finding-2", title: "Second" };
+    const showFindings = (results: unknown[], status: string = "Exhausted") => {
+      mockUsePaginatedQuery.mockReturnValue({
+        results,
+        status,
+        loadMore: jest.fn(),
+      });
+    };
+    const selectionBar = () =>
+      within(screen.getByRole("region", { name: "Selected findings" }));
+    const selectBoth = () => {
+      showFindings([mockFinding, second]);
+      const view = render(<Page />);
+      fireEvent.click(screen.getByRole("button", { name: "Select findings" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Select loaded" }));
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+      return view;
+    };
+
+    it("counts and exports only the findings still listed", async () => {
+      const user = userEvent.setup();
+      const view = selectBoth();
+
+      // The second one was closed while the list shows active findings.
+      showFindings([mockFinding]);
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("1 selected")).toBeVisible();
+      expect(
+        screen.getByRole("checkbox", { name: "Select loaded" }),
+      ).toBeChecked();
+
+      mockConvexQuery.mockResolvedValue(mockFinding);
+      await user.click(selectionBar().getByRole("button", { name: /Export/ }));
+      await user.click(await screen.findByRole("menuitem", { name: /JSON/ }));
+      await waitFor(() => expect(mockDownloadFile).toHaveBeenCalled());
+      expect(
+        mockConvexQuery.mock.calls
+          .map(([, args]) => (args as { findingId?: string }).findingId)
+          .filter(Boolean),
+      ).toEqual(["finding-1"]);
+    });
+
+    it("has nothing to export once every selected finding is gone", () => {
+      const view = selectBoth();
+
+      showFindings([]);
+      view.rerender(<Page />);
+
+      expect(selectionBar().getByText("0 selected")).toBeVisible();
+      expect(
+        selectionBar().getByRole("button", { name: /Export/ }),
+      ).toBeDisabled();
+      expect(
+        selectionBar().getByRole("button", { name: "Clear selection" }),
+      ).toBeDisabled();
+    });
+
+    it("keeps the selection while the list reloads in another order", () => {
+      const view = selectBoth();
+
+      showFindings([], "LoadingFirstPage");
+      view.rerender(<Page />);
+      showFindings([second, mockFinding]);
+      view.rerender(<Page />);
+
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+    });
+
+    it("keeps rows that are not loaded yet while others are picked", () => {
+      const view = selectBoth();
+      const third = { ...mockFinding, finding_id: "finding-3", title: "Third" };
+      const pick = (name: string) =>
+        fireEvent.click(screen.getByRole("checkbox", { name }));
+
+      // After a new sort, the second one is on a page that is not loaded yet.
+      showFindings([mockFinding, third], "CanLoadMore");
+      view.rerender(<Page />);
+      pick("Select loaded");
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+      pick("Select loaded");
+      expect(selectionBar().getByText("0 selected")).toBeVisible();
+      pick("Select finding: Third");
+
+      showFindings([mockFinding, third, second]);
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+      expect(
+        screen.getByRole("checkbox", { name: "Select finding: Second" }),
+      ).toBeChecked();
+    });
+
+    it("stays within the export limit when earlier picks load again", () => {
+      const rows = (from: number, count: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          ...mockFinding,
+          finding_id: `finding-${from + index}`,
+          title: `Row ${from + index}`,
+        }));
+      const row = (index: number) =>
+        screen.getByRole("checkbox", { name: `Select finding: Row ${index}` });
+      const selectLoaded = () =>
+        fireEvent.click(
+          screen.getByRole("checkbox", { name: "Select loaded" }),
+        );
+      showFindings(rows(0, 50));
+      const view = render(<Page />);
+      fireEvent.click(screen.getByRole("button", { name: "Select findings" }));
+      selectLoaded();
+
+      showFindings(rows(50, 10), "CanLoadMore");
+      view.rerender(<Page />);
+      selectLoaded();
+      expect(selectionBar().getByText("10 selected")).toBeVisible();
+
+      // The ten new picks take the place of the last ten that are not loaded.
+      showFindings(rows(0, 50), "CanLoadMore");
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("40 selected")).toBeVisible();
+
+      // Loading the next page keeps every checked row.
+      showFindings(rows(0, 60));
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("50 selected")).toBeVisible();
+      expect(row(39)).toBeChecked();
+      expect(row(59)).toBeChecked();
+
+      // Unchecking one row does not check another in its place.
+      fireEvent.click(row(0));
+      expect(selectionBar().getByText("49 selected")).toBeVisible();
+    });
+  });
+
   it("applies compact-panel filters immediately, retains them on close, and clears all filters", async () => {
     mockSearchParams.set("q", "invoice");
     window.history.replaceState({}, "", "/findings?q=invoice");
