@@ -812,6 +812,54 @@ describe("FindingsPage", () => {
 
       expect(selectionBar().getByText("2 selected")).toBeVisible();
     });
+
+    it("keeps rows that are not loaded yet while others are picked", () => {
+      const view = selectBoth();
+      const third = { ...mockFinding, finding_id: "finding-3", title: "Third" };
+      const pick = (name: string) =>
+        fireEvent.click(screen.getByRole("checkbox", { name }));
+
+      // After a new sort, the second one is on a page that is not loaded yet.
+      showFindings([mockFinding, third], "CanLoadMore");
+      view.rerender(<Page />);
+      pick("Select loaded");
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+      pick("Select loaded");
+      expect(selectionBar().getByText("0 selected")).toBeVisible();
+      pick("Select finding: Third");
+
+      showFindings([mockFinding, third, second]);
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+      expect(
+        screen.getByRole("checkbox", { name: "Select finding: Second" }),
+      ).toBeChecked();
+    });
+
+    it("stays within the export limit when earlier picks load again", () => {
+      const rows = (from: number, count: number) =>
+        Array.from({ length: count }, (_, index) => ({
+          ...mockFinding,
+          finding_id: `finding-${from + index}`,
+        }));
+      const selectLoaded = () =>
+        fireEvent.click(
+          screen.getByRole("checkbox", { name: "Select loaded" }),
+        );
+      showFindings(rows(0, 50));
+      const view = render(<Page />);
+      fireEvent.click(screen.getByRole("button", { name: "Select findings" }));
+      selectLoaded();
+
+      showFindings(rows(50, 10), "CanLoadMore");
+      view.rerender(<Page />);
+      selectLoaded();
+      expect(selectionBar().getByText("10 selected")).toBeVisible();
+
+      showFindings(rows(0, 60));
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("50 selected")).toBeVisible();
+    });
   });
 
   it("applies compact-panel filters immediately, retains them on close, and clears all filters", async () => {

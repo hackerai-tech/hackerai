@@ -632,9 +632,12 @@ function FindingsPageContent() {
   const loadedIds = findings.map((finding) => finding.finding_id);
   const loadedIdSet = new Set(loadedIds);
   // A selected finding can leave the list: closed, deleted or past the pages
-  // loaded after a new sort. Only listed rows count as selected or exported.
+  // loaded after a new sort. Only listed rows count as selected or exported;
+  // the others stay in selection.ids in case they are loaded again.
   const selectedIds = isSelecting
-    ? selection.ids.filter((id) => loadedIdSet.has(id))
+    ? selection.ids
+        .filter((id) => loadedIdSet.has(id))
+        .slice(0, MAX_SELECTED_FINDINGS)
     : NO_SELECTION;
   const selectedIdSet = new Set(selectedIds);
   const allLoadedSelected =
@@ -642,7 +645,7 @@ function FindingsPageContent() {
 
   const toggleFindingSelection = (findingId: string) => {
     if (selectedIdSet.has(findingId)) {
-      setSelectedIds(selectedIds.filter((id) => id !== findingId));
+      setSelectedIds(selection.ids.filter((id) => id !== findingId));
       return;
     }
     if (selectedIds.length >= MAX_SELECTED_FINDINGS) {
@@ -651,17 +654,17 @@ function FindingsPageContent() {
       );
       return;
     }
-    setSelectedIds([...selectedIds, findingId]);
+    setSelectedIds([...selection.ids, findingId]);
   };
 
   const toggleLoadedSelection = () => {
     if (allLoadedSelected) {
-      setSelectedIds(NO_SELECTION);
+      setSelectedIds(selection.ids.filter((id) => !loadedIdSet.has(id)));
       return;
     }
     const unselected = loadedIds.filter((id) => !selectedIdSet.has(id));
     const room = Math.max(0, MAX_SELECTED_FINDINGS - selectedIds.length);
-    setSelectedIds([...selectedIds, ...unselected.slice(0, room)]);
+    setSelectedIds([...selection.ids, ...unselected.slice(0, room)]);
     if (unselected.length > room) {
       toast.warning(
         `Selection is limited to ${MAX_SELECTED_FINDINGS} findings. The first ${MAX_SELECTED_FINDINGS} are selected.`,
