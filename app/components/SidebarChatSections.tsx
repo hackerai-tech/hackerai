@@ -76,6 +76,7 @@ interface SidebarChatSectionsProps {
   paginationStatus?: SidebarPaginationStatus;
   loadMore?: (numItems: number) => void;
   containerRef?: RefObject<HTMLDivElement | null>;
+  onCloseOverlay?: () => void;
 }
 
 interface CollapsibleChatSectionProps {
@@ -176,6 +177,7 @@ export function SidebarChatSections({
   paginationStatus,
   loadMore,
   containerRef,
+  onCloseOverlay,
 }: SidebarChatSectionsProps) {
   const [isPinnedOpen, setIsPinnedOpen] = useState(true);
   const [isTasksOpen, setIsTasksOpen] = useState(true);
@@ -335,6 +337,7 @@ export function SidebarChatSections({
               openProjectIds={openProjectIds}
               onProjectOpenChange={handleProjectOpenChange}
               onCollapseProjects={handleCollapseProjects}
+              onCloseOverlay={onCloseOverlay}
               variant="pinned-list"
             />
           </CollapsibleChatSection>
@@ -346,6 +349,7 @@ export function SidebarChatSections({
           openProjectIds={openProjectIds}
           onProjectOpenChange={handleProjectOpenChange}
           onCollapseProjects={handleCollapseProjects}
+          onCloseOverlay={onCloseOverlay}
           paginationStatus={projectPaginationStatus}
           loadMore={loadMoreProjects}
         />
