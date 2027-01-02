@@ -6,7 +6,6 @@ const VALID_PRICING_BILLING = new Set(["monthly", "yearly"]);
 export const AUTH_REDIRECT_INTENTS: Record<string, string> = {
   pricing: "/#pricing",
   billing: "/#billing",
-  "migrate-pentestgpt": "/?confirm-migrate-pentestgpt=true",
 };
 
 function getPricingIntentRedirectPath(url: URL): string {
@@ -36,7 +35,6 @@ function getPricingIntentRedirectPath(url: URL): string {
 
 export function getAuthRedirectPath(url: URL): string | null {
   const intent = url.searchParams.get("intent");
-  const confirmMigrate = url.searchParams.get("confirm-migrate-pentestgpt");
 
   if (intent === "pricing") {
     return getPricingIntentRedirectPath(url);
@@ -44,10 +42,6 @@ export function getAuthRedirectPath(url: URL): string | null {
 
   if (intent && AUTH_REDIRECT_INTENTS[intent]) {
     return AUTH_REDIRECT_INTENTS[intent];
-  }
-
-  if (confirmMigrate === "true") {
-    return AUTH_REDIRECT_INTENTS["migrate-pentestgpt"];
   }
 
   return null;

@@ -43,6 +43,26 @@ const nextConfig: NextConfig = {
     ignoreBuildErrors:
       isVercelPreview || process.env.HACKERAI_BUILD_TYPECHECKED === "1",
   },
+  async redirects() {
+    // PentestGPT subscriptions can no longer be moved here automatically. Old
+    // migration links go to the Help Center, where the reader can ask for help.
+    const toHelpCenter = {
+      destination: "https://help.hackerai.co/en/",
+      permanent: false,
+    };
+    return [
+      {
+        source: "/:path(login|signup)?",
+        has: [{ type: "query", key: "confirm-migrate-pentestgpt" }],
+        ...toHelpCenter,
+      },
+      {
+        source: "/:path(login|signup)",
+        has: [{ type: "query", key: "intent", value: "migrate-pentestgpt" }],
+        ...toHelpCenter,
+      },
+    ];
+  },
   async headers() {
     const iconCacheHeaders = [
       {

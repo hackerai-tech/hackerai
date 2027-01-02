@@ -410,6 +410,112 @@ describe("referral reward notifications", () => {
     expect(tables.user_customization[0].extra_usage_enabled).toBe(true);
   });
 
+  describe("when the referrer's account is suspended", () => {
+    const setup = (category: string) =>
+      makeMockCtx({
+        user_suspensions: [
+          {
+            _id: "suspension_1",
+            user_id: USER_ID,
+            status: "active",
+            category,
+            created_at: 1,
+          },
+        ],
+        referral_attributions: [
+          {
+            _id: "attribution_1",
+            referred_user_id: REFERRED_USER_ID,
+            referrer_user_id: USER_ID,
+            referral_code: "ABC1234",
+            referrer_subscription_tier: "pro",
+            status: "attributed",
+            sign_up_reward_status: "awarded",
+            conversion_reward_status: "pending",
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+        referral_codes: [
+          {
+            _id: "code_1",
+            user_id: USER_ID,
+            code: "ABC1234",
+            status: "active",
+            referrer_subscription_tier: "pro",
+            created_at: 1,
+            updated_at: 1,
+          },
+        ],
+      });
+    const invite = (ctx: unknown) =>
+      import("../referrals").then(({ getReferralInvite }) =>
+        getReferralInvite.handler(ctx as never, {
+          serviceKey: SERVICE_KEY,
+          referralCode: "ABC1234",
+        }),
+      );
+    const signUp = (ctx: unknown) =>
+      import("../referrals").then(({ attributeReferredSignup }) =>
+        attributeReferredSignup.handler(ctx as never, {
+          serviceKey: SERVICE_KEY,
+          referredUserId: "user_new",
+          referralCode: "ABC1234",
+          starterBonusUnits: 10,
+        }),
+      );
+    const convert = (ctx: unknown) =>
+      import("../referrals").then(({ awardConversionReward }) =>
+        awardConversionReward.handler(ctx as never, {
+          serviceKey: SERVICE_KEY,
+          referrerRewardDollars: 10,
+          referredUserId: REFERRED_USER_ID,
+          tier: "pro",
+        }),
+      );
+    const openLink = (ctx: unknown) =>
+      import("../referrals").then(({ getOrCreateReferralCode }) =>
+        getOrCreateReferralCode.handler(ctx as never, {
+          serviceKey: SERVICE_KEY,
+          userId: USER_ID,
+          subscriptionTier: "pro",
+          codeCandidate: "NEW2345",
+        }),
+      );
+
+    it("treats the code as inactive and adds no credits", async () => {
+      const { ctx, tables } = setup("security_abuse");
+      const inactive = "invalid_or_inactive_referral_code";
+
+      expect((await invite(ctx))?.active).toBe(false);
+      expect(await signUp(ctx)).toMatchObject({
+        status: "not_found",
+        reason: inactive,
+        starterBonusEligible: false,
+      });
+      expect(await convert(ctx)).toMatchObject({
+        status: "withheld",
+        reason: inactive,
+      });
+      await expect(openLink(ctx)).rejects.toMatchObject({
+        data: { code: "REFERRAL_REFERRER_INELIGIBLE" },
+      });
+
+      expect(tables.referral_attributions).toHaveLength(1);
+      expect(tables.extra_usage).toEqual([]);
+    });
+
+    it("keeps the code working during a billing hold", async () => {
+      const { ctx, tables } = setup("dispute_billing_hold");
+
+      expect((await invite(ctx))?.active).toBe(true);
+      expect((await signUp(ctx)).status).toBe("attributed");
+      expect((await convert(ctx)).status).toBe("awarded");
+      expect((await openLink(ctx)).code).toBe("ABC1234");
+      expect(tables.extra_usage).toHaveLength(1);
+    });
+  });
+
   it("withholds conversion rewards from free referrer codes", async () => {
     const { awardConversionReward } = await import("../referrals");
     const { ctx, tables } = makeMockCtx({

@@ -47,6 +47,10 @@ jest.mock("convex/values", () => ({
     }
   },
 }));
+// Hold lookups need tables this mock DB doesn't model; evidenceHolds.test.ts covers them.
+jest.mock("../lib/evidenceHolds", () => ({
+  preserveHeldVersion: jest.fn(async () => false),
+}));
 jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: jest.fn<any>().mockResolvedValue(undefined),
 }));

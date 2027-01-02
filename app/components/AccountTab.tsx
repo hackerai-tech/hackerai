@@ -15,7 +15,6 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { usePentestgptMigration } from "@/app/hooks/usePentestgptMigration";
 import {
   ArrowDownCircle,
   CalendarClock,
@@ -135,7 +134,7 @@ interface AccountTabProps {
 const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
   const { user, organizationId, role, roles } = useAuth();
   const billingScope = `${user?.id ?? ""}:${organizationId ?? ""}`;
-  const { subscription, setMigrateFromPentestgptDialogOpen } = useGlobalState();
+  const { subscription } = useGlobalState();
   const [showAnnualSwitch, setShowAnnualSwitch] = useState(false);
   const [showDeleteAccount, setShowDeleteAccount] = useState(false);
   const [hasOpenedDeleteAccount, setHasOpenedDeleteAccount] = useState(false);
@@ -191,7 +190,6 @@ const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
         : roleIsAdmin));
   const [cancellationStatus, setCancellationStatus] =
     useState<AccountCancellationStatus | null>(null);
-  const { isMigrating } = usePentestgptMigration();
 
   // For individual plans (pro/pro-plus/ultra), user always has billing access
   // For team plans, only admins can manage billing
@@ -493,8 +491,8 @@ const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
           ? "Your plan is already active. Refreshing your account..."
           : "Plan resumed. Refreshing your account...",
       );
-      // Entitlements come from the WorkOS session, so reload with the same
-      // refresh hint the PentestGPT migration uses.
+      // Entitlements come from the WorkOS session, so reload with the refresh
+      // hint.
       if (markerAtStart !== null) clearResumePaymentMarker(markerAtStart);
       reloadWithEntitlementRefresh();
     } catch (error) {
@@ -505,11 +503,6 @@ const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
         error instanceof Error ? error.message : "Failed to resume plan",
       );
     }
-  };
-
-  const handleOpenMigrateConfirm = () => {
-    if (isMigrating) return;
-    setMigrateFromPentestgptDialogOpen(true);
   };
 
   return (
@@ -844,28 +837,6 @@ const AccountTab = ({ teamAdminOverride }: AccountTabProps = {}) => {
           </ul>
         </div>
       </div>
-
-      {subscription === "free" && (
-        <div className="border-b pb-6">
-          <div className="flex items-center justify-between py-3">
-            <div>
-              <div className="font-medium">Migrate from PentestGPT</div>
-              <div className="text-sm text-muted-foreground mt-1">
-                Transfer your active PentestGPT subscription
-              </div>
-            </div>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={handleOpenMigrateConfirm}
-              disabled={isMigrating}
-            >
-              {isMigrating ? "Migrating..." : "Migrate"}
-            </Button>
-          </div>
-        </div>
-      )}
 
       {canManageBilling &&
         (subscription !== "free" ||

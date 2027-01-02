@@ -6,7 +6,6 @@ import userEvent from "@testing-library/user-event";
 const mockGetSubscriptionCancellationStatus = jest.fn();
 const mockKeepSubscription = jest.fn();
 const mockRedirectToBillingPortal = jest.fn();
-const mockSetMigrateFromPentestgptDialogOpen = jest.fn();
 const mockToastSuccess = jest.fn();
 const mockToastError = jest.fn();
 const mockCaptureQueuedAuthenticatedEvent = jest.fn();
@@ -41,12 +40,7 @@ jest.mock("@workos-inc/authkit-nextjs/components", () => ({
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
     subscription: mockSubscription,
-    setMigrateFromPentestgptDialogOpen: mockSetMigrateFromPentestgptDialogOpen,
   }),
-}));
-
-jest.mock("@/app/hooks/usePentestgptMigration", () => ({
-  usePentestgptMigration: () => ({ isMigrating: false }),
 }));
 
 jest.mock("@/app/hooks/usePricingDialog", () => ({
