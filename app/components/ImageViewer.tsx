@@ -206,7 +206,8 @@ export const ImageViewer = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const dragStart = dragStartRef.current;
-    if (!dragStart) return;
+    // A second finger takes over the drag, so the first must not move it too.
+    if (dragStart?.pointerId !== e.pointerId) return;
 
     if (
       Math.abs(e.clientX - dragStart.x) > 3 ||
@@ -357,9 +358,9 @@ export const ImageViewer = ({
         data-state="open"
         className={`radix-state-open:animate-contentShow focus:outline-hidden relative flex h-full w-full items-center justify-center overflow-hidden ${
           zoom > 100
-            ? isDragging
-              ? "cursor-grabbing"
-              : "cursor-grab"
+            ? // Without this the browser takes over a finger drag to scroll and
+              // cancels it. Two-finger zoom stays with the browser.
+              `touch-pinch-zoom ${isDragging ? "cursor-grabbing" : "cursor-grab"}`
             : "cursor-zoom-in"
         }`}
         tabIndex={-1}

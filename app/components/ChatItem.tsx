@@ -863,9 +863,9 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   };
 
   const handleInputKeyDown = (e: React.KeyboardEvent) => {
+    // Enter and Escape belong to an open IME suggestion, not to the rename.
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (e.key === "Enter") {
-      // Enter that confirms an IME candidate must not submit the rename.
-      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
       e.preventDefault();
       handleSaveRename();
     } else if (e.key === "Escape") {

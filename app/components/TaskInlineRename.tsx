@@ -52,13 +52,10 @@ export function TaskInlineRename({
       onChange={(event) => setValue(event.target.value)}
       onKeyDown={(event) => {
         event.stopPropagation();
+        // Enter and Escape belong to an open IME suggestion, not to the rename.
+        if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229)
+          return;
         if (event.key === "Enter") {
-          // Enter that confirms an IME candidate must not submit the rename.
-          if (
-            event.nativeEvent.isComposing ||
-            event.nativeEvent.keyCode === 229
-          )
-            return;
           event.preventDefault();
           void save();
         } else if (event.key === "Escape") {
