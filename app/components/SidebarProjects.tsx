@@ -31,6 +31,7 @@ interface SidebarProjectsProps {
   openProjectIds: ReadonlySet<string>;
   onProjectOpenChange: (projectId: string, open: boolean) => void;
   onCollapseProjects: (projectIds: readonly string[]) => void;
+  onCloseOverlay?: () => void;
   variant?: "section" | "pinned-list";
   paginationStatus?:
     "LoadingFirstPage" | "CanLoadMore" | "LoadingMore" | "Exhausted";
@@ -43,6 +44,7 @@ export function SidebarProjects({
   openProjectIds,
   onProjectOpenChange,
   onCollapseProjects,
+  onCloseOverlay,
   variant = "section",
   paginationStatus,
   loadMore,
@@ -167,6 +169,7 @@ export function SidebarProjects({
               open={openProjectIds.has(project._id)}
               onOpenChange={(open) => setProjectOpen(project._id, open)}
               onNewThread={() => handleNewThread(project)}
+              onCloseOverlay={onCloseOverlay}
               onDropChat={(chatId, previousProjectId) =>
                 handleDropChat(project, chatId, previousProjectId)
               }
