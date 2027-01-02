@@ -290,6 +290,29 @@ describe("member spending limits", () => {
   });
 
   it.each([
+    ["succeeds", { ok: true }],
+    ["fails", { ok: false, json: async () => ({ error: "Failed" }) }],
+  ])(
+    "returns to Edit after leaving the form during a save that %s",
+    async (_label, response) => {
+      const user = userEvent.setup();
+      render(<TeamExtraUsageSection />);
+      await openMemberForm(user);
+      let finishSave: (response: unknown) => void = () => {};
+      fetchMock.mockImplementationOnce(
+        () => new Promise((resolve) => (finishSave = resolve)),
+      );
+      await user.click(screen.getByRole("button", { name: "Save" }));
+      await user.keyboard("{Escape}");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+      await act(async () => finishSave(response));
+
+      await expectFocusOnEdit();
+    },
+  );
+
+  it.each([
     [
       "Escape",
       (user: ReturnType<typeof userEvent.setup>) => user.keyboard("{Escape}"),

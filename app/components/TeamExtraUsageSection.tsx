@@ -134,15 +134,15 @@ export const TeamExtraUsageSection = () => {
   }, [load]);
 
   // Closing the member form returns focus to the Edit button that opened it.
-  // A save redraws the list, so look the button up once it is back.
+  // A save disables the button and redraws the list, so wait until it is ready.
   useEffect(() => {
     if (memberDialog) {
       editedMemberIdRef.current = memberDialog.userId;
-    } else if (!loading && editedMemberIdRef.current) {
+    } else if (!loading && !busy && editedMemberIdRef.current) {
       editButtonsRef.current.get(editedMemberIdRef.current)?.focus();
       editedMemberIdRef.current = null;
     }
-  }, [memberDialog, loading]);
+  }, [memberDialog, loading, busy]);
 
   // Desktop finishes checkout in the system browser. Refresh the pool when
   // the admin returns so the purchased balance shows without a reload.
