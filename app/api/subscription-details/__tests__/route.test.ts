@@ -930,19 +930,29 @@ describe("POST /api/subscription-details", () => {
       mockCreatePreview.mockRejectedValueOnce({ code } as never);
 
       const { POST } = await import("../route");
-      const response = await POST(
-        makeRequest({ plan: "pro-plus-monthly-plan", confirm }),
-      );
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const response = await POST(
+          makeRequest({ plan: "pro-plus-monthly-plan", confirm }),
+        );
+        expect(warn.mock.calls).toEqual(
+          status === 409
+            ? [["billing_preview_no_invoice_with_scheduled_cancellation"]]
+            : [],
+        );
 
-      expect(mockCreatePreview).toHaveBeenCalledTimes(1);
-      expect(response.status).toBe(status);
-      expect((await response.json()).error).toContain(
-        status === 409
-          ? "Refresh your billing details"
-          : "Unable to calculate the charge",
-      );
-      expect(mockUpdateSubscription).not.toHaveBeenCalled();
-      expect(mockReserve).not.toHaveBeenCalled();
+        expect(mockCreatePreview).toHaveBeenCalledTimes(1);
+        expect(response.status).toBe(status);
+        expect((await response.json()).error).toContain(
+          status === 409
+            ? "Refresh your billing details"
+            : "Unable to calculate the charge",
+        );
+        expect(mockUpdateSubscription).not.toHaveBeenCalled();
+        expect(mockReserve).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
     },
   );
 
