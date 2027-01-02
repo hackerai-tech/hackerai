@@ -8,7 +8,7 @@ import { GRANDFATHERED_PRO_YEARLY_PRICE_ID } from "@/lib/pricing/pro-yearly";
 export const HACKERAI_PRO_20_MONTHLY_PRICE_ID =
   "price_1S7i1qFAn4ulhcn1kyxA8jp6";
 
-/** Legacy PentestGPT Pro price used to identify $20/month migrations. */
+/** Legacy PentestGPT $20/month Pro price. */
 export const PENTESTGPT_PRO_20_MONTHLY_PRICE_ID =
   "price_1OhIo2FAn4ulhcn1JyrRXnwe";
 
@@ -78,13 +78,4 @@ export function includedUsagePointsForStripePrice(
     return PRO_29_MONTHLY_INCLUDED_USAGE_POINTS;
   }
   return undefined;
-}
-
-/** Keep grandfathered PentestGPT $20 customers on the HackerAI $20 price. */
-export function pentestgptMigrationPriceOverride(
-  legacyPriceId: string | null | undefined,
-): string | undefined {
-  return legacyPriceId === PENTESTGPT_PRO_20_MONTHLY_PRICE_ID
-    ? HACKERAI_PRO_20_MONTHLY_PRICE_ID
-    : undefined;
 }

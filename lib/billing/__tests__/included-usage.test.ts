@@ -5,7 +5,6 @@ import {
   PRO_20_MONTHLY_INCLUDED_USAGE_POINTS,
   PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
   includedUsagePointsForStripePrice,
-  pentestgptMigrationPriceOverride,
 } from "@/lib/billing/included-usage";
 import { GRANDFATHERED_PRO_MONTHLY_PRICE_ID } from "@/lib/pricing/pro-monthly";
 import { GRANDFATHERED_PRO_YEARLY_PRICE_ID } from "@/lib/pricing/pro-yearly";
@@ -162,14 +161,5 @@ describe("price-specific included usage", () => {
     ["null", null],
   ])("falls back to the $25 tier default for %s", (_label, price) => {
     expect(includedUsagePointsForStripePrice(price)).toBeUndefined();
-  });
-
-  it("preserves the $20 price when a matching PentestGPT user migrates", () => {
-    expect(
-      pentestgptMigrationPriceOverride(PENTESTGPT_PRO_20_MONTHLY_PRICE_ID),
-    ).toBe(HACKERAI_PRO_20_MONTHLY_PRICE_ID);
-    expect(
-      pentestgptMigrationPriceOverride("price_legacy_other"),
-    ).toBeUndefined();
   });
 });
