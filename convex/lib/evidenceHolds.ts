@@ -313,6 +313,31 @@ export async function archiveDocument(
     await db.insert("data_hold_archive", { ...row(part), first_part: first });
 }
 
+type EditedDocument =
+  | [table: "notes", doc: Doc<"notes">, archivedBy: string]
+  | [table: "messages", doc: Doc<"messages">, archivedBy: string];
+
+/**
+ * Copies a held account's current version before it changes. Enough on its own
+ * when an edit keeps a message's text, such as removing a tool card.
+ */
+export async function preserveHeldVersion(
+  db: DatabaseWriter,
+  ...[table, doc, archivedBy]: EditedDocument
+): Promise<boolean> {
+  const hold = await evidenceHoldLookup(db)(doc.user_id);
+  if (!hold) return false;
+  await archiveDocument(db, {
+    userId: doc.user_id,
+    table,
+    doc,
+    preserveUntil: hold.preserveUntil,
+    change: "overwritten",
+    archivedBy,
+  });
+  return true;
+}
+
 /**
  * Call before a user's edit replaces protected content, such as a note or a
  * sent message. A held account's previous version is copied first; banned
@@ -320,15 +345,12 @@ export async function archiveDocument(
  */
 export async function preserveBeforeOverwrite(
   db: DatabaseWriter,
-  ...[table, doc, archivedBy]:
-    ["notes", Doc<"notes">, string] | ["messages", Doc<"messages">, string]
+  ...edited: EditedDocument
 ) {
-  const hold = await evidenceHoldLookup(db)(doc.user_id);
-  const copy = hold
-    ? { doc, preserveUntil: hold.preserveUntil }
-    : table === "messages"
-      ? await temporaryMessageLookup(db)(doc)
-      : null;
+  if (await preserveHeldVersion(db, ...edited)) return;
+  const [table, doc, archivedBy] = edited;
+  if (table !== "messages") return;
+  const copy = await temporaryMessageLookup(db)(doc);
   if (!copy) return;
   await archiveDocument(db, {
     userId: doc.user_id,
