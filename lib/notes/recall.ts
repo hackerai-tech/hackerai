@@ -17,6 +17,7 @@ import {
   isLabelTarget,
   isRecallKeyword,
   RECALL_TOKEN_BUDGET,
+  recallWords,
   taskMentionsLabel,
 } from "./policy";
 
@@ -122,13 +123,7 @@ export function getLatestUserTaskText(
 }
 
 const termsOf = (text: string) =>
-  new Set(
-    text
-      .normalize("NFKC")
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter(isRecallKeyword),
-  );
+  new Set(recallWords(text).filter(isRecallKeyword));
 
 type ScoredCandidate = {
   candidate: RecallCandidate;
@@ -321,14 +316,7 @@ const SEARCH_MAX_CHARS = 400;
  * later words of a long task may not be searched.
  */
 export function searchTextFor(taskText: string): string {
-  const words = new Set(
-    taskText
-      .slice(0, TASK_TEXT_LIMIT)
-      .normalize("NFKC")
-      .toLowerCase()
-      .split(/[^\p{L}\p{N}]+/u)
-      .filter(Boolean),
-  );
+  const words = new Set(recallWords(taskText.slice(0, TASK_TEXT_LIMIT)));
   const terms: string[] = [];
   let chars = 0;
   for (const word of words) {
