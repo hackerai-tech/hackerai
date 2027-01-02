@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useRef, useState, type MouseEvent } from "react";
 import Link from "next/link";
 import { useDroppable } from "@dnd-kit/core";
 import {
@@ -48,6 +48,7 @@ import {
   recordDesktopAction,
   useDesktopWorkflow,
 } from "@/app/contexts/DesktopWorkflow";
+import { useSidebarActionsCompat } from "@/app/contexts/sidebar-selectors";
 import { useIsMobile } from "@/hooks/use-mobile";
 import { usePinProject, useUnpinProject } from "@/app/hooks/useProjects";
 import {
@@ -70,6 +71,8 @@ interface SidebarProjectItemProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onNewThread: () => void;
+  /** Set only while the sidebar is an overlay that covers the page. */
+  onCloseOverlay?: () => void;
   onDropChat: (chatId: string, previousProjectId?: string) => Promise<void>;
 }
 
@@ -79,6 +82,7 @@ export function SidebarProjectItem({
   open,
   onOpenChange,
   onNewThread,
+  onCloseOverlay,
   onDropChat,
 }: SidebarProjectItemProps) {
   const [isMenuOpen, setIsMenuOpen] = useState(false);
@@ -88,6 +92,7 @@ export function SidebarProjectItem({
   const [menuPoint, setMenuPoint] = useState<MenuPoint | null>(null);
   const toggleRef = useRef<HTMLButtonElement>(null);
   const isMobile = useIsMobile();
+  const { closeSidebar } = useSidebarActionsCompat();
   const { enabled: desktopEnabled } = useDesktopWorkflow();
   const desktopInteractions = desktopEnabled && !isMobile;
   const selectedChatId = useOptionalSidebarSelectedChatId();
@@ -125,6 +130,20 @@ export function SidebarProjectItem({
     } finally {
       setIsPinning(false);
     }
+  };
+
+  const handleViewFindings = (event: MouseEvent<HTMLAnchorElement>) => {
+    if (
+      event.button !== 0 ||
+      event.metaKey ||
+      event.ctrlKey ||
+      event.shiftKey ||
+      event.altKey
+    ) {
+      return;
+    }
+    closeSidebar({ preserveForChat: true });
+    onCloseOverlay?.();
   };
 
   const projectIcon = (
@@ -192,6 +211,7 @@ export function SidebarProjectItem({
         <Link
           href={`/findings?project=${encodeURIComponent(project._id)}`}
           prefetch={false}
+          onClick={handleViewFindings}
         >
           <ShieldAlert className="mr-2 size-4" aria-hidden="true" />
           View findings

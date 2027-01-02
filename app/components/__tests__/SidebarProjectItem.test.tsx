@@ -36,6 +36,11 @@ jest.mock("@/app/contexts/DesktopWorkflow", () => ({
   openTaskWindow: jest.fn(),
 }));
 
+const mockCloseSidebar = jest.fn();
+jest.mock("@/app/contexts/GlobalState", () => ({
+  useGlobalState: () => ({ closeSidebar: mockCloseSidebar }),
+}));
+
 jest.mock("@dnd-kit/core", () => ({
   useDroppable: ({ data }: { data: SidebarChatDropData }) => {
     mockProjectDropData = data;

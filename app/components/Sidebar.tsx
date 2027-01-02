@@ -34,11 +34,13 @@ const ChatListContent: FC<{
   projectListData: ProjectListData;
   isVisible?: boolean;
   fixedDesktopWidth?: boolean;
+  onCloseOverlay?: () => void;
 }> = ({
   chatListData,
   projectListData,
   isVisible = true,
   fixedDesktopWidth = false,
+  onCloseOverlay,
 }) => {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
@@ -87,6 +89,7 @@ const ChatListContent: FC<{
             paginationStatus={chatListData.status}
             loadMore={isVisible ? chatListData.loadMore : undefined}
             containerRef={scrollContainerRef}
+            onCloseOverlay={onCloseOverlay}
           />
         </SidebarProjectListProvider>
       </SidebarSelectedChatProvider>
@@ -208,6 +211,7 @@ const MainSidebar: FC<{
             <ChatListContent
               chatListData={chatListData}
               projectListData={projectListData}
+              onCloseOverlay={handleCloseSidebar}
             />
           </div>
 
