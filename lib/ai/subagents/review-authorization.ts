@@ -3,17 +3,13 @@ import {
   USER_INSTRUCTION_SEPARATOR,
   type AgentAutoReviewAuthorizationContext,
 } from "@/lib/chat/agent-auto-review";
-import { readOpenRunSteers } from "@/lib/chat/agent-steer-backend";
+import { readRunUserWords } from "@/lib/chat/agent-steer-backend";
 import type { PersistedSubagent } from "@/lib/db/subagents";
 
-/** Longer than the save takes from reading the user's words to the new row. */
-const SAVE_WINDOW_MS = 5_000;
-
 /**
- * The user's words for a child's approval review: those saved when it was
- * created, then the parent run's open follow-ups sent since. The child itself
- * never receives those follow-ups. Incomplete when they cannot be read, or
- * when their place among the saved words is unclear.
+ * The user's words for a child's approval review: those from before the parent
+ * run, then all they have told that run so far. The child itself may never
+ * receive the latter. Incomplete when any of them may be missing.
  */
 export const readSubagentAuthorizationContext = async (
   row: Pick<
@@ -21,44 +17,38 @@ export const readSubagentAuthorizationContext = async (
     | "user_id"
     | "chat_id"
     | "parent_trigger_run_id"
-    | "created_at"
     | "auto_review_authorization_context"
+    | "auto_review_history_chars"
   >,
 ): Promise<AgentAutoReviewAuthorizationContext> => {
-  const saved = row.auto_review_authorization_context ?? {
-    text: "",
-    complete: false,
-  };
+  const saved = row.auto_review_authorization_context;
+  const historyChars = row.auto_review_history_chars;
+  if (!saved || historyChars === undefined)
+    return { text: saved?.text ?? "", complete: false };
   try {
-    const open = await readOpenRunSteers({
+    const said = await readRunUserWords({
       userId: row.user_id,
       chatId: row.chat_id,
       runId: row.parent_trigger_run_id,
     });
-    const savedTexts = saved.text.split(USER_INSTRUCTION_SEPARATOR);
-    // Everything from the first follow-up the save missed is newer than it.
-    const firstMissed = open.findIndex(
-      ({ text }) => !savedTexts.includes(text.trim()),
-    );
-    const later = firstMissed < 0 ? [] : open.slice(firstMissed);
-    // One sent during the save was either saved or only repeats older words.
-    // If it was saved last, both mean the same. Otherwise its place is unclear.
-    const sentDuringSave = open
-      .slice(0, firstMissed < 0 ? open.length : firstMissed)
-      .filter(
-        ({ createdAt }) =>
-          createdAt === undefined ||
-          createdAt >= row.created_at - SAVE_WINDOW_MS,
-      )
-      .map(({ text }) => USER_INSTRUCTION_SEPARATOR + text.trim())
-      .join("");
-    const complete =
-      saved.complete &&
-      (USER_INSTRUCTION_SEPARATOR + saved.text).endsWith(sentDuringSave);
-    if (later.length === 0) return { ...saved, complete };
+    // What the child was created with must be in the list. An edit changed it,
+    // or an older backend did not record it, if it is not.
+    const listed = said.words.map(({ text }) => text.trim());
+    const allListed = saved.text
+      .slice(historyChars)
+      .split(USER_INSTRUCTION_SEPARATOR)
+      .filter(Boolean)
+      .every((text) => {
+        const index = listed.indexOf(text);
+        if (index >= 0) listed.splice(index, 1);
+        return index >= 0;
+      });
     return extractAgentAutoReviewAuthorizationContext([], {
-      historyTruncated: !complete,
-      followUps: [saved.text, ...later.map(({ text }) => text)],
+      historyTruncated: !saved.complete || !said.complete || !allListed,
+      followUps: [
+        saved.text.slice(0, historyChars),
+        ...said.words.filter((word) => !word.withdrawn).map(({ text }) => text),
+      ],
     });
   } catch {
     return { ...saved, complete: false };

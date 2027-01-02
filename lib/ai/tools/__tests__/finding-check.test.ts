@@ -115,11 +115,16 @@ describe("startFindingCheck", () => {
   it("starts a linked validator on the paid model with the user's scope and none of the first Agent's proof", async () => {
     const { context, write } = setup();
     await expect(
-      startFindingCheck(context, config, request),
+      startFindingCheck(
+        context,
+        { ...config, autoReviewHistoryChars: 17 },
+        request,
+      ),
     ).resolves.toMatchObject({ started: true });
 
     const args = mockMutation.mock.calls[0][1];
     expect(args).toMatchObject({
+      autoReviewHistoryChars: 17,
       profile: "security_validation",
       inheritContext: false,
       contextRefs: [],

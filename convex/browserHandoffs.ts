@@ -15,6 +15,7 @@ import {
   browserHandoffAbandonAfter,
   effectiveBrowserHandoffState,
 } from "./lib/browserHandoffState";
+import { recordRunUserWords } from "./lib/agentSteers";
 import { syncGoalInputTiming } from "./lib/goalInputTiming";
 import { hasSavedLoginRuntimeIsolation } from "../lib/security/saved-login-runtime-isolation";
 import {
@@ -779,6 +780,26 @@ export const saveExitNoteForBackend = mutation({
     await ctx.db.patch(row._id, {
       exit_note_ids: [...(row.exit_note_ids ?? []), id].slice(-32),
     });
+    // A note left in a helper's browser is for the whole run.
+    const parentRunId =
+      row.agent_id === "parent"
+        ? row.run_id
+        : (
+            await ctx.db
+              .query("subagent_runs")
+              .withIndex("by_subagent_id", (q) =>
+                q.eq("subagent_id", row.agent_id),
+              )
+              .first()
+          )?.parent_trigger_run_id;
+    if (parentRunId)
+      await recordRunUserWords(ctx, {
+        id,
+        chatId: row.chat_id,
+        userId: args.userId,
+        runId: parentRunId,
+        text,
+      });
     const chat = await ctx.db
       .query("chats")
       .withIndex("by_chat_id", (q) => q.eq("id", row.chat_id))

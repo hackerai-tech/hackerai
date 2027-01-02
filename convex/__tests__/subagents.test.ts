@@ -204,6 +204,7 @@ const args = {
     omittedUserMessageCount: 1,
     truncatedUserMessageCount: 1,
   },
+  autoReviewHistoryChars: 17,
   autoReviewConversationContext: {
     text: "Test the target",
     complete: true,
@@ -671,6 +672,7 @@ describe("subagent reservation", () => {
           omittedUserMessageCount: 1,
           truncatedUserMessageCount: 1,
         },
+        auto_review_history_chars: 17,
         auto_review_conversation_context: {
           text: "Test the target",
           complete: true,

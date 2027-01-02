@@ -88,7 +88,8 @@ jest.mock("@/lib/db/subagents", () => ({
     name: string;
     profile?: string;
     objective?: string;
-    autoReviewAuthorizationContext?: unknown;
+    autoReviewAuthorizationContext?: { text: string };
+    autoReviewHistoryChars?: number;
     findingCheck?: {
       findingId: string;
       origin: "automatic" | "on_demand";
@@ -97,7 +98,11 @@ jest.mock("@/lib/db/subagents", () => ({
   }) => {
     mockProgressLeft = mockProgressBeforeFinish;
     if (args.objective) mockReservedObjectives.push(args.objective);
-    mockReservedAuthorization.push(args.autoReviewAuthorizationContext);
+    const words = args.autoReviewAuthorizationContext;
+    mockReservedAuthorization.push({
+      ...words,
+      beforeRun: words?.text.slice(0, args.autoReviewHistoryChars),
+    });
     mockRows.push({
       subagent_id: args.subagentId,
       name: args.name,
@@ -1121,6 +1126,7 @@ describe("the parent waits for its subagent", () => {
       expect(mockReservedAuthorization).toEqual([
         expect.objectContaining({
           text: words(scope, reply, steer.text, unread.text),
+          beforeRun: scope,
           complete: true,
         }),
       ]);

@@ -235,6 +235,7 @@ async function reserveAndStart(
     approvalSessionId: config.approvalSessionId,
     autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
     autoReviewAuthorizationContext,
+    autoReviewHistoryChars: config.autoReviewHistoryChars,
     autoReviewConversationContext: config.autoReviewConversationContext,
     selectedModel: SUBAGENT_PAID_TEXT_MODEL,
     billingPolicy: config.billingPolicy,

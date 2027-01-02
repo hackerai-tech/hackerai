@@ -105,6 +105,9 @@ describe("Agent wait_for_user reply", () => {
       }),
     );
     expect(claimReply).toHaveBeenCalledTimes(1);
+    expect(claimReply).toHaveBeenCalledWith(
+      expect.objectContaining({ text: "Proceed with option A" }),
+    );
   });
 
   it("rejects a different owner before inspecting the run or token", async () => {

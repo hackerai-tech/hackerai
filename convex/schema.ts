@@ -2922,6 +2922,10 @@ export default defineSchema({
     auto_review_conversation_context: v.optional(
       agentAutoReviewConversationContextValidator,
     ),
+    // Length of the part of the text above that was written before this run.
+    // The rest is also in `agent_steers`, where a review reads it live. Absent
+    // when an older backend created the row and may have missed some of it.
+    auto_review_history_chars: v.optional(v.number()),
     selected_model: v.optional(v.string()),
     selected_model_override: v.optional(v.string()),
     // Optional only for rows queued before billing classification was stored.
@@ -3123,7 +3127,8 @@ export default defineSchema({
     sent_at: v.optional(v.number()),
     /** Set when the run reads it. */
     claimed_at: v.optional(v.number()),
-    /** Settled: a saved response shows it. Kept briefly as a tombstone. */
+    /** Settled: a saved response shows it, or it was not sent as a steer
+     * (`recordRunUserWords`). Kept briefly as a tombstone. */
     saved_at: v.optional(v.number()),
     /** Settled: returned to the client's queue; later saves drop it. */
     withdrawn_at: v.optional(v.number()),
@@ -3133,6 +3138,8 @@ export default defineSchema({
     /** Held by a user edit (`changePending`): no run reads it and nothing
      * moves it until that edit saves, cancels or removes it. */
     edit_id: v.optional(v.string()),
+    /** Set when a user edit last changed the text. */
+    edited_at: v.optional(v.number()),
   })
     .index("by_steer_id", ["id"])
     .index("by_chat_id", ["chat_id"])

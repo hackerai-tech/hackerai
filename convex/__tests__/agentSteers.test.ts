@@ -23,8 +23,12 @@ const queue =
   require("../queuedMessages") as typeof import("../queuedMessages");
 const { retireQueuedMessage } =
   require("../lib/queuedMessages") as typeof import("../lib/queuedMessages");
-const { deleteAgentSteersForChat, retireSavedSteers, withoutWithdrawnSteers } =
-  require("../lib/agentSteers") as typeof import("../lib/agentSteers");
+const {
+  deleteAgentSteersForChat,
+  recordRunUserWords,
+  retireSavedSteers,
+  withoutWithdrawnSteers,
+} = require("../lib/agentSteers") as typeof import("../lib/agentSteers");
 
 type Row = Record<string, unknown> & { _id: string };
 
@@ -369,9 +373,13 @@ describe("agent steers", () => {
     await create("b");
     expect(rows.agent_steers.map((row) => row.id)).toEqual(["a", "b"]);
     now.mockReturnValue(1_000 + 8 * 60 * 60 * 1000);
+    // A run that waits for its user that long still needs what it was told.
     await create("c");
+    expect(rows.agent_steers.map((row) => row.id)).toEqual(["a", "b", "c"]);
+    rows.chats[0].active_trigger_run_id = "run-2";
+    await create("d");
     now.mockRestore();
-    expect(rows.agent_steers.map((row) => row.id)).toEqual(["b", "c"]);
+    expect(rows.agent_steers.map((row) => row.id)).toEqual(["b", "c", "d"]);
   });
 
   it("finds open steers behind a full window of recent settled rows", async () => {
@@ -1201,6 +1209,130 @@ describe("editing unread steers and queued messages", () => {
       expect.objectContaining({ id: "q", text: "original" }),
     ]);
     expect(owner.rows.queued_messages[0].edit_id).toBeUndefined();
+  });
+
+  it("returns everything the user told the active run, in order, only to its owner", async () => {
+    const f = fixture();
+    const read = (args: { userId?: string; runId?: string } = {}) =>
+      steers.listRunUserWordsForBackend.handler(
+        f.ctx as never,
+        {
+          serviceKey: "service-key",
+          userId: "owner",
+          chatId: "chat",
+          runId: "run-1",
+          ...args,
+        } as never,
+      ) as Promise<{
+        words: Array<Record<string, unknown>>;
+        complete: boolean;
+      }>;
+    const now = jest.spyOn(Date, "now");
+    try {
+      now.mockReturnValue(1_000);
+      await f.create("read", "Skip /admin.");
+      now.mockReturnValue(2_000);
+      await recordRunUserWords(f.ctx as never, {
+        id: "reply",
+        chatId: "chat",
+        userId: "owner",
+        runId: "run-1",
+        text: "No, not that host.",
+      });
+      now.mockReturnValue(3_000);
+      await f.create("unread", "Only look at /api.");
+      await f.create("removed", "Never mind.");
+      await f.change({ id: "removed", action: "remove" });
+      await f.create("edited", "Skip /old.");
+      const edit = { id: "edited", editId: "edit-1" };
+      await f.change({ ...edit, action: "begin", text: "Skip /old." });
+      // What the user is still rewriting may change the scope.
+      await expect(read()).resolves.toMatchObject({ complete: false });
+      now.mockReturnValue(4_000);
+      await recordRunUserWords(f.ctx as never, {
+        id: "later-reply",
+        chatId: "chat",
+        userId: "owner",
+        runId: "run-1",
+        text: "Yes, go on.",
+      });
+      now.mockReturnValue(5_000);
+      await f.change({ ...edit, action: "save", text: "Skip /new." });
+      // A saved response shows the first one, so no open read returns it.
+      await retireSavedSteers(f.ctx as never, {
+        chatId: "chat",
+        userId: "owner",
+        parts: [
+          {
+            type: "data-agent-steer",
+            id: "read",
+            data: { id: "read", text: "Skip /admin." },
+          },
+        ],
+      });
+    } finally {
+      now.mockRestore();
+    }
+    await expect(read()).resolves.toEqual({
+      words: [
+        { text: "Skip /admin." },
+        { text: "No, not that host." },
+        { text: "Only look at /api." },
+        { text: "Never mind.", withdrawn: true },
+        { text: "Yes, go on." },
+        // The edit is newer than the reply, so it comes last.
+        { text: "Skip /new." },
+      ],
+      complete: true,
+    });
+    // The recorded reply is not a steer: no run claims it, no queue gets it.
+    await expect(f.claim()).resolves.toEqual([
+      expect.objectContaining({ id: "unread" }),
+      expect.objectContaining({ id: "edited" }),
+    ]);
+
+    // A reply that may not have reached the run yet cannot authorize anything.
+    f.rows.chats[0].active_agent_user_wait = { status: "submitting" };
+    await expect(read()).resolves.toMatchObject({ complete: false });
+    f.rows.chats[0].active_agent_user_wait = { status: "waiting" };
+    await expect(read()).resolves.toMatchObject({ complete: true });
+
+    await expect(read({ userId: "someone-else" })).resolves.toEqual({
+      words: [],
+      complete: false,
+    });
+    f.rows.chats[0].active_trigger_run_id = "run-2";
+    await expect(read()).resolves.toEqual({ words: [], complete: false });
+    await expect(read({ runId: "run-2" })).resolves.toEqual({
+      words: [],
+      complete: true,
+    });
+  });
+
+  it.each([
+    ["a reply was recorded without its text", [""]],
+    ["the run has more than one read returns", Array(101).fill("More.")],
+  ])("reports the user's words as incomplete when %s", async (_case, texts) => {
+    const f = fixture();
+    for (const [index, text] of texts.entries())
+      await recordRunUserWords(f.ctx as never, {
+        id: `reply-${index}`,
+        chatId: "chat",
+        userId: "owner",
+        runId: "run-1",
+        text,
+      });
+    await expect(
+      steers.listRunUserWordsForBackend.handler(
+        f.ctx as never,
+        {
+          serviceKey: "service-key",
+          userId: "owner",
+          chatId: "chat",
+          runId: "run-1",
+        } as never,
+      ),
+    ).resolves.toMatchObject({ complete: false });
   });
 
   it("peekPendingForBackend and claimForBackend skip reading chats when no pending steers exist", async () => {

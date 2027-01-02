@@ -184,6 +184,7 @@ export const createAgentUserReplyPost =
       const claim = await claimAgentUserWaitReply({
         ...identity,
         replyHash,
+        text,
       });
       if (claim === "busy") {
         return NextResponse.json({ error: "reply_conflict" }, { status: 409 });

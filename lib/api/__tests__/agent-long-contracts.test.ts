@@ -2920,8 +2920,10 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
         /extractAgentAutoReviewAuthorizationContext\(([\s\S]*?)\)/g,
       ),
     ];
-    expect(calls).toHaveLength(1);
-    expect(calls[0][1]).toContain("authorizationHistory.messages");
+    // The context itself, then the length of its part from before the run.
+    expect(calls).toHaveLength(2);
+    for (const [, args] of calls)
+      expect(args).toContain("authorizationHistory.messages");
     expect(calls[0][1]).toMatch(
       /historyTruncated:\s*authorizationHistory\.historyTruncated/,
     );

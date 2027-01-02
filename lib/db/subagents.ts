@@ -60,6 +60,7 @@ export type PersistedSubagent = {
   auto_review_rollout_phase?: "shadow" | "enforce";
   auto_review_authorization_context?: AgentAutoReviewAuthorizationContext;
   auto_review_conversation_context?: AgentAutoReviewConversationContext;
+  auto_review_history_chars?: number;
   selected_model?: string;
   selected_model_override?: string;
   billing_policy?: SubagentBillingPolicy;
@@ -125,6 +126,8 @@ export const reserveSubagent = async (args: {
   approvalSessionId?: string;
   autoReviewRolloutPhase?: "shadow" | "enforce";
   autoReviewAuthorizationContext?: AgentAutoReviewAuthorizationContext;
+  /** How much of its text was written before this run. */
+  autoReviewHistoryChars?: number;
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
   selectedModel?: string;
   selectedModelOverride?: SelectedModel;
@@ -137,6 +140,7 @@ export const reserveSubagent = async (args: {
   // retry drops only the field the validator named, so newer fields the
   // backend already accepts are preserved.
   const deploySkewOptionalFields = [
+    "autoReviewHistoryChars",
     "selectedModelOverride",
     "dependencyIds",
   ] as const;
