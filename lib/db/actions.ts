@@ -3299,6 +3299,7 @@ export async function setActiveTriggerRun(
 }
 
 const AGENT_COMPACTION_TALLY_TIMEOUT_MS = 3_000;
+const AGENT_RUN_STEP_TIMEOUT_MS = 3_000;
 
 /**
  * Display-only report of a run's absolute completed-compaction count. Uses
@@ -3321,6 +3322,26 @@ export async function recordAgentCompactionTally({
     chatId,
     runId,
     completedCount,
+  });
+}
+
+/** Same bounded best-effort write, for the sidebar's Active list. */
+export async function recordAgentRunStep({
+  chatId,
+  runId,
+  step,
+}: {
+  chatId: string;
+  runId: string;
+  step?: string;
+}) {
+  return await getConvexClient(
+    AbortSignal.timeout(AGENT_RUN_STEP_TIMEOUT_MS),
+  ).mutation(api.activeTasks.recordRunStep, {
+    serviceKey,
+    chatId,
+    runId,
+    ...(step !== undefined ? { step } : {}),
   });
 }
 

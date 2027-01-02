@@ -1,6 +1,12 @@
 "use client";
 
-import { usePaginatedQuery, useMutation, useConvexAuth } from "convex/react";
+import {
+  usePaginatedQuery,
+  useMutation,
+  useQuery,
+  useConvexAuth,
+} from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { api } from "@/convex/_generated/api";
 
 /**
@@ -27,6 +33,19 @@ export const useChats = (shouldFetch = true) => {
   }
 
   return query;
+};
+
+export type ActiveTask = FunctionReturnType<
+  typeof api.activeTasks.getActiveTasks
+>[number];
+
+/** Running and waiting tasks from every project, for the sidebar. */
+export const useActiveTasks = () => {
+  const { isLoading, isAuthenticated } = useConvexAuth();
+  return useQuery(
+    api.activeTasks.getActiveTasks,
+    !isLoading && isAuthenticated ? {} : "skip",
+  );
 };
 
 export const usePinChat = () => useMutation(api.chats.pinChat);

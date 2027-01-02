@@ -239,6 +239,7 @@ import {
   getCurrentAgentEntitlementContext,
   prepareForNewStream,
   recordAgentCompactionTally,
+  recordAgentRunStep,
   setConvexUrl,
 } from "@/lib/db/actions";
 import { stringifyRedactedError } from "@/lib/utils/error-redaction";
@@ -378,6 +379,10 @@ import {
   createAgentLongHeartbeatStream,
   stripAgentLongHeartbeatParts,
 } from "@/lib/chat/agent-long-heartbeat";
+import {
+  createAgentRunStepReporter,
+  getAgentRunStep,
+} from "@/lib/chat/agent-run-step";
 import type { PersistedAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
 import {
   sanitizeAgentLongRealtimeChunk,
@@ -2302,6 +2307,18 @@ export const agentLongTask = task({
       once: true,
     });
     if (triggerSignal.aborted) forwardTriggerAbort();
+    const runStepReporter = createAgentRunStepReporter({
+      send: (step) => recordAgentRunStep({ chatId, runId: ctx.run.id, step }),
+      signal: userStopSignal.signal,
+      onError: (error) =>
+        triggerLogger.warn("[agent-long] sidebar step not saved", {
+          event: "agent_run_step_report_failed",
+          run_id: ctx.run.id,
+          chat_id: chatId,
+          error_name: error instanceof Error ? error.name : typeof error,
+        }),
+    });
+    runStepReporter.start();
 
     let goalJudgment: GoalJudgment | undefined;
     let goalFinalMessages: UIMessage[] = [];
@@ -5064,6 +5081,8 @@ export const agentLongTask = task({
                 runTimingTracker.startModelStream();
               },
               onModelStreamFinish: runTimingTracker.finishModelStream,
+              onToolCallStart: (toolName, input) =>
+                runStepReporter.report(getAgentRunStep(toolName, input)),
               onMemoryActivity: (activity) =>
                 memoryTelemetry.recordActivity(activity),
               onModelChunk: () => {
@@ -8101,6 +8120,7 @@ export const agentLongTask = task({
       runtimeSettlementWatchdog?.dispose();
       memoryTelemetry.dispose();
       activeRuntimeBudget?.dispose();
+      runStepReporter.stop();
       if (subagentsEnabled) {
         await settleSubagentsForParentRun(
           ctx.run.id,

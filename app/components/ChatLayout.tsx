@@ -18,7 +18,7 @@ import {
 import { ChatLayoutListsProvider } from "../contexts/ChatLayoutLists";
 import { FindingsListProvider } from "../contexts/FindingsList";
 import { useOptionalChatRoutePresentation } from "../contexts/ChatRoutePresentationContext";
-import { useChats } from "../hooks/useChats";
+import { useActiveTasks, useChats } from "../hooks/useChats";
 import { useProjects } from "../hooks/useProjects";
 import { SidebarProvider } from "@/components/ui/sidebar";
 import MainSidebar from "./Sidebar";
@@ -75,6 +75,15 @@ export function ChatLayout({
       </DesktopWorkflowProvider>
     </ConvexErrorBoundary>
   );
+}
+
+/**
+ * Keeps the Active list loaded while the phone sidebar is closed. Its own
+ * component, so a task's next step does not re-render the whole layout.
+ */
+function ActiveTasksSubscription() {
+  useActiveTasks();
+  return null;
 }
 
 function ChatLayoutContent({
@@ -271,6 +280,7 @@ function ChatLayoutContent({
             onToggleMobileSidebar={() => setChatSidebarOpen(!chatSidebarOpen)}
           />
           <AgentInputNotifications />
+          <ActiveTasksSubscription />
           {/* Chat Sidebar - Desktop: only mount once isMobile is resolved to avoid flash on mobile */}
           {isMobile === false && (
             <div

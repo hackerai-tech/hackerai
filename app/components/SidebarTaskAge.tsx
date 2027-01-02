@@ -39,6 +39,21 @@ function subscribeToClock(onTick: () => void) {
 
 const getServerLabel = () => "";
 
+/** "Working", then "Working 6m" once the run is a minute old. */
+export function SidebarWorkingTime({ startedAt }: { startedAt?: number }) {
+  const label = useSyncExternalStore(
+    subscribeToClock,
+    () => {
+      const elapsedMs = startedAt === undefined ? 0 : Date.now() - startedAt;
+      return elapsedMs < MINUTE_MS
+        ? "Working"
+        : `Working ${formatTaskAge(elapsedMs)}`;
+    },
+    () => "Working",
+  );
+  return <span>{label}</span>;
+}
+
 export function SidebarTaskAge({ timestamp }: { timestamp: number }) {
   const label = useSyncExternalStore(
     subscribeToClock,

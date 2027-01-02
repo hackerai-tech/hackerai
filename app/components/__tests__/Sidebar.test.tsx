@@ -62,6 +62,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalStateActions: () => ({ setChatSidebarOpen: jest.fn() }),
 }));
 jest.mock("@/app/hooks/useChats", () => ({
+  useActiveTasks: () => undefined,
   useChats: () => ({
     results: [],
     status: "Exhausted",

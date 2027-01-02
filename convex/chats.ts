@@ -9,6 +9,7 @@ import {
   deleteAgentSteersForChat,
   recordRunUserWords,
 } from "./lib/agentSteers";
+import { deleteActiveRunStep } from "./lib/activeRunSteps";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
@@ -602,8 +603,8 @@ async function deleteSubagentDataForChat(
 }
 
 /**
- * Delete the chat's own state rows: model history, goal, steers and queued
- * messages. True when it deleted any row. The caller then ends the
+ * Delete the chat's own state rows: model history, goal, run step, steers and
+ * queued messages. True when it deleted any row. The caller then ends the
  * transaction, so the finding batches that follow, bug bounty reports first
  * (rows can be near 1 MiB), always start in a transaction that has deleted
  * nothing yet.
@@ -615,10 +616,12 @@ async function deleteChatStateBatch(ctx: MutationCtx, chatId: string) {
     .withIndex("by_chatId", (q) => q.eq("chatId", chatId))
     .unique();
   if (goal) await ctx.db.delete(goal._id);
+  const deletedStep = await deleteActiveRunStep(ctx, chatId);
   return (
     (await deleteAgentSteersForChat(ctx, chatId)) ||
     (await deleteQueuedMessagesForChat(ctx, chatId)) ||
     deletedHistory ||
+    deletedStep ||
     goal !== null
   );
 }
@@ -2537,6 +2540,7 @@ export const setActiveTriggerRun = mutation({
         ? { active_agent_user_wait: undefined }
         : {}),
     });
+    if (finishedActiveRun) await deleteActiveRunStep(ctx, chat.id);
     return "updated" as const;
   },
 });

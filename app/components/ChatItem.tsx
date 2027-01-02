@@ -60,7 +60,7 @@ import {
   LoaderCircle,
   MessageCircleQuestionMark,
   ShieldAlert,
-  ShieldQuestion,
+  Hand,
   Folder,
   FolderInput,
   FolderMinus,
@@ -105,6 +105,11 @@ import { formatTaskTitle, formatTaskUiCopy } from "@/app/utils/task-ui-copy";
 import { useSidebarProjectList } from "@/app/contexts/SidebarProjectList";
 import { useOptionalChatRoutePresentation } from "@/app/contexts/ChatRoutePresentationContext";
 import { useSidebarTaskUnreadCompletion } from "@/app/hooks/useSidebarTaskUnreadCompletion";
+import {
+  SidebarActiveTaskIcon,
+  SidebarActiveTaskLines,
+} from "./SidebarActiveTaskContent";
+import { useHoldActiveTasks } from "./SidebarActiveTasksHold";
 import { SidebarTaskAge } from "./SidebarTaskAge";
 import type { SidebarInputReason } from "./sidebar-chat-status";
 import {
@@ -133,6 +138,12 @@ interface ChatItemProps {
   updatedAt?: number;
   lastRunFinishedAt?: number;
   findingCount?: number;
+  /**
+   * Makes this a row of the Active list, with what the task needs or is doing
+   * on its second line. Empty when there is nothing to say.
+   */
+  activeDetail?: string;
+  runStartedAt?: number;
 }
 
 const CHAT_OPTIONS_CONTENT_CLASS =
@@ -404,7 +415,10 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   updatedAt = 0,
   lastRunFinishedAt,
   findingCount = 0,
+  activeDetail,
+  runStartedAt,
 }) => {
+  const isActiveListRow = activeDetail !== undefined;
   const taskTitle = formatTaskTitle(title);
   const findingCountLabel =
     findingCount > 0
@@ -419,6 +433,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   const [showMoveProjectDialog, setShowMoveProjectDialog] = useState(false);
   const [showCreateProjectDialog, setShowCreateProjectDialog] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [isDialogOpening, setIsDialogOpening] = useState(false);
   const [editTitle, setEditTitle] = useState(taskTitle);
   const [isRenaming, setIsRenaming] = useState(false);
   // Desktop: menu opened at the pointer, and the title edited in place.
@@ -461,13 +476,13 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   const showActions = Boolean(
     isHovered || isFocusedWithin || isDropdownOpen || isMobile,
   );
-  const showInputStatus =
-    (needsInputReason || isAwaitingApproval) && (!showActions || isMobile);
-  const inputIsApproval =
-    needsInputReason === "approval" ||
-    (!needsInputReason && isAwaitingApproval);
+  const inputReason =
+    needsInputReason ?? (isAwaitingApproval ? "approval" : undefined);
+  const showInputStatus = inputReason && (!showActions || isMobile);
+  const inputIsApproval = inputReason === "approval";
   const showStreamingIndicator =
     isStreaming &&
+    !isActiveListRow &&
     !needsInputReason &&
     !isAwaitingApproval &&
     (!isHovered || isMobile) &&
@@ -501,7 +516,8 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     listeners: dragListeners,
     setNodeRef: setDraggableNodeRef,
   } = useDraggable({
-    id: `sidebar-chat:${id}`,
+    // An open project lists the same task, and drag ids must be unique.
+    id: isActiveListRow ? `sidebar-chat:active:${id}` : `sidebar-chat:${id}`,
     data: dragData,
     disabled: isMobile || isInlineRenaming,
     attributes: {
@@ -568,11 +584,18 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   };
 
   const scheduleAfterDropdownClose = (openDialog: () => void) => {
+    // Keeps the row in use between the menu and its dialog. Otherwise a task
+    // whose run just ended moves to another section and the dialog is lost.
+    setIsDialogOpening(true);
+    const open = () => {
+      setIsDialogOpening(false);
+      openDialog();
+    };
     if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => requestAnimationFrame(openDialog));
+      requestAnimationFrame(() => requestAnimationFrame(open));
       return;
     }
-    setTimeout(openDialog, 16);
+    setTimeout(open, 16);
   };
 
   const closeMenus = () => {
@@ -586,6 +609,14 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     showMoveProjectDialog ||
     showCreateProjectDialog ||
     showDeleteDialog;
+  const isInUse =
+    hasOpenTaskDialog ||
+    isDialogOpening ||
+    isDropdownOpen ||
+    isContextMenuOpen ||
+    isInlineRenaming ||
+    isDragging;
+  useHoldActiveTasks(isInUse);
 
   const handleClick = (event?: React.MouseEvent) => {
     // Don't navigate if dialog is open or dropdown is open
@@ -934,23 +965,40 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     handleDeleteClick,
   };
 
+  const titleContent = isInlineRenaming ? (
+    <TaskInlineRename
+      title={taskTitle}
+      onSave={handleInlineRenameSave}
+      onCancel={(reason) => finishInlineRename(reason === "escape")}
+    />
+  ) : (
+    <span className="min-w-0 flex-1 truncate">{taskTitle}</span>
+  );
+  const findingCountBadge =
+    findingCountLabel && !isInlineRenaming ? (
+      <span
+        className="inline-flex shrink-0 items-center gap-1 text-xs font-normal tabular-nums text-muted-foreground"
+        data-testid="chat-item-finding-count"
+        title={findingCountLabel}
+        aria-hidden="true"
+      >
+        <ShieldAlert className="size-3.5" aria-hidden="true" />
+        {findingCount > 99 ? "99+" : findingCount}
+      </span>
+    ) : null;
+
   return (
     <div
       ref={setRowRef}
       style={
-        isDropdownOpen ||
-        isContextMenuOpen ||
-        isInlineRenaming ||
-        showRenameDialog ||
-        showShareDialog ||
-        showMoveProjectDialog ||
-        showCreateProjectDialog ||
-        showDeleteDialog ||
-        isDragging
+        isInUse
           ? undefined
-          : { contentVisibility: "auto", containIntrinsicSize: "auto 36px" }
+          : {
+              contentVisibility: "auto",
+              containIntrinsicSize: activeDetail ? "auto 48px" : "auto 36px",
+            }
       }
-      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg py-2 pe-0.5 ${rowStartPaddingClass} transition-colors duration-150 motion-reduce:transition-none hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring ${
+      className={`group relative flex w-full cursor-pointer select-none items-center rounded-lg ${activeDetail ? "py-1.5" : "py-2"} pe-0.5 ${rowStartPaddingClass} transition-colors duration-150 motion-reduce:transition-none hover:bg-sidebar-accent/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-sidebar-ring ${
         isCurrentlyActive
           ? "bg-sidebar-accent text-sidebar-accent-foreground"
           : ""
@@ -966,8 +1014,9 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
         setIsHovered(false);
         cancelPrefetch();
       }}
-      onFocus={() => {
-        setIsFocusedWithin(true);
+      onFocus={(event) => {
+        // A click focuses the row too, but the menu should go with the pointer.
+        if (event.target.matches(":focus-visible")) setIsFocusedWithin(true);
         schedulePrefetch();
       }}
       onBlur={(event) => {
@@ -977,24 +1026,31 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
         }
       }}
       onClick={handleClick}
-      onKeyDown={handleKeyDown}
-      title={taskTitle}
+      onKeyDown={(event) => {
+        // After a click, Tab must still reach the menu button.
+        if (event.target === event.currentTarget) setIsFocusedWithin(true);
+        handleKeyDown(event);
+      }}
+      title={activeDetail ? `${taskTitle}\n${activeDetail}` : taskTitle}
       role="button"
       tabIndex={0}
       aria-label={`Open task: ${taskTitle}${
-        needsInputReason || isAwaitingApproval
+        inputReason
           ? `, needs input: ${
               {
                 approval: "approval requested",
                 reply: "agent asked a question",
                 goal: "goal needs your reply",
                 browser: "browser needs your input",
-              }[needsInputReason ?? "approval"]
+              }[inputReason]
             }`
-          : ""
-      }${findingCountLabel ? `, ${findingCountLabel}` : ""}${hasUnreadCompletion && !needsInputReason && !isAwaitingApproval ? " with unread result" : ""}`}
+          : isActiveListRow
+            ? ", working"
+            : ""
+      }${activeDetail ? `, ${activeDetail}` : ""}${findingCountLabel ? `, ${findingCountLabel}` : ""}${hasUnreadCompletion && !needsInputReason && !isAwaitingApproval ? " with unread result" : ""}`}
       data-testid={`chat-item-${id}`}
     >
+      {isActiveListRow ? <SidebarActiveTaskIcon reason={inputReason} /> : null}
       <div
         className={`mr-2 min-w-0 flex-1 overflow-hidden text-sm font-medium ${rightPaddingClass}`}
         dir="auto"
@@ -1007,71 +1063,64 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
             : undefined
         }
       >
-        <span className="flex min-w-0 items-center gap-1.5">
-          {isBranched && branchedFromTitle && !isStreaming && (
-            <TooltipProvider delayDuration={300}>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Split className="size-3 rotate-90 flex-shrink-0 text-muted-foreground" />
-                </TooltipTrigger>
-                <TooltipContent side="right">
-                  <p className="text-xs">
-                    Branched from:{" "}
-                    <bdi>{formatTaskTitle(branchedFromTitle)}</bdi>
-                  </p>
-                </TooltipContent>
-              </Tooltip>
-            </TooltipProvider>
-          )}
-          {isInlineRenaming ? (
-            <TaskInlineRename
-              title={taskTitle}
-              onSave={handleInlineRenameSave}
-              onCancel={(reason) => finishInlineRename(reason === "escape")}
-            />
-          ) : (
-            <span className="min-w-0 flex-1 truncate">{taskTitle}</span>
-          )}
-          {showUnreadCompletionIndicator ? (
-            <span
-              className="size-2 shrink-0 rounded-full bg-blue-400"
-              data-testid="chat-item-unread-completion-indicator"
-              role="status"
-              aria-label="Task finished"
-              title="Task finished"
-            />
-          ) : null}
-          {/* A waiting task's status is more urgent and needs the room. */}
-          {findingCountLabel && !showInputStatus && !isInlineRenaming && (
-            <span
-              className="inline-flex shrink-0 items-center gap-1 text-xs font-normal tabular-nums text-muted-foreground"
-              data-testid="chat-item-finding-count"
-              title={findingCountLabel}
-              aria-hidden="true"
-            >
-              <ShieldAlert className="size-3.5" aria-hidden="true" />
-              {findingCount > 99 ? "99+" : findingCount}
-            </span>
-          )}
-          {showInputStatus && (
-            <span
-              className={`ml-auto inline-flex shrink-0 items-center gap-1 text-xs font-medium ${inputIsApproval ? "text-amber-700 dark:text-amber-300" : "text-foreground"}`}
-              data-testid="chat-item-needs-input"
-              data-reason={needsInputReason ?? "approval"}
-              aria-hidden="true"
-            >
-              {inputIsApproval ? (
-                <ShieldQuestion className="size-3.5" aria-hidden="true" />
-              ) : (
-                <MessageCircleQuestionMark
-                  className="size-3.5"
-                  aria-hidden="true"
-                />
-              )}
-              {inputIsApproval ? "Approval" : "Input"}
-            </span>
-          )}
-        </span>
+        {isActiveListRow ? (
+          <SidebarActiveTaskLines
+            title={titleContent}
+            findingCount={findingCountBadge}
+            detail={activeDetail}
+            reason={inputReason}
+            runStartedAt={runStartedAt}
+            showStatus={!showActions || !!isMobile}
+          />
+        ) : (
+          <span className="flex min-w-0 items-center gap-1.5">
+            {isBranched && branchedFromTitle && !isStreaming && (
+              <TooltipProvider delayDuration={300}>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Split className="size-3 rotate-90 flex-shrink-0 text-muted-foreground" />
+                  </TooltipTrigger>
+                  <TooltipContent side="right">
+                    <p className="text-xs">
+                      Branched from:{" "}
+                      <bdi>{formatTaskTitle(branchedFromTitle)}</bdi>
+                    </p>
+                  </TooltipContent>
+                </Tooltip>
+              </TooltipProvider>
+            )}
+            {titleContent}
+            {showUnreadCompletionIndicator ? (
+              <span
+                className="size-2 shrink-0 rounded-full bg-blue-400"
+                data-testid="chat-item-unread-completion-indicator"
+                role="status"
+                aria-label="Task finished"
+                title="Task finished"
+              />
+            ) : null}
+            {/* A waiting task's status is more urgent and needs the room. */}
+            {showInputStatus ? null : findingCountBadge}
+            {showInputStatus && (
+              <span
+                className={`ml-auto inline-flex shrink-0 items-center gap-1 text-xs font-medium ${inputIsApproval ? "text-amber-700 dark:text-amber-300" : "text-foreground"}`}
+                data-testid="chat-item-needs-input"
+                data-reason={inputReason}
+                aria-hidden="true"
+              >
+                {inputIsApproval ? (
+                  <Hand className="size-3.5" aria-hidden="true" />
+                ) : (
+                  <MessageCircleQuestionMark
+                    className="size-3.5"
+                    aria-hidden="true"
+                  />
+                )}
+                {inputIsApproval ? "Approval" : "Input"}
+              </span>
+            )}
+          </span>
+        )}
       </div>
 
       <div
