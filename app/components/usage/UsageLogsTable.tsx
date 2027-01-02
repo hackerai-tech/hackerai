@@ -92,6 +92,7 @@ const formatFallbackUsed = (fallbackUsed: boolean | undefined): string =>
 const UsageLogsTable = () => {
   const [preset, setPreset] = useState<Preset>("30d");
   const [customRange, setCustomRange] = useState<DateRange | undefined>();
+  const [draftRange, setDraftRange] = useState<DateRange | undefined>();
   const [calendarOpen, setCalendarOpen] = useState(false);
 
   const { start, end } = useMemo(() => {
@@ -114,14 +115,16 @@ const UsageLogsTable = () => {
     setCustomRange(undefined);
   };
 
-  const handleCalendarSelect = (range: DateRange | undefined) => {
-    setCustomRange(range);
-    if (range?.from) {
-      setPreset("custom");
-    }
+  // Every opening starts from the applied range, so a draft left by Cancel,
+  // Escape or an outside click is discarded.
+  const handleCalendarOpenChange = (open: boolean) => {
+    if (open) setDraftRange(customRange);
+    setCalendarOpen(open);
   };
 
   const handleCalendarApply = () => {
+    setCustomRange(draftRange);
+    setPreset("custom");
     setCalendarOpen(false);
   };
 
@@ -191,7 +194,7 @@ const UsageLogsTable = () => {
       {/* Controls */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="flex items-center gap-2">
-          <Popover open={calendarOpen} onOpenChange={setCalendarOpen}>
+          <Popover open={calendarOpen} onOpenChange={handleCalendarOpenChange}>
             <PopoverTrigger asChild>
               <Button
                 variant="outline"
@@ -206,8 +209,8 @@ const UsageLogsTable = () => {
             <PopoverContent className="w-auto p-0" align="start">
               <Calendar
                 mode="range"
-                selected={customRange}
-                onSelect={handleCalendarSelect}
+                selected={draftRange}
+                onSelect={setDraftRange}
                 numberOfMonths={1}
                 disabled={{ after: new Date() }}
                 defaultMonth={start}
@@ -224,7 +227,7 @@ const UsageLogsTable = () => {
                 <Button
                   size="sm"
                   className="h-7 text-xs"
-                  disabled={!customRange?.from}
+                  disabled={!draftRange?.from}
                   onClick={handleCalendarApply}
                 >
                   Apply
