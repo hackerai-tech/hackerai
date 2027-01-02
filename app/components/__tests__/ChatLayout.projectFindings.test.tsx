@@ -10,8 +10,8 @@ import {
 import userEvent from "@testing-library/user-event";
 
 let mockIsMobile = false;
-const mockSetChatSidebarOpen = jest.fn();
 const mockCloseSidebar = jest.fn();
+const mockOpenFinding = jest.fn();
 const mockProjects = [
   { _id: "project-1", name: "Acme", pinned_at: 1 },
   { _id: "project-2", name: "Lab" },
@@ -48,13 +48,17 @@ jest.mock("@/hooks/use-workspace-layout", () => ({
   useCompactTaskSidebar: () => true,
 }));
 jest.mock("@/app/contexts/GlobalState", () => {
-  const state = () => ({
-    chatSidebarOpen: true,
-    setChatSidebarOpen: mockSetChatSidebarOpen,
-    sidebarOpen: true,
-    closeSidebar: mockCloseSidebar,
-  });
-  return { useGlobalState: state, useGlobalStateActions: state };
+  const { useState } = jest.requireActual("react");
+  const useMockState = () => {
+    const [chatSidebarOpen, setChatSidebarOpen] = useState(true);
+    return {
+      chatSidebarOpen,
+      setChatSidebarOpen,
+      sidebarOpen: true,
+      closeSidebar: mockCloseSidebar,
+    };
+  };
+  return { useGlobalState: useMockState, useGlobalStateActions: useMockState };
 });
 jest.mock("@/app/hooks/useChats", () => ({
   ...jest.requireActual("@/app/hooks/useChats"),
@@ -115,7 +119,9 @@ describe("View findings from a project menu in the task sidebar overlay", () => 
   const renderLayout = () =>
     render(
       <ChatLayout>
-        <main>Findings</main>
+        <button type="button" onClick={mockOpenFinding}>
+          Open finding
+        </button>
       </ChatLayout>,
     );
 
@@ -128,10 +134,18 @@ describe("View findings from a project menu in the task sidebar overlay", () => 
 
     const link = await openViewFindings(name);
     expect(link).toHaveAttribute("href", `/findings?project=${projectId}`);
-    fireEvent.click(link);
+    expect(screen.getByTestId("task-sidebar-overlay")).toBeInTheDocument();
+    await userEvent.click(link);
 
-    expect(mockSetChatSidebarOpen).toHaveBeenCalledWith(false);
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("task-sidebar-overlay"),
+      ).not.toBeInTheDocument(),
+    );
     expect(mockCloseSidebar).toHaveBeenCalledWith({ preserveForChat: true });
+    // The open menu blocks the pointer on the page; closing it must undo that.
+    await userEvent.click(screen.getByRole("button", { name: "Open finding" }));
+    expect(mockOpenFinding).toHaveBeenCalledTimes(1);
   });
 
   it("closes the compact desktop overlay when the Findings page is already open", async () => {
@@ -159,7 +173,7 @@ describe("View findings from a project menu in the task sidebar overlay", () => 
     const link = await openViewFindings("Acme");
     fireEvent.click(link, { ctrlKey: true });
 
-    expect(mockSetChatSidebarOpen).not.toHaveBeenCalled();
+    expect(screen.getByTestId("task-sidebar-overlay")).toBeInTheDocument();
     expect(mockCloseSidebar).not.toHaveBeenCalled();
   });
 });
