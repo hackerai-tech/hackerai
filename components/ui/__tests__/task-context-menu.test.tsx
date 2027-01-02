@@ -6,9 +6,10 @@ import { PointMenu } from "../task-context-menu";
 
 it("keeps the system menu from opening on top of the open menu", () => {
   const onClose = jest.fn();
+  const onSelect = jest.fn();
   render(
     <PointMenu label="Task options" point={{ x: 10, y: 10 }} onClose={onClose}>
-      <DropdownMenuItem>Rename</DropdownMenuItem>
+      <DropdownMenuItem onSelect={onSelect}>Rename</DropdownMenuItem>
     </PointMenu>,
   );
 
@@ -20,4 +21,9 @@ it("keeps the system menu from opening on top of the open menu", () => {
   expect(fireEvent.contextMenu(item)).toBe(false);
   expect(item).toBeInTheDocument();
   expect(onClose).not.toHaveBeenCalled();
+
+  // Elsewhere the system menu still opens, and the item still works.
+  expect(fireEvent.contextMenu(document.body)).toBe(true);
+  fireEvent.click(item);
+  expect(onSelect).toHaveBeenCalledTimes(1);
 });
