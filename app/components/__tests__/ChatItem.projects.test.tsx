@@ -1029,6 +1029,12 @@ describe("ChatItem desktop interactions", () => {
       expect(screen.getByRole("textbox", { name: "Task name" })).toHaveValue(
         typed,
       );
+
+      fireEvent.keyDown(input, { key: "Escape" });
+      expect(
+        screen.queryByRole("textbox", { name: "Task name" }),
+      ).not.toBeInTheDocument();
+      expect(mockRenameChat).not.toHaveBeenCalled();
     },
   );
 });
