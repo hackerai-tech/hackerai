@@ -744,6 +744,76 @@ describe("FindingsPage", () => {
     ).toBeNull();
   });
 
+  describe("selected findings that leave the list", () => {
+    const second = { ...mockFinding, finding_id: "finding-2", title: "Second" };
+    const showFindings = (results: unknown[], status: string = "Exhausted") => {
+      mockUsePaginatedQuery.mockReturnValue({
+        results,
+        status,
+        loadMore: jest.fn(),
+      });
+    };
+    const selectionBar = () =>
+      within(screen.getByRole("region", { name: "Selected findings" }));
+    const selectBoth = () => {
+      showFindings([mockFinding, second]);
+      const view = render(<Page />);
+      fireEvent.click(screen.getByRole("button", { name: "Select findings" }));
+      fireEvent.click(screen.getByRole("checkbox", { name: "Select loaded" }));
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+      return view;
+    };
+
+    it("counts and exports only the findings still listed", async () => {
+      const user = userEvent.setup();
+      const view = selectBoth();
+
+      // The second one was closed while the list shows active findings.
+      showFindings([mockFinding]);
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("1 selected")).toBeVisible();
+      expect(
+        screen.getByRole("checkbox", { name: "Select loaded" }),
+      ).toBeChecked();
+
+      mockConvexQuery.mockResolvedValue(mockFinding);
+      await user.click(selectionBar().getByRole("button", { name: /Export/ }));
+      await user.click(await screen.findByRole("menuitem", { name: /JSON/ }));
+      await waitFor(() => expect(mockDownloadFile).toHaveBeenCalled());
+      expect(
+        mockConvexQuery.mock.calls
+          .map(([, args]) => (args as { findingId?: string }).findingId)
+          .filter(Boolean),
+      ).toEqual(["finding-1"]);
+    });
+
+    it("has nothing to export once every selected finding is gone", () => {
+      const view = selectBoth();
+
+      showFindings([]);
+      view.rerender(<Page />);
+
+      expect(selectionBar().getByText("0 selected")).toBeVisible();
+      expect(
+        selectionBar().getByRole("button", { name: /Export/ }),
+      ).toBeDisabled();
+      expect(
+        selectionBar().getByRole("button", { name: "Clear selection" }),
+      ).toBeDisabled();
+    });
+
+    it("keeps the selection while the list reloads in another order", () => {
+      const view = selectBoth();
+
+      showFindings([], "LoadingFirstPage");
+      view.rerender(<Page />);
+      showFindings([second, mockFinding]);
+      view.rerender(<Page />);
+
+      expect(selectionBar().getByText("2 selected")).toBeVisible();
+    });
+  });
+
   it("applies compact-panel filters immediately, retains them on close, and clears all filters", async () => {
     mockSearchParams.set("q", "invoice");
     window.history.replaceState({}, "", "/findings?q=invoice");
