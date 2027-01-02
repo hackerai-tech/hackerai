@@ -32,6 +32,7 @@ import {
   createAgentSteerPart,
   type AgentSteerInbox,
 } from "@/lib/chat/agent-steer";
+import { getLatestUserTaskText } from "@/lib/notes/recall";
 import { recoverBrowserHandoffCompletion } from "@/lib/ai/browser-handoff/completion-recovery";
 import {
   getAgentContextBudget,
@@ -124,6 +125,7 @@ import {
   buildProviderOptions,
   buildSystemPrompt,
   applyPrepareStepReminders,
+  buildPostCompactionNotesReminder,
   runSummarizationStep,
   getFallbackSlugs,
   isXaiSafetyError,
@@ -1147,6 +1149,11 @@ export type AgentStreamContext = {
   chatId: string;
   fileTokens: Record<string, number>;
   noteInjectionOpts: NoteInjectionOpts;
+  /**
+   * Active saved-goal contract reminder to re-inject after context compaction
+   * so verification commands, constraints, and boundaries stay visible.
+   */
+  postCompactionGoalReminder?: string;
   systemPromptTokens: number;
   ctxSystemTokens: number;
   ctxMaxTokens: number;
@@ -2743,6 +2750,25 @@ export async function createAgentStream(
     }
     return inbox.delivered();
   };
+  /** A message the user sent during the run can move it to another target. */
+  const currentNoteInjectionOpts = (): NoteInjectionOpts => {
+    const scope = ctx.noteInjectionOpts.relevantRecall;
+    if (!scope) return ctx.noteInjectionOpts;
+    const taskText = getLatestUserTaskText(
+      (ctx.steerInbox?.delivered() ?? []).map(({ id, text }) => ({
+        id,
+        role: "user",
+        parts: [{ type: "text", text }],
+      })),
+      scope.taskText,
+    );
+    return taskText === scope.taskText
+      ? ctx.noteInjectionOpts
+      : {
+          ...ctx.noteInjectionOpts,
+          relevantRecall: { ...scope, taskText },
+        };
+  };
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
   let preparedFinalReport = false;
@@ -3554,7 +3580,7 @@ export async function createAgentStream(
             withBrowserGuidance(prunedSendMessages() as ModelMessage[]),
             {
               toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
+              noteInjectionOpts: currentNoteInjectionOpts(),
             },
           )) as ModelMessage[];
           if (loopRecovery.nudge) {
@@ -3604,6 +3630,97 @@ export async function createAgentStream(
             ) +
             (await getToolSchemaInputEstimate());
         }
+
+        const NOTES_REMINDER_BLOCK_PATTERN =
+          /<system-reminder>\s*<notes>[\s\S]*?<\/notes>\s*<\/system-reminder>/;
+        const GOAL_REMINDER_BLOCK_PATTERN =
+          /<system-reminder>\s*[\s\S]*?Current user-approved saved goal state[\s\S]*?<\/system-reminder>/;
+
+        const userMessagesContainReminderBlock = (
+          candidateMessages: readonly ModelMessage[],
+          pattern: RegExp,
+        ): boolean =>
+          candidateMessages.some((msg) => {
+            if (msg.role !== "user") return false;
+            const texts: string[] = [];
+            if (typeof msg.content === "string") {
+              texts.push(msg.content);
+            } else if (Array.isArray(msg.content)) {
+              for (const part of msg.content) {
+                if (part.type === "text" && typeof part.text === "string") {
+                  texts.push(part.text);
+                }
+              }
+            }
+            const combined = texts.join("\n");
+            // Never mistake summary prose or quoted text inside a synthetic
+            // context_summary message for an injected reminder block.
+            if (
+              combined.includes("<context_summary>") &&
+              combined.includes("</context_summary>")
+            ) {
+              return false;
+            }
+            return pattern.test(combined);
+          });
+
+        const withoutNotesBlocks = (messages: ModelMessage[]): ModelMessage[] =>
+          messages.flatMap((message): ModelMessage[] => {
+            if (message.role !== "user") return [message];
+            const strip = (text: string) =>
+              text.replace(NOTES_REMINDER_BLOCK_PATTERN, "").trimEnd();
+            if (typeof message.content === "string") {
+              const content = strip(message.content);
+              return content ? [{ ...message, content }] : [];
+            }
+            const content = message.content.flatMap((part): (typeof part)[] => {
+              if (part.type !== "text") return [part];
+              const text = strip(part.text);
+              return text ? [{ ...part, text }] : [];
+            });
+            return content.length > 0 ? [{ ...message, content }] : [];
+          });
+
+        const appendPostCompactionContextReminders = async (
+          compactedMessages: ModelMessage[],
+        ): Promise<ModelMessage[]> => {
+          const noteInjectionOpts = currentNoteInjectionOpts();
+          // A block kept from the start of the run is for the earlier target.
+          const baseMessages =
+            noteInjectionOpts === ctx.noteInjectionOpts
+              ? compactedMessages
+              : withoutNotesBlocks(compactedMessages);
+          const additions: ModelMessage[] = [];
+          if (
+            noteInjectionOpts.shouldIncludeNotes &&
+            typeof buildPostCompactionNotesReminder === "function" &&
+            !userMessagesContainReminderBlock(
+              baseMessages,
+              NOTES_REMINDER_BLOCK_PATTERN,
+            )
+          ) {
+            const notesReminder =
+              await buildPostCompactionNotesReminder(noteInjectionOpts);
+            if (notesReminder) {
+              additions.push({ role: "user", content: notesReminder });
+            }
+          }
+          if (
+            ctx.postCompactionGoalReminder &&
+            !userMessagesContainReminderBlock(
+              baseMessages,
+              GOAL_REMINDER_BLOCK_PATTERN,
+            )
+          ) {
+            additions.push({
+              role: "user",
+              content: `<system-reminder>\n${ctx.postCompactionGoalReminder}\n</system-reminder>`,
+            });
+          }
+          return additions.length > 0
+            ? [...baseMessages, ...additions]
+            : baseMessages;
+        };
 
         if (
           canSummarizeAgain() &&
@@ -3937,16 +4054,17 @@ export async function createAgentStream(
               state.postSummarizationContinuationActive = true;
               state.postSummarizationToolCallCount = 0;
               state.postSummarizationText = "";
-              summarizedModelMessages = [
-                ...summarizedModelMessages,
-                {
-                  role: "user",
-                  content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
-                },
-                ...(parentGate.reminder
-                  ? [{ role: "user" as const, content: parentGate.reminder }]
-                  : []),
-              ];
+              summarizedModelMessages =
+                await appendPostCompactionContextReminders([
+                  ...summarizedModelMessages,
+                  {
+                    role: "user",
+                    content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
+                  },
+                  ...(parentGate.reminder
+                    ? [{ role: "user" as const, content: parentGate.reminder }]
+                    : []),
+                ]);
               rollingContextCheckpoint = {
                 baseMessages: summarizedModelMessages,
                 rawMessageCursor: rawModelMessages.length,
@@ -4237,23 +4355,28 @@ export async function createAgentStream(
                     retained_model_tail_message_count: retainedModelTail.length,
                   }),
                 );
+                const nextBaseWithContext =
+                  await appendPostCompactionContextReminders(nextBaseMessages);
                 rollingContextCheckpoint = {
-                  baseMessages: nextBaseMessages,
+                  baseMessages: nextBaseWithContext,
                   rawMessageCursor: rawModelMessages.length,
                 };
                 modelPruneCheckpoint.prunedToolCallIds.clear();
                 modelPruneCheckpoint.elidedImageKeys.clear();
                 browserGuidanceAnchor = undefined;
                 extendedBrowserGuidanceAnchor = undefined;
-                saveProviderRecoveryContext(nextBaseMessages, rawModelMessages);
+                saveProviderRecoveryContext(
+                  nextBaseWithContext,
+                  rawModelMessages,
+                );
                 rollingModelMessages = withHandoffNotes(
-                  nextBaseMessages,
+                  nextBaseWithContext,
                   compactedMessageCount,
                 );
                 streamHasImageViewResults =
                   !ctx.auxiliaryVisionEnabled &&
                   limitModelImageToolResults(
-                    nextBaseMessages as Array<Record<string, unknown>>,
+                    nextBaseWithContext as Array<Record<string, unknown>>,
                   ).totalImageCount > 0;
                 routeModelName = resolveAgentModelAfterSummarization(
                   routeModelName,
@@ -4273,7 +4396,10 @@ export async function createAgentStream(
                 );
                 const continuationMessages = withRecoveryNudge(
                   withBrowserGuidance(
-                    withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                    withHandoffNotes(
+                      nextBaseWithContext,
+                      compactedMessageCount,
+                    ),
                   ),
                 );
                 const preparedMessages =
@@ -4292,7 +4418,7 @@ export async function createAgentStream(
                   source: "summarized_prepare_step",
                   messages: preparedMessages,
                   rawMessages: rawModelMessages,
-                  rollingMessages: nextBaseMessages,
+                  rollingMessages: nextBaseWithContext,
                   providerOptions,
                   activeTools,
                   system: continuationSystemPrompt,
@@ -4335,7 +4461,7 @@ export async function createAgentStream(
             ) as typeof currentMessages,
             {
               toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
+              noteInjectionOpts: currentNoteInjectionOpts(),
             },
           ));
 
