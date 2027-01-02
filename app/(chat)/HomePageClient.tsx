@@ -42,14 +42,6 @@ const MigratePentestgptDialog = dynamic(
   { ssr: false },
 );
 
-const ExtraUsagePurchaseToast = dynamic(
-  () =>
-    import("../components/extra-usage").then(
-      (module) => module.ExtraUsagePurchaseToast,
-    ),
-  { ssr: false },
-);
-
 const LOGIN_TYPING_PREFIX = "Ask HackerAI to ";
 const LOGIN_TYPING_TAILS = [
   "find vulnerabilities in...",
@@ -175,7 +167,6 @@ export default function HomePageClient() {
     return (
       <>
         {!hasPersistentChatHost && <AuthenticatedContent />}
-        <ExtraUsagePurchaseToast />
         {hasOpenedTeamWelcome && (
           <TeamWelcomeDialog
             open={teamWelcomeDialogOpen}
