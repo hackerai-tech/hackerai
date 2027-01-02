@@ -189,6 +189,7 @@ describe("Terminal guidance, sidebar resize, and TaskFind", () => {
   });
 
   it("steps through matches with the keyboard from anywhere in the task", () => {
+    const reveal = jest.fn(() => true);
     render(
       <>
         <textarea aria-label="Message" />
@@ -203,7 +204,7 @@ describe("Terminal guidance, sidebar resize, and TaskFind", () => {
               parts: [{ type: "text", text: "Alpha" }],
             })) as unknown as ChatMessage[]
           }
-          reveal={() => true}
+          reveal={reveal}
           highlight={jest.fn()}
         />
       </>,
@@ -229,10 +230,13 @@ describe("Terminal guidance, sidebar resize, and TaskFind", () => {
     message.focus();
     expect(press(message)).toBe(false);
     expect(status).toHaveTextContent("1 of 3");
+    expect(reveal).toHaveBeenLastCalledWith("m1");
     press(message);
     expect(status).toHaveTextContent("2 of 3");
+    expect(reveal).toHaveBeenLastCalledWith("m2");
     expect(press(message, true)).toBe(false);
     expect(status).toHaveTextContent("1 of 3");
+    expect(reveal).toHaveBeenLastCalledWith("m1");
     expect(message).toHaveFocus();
 
     // The terminal keeps Ctrl+G.
