@@ -154,24 +154,6 @@ jest.mock("@/lib/saved-logins/shared/policy", () => ({
   isSavedTestLoginsEnabled: async () => mockSavedLoginsEnabled,
 }));
 
-// The real hash at a pinned share, so changing the rollout percentage, or
-// setting it to 0 to undo it, needs no test change.
-let mockOwnComputerUsEastPercentage = 50;
-jest.mock("@/lib/auth/feature-flags", () => {
-  const actual = jest.requireActual<typeof import("@/lib/auth/feature-flags")>(
-    "@/lib/auth/feature-flags",
-  );
-  return {
-    ...actual,
-    isFeatureEnabled: (userId: string, featureKey: string) =>
-      actual.isFeatureEnabled(
-        userId,
-        featureKey,
-        mockOwnComputerUsEastPercentage,
-      ),
-  };
-});
-
 // Unconfigured by default, as in every other suite here. Tests that exercise
 // the Continue guard install a fake client for their own duration.
 let mockSharedRedis: unknown = null;
@@ -1980,19 +1962,16 @@ describe("web request correlation at Agent dispatch", () => {
   });
 
   describe("worker region", () => {
-    // One person on each side of the real hash at 50%.
-    const MOVED = "user-10";
-    const STAYS = "user-1";
+    // Own-computer runs were once split by user: these two went to different
+    // regions.
+    const FORMERLY_OREGON = "user-1";
+    const FORMERLY_VIRGINIA = "user-10";
     const from = (country: string, latitude: string, longitude: string) => ({
       "x-vercel-ip-country": country,
       "x-vercel-ip-latitude": latitude,
       "x-vercel-ip-longitude": longitude,
     });
     const US_WEST = from("US", "47.6", "-122.3");
-
-    beforeEach(() => {
-      mockOwnComputerUsEastPercentage = 50;
-    });
 
     /** Starts one run and returns where its payload and its worker were sent. */
     const place = async (
@@ -2027,43 +2006,40 @@ describe("web request correlation at Agent dispatch", () => {
     it.each(
       ["desktop", "desktop-environment:computer-1", "connection-1"].flatMap(
         (sandboxPreference) => [
-          [sandboxPreference, MOVED, "us-east-1"],
-          [sandboxPreference, STAYS, "us-west-2"],
+          [sandboxPreference, FORMERLY_OREGON],
+          [sandboxPreference, FORMERLY_VIRGINIA],
         ],
       ),
     )(
-      "sends an Oregon run on %s for %s to %s in both payload and worker option",
-      async (sandboxPreference, userId, region) => {
+      "sends a western run on %s for %s to Virginia in both payload and worker option",
+      async (sandboxPreference, userId) => {
         expect(await place(userId, { sandboxPreference })).toEqual({
           method: "sessions.start",
-          payloadRegion: region,
-          workerRegion: region,
+          payloadRegion: "us-east-1",
+          workerRegion: "us-east-1",
           requestRegion: "us-west-2",
         });
         expect(mockResolveWorkspaceRegion).not.toHaveBeenCalled();
       },
     );
 
-    it.each([
-      [MOVED, "us-east-1"],
-      [STAYS, "us-west-2"],
-    ])(
-      "keeps %s in %s for every chat and way of starting",
-      async (userId, region) => {
-        const sandboxPreference = "desktop";
-        const regions: string[] = [];
-        for (const body of [
-          { chatId: `first-${userId}` },
-          { chatId: `second-${userId}` },
-          { chatId: `second-${userId}`, regenerate: true },
-          { chatId: `second-${userId}`, isAutoContinue: true, messages: [] },
-        ])
-          regions.push(
-            (await place(userId, { sandboxPreference, ...body })).workerRegion,
-          );
-        expect(regions).toEqual(Array(4).fill(region));
-      },
-    );
+    it("sends a western run to Virginia for a repeat message, regenerate and continuation", async () => {
+      const sandboxPreference = "desktop";
+      // The first start creates the chat; the others reuse it.
+      for (const body of [
+        {},
+        {},
+        { regenerate: true },
+        { isAutoContinue: true, messages: [] },
+      ])
+        expect(
+          await place(FORMERLY_OREGON, { sandboxPreference, ...body }),
+        ).toMatchObject({
+          payloadRegion: "us-east-1",
+          workerRegion: "us-east-1",
+          requestRegion: "us-west-2",
+        });
+    });
 
     it.each([
       ["Virginia", from("US", "40.7", "-74.0"), "us-east-1"],
@@ -2072,14 +2048,17 @@ describe("web request correlation at Agent dispatch", () => {
     ])(
       "leaves own-computer runs from %s where they were",
       async (_name, geoHeaders, region) => {
-        for (const userId of [MOVED, STAYS])
-          expect(
-            await place(userId, { sandboxPreference: "desktop" }, geoHeaders),
-          ).toMatchObject({
-            payloadRegion: region,
-            workerRegion: region,
-            requestRegion: region,
-          });
+        expect(
+          await place(
+            FORMERLY_OREGON,
+            { sandboxPreference: "desktop" },
+            geoHeaders,
+          ),
+        ).toMatchObject({
+          payloadRegion: region,
+          workerRegion: region,
+          requestRegion: region,
+        });
       },
     );
 
@@ -2092,7 +2071,7 @@ describe("web request correlation at Agent dispatch", () => {
       "keeps a Cloud run (choice %s, %s) in the workspace region through %s",
       async (sandboxPreference, mode, method) => {
         expect(
-          await place(MOVED, { sandboxPreference }, US_WEST, mode),
+          await place(FORMERLY_VIRGINIA, { sandboxPreference }, US_WEST, mode),
         ).toEqual({
           method,
           payloadRegion: "us-west-2",
@@ -2110,22 +2089,11 @@ describe("web request correlation at Agent dispatch", () => {
       mockResolveWorkspaceRegion.mockResolvedValue("eu-central-1");
       const placed: string[] = [];
       for (const sandboxPreference of ["desktop", "e2b", "desktop"]) {
-        const run = await place(MOVED, { sandboxPreference });
+        const run = await place(FORMERLY_OREGON, { sandboxPreference });
         expect(run.payloadRegion).toBe(run.workerRegion);
         placed.push(run.workerRegion);
       }
       expect(placed).toEqual(["us-east-1", "eu-central-1", "us-east-1"]);
-    });
-
-    it.each([
-      [0, "us-west-2"],
-      [100, "us-east-1"],
-    ])("sends everyone to one region at %s%%", async (percentage, region) => {
-      mockOwnComputerUsEastPercentage = percentage;
-      for (const userId of [MOVED, STAYS])
-        expect(
-          (await place(userId, { sandboxPreference: "desktop" })).workerRegion,
-        ).toBe(region);
     });
   });
 

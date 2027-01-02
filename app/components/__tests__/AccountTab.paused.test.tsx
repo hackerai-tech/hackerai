@@ -49,12 +49,7 @@ jest.mock("@workos-inc/authkit-nextjs/components", () => ({
 jest.mock("@/app/contexts/GlobalState", () => ({
   useGlobalState: () => ({
     subscription: mockSubscription,
-    setMigrateFromPentestgptDialogOpen: jest.fn(),
   }),
-}));
-
-jest.mock("@/app/hooks/usePentestgptMigration", () => ({
-  usePentestgptMigration: () => ({ isMigrating: false }),
 }));
 
 jest.mock("@/app/hooks/usePricingDialog", () => ({

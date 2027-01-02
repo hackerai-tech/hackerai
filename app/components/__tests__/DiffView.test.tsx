@@ -9,6 +9,7 @@ import {
 
 const mockModels: Array<{ disposed: boolean; disposals: number }> = [];
 const mockEditorLanguages: unknown[] = [];
+const mockEditorOptions: unknown[] = [];
 const mockCapture = jest.fn();
 const mockUuid = jest.fn();
 let mockInitiallyComputed = false;
@@ -56,6 +57,7 @@ jest.mock("@monaco-editor/react", () => {
   return {
     DiffEditor: (props: any) => {
       mockEditorLanguages.push(props.language);
+      mockEditorOptions.push(props.options);
       const mountProps = React.useRef(props);
       React.useEffect(() => {
         const props = mountProps.current;
@@ -132,6 +134,7 @@ beforeAll(async () => {
 beforeEach(() => {
   mockModels.length = 0;
   mockEditorLanguages.length = 0;
+  mockEditorOptions.length = 0;
   mockEditors.length = 0;
   mockInitiallyComputed = false;
   mockDisposalObservationFailure = false;
@@ -542,6 +545,19 @@ it.each([
     />,
   );
   expect(mockEditorLanguages.at(-1)).toBe(expected);
+});
+
+it("asks Monaco to show lines that only changed indentation", () => {
+  render(
+    <DiffView
+      originalContent={"if ready:\n    scan()\nreport()"}
+      modifiedContent={"if ready:\n    scan()\n    report()"}
+      language="python"
+    />,
+  );
+  expect(mockEditorOptions.at(-1)).toMatchObject({
+    ignoreTrimWhitespace: false,
+  });
 });
 
 it("moves between the Diff, Original and Modified tabs with arrow, Home and End keys", () => {

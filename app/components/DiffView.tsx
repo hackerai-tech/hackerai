@@ -176,6 +176,8 @@ export const DiffView: React.FC<DiffViewProps> = ({
               options={{
                 readOnly: true,
                 renderSideBySide: false,
+                // Indentation changes what Python and YAML do, so show it.
+                ignoreTrimWhitespace: false,
                 wordWrap: wrap ? "on" : "off",
                 minimap: { enabled: false },
                 scrollBeyondLastLine: false,

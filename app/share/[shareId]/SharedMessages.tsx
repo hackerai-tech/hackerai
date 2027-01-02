@@ -112,7 +112,7 @@ export function SharedMessages({ messages }: SharedMessagesProps) {
                 >
                   {/* Message Parts */}
                   {isUser ? (
-                    <div className="whitespace-pre-wrap">
+                    <div className="whitespace-pre-wrap break-words">
                       {otherParts.map((part, idx) => (
                         <SharedMessagePartHandler
                           key={idx}

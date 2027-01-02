@@ -8,7 +8,6 @@ import Header from "../components/Header";
 import Footer from "../components/Footer";
 import { useGlobalState } from "../contexts/GlobalState";
 import { useComposerInput } from "../contexts/ComposerState";
-import { usePentestgptMigration } from "../hooks/usePentestgptMigration";
 import { navigateToAuth } from "../hooks/useTauri";
 import { useTypingAnimation } from "../hooks/useTypingAnimation";
 import { upsertDraft } from "@/lib/utils/client-storage";
@@ -34,11 +33,6 @@ const TeamWelcomeDialog = dynamic(
     import("../components/TeamDialogs").then(
       (module) => module.TeamWelcomeDialog,
     ),
-  { ssr: false },
-);
-
-const MigratePentestgptDialog = dynamic(
-  () => import("../components/MigratePentestgptDialog"),
   { ssr: false },
 );
 
@@ -139,28 +133,16 @@ const AuthenticatedContent = () => {
 
 // Main page component with Convex authentication
 export default function HomePageClient() {
-  const {
-    teamWelcomeDialogOpen,
-    setTeamWelcomeDialogOpen,
-    migrateFromPentestgptDialogOpen,
-    setMigrateFromPentestgptDialogOpen,
-  } = useGlobalState();
+  const { teamWelcomeDialogOpen, setTeamWelcomeDialogOpen } = useGlobalState();
   const { isLoading, isAuthenticated } = useConvexAuth();
   const hasAuthHint = useHasAuthenticatedBefore();
   const hasPersistentChatHost = useHasPersistentChatHost();
 
-  const { isMigrating, migrate } = usePentestgptMigration();
   const [hasOpenedTeamWelcome, setHasOpenedTeamWelcome] = useState(
     teamWelcomeDialogOpen,
   );
   if (teamWelcomeDialogOpen && !hasOpenedTeamWelcome) {
     setHasOpenedTeamWelcome(true);
-  }
-  const [hasOpenedMigrateDialog, setHasOpenedMigrateDialog] = useState(
-    migrateFromPentestgptDialogOpen,
-  );
-  if (migrateFromPentestgptDialogOpen && !hasOpenedMigrateDialog) {
-    setHasOpenedMigrateDialog(true);
   }
 
   if (isAuthenticated || (isLoading && hasAuthHint)) {
@@ -171,14 +153,6 @@ export default function HomePageClient() {
           <TeamWelcomeDialog
             open={teamWelcomeDialogOpen}
             onOpenChange={setTeamWelcomeDialogOpen}
-          />
-        )}
-        {hasOpenedMigrateDialog && (
-          <MigratePentestgptDialog
-            open={migrateFromPentestgptDialogOpen}
-            onOpenChange={setMigrateFromPentestgptDialogOpen}
-            isMigrating={isMigrating}
-            onConfirm={migrate}
           />
         )}
       </>

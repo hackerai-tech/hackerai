@@ -96,6 +96,9 @@ export function PointMenu({
         aria-labelledby={undefined}
         className={className}
         onClick={(event) => event.stopPropagation()}
+        // Windows asks for a menu when the menu key is released. By then focus
+        // is in this menu, and the system menu would open on top of it.
+        onContextMenu={(event) => event.preventDefault()}
         onCloseAutoFocus={(event) => {
           event.preventDefault();
           const target = returnFocusRef?.current;

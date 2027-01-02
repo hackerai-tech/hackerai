@@ -28,6 +28,7 @@ import { paginationOptsValidator } from "convex/server";
 import type { PaginationResult } from "convex/server";
 import { ConvexError, getConvexSize, v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
+import { preserveHeldVersion } from "./lib/evidenceHolds";
 import { assertUserCanAccessChatHistory } from "./lib/suspensionGuards";
 import { calculateCvss31 } from "../lib/findings/cvss31";
 import {
@@ -1786,6 +1787,12 @@ async function scrubFindingCards(
       ),
   );
   if (parts.length !== message.parts.length) {
+    await preserveHeldVersion(
+      ctx.db,
+      "messages",
+      message,
+      "findings:deleteFinding",
+    );
     await ctx.db.patch(message._id, { parts });
   }
 }
