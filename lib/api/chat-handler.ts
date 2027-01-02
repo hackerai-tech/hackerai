@@ -225,7 +225,10 @@ import {
   isProviderContentFilterFinishReason,
   isRetriableProviderStreamDisconnectError,
 } from "@/lib/utils/error-utils";
-import { getFailedOpenRouterProviderSlug } from "@/lib/api/provider-terminal-error";
+import {
+  getFailedOpenRouterProviderSlug,
+  getTerminalProviderStreamError,
+} from "@/lib/api/provider-terminal-error";
 import {
   getPaidRecoveryBillingRateCap,
   isPaidDeepSeekRecoveryModel,
@@ -2580,6 +2583,17 @@ export const createChatHandler = () => {
                                   subscriberStopped = true;
                                 }
 
+                                const isPreemptiveAbort =
+                                  preemptiveTimeout?.isPreemptive() ?? false;
+                                const isUserInitiatedAbort = () =>
+                                  retryAborted &&
+                                  !isPreemptiveAbort &&
+                                  !state.stoppedDueToBudgetExhaustion &&
+                                  !state.stoppedDueToAgentRunSpendCap &&
+                                  !state.stoppedDueToElapsedTimeout;
+                                if (isUserInitiatedAbort())
+                                  state.streamFinishReason = undefined;
+
                                 const sandboxInfo =
                                   sandboxManager.getSandboxInfo();
                                 chatLogger!.setSandbox(sandboxInfo);
@@ -2619,24 +2633,14 @@ export const createChatHandler = () => {
                                   retryMessageId,
                                   "provider_retry",
                                 );
-                                const providerContentBlocked =
-                                  isProviderContentFilterFinishReason(
-                                    state.streamFinishReason,
-                                  );
-                                // A local browser safety read can fail during a
-                                // fallback leg; it is terminal, never success.
-                                // A failed prepareStep never sets an "error"
-                                // finish reason, so the error itself decides.
-                                const retryTerminalTrustedLocalReadError =
-                                  !retryAborted &&
-                                  isTrustedBrowserHandoffReadFailure(
-                                    state.providerError,
-                                  );
+                                // No other model follows a fallback, so any
+                                // provider failure left here is terminal.
+                                const retryTerminalError = retryAborted
+                                  ? undefined
+                                  : getTerminalProviderStreamError(state);
                                 const outcome = retryAborted
                                   ? "aborted"
-                                  : providerContentBlocked ||
-                                      retryTerminalTrustedLocalReadError ||
-                                      retryEmptyResponse
+                                  : retryTerminalError
                                     ? "error"
                                     : "success";
                                 captureAgentCompletionAnalytics({
@@ -2698,14 +2702,9 @@ export const createChatHandler = () => {
                                         getTodoManager().getRunMetrics(),
                                     }),
                                 });
-                                if (
-                                  providerContentBlocked ||
-                                  retryTerminalTrustedLocalReadError ||
-                                  retryEmptyResponse
-                                ) {
+                                if (retryTerminalError) {
                                   chatLogger!.emitUnexpectedError(
-                                    state.providerError ??
-                                      createProviderContentBlockedFinishReasonError(),
+                                    retryTerminalError,
                                   );
                                 } else {
                                   chatLogger!.emitSuccess({
@@ -2769,6 +2768,35 @@ export const createChatHandler = () => {
                                     (f) => f.fileId,
                                   );
 
+                                  const skipSave =
+                                    !isPreemptiveAbort &&
+                                    shouldSkipAbortedMessageSave({
+                                      isAborted: retryAborted,
+                                      shouldSkipSaveSignal:
+                                        cancellationSubscriber.shouldSkipSave(),
+                                      hasVisibleAssistantContent:
+                                        hasVisibleAssistantContent(
+                                          retryMessages,
+                                        ),
+                                      hasNewFiles: newFileIds.length > 0,
+                                      hasIncompleteToolCalls:
+                                        summarizeIncompleteToolParts(
+                                          retryMessages,
+                                        ).length > 0,
+                                      hasUsageToRecord: Boolean(
+                                        state.streamUsage,
+                                      ),
+                                    });
+                                  // On Stop, only patch an answer that is already saved.
+                                  const useUpdateOnly =
+                                    shouldUseUpdateOnlyForAbortedSave({
+                                      isAborted: retryAborted,
+                                      isUserInitiatedAbort:
+                                        isUserInitiatedAbort(),
+                                    })
+                                      ? true
+                                      : undefined;
+
                                   // Only save NEW assistant messages from retry (skip already-saved user messages)
                                   await persistAskResponse({
                                     mode,
@@ -2786,7 +2814,9 @@ export const createChatHandler = () => {
                                       ),
                                     persist: async () => {
                                       let finalAssistantSaved = false;
-                                      for (const msg of retryMessages) {
+                                      for (const msg of skipSave
+                                        ? []
+                                        : retryMessages) {
                                         if (msg.role !== "assistant") continue;
 
                                         const processed =
@@ -2816,23 +2846,20 @@ export const createChatHandler = () => {
                                                 finishReason:
                                                   state.streamFinishReason,
                                                 userInitiatedAbort:
-                                                  retryAborted &&
-                                                  !(
-                                                    preemptiveTimeout?.isPreemptive() ??
-                                                    false
-                                                  ) &&
-                                                  !state.stoppedDueToBudgetExhaustion &&
-                                                  !state.stoppedDueToAgentRunSpendCap &&
-                                                  !state.stoppedDueToElapsedTimeout,
+                                                  isUserInitiatedAbort(),
+                                                updateOnly: useUpdateOnly,
                                                 abliterationRouting:
                                                   abliteratedTelemetry?.getRoutingMarker(
                                                     !retryAborted &&
                                                       state.streamFinishReason ===
                                                         "stop",
                                                   ),
-                                                onPersistedParts: (parts) => {
-                                                  persistedRetryParts = parts;
-                                                },
+                                                onPersistedParts: useUpdateOnly
+                                                  ? undefined
+                                                  : (parts) => {
+                                                      persistedRetryParts =
+                                                        parts;
+                                                    },
                                               }),
                                             "provider_retry",
                                           );
@@ -2878,7 +2905,8 @@ export const createChatHandler = () => {
                                   });
 
                                   // Send file metadata via stream for resumable stream clients
-                                  sendFileMetadataToStream(accumulatedFiles);
+                                  if (!skipSave)
+                                    sendFileMetadataToStream(accumulatedFiles);
                                 }
 
                                 // Verify fallback produced valid content
