@@ -1,5 +1,6 @@
 import {
   CURL_PROGRESS_WRITE_OUT,
+  copyAttachmentDownloadFailureContext,
   curl35Hint,
   curlCommandHint,
   getAttachmentDownloadFailureContext,
@@ -34,6 +35,7 @@ import { phLogger } from "@/lib/posthog/server";
 import { emitPostHogLog } from "@/lib/posthog/logs";
 import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
 import {
+  PersistenceError,
   classifyPersistenceFailure,
   persistenceCommandError,
 } from "./persistence-failure";
@@ -546,6 +548,43 @@ const isPreconnectTransportClosure = (error: unknown): boolean => {
       false
   );
 };
+
+/**
+ * A waiting copy's own error for a shell detection another copy issued. Callers
+ * annotate errors by identity, so none is shared. Everything that decides
+ * retries, reporting or the stop guard is carried over; causes become text.
+ */
+function ownShellDetectionError(error: unknown): unknown {
+  if (error instanceof AttachmentLocalCopySetupDeadlineError)
+    return new AttachmentLocalCopySetupDeadlineError();
+  if (error instanceof AttachmentCommandCleanupError)
+    return new AttachmentCommandCleanupError(
+      ownShellDetectionError(error.cause),
+    );
+  if (!(error instanceof Error)) return error;
+  let own: Error;
+  if (error instanceof PersistenceError)
+    own = new PersistenceError(
+      error.message,
+      error.persistenceCategory,
+      error.exitCode,
+    );
+  else if (error instanceof LocalCommandDispatchError)
+    own = new LocalCommandDispatchError(
+      error.message,
+      error.dispatched,
+      error.retryable,
+      hasUnknownExecutionOutcome(error),
+    );
+  else if (error instanceof LocalCommandRelayUnsubscribedError)
+    own = new LocalCommandRelayUnsubscribedError(error.connectionId);
+  else {
+    own = new Error(error.message);
+    own.name = error.name;
+  }
+  if (isDesktopStopUnconfirmed(error)) markDesktopStopUnconfirmed(own);
+  return copyAttachmentDownloadFailureContext(error, own);
+}
 
 /** The content-free cause of a receiver that ended without a terminal. */
 function unreconciledCause(
@@ -3395,6 +3434,61 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
     return this.shellKind;
   }
 
+  /** In-flight source shell detections only; removed before any copy resumes. */
+  private readonly copyBatchShellDetections = new WeakMap<
+    object,
+    {
+      callerSignal: AbortSignal | undefined;
+      deadlineAt: number | undefined;
+      detection: Promise<unknown>;
+    }
+  >();
+
+  /**
+   * Let overlapping copies of one batch wait for one shell detection. The
+   * first copy's setup signal owns the command; copies that could be stopped
+   * at another time are not joined and detect the shell themselves. A failure
+   * fails every waiting copy with its own error and is never remembered.
+   */
+  private async detectCopyBatchShell(
+    batch: object,
+    callerSignal: AbortSignal | undefined,
+    deadlineAt: number | undefined,
+    setupSignal: AbortSignal | undefined,
+  ): Promise<void> {
+    if (this.shellKind) return;
+    const inFlight = this.copyBatchShellDetections.get(batch);
+    if (!inFlight) {
+      const detection = this.detectShell(
+        setupSignal,
+        "source",
+        undefined,
+        "shell_context",
+      ).finally(() => this.copyBatchShellDetections.delete(batch));
+      this.copyBatchShellDetections.set(batch, {
+        callerSignal,
+        deadlineAt,
+        detection,
+      });
+      await detection;
+      return;
+    }
+    if (
+      inFlight.callerSignal !== callerSignal ||
+      inFlight.deadlineAt !== deadlineAt
+    )
+      return;
+    try {
+      // Like a copy's own probe, this settles only after an aborted command's
+      // cancellation is confirmed or fails.
+      await inFlight.detection;
+    } catch (error) {
+      if (!(error instanceof AttachmentCommandCleanupError))
+        setupSignal?.throwIfAborted();
+      throw ownShellDetectionError(error);
+    }
+  }
+
   private async runSetupCommand(
     command: string,
     options: {
@@ -4552,6 +4646,9 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
         signal?: AbortSignal;
         /** Absolute epoch ms bounding only read-only shell/path setup. */
         setupDeadlineAt?: number;
+        /** Opaque identity of one staging batch. Its overlapping copies with
+         * this same signal and deadline ask which shell runs only once. */
+        batch?: object;
       },
     ): Promise<void> => {
       options?.signal?.throwIfAborted();
@@ -4574,6 +4671,13 @@ ${CONNECTED_AGENT_BROWSER_GUIDANCE}`;
       // role attributes only the setup commands it actually issues.
       const [sourceCtx, destCtx] = await (async () => {
         try {
+          if (options?.batch)
+            await this.detectCopyBatchShell(
+              options.batch,
+              options.signal,
+              deadlineAt,
+              setupSignal,
+            );
           const source = await this.shellContext(
             sourceRawPath,
             setupSignal,

@@ -14,6 +14,7 @@ import { saveFullOutputToFile } from "../terminal-output-saver";
 import { IncompleteFileWriteError } from "../incomplete-file-write";
 import { phLogger } from "@/lib/posthog/server";
 import { emitPostHogLog } from "@/lib/posthog/logs";
+import { STOP_UNCONFIRMED_MESSAGE } from "@/lib/analytics/desktop-invocation-rejection-diagnostics";
 import { WINDOWS_COMMAND_SHELL_GUIDANCE } from "@/lib/ai/windows-guidance";
 /**
  * Tests for CentrifugoSandbox real-time command relay.
@@ -5391,8 +5392,8 @@ describe("CentrifugoSandbox", () => {
       try {
         const sandbox = windowsSandbox();
         const entry = Date.now();
-        // Each first shell probe hits the 30s-class transient timeout at 40s
-        // and is retried; the retry must not get a fresh budget.
+        // The batch's one shell probe hits the 30s-class transient timeout at
+        // 40s and is retried; the retry must not get a fresh budget.
         const run = jest.spyOn(sandbox.commands, "run").mockImplementation(
           (_command, options) =>
             new Promise((resolve, reject) => {
@@ -5422,7 +5423,7 @@ describe("CentrifugoSandbox", () => {
         );
         expect(JSON.stringify(result.error)).not.toMatch(/PRIVATE|tmp/);
         const commands = run.mock.calls.map(([command]) => command);
-        expect(commands).toEqual(Array(4).fill("echo $BASH_VERSION"));
+        expect(commands).toEqual(Array(2).fill("echo $BASH_VERSION"));
         expect(jest.getTimerCount()).toBe(0);
       } finally {
         warn.mockRestore();
@@ -5558,6 +5559,295 @@ describe("CentrifugoSandbox", () => {
       );
       await jest.advanceTimersByTimeAsync(45_000);
       expect(result.error).toBeInstanceOf(AttachmentCommandCleanupError);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+  });
+
+  describe("local copy batch shell detection", () => {
+    const PROBE = "echo $BASH_VERSION";
+    const ok = (stdout = "") => ({ stdout, stderr: "", exitCode: 0 });
+    const batchFiles = (count: number) =>
+      Array.from({ length: count }, (_, index) => ({
+        kind: "localPath" as const,
+        path: `C:\\Users\\me\\source-${index}.pdf`,
+        localPath: `/tmp/hackerai-upload/${index}/copy.pdf`,
+      }));
+    const flush = async () => {
+      for (let tick = 0; tick < 5; tick++)
+        await jest.advanceTimersByTimeAsync(0);
+    };
+    /** Answers path conversions; the test settles probes and copies itself. */
+    const controlCommands = (sandbox: CentrifugoSandbox) => {
+      const calls: {
+        command: string;
+        signal?: AbortSignal;
+        resolve: (value: ReturnType<typeof ok>) => void;
+        reject: (error: unknown) => void;
+      }[] = [];
+      jest
+        .spyOn(sandbox.commands, "run")
+        .mockImplementation((command, options) => {
+          const mount = gitBashMountResult(command);
+          if (mount) return Promise.resolve(mount);
+          return new Promise((resolve, reject) =>
+            calls.push({ command, signal: options?.signal, resolve, reject }),
+          );
+        });
+      return {
+        probes: () => calls.filter(({ command }) => command === PROBE),
+        copies: () =>
+          calls.filter(
+            ({ command }) =>
+              command.includes("cp -f") || command.includes("copy /Y"),
+          ),
+      };
+    };
+    let warn: jest.SpyInstance;
+    let error: jest.SpyInstance;
+    beforeEach(() => {
+      warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      error = jest.spyOn(console, "error").mockImplementation(() => {});
+    });
+    afterEach(() => {
+      warn.mockRestore();
+      error.mockRestore();
+    });
+
+    it("asks once for 20 concurrent files and still runs every write independently", async () => {
+      const sandbox = createDesktopSandbox();
+      const { probes, copies } = controlCommands(sandbox);
+      const controller = new AbortController();
+      const pending = uploadSandboxFiles(batchFiles(20), async () => sandbox, {
+        signal: controller.signal,
+        localCopySetupDeadlineAt: Date.now() + 45_000,
+      });
+      await flush();
+      expect(probes()).toHaveLength(1);
+      expect(copies()).toHaveLength(0);
+      probes()[0].resolve(ok("5.2.37(1)-release\n"));
+      await flush();
+      // All 20 writes are in flight together, each its own file and Stop.
+      expect(new Set(copies().map(({ command }) => command)).size).toBe(20);
+      expect(copies()).toHaveLength(20);
+      for (const copy of copies()) {
+        expect(copy.command).toContain("cp -f");
+        expect(copy.signal).toBe(controller.signal);
+      }
+      copies().forEach((copy, index) =>
+        copy.resolve({ ...ok(), exitCode: index === 3 ? 1 : 0 }),
+      );
+      await expect(pending).resolves.toMatchObject({
+        failedCount: 1,
+        failureDetails: [{ reason: "local_file_prepare_failed", exitCode: 1 }],
+      });
+      expect(probes()).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it("shares one literal shell reply and uses cmd to copy each file to its own destination", async () => {
+      const sandbox = createDesktopSandbox();
+      const { probes, copies } = controlCommands(sandbox);
+      const files = batchFiles(2);
+      const pending = uploadSandboxFiles(files, async () => sandbox);
+      await flush();
+      expect(probes()).toHaveLength(1);
+      expect(copies()).toHaveLength(0);
+      probes()[0].resolve(ok("$BASH_VERSION\r\n"));
+      await flush();
+
+      const writes = copies();
+      expect(writes).toHaveLength(files.length);
+      const commands = writes.map(({ command }) => command);
+      for (const [index, file] of files.entries()) {
+        expect(commands).toContainEqual(
+          expect.stringContaining(
+            `copy /Y "${file.path}" "C:\\temp\\hackerai-upload\\${index}\\copy.pdf"`,
+          ),
+        );
+      }
+      for (const write of writes) write.resolve(ok());
+      await expect(pending).resolves.toMatchObject({ failedCount: 0 });
+      expect(probes()).toHaveLength(1);
+    });
+
+    it("reports one stop refusal for every file without asking again, then asks afresh for a later batch", async () => {
+      const sandbox = createDesktopSandbox();
+      const pending = uploadSandboxFiles(batchFiles(20), async () => sandbox);
+      await flush();
+      expect(mockClients).toHaveLength(1);
+      mockSubscriptions[0].emit("subscribed");
+      await flush();
+      expect(mockSubscriptions[0].publish).toHaveBeenCalledWith(
+        expect.objectContaining({ command: PROBE }),
+      );
+      mockSubscriptions[0].emit("publication", {
+        data: {
+          type: "error",
+          commandId: FIXED_UUID,
+          message: STOP_UNCONFIRMED_MESSAGE,
+        },
+      });
+      const result = await pending;
+      expect(result.failedCount).toBe(20);
+      expect(result.failureDetails?.map(({ reason }) => reason)).toEqual(
+        Array(20).fill("desktop_stop_unconfirmed"),
+      );
+      expect(mockClients).toHaveLength(1);
+
+      const { probes, copies } = controlCommands(sandbox);
+      const retry = uploadSandboxFiles(batchFiles(2), async () => sandbox);
+      await flush();
+      expect(probes()).toHaveLength(1);
+      probes()[0].resolve(ok("5.2.37(1)-release\n"));
+      await flush();
+      expect(copies()).toHaveLength(2);
+      for (const copy of copies()) copy.resolve(ok());
+      await expect(retry).resolves.toMatchObject({ failedCount: 0 });
+      expect(jest.getTimerCount()).toBe(0);
+    });
+
+    it.each([
+      [
+        "an unknown outcome",
+        () =>
+          new LocalCommandDispatchError(
+            new Error("relay lost"),
+            true,
+            false,
+            true,
+          ),
+        { executionOutcome: "unknown", dispatched: true, retryable: false },
+      ],
+      [
+        "an unsubscribed relay",
+        () => new LocalCommandRelayUnsubscribedError("conn-1"),
+        {
+          code: LOCAL_COMMAND_RELAY_UNSUBSCRIBED_ERROR_CODE,
+          connectionId: "conn-1",
+        },
+      ],
+    ])(
+      "gives each copy its own equivalent error for %s and retries afresh in the same batch",
+      async (_name, failure, fields) => {
+        const sandbox = createDesktopSandbox();
+        const { probes, copies } = controlCommands(sandbox);
+        const batch = {};
+        const copyAll = () =>
+          batchFiles(3).map(({ path, localPath }) =>
+            sandbox.files
+              .copyLocal(path, localPath, { batch })
+              .catch((reason: unknown) => reason),
+          );
+        const failed = Promise.all(copyAll());
+        await flush();
+        expect(probes()).toHaveLength(1);
+        const original = failure();
+        probes()[0].reject(original);
+        const errors = await failed;
+        expect(new Set(errors).size).toBe(3);
+        for (const copyError of errors) {
+          expect(copyError).toBeInstanceOf(original.constructor);
+          expect(copyError).toMatchObject({
+            ...fields,
+            message: original.message,
+          });
+          expect(getAttachmentDownloadFailureContext(copyError)).toEqual({
+            attachment_command_setup_version: 1,
+            attachment_command_setup_attempt: 1,
+          });
+        }
+
+        const retried = Promise.all(copyAll());
+        await flush();
+        expect(probes()).toHaveLength(2);
+        probes()[1].resolve(ok("5.2.37(1)-release\n"));
+        await flush();
+        expect(copies()).toHaveLength(3);
+        for (const copy of copies()) copy.resolve(ok());
+        await expect(retried).resolves.toEqual(Array(3).fill(undefined));
+      },
+    );
+
+    it.each([true, false])(
+      "stops every waiting copy before its write (cancellation confirmed=%s)",
+      async (confirmed) => {
+        const sandbox = createDesktopSandbox();
+        const { probes, copies } = controlCommands(sandbox);
+        const controller = new AbortController();
+        const batch = {};
+        const settled = jest.fn();
+        const stopped = Promise.all(
+          batchFiles(3).map(({ path, localPath }) =>
+            sandbox.files
+              .copyLocal(path, localPath, { signal: controller.signal, batch })
+              .catch((reason: unknown) => reason)
+              .finally(settled),
+          ),
+        );
+        await flush();
+        controller.abort();
+        await flush();
+        // No copy reports before the shared command's cancellation is known.
+        expect(settled).not.toHaveBeenCalled();
+        if (confirmed) probes()[0].resolve({ ...ok(), exitCode: 130 });
+        else
+          probes()[0].reject(
+            new Error("Local command cancellation was not acknowledged."),
+          );
+        const errors = await stopped;
+        if (confirmed)
+          expect(errors).toEqual(Array(3).fill(controller.signal.reason));
+        else {
+          expect(new Set(errors).size).toBe(3);
+          for (const stopError of errors)
+            expect(stopError).toBeInstanceOf(AttachmentCommandCleanupError);
+        }
+        expect(probes()).toHaveLength(1);
+        expect(copies()).toHaveLength(0);
+      },
+    );
+
+    it("does not join copies that another signal, deadline or sandbox controls", async () => {
+      const sandbox = createDesktopSandbox();
+      const other = createDesktopSandbox();
+      const commands = controlCommands(sandbox);
+      const otherCommands = controlCommands(other);
+      const batch = {};
+      const stop = new AbortController();
+      const keep = new AbortController();
+      const [a, b, c, d] = batchFiles(4);
+      const stopped = sandbox.files
+        .copyLocal(a.path, a.localPath, { signal: stop.signal, batch })
+        .catch((reason: unknown) => reason);
+      const kept = Promise.all([
+        sandbox.files.copyLocal(b.path, b.localPath, {
+          signal: keep.signal,
+          batch,
+        }),
+        sandbox.files.copyLocal(c.path, c.localPath, {
+          signal: stop.signal,
+          setupDeadlineAt: Date.now() + 45_000,
+          batch,
+        }),
+        other.files.copyLocal(d.path, d.localPath, {
+          signal: stop.signal,
+          batch,
+        }),
+      ]).catch((reason: unknown) => reason);
+      await flush();
+      expect(commands.probes()).toHaveLength(3);
+      expect(otherCommands.probes()).toHaveLength(1);
+      // The unjoined copies finish while the first copy's probe is still open.
+      commands.probes()[1].resolve(ok("5.2.37(1)-release\n"));
+      commands.probes()[2].resolve(ok("5.2.37(1)-release\n"));
+      otherCommands.probes()[0].resolve(ok("5.2.37(1)-release\n"));
+      await flush();
+      for (const copy of [...commands.copies(), ...otherCommands.copies()])
+        copy.resolve(ok());
+      await expect(kept).resolves.toEqual(Array(3).fill(undefined));
+      stop.abort();
+      commands.probes()[0].resolve({ ...ok(), exitCode: 130 });
+      await expect(stopped).resolves.toBe(stop.signal.reason);
       expect(jest.getTimerCount()).toBe(0);
     });
   });
