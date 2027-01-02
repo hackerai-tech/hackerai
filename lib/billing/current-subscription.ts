@@ -2,6 +2,7 @@ import type Stripe from "stripe";
 
 import { stripe } from "@/app/api/stripe";
 import { planLookupKeyToTier } from "@/lib/analytics/paid-funnel";
+import { HACKERAI_PRO_20_MONTHLY_PRICE_ID } from "@/lib/billing/included-usage";
 import { priceBillingInterval } from "@/lib/billing/subscription-mrr";
 import { stripeObjectId } from "@/lib/billing/subscription-payment-failure";
 import {
@@ -78,10 +79,18 @@ export function subscriptionTierFromLookupKey(
   return planLookupKeyToTier(lookupKey ?? undefined) ?? undefined;
 }
 
+/** Retained monthly Pro Prices. Only the current Price holds the lookup key. */
+function isRetainedProMonthlyPrice(price: Stripe.Price | undefined): boolean {
+  return (
+    price?.id === GRANDFATHERED_PRO_MONTHLY_PRICE_ID ||
+    price?.id === HACKERAI_PRO_20_MONTHLY_PRICE_ID
+  );
+}
+
 export function subscriptionTierFromPrice(
   price: Stripe.Price | undefined,
 ): SubscriptionTier | undefined {
-  if (price?.id === GRANDFATHERED_PRO_MONTHLY_PRICE_ID) return "pro";
+  if (isRetainedProMonthlyPrice(price)) return "pro";
   if (price?.id === GRANDFATHERED_PRO_YEARLY_PRICE_ID) return "pro";
   return subscriptionTierFromLookupKey(price?.lookup_key);
 }
@@ -89,8 +98,7 @@ export function subscriptionTierFromPrice(
 export function subscriptionPlanFromPrice(
   price: Stripe.Price | undefined,
 ): string | undefined {
-  if (price?.id === GRANDFATHERED_PRO_MONTHLY_PRICE_ID)
-    return PRO_MONTHLY_PRICE_LOOKUP_KEY;
+  if (isRetainedProMonthlyPrice(price)) return PRO_MONTHLY_PRICE_LOOKUP_KEY;
   if (price?.id === GRANDFATHERED_PRO_YEARLY_PRICE_ID)
     return PRO_YEARLY_PRICE_LOOKUP_KEY;
   return price?.lookup_key ?? undefined;

@@ -7633,89 +7633,108 @@ describe("POST /api/subscription/webhook", () => {
       },
     );
 
-    it("stashes $29 oldCycleAllocationPoints when upgrading from $29/mo Pro to Pro+", async () => {
-      mockConstructEvent.mockReturnValue({
-        id: "evt_upgrade_from_pro_29",
-        type: "customer.subscription.updated",
-        created: 1_800_000_050,
-        data: {
-          previous_attributes: {
-            items: {
-              data: [
-                {
-                  price: {
-                    id: "price_test_pro_29",
-                    lookup_key: "pro-monthly-plan",
-                    currency: "usd",
-                    unit_amount: 2900,
-                    type: "recurring",
-                    recurring: {
-                      interval: "month",
-                      interval_count: 1,
-                      usage_type: "licensed",
-                    },
-                  },
-                },
-              ],
-            },
-          },
-          object: {
-            id: "sub_upgrade_29",
-            customer: "cus_upgrade_29",
-            status: "active",
-            latest_invoice: "in_upgrade_29",
-            metadata: {},
-            items: {
-              data: [
-                {
-                  quantity: 1,
-                  current_period_end: periodEnd,
-                  price: {
-                    id: "price_pro_plus_60",
-                    lookup_key: "pro-plus-monthly-plan",
-                    currency: "usd",
-                    unit_amount: 6000,
-                    type: "recurring",
-                    recurring: {
-                      interval: "month",
-                      interval_count: 1,
-                      usage_type: "licensed",
-                    },
-                  },
-                },
-              ],
-            },
-          },
+    it.each([
+      {
+        dollars: 20,
+        previousPrice: {
+          id: HACKERAI_PRO_20_MONTHLY_PRICE_ID,
+          lookup_key: null,
         },
-      });
-      mockRetrieveCustomer.mockResolvedValue({
-        deleted: false,
-        id: "cus_upgrade_29",
-        metadata: { workOSOrganizationId: "org_upgrade_29" },
-      });
-      mockListMemberships.mockResolvedValue({
-        autoPagination: jest
-          .fn()
-          .mockResolvedValue([{ userId: "user_upgrade_29" }]),
-      });
-      mockRetrieveInvoice.mockResolvedValue({
-        id: "in_upgrade_29",
-        status: "open",
-      });
+        oldCycleAllocationPoints: 200_000,
+      },
+      {
+        dollars: 29,
+        previousPrice: {
+          id: "price_test_pro_29",
+          lookup_key: "pro-monthly-plan",
+        },
+        oldCycleAllocationPoints: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
+      },
+    ])(
+      "carries the $$dollars/mo Pro cycle into a Pro+ upgrade",
+      async ({ dollars, previousPrice, oldCycleAllocationPoints }) => {
+        mockConstructEvent.mockReturnValue({
+          id: "evt_upgrade_from_pro_29",
+          type: "customer.subscription.updated",
+          created: 1_800_000_050,
+          data: {
+            previous_attributes: {
+              items: {
+                data: [
+                  {
+                    price: {
+                      ...previousPrice,
+                      currency: "usd",
+                      unit_amount: dollars * 100,
+                      type: "recurring",
+                      recurring: {
+                        interval: "month",
+                        interval_count: 1,
+                        usage_type: "licensed",
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+            object: {
+              id: "sub_upgrade_29",
+              customer: "cus_upgrade_29",
+              status: "active",
+              latest_invoice: "in_upgrade_29",
+              metadata: {},
+              items: {
+                data: [
+                  {
+                    quantity: 1,
+                    current_period_end: periodEnd,
+                    price: {
+                      id: "price_pro_plus_60",
+                      lookup_key: "pro-plus-monthly-plan",
+                      currency: "usd",
+                      unit_amount: 6000,
+                      type: "recurring",
+                      recurring: {
+                        interval: "month",
+                        interval_count: 1,
+                        usage_type: "licensed",
+                      },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        });
+        mockRetrieveCustomer.mockResolvedValue({
+          deleted: false,
+          id: "cus_upgrade_29",
+          metadata: { workOSOrganizationId: "org_upgrade_29" },
+        });
+        mockListMemberships.mockResolvedValue({
+          autoPagination: jest
+            .fn()
+            .mockResolvedValue([{ userId: "user_upgrade_29" }]),
+        });
+        mockRetrieveInvoice.mockResolvedValue({
+          id: "in_upgrade_29",
+          status: "open",
+        });
 
-      const { POST } = await import("../route");
-      expect((await POST(makeWebhookRequest())).status).toBe(200);
-      expect(mockStashTierChangeBucketState).toHaveBeenCalledWith(
-        "user_upgrade_29",
-        "pro",
-        expect.objectContaining({
-          oldCycleAllocationPoints: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
-        }),
-      );
-      expect(
-        mockStashTierChangeBucketState.mock.calls[0][2],
-      ).not.toHaveProperty("targetPeriodEndSeconds");
-    });
+        const { POST } = await import("../route");
+        expect((await POST(makeWebhookRequest())).status).toBe(200);
+        expect(mockStashTierChangeBucketState).toHaveBeenCalledWith(
+          "user_upgrade_29",
+          "pro",
+          expect.objectContaining({
+            oldCycleAllocationPoints,
+          }),
+        );
+        expect(
+          mockStashTierChangeBucketState.mock.calls[0][2],
+        ).not.toHaveProperty("targetPeriodEndSeconds");
+      },
+    );
 
     it("passes targetPeriodEndSeconds when stashing an annual-to-monthly tier upgrade", async () => {
       const nowSeconds = Math.floor(Date.now() / 1000);

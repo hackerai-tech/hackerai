@@ -1,4 +1,5 @@
 import type Stripe from "stripe";
+import { PRICING } from "@/lib/pricing/config";
 import { subscriptionTierFromPrice } from "./current-subscription";
 import {
   invoiceSubscriptionId,
@@ -33,6 +34,14 @@ export async function annualSwitchTier(
     !invoice ||
     typeof invoice === "string" ||
     (tier !== "pro" && tier !== "pro-plus" && tier !== "ultra")
+  )
+    return null;
+  // A retained lower monthly Price can cost less than the annual plan. Do not
+  // offer those customers a switch that raises what they pay.
+  if (
+    interval === "month" &&
+    item.price.unit_amount != null &&
+    item.price.unit_amount < PRICING[tier].yearly * 100
   )
     return null;
   if (invoice.status === "paid") return tier;

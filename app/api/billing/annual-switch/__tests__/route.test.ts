@@ -276,6 +276,16 @@ it("rejects another tier and a stale price before charging", async () => {
   expect((await POST(request())).status).toBe(503);
   expect(mockUpdate).not.toHaveBeenCalled();
 });
+it("does not offer annual billing when it costs more than the retained monthly price", async () => {
+  // $20 a month is $240 a year, below the $288 annual plan.
+  const subscription = active();
+  subscription.items.data[0].price = { ...monthly, unit_amount: 2000 } as never;
+  mockSubscriptions.mockResolvedValue({ data: [subscription] });
+  expect((await POST(request())).status).toBe(409);
+
+  subscription.items.data[0].price = { ...monthly, unit_amount: 2500 } as never;
+  expect((await POST(request())).status).toBe(200);
+});
 it("requires a fresh matching quote and uses its exact proration time", async () => {
   const { quote } = await (await POST(request())).json();
   expect((await POST(request({ confirm: true }))).status).toBe(409);
