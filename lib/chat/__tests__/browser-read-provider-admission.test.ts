@@ -35,6 +35,7 @@ import { GROK_4_6_BEDROCK_MODEL_KEY } from "@/lib/ai/grok-bedrock";
 import { messagesNeedMaxVisionModel } from "@/lib/ai/max-text-model";
 import { MAX_ERGO_MODEL_KEY } from "@/lib/experiments/max-ergo-keys";
 import { createAgentUsageLifecycle } from "@/lib/api/agent-usage-lifecycle";
+import { getTerminalProviderStreamError } from "@/lib/api/provider-terminal-error";
 import { settleFinalChatUsage } from "@/lib/api/chat-usage-settlement";
 import { recordFreeMonthlyCost as mockedRecordFreeMonthlyCost } from "@/lib/rate-limit";
 import {
@@ -1173,9 +1174,9 @@ const runThroughUi = async (mode: UiRunMode, priorFinishReason?: string) => {
 const askLegs = {
   // Primary leg: Stop normally clears the finish reason before settlement.
   primary: askSettlement("isAborted", "finalProviderContentBlocked"),
-  // Fallback leg: a genuine provider failure was admitted and the fallback's
-  // own safety read then failed; Stop keeps the finish reason here.
-  fallback: askSettlement("retryAborted", "providerContentBlocked"),
+  // Fallback leg: a genuine provider failure was admitted, and no other model
+  // follows this one, so a second provider failure ends the answer.
+  fallback: askSettlement("retryAborted", "retryTerminalError"),
 };
 type AskLeg = keyof typeof askLegs;
 
@@ -1196,6 +1197,7 @@ const settleAsk = (
     isProviderContentFilterFinishReason,
     isTrustedBrowserHandoffReadFailure,
     createProviderContentBlockedFinishReasonError,
+    getTerminalProviderStreamError,
     isAborted: leg === "primary" && aborted,
     retryAborted: leg === "fallback" && aborted,
     visionSummaryRecoveryFailure: undefined,
@@ -1320,11 +1322,15 @@ describe.each(["primary", "fallback"] as const)(
     );
 
     it.each([
-      ["an ordinary answer", "success"],
-      ["a genuine provider disconnect", "provider_disconnect"],
+      ["an ordinary answer", "success", "success"],
+      [
+        "a genuine provider disconnect",
+        "provider_disconnect",
+        leg === "fallback" ? "error" : "success",
+      ],
     ] as const)(
-      "keeps %s from the SDK UI stream on its existing accounting",
-      async (_kind, mode) => {
+      "accounts for %s from the SDK UI stream",
+      async (_kind, mode, expected) => {
         const { state, record } = await runThroughUi(mode);
         expect(record.modelCalls).toBe(1);
         expect(isTrustedBrowserHandoffReadFailure(state.providerError)).toBe(
@@ -1335,13 +1341,16 @@ describe.each(["primary", "fallback"] as const)(
           state.streamFinishReason,
           record.ui!.isAborted,
         );
-        expect(outcome).toBe("success");
-        expect(chatLogger.emitUnexpectedError).not.toHaveBeenCalled();
-        expect(chatLogger.emitSuccess).toHaveBeenCalledTimes(1);
+        expect(outcome).toBe(expected);
+        const failed = expected === "error";
+        expect(chatLogger.emitUnexpectedError).toHaveBeenCalledTimes(
+          failed ? 1 : 0,
+        );
+        expect(chatLogger.emitSuccess).toHaveBeenCalledTimes(failed ? 0 : 1);
       },
     );
 
-    it("keeps Stop, ordinary success, content filters and other provider errors unchanged", () => {
+    it("keeps Stop, ordinary success and content filters unchanged", () => {
       // Stop takes precedence whether or not the finish reason was cleared.
       for (const finishReason of [undefined, "error"]) {
         const stopped = settle(local, finishReason, true);
@@ -1364,11 +1373,14 @@ describe.each(["primary", "fallback"] as const)(
         }),
       );
 
-      // Out of scope here: other terminal provider errors keep their existing
-      // accounting rather than being widened by this local-read correction.
+      // The primary leg keeps its accounting for other provider errors. The
+      // fallback leg reports them: nothing else can answer after it.
       const genuine = settle(providerFailures.provider_503, "error");
-      expect(genuine.outcome).toBe("success");
-      expect(genuine.chatLogger.emitUnexpectedError).not.toHaveBeenCalled();
+      const failed = leg === "fallback";
+      expect(genuine.outcome).toBe(failed ? "error" : "success");
+      expect(genuine.chatLogger.emitUnexpectedError).toHaveBeenCalledTimes(
+        failed ? 1 : 0,
+      );
     });
   },
 );

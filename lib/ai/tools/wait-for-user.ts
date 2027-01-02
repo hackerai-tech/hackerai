@@ -231,6 +231,14 @@ export const createWaitForUserTool = (
             error: "The reply did not match this Agent wait.",
           };
         }
+        // Before the checks: an approval review running now must see it. A
+        // failed check stops the run.
+        const replySubmittedAt =
+          typeof reply.submittedAt === "number" &&
+          Number.isFinite(reply.submittedAt)
+            ? reply.submittedAt
+            : receivedAt;
+        options.onReply?.(reply.text, replySubmittedAt);
         stage = "revalidation";
         await options.revalidateAfterSuspend?.(
           execution.toolCallId,
@@ -247,12 +255,6 @@ export const createWaitForUserTool = (
           trigger_run_id: runId,
         });
         replied = true;
-        const replySubmittedAt =
-          typeof reply.submittedAt === "number" &&
-          Number.isFinite(reply.submittedAt)
-            ? reply.submittedAt
-            : receivedAt;
-        options.onReply?.(reply.text, replySubmittedAt);
         return {
           success: true,
           wait_outcome: "message_arrived",

@@ -48,10 +48,7 @@ import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-re
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
 import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
-import {
-  createTrackedProvider,
-  supportsMultimodalToolResults,
-} from "@/lib/ai/providers";
+import { createTrackedProvider } from "@/lib/ai/providers";
 import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
 import { buildSystemPrompt } from "@/lib/api/chat-stream-helpers";
 import {
@@ -123,6 +120,7 @@ import {
   assertSubagentRuntimeAuthorized,
   guardSubagentToolExecutions,
 } from "@/lib/ai/subagents/runtime-authorization";
+import { readSubagentAuthorizationContext } from "@/lib/ai/subagents/review-authorization";
 import {
   attachSubagentTriggerRun,
   consumePendingSubagentMessages,
@@ -1446,11 +1444,8 @@ export const subagentTask = task({
               autoReviewAssignment: row.auto_review_rollout_phase
                 ? { phase: row.auto_review_rollout_phase }
                 : undefined,
-              autoReviewAuthorizationContext:
-                row.auto_review_authorization_context ?? {
-                  text: "",
-                  complete: false,
-                },
+              readAutoReviewAuthorizationContext: () =>
+                readSubagentAuthorizationContext(row),
               autoReviewConversationContext:
                 row.auto_review_conversation_context ?? {
                   text: "",
@@ -2311,9 +2306,7 @@ export const subagentTask = task({
                       undefined,
                       {
                         subscription: row.subscription,
-                        // A vision route keeps a vision-capable switch.
-                        hasImageInputs:
-                          supportsMultimodalToolResults(activeModelName),
+                        hasImageInputs: modelContext.hasImages(),
                       },
                     );
                     setCurrentModelName(activeModelName);

@@ -1878,11 +1878,13 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
         /createStream\([\s\S]{0,150}\[blockedProviderModel\]/,
       );
     }
-    expect([
-      ...chatHandlerSrc.matchAll(
-        /state\.providerError \?\?[\s\S]{0,100}createProviderContentBlockedFinishReasonError\(\)/g,
-      ),
-    ]).toHaveLength(2);
+    // The Ask fallback gets the same error from the shared helper below.
+    expect(chatHandlerSrc).toMatch(
+      /state\.providerError \?\?[\s\S]{0,100}createProviderContentBlockedFinishReasonError\(\)/,
+    );
+    expect(chatHandlerSrc).toMatch(
+      /retryTerminalError = retryAborted\s*\? undefined\s*: getTerminalProviderStreamError\(state\)/,
+    );
 
     const terminalHelperIdx = providerTerminalErrorSrc.indexOf(
       "const getTerminalProviderStreamError",
@@ -2924,7 +2926,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /historyTruncated:\s*authorizationHistory\.historyTruncated/,
     );
     expect(
-      taskSrc.match(/^\s*autoReviewAuthorizationContext,$/gm),
+      taskSrc.match(/^\s*readAutoReviewAuthorizationContext,$/gm),
     ).toHaveLength(2);
   });
 

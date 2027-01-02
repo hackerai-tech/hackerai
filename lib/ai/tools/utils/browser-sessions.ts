@@ -149,6 +149,14 @@ const ABANDON_RECHECK_MS = 5_000;
  */
 const MAX_SESSION_VALUE_CHARS = 16 * 1024 * 1024;
 
+type BrowserExitNote = {
+  id: string;
+  text: string;
+  createdAt?: number;
+  /** HackerAI wrote it about the browser. The user did not. */
+  isStatus?: boolean;
+};
+
 type AbandonResult = "abandoned" | "not_due" | null | "unknown";
 
 type LoginSaveHandler = (
@@ -296,7 +304,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
   private readonly expiredLogins = new Set<string>();
   private reloading?: Promise<string | void>;
   private transition?: Promise<boolean | null>;
-  private transitionNotice?: { id: string; text: string; createdAt?: number };
+  private transitionNotice?: BrowserExitNote;
   private unreportedSignInFailure?: { sessionId: string; requestedAt: number };
   private protectedSignInCounter = 0;
   private closed = false;
@@ -1759,6 +1767,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
           reason +
           " Tell the user they can retry the save. No takeover occurred.",
         createdAt: Date.now(),
+        isStatus: true,
       };
       return false;
     }
@@ -1987,9 +1996,7 @@ export class BrowserSessions implements SavedLoginBrowser<AnySandbox> {
     ) as ToolSet;
   }
 
-  async getExitNotes(
-    signal?: AbortSignal,
-  ): Promise<Array<{ id: string; text: string; createdAt?: number }>> {
+  async getExitNotes(signal?: AbortSignal): Promise<BrowserExitNote[]> {
     if (!this.handoffScope || this.closed) return [];
     const scope = this.handoffScope;
     // Preview registration is optional, but saved notes are user instructions.

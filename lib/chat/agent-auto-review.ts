@@ -32,7 +32,7 @@ const MAX_UNTRUSTED_CONTEXT_CHARS = 16_000;
 const MAX_UNTRUSTED_ENTRY_CHARS = 4_000;
 const MAX_UNTRUSTED_VALUE_STRING_CHARS = 2_000;
 const MAX_UNTRUSTED_VALUE_NODES = 400;
-const USER_INSTRUCTION_SEPARATOR =
+export const USER_INSTRUCTION_SEPARATOR =
   "\n\n--- next retained user instruction ---\n\n";
 const CONVERSATION_CONTEXT_SEPARATOR =
   "\n\n--- next retained conversation item ---\n\n";
@@ -279,14 +279,19 @@ const textFromUserMessage = (message: UIMessage): string =>
 
 export const extractAgentAutoReviewAuthorizationContext = (
   messages: UIMessage[],
-  options?: { historyTruncated?: boolean },
+  options?: {
+    historyTruncated?: boolean;
+    /** What the user wrote after `messages`, in order. */
+    followUps?: readonly string[];
+  },
 ): Required<AgentAutoReviewAuthorizationContext> => {
   const authored = extractUserAuthoredMessages(messages);
   const historyTruncated =
     options?.historyTruncated === true || authored.incomplete;
-  const userMessages = authored.messages
-    .map(textFromUserMessage)
-    .filter(Boolean);
+  const userMessages = [
+    ...authored.messages.map(textFromUserMessage),
+    ...(options?.followUps ?? []).map((text) => text.trim()),
+  ].filter(Boolean);
   const joined = userMessages.join(USER_INSTRUCTION_SEPARATOR);
   if (joined.length <= MAX_TRUSTED_CONTEXT_CHARS) {
     return {

@@ -8,6 +8,8 @@ import {
 } from "@jest/globals";
 import { safeCountTokens } from "@/lib/token-utils";
 import { generateNotesSection } from "@/lib/system-prompt/notes";
+import { createAgentSteerPart } from "@/lib/chat/agent-steer";
+import { STOPPED_REQUEST_NOTE } from "@/lib/chat/stopped-request-note";
 
 const mockCandidates = jest.fn<any>();
 jest.mock("@/lib/db/actions", () => ({
@@ -530,12 +532,18 @@ describe("exposure", () => {
 it("uses the latest real user task, skipping continuations and reminders", () => {
   expect(
     recall.getLatestUserTaskText([
-      { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
       {
+        id: "m1",
+        role: "user",
+        parts: [{ type: "text", text: "Check alpha.example" }],
+      },
+      {
+        id: "m2",
         role: "assistant",
         parts: [{ type: "text", text: "Visit beta.example" }],
       },
       {
+        id: "m3",
         role: "user",
         metadata: { isAutoContinue: true },
         parts: [{ type: "text", text: "continue" }],
@@ -545,6 +553,7 @@ it("uses the latest real user task, skipping continuations and reminders", () =>
   expect(
     recall.getLatestUserTaskText([
       {
+        id: "m4",
         role: "user",
         parts: [
           {
@@ -560,9 +569,14 @@ it("uses the latest real user task, skipping continuations and reminders", () =>
 it("treats a latest attachment-only message as an empty task, not the previous one", () => {
   expect(
     recall.getLatestUserTaskText([
-      { role: "user", parts: [{ type: "text", text: "Check alpha.example" }] },
-      { role: "assistant", parts: [{ type: "text", text: "Done" }] },
       {
+        id: "m5",
+        role: "user",
+        parts: [{ type: "text", text: "Check alpha.example" }],
+      },
+      { id: "m6", role: "assistant", parts: [{ type: "text", text: "Done" }] },
+      {
+        id: "m7",
         role: "user",
         parts: [
           {
@@ -574,4 +588,145 @@ it("treats a latest attachment-only message as an empty task, not the previous o
       },
     ] as never),
   ).toBe("");
+});
+
+describe("recall when the user continues after moving on", () => {
+  const text = (value: string) => ({ type: "text" as const, text: value });
+  const say = (...values: string[]) => ({
+    id: "user-message",
+    role: "user" as const,
+    parts: values.map(text),
+  });
+  /** An Agent answer holding what the user sent while it was working. */
+  const answer = (...sent: string[]) => ({
+    id: "answer",
+    role: "assistant" as const,
+    parts: [
+      text("Testing."),
+      ...sent.map((value, i) =>
+        createAgentSteerPart({ id: `steer-${i}`, text: value }),
+      ),
+      text("Done."),
+    ],
+  });
+  const attachment = {
+    type: "file" as const,
+    mediaType: "image/png",
+    url: "https://files.example/scope.png",
+  };
+  const start = say("Test shop.example.com");
+  const notes = {
+    shop: candidate({ note_id: "shop-note", target: "shop.example.com" }),
+    beta: candidate({ note_id: "beta-note", target: "beta.example.com" }),
+    zulu: candidate({ note_id: "zulu-note", target: "label:zulu bank" }),
+  };
+  const recalledFor = async (messages: unknown[], goalObjective?: string) => {
+    mockCandidates.mockResolvedValue(Object.values(notes));
+    const { section } = await recall.buildRelevantNotesSection({
+      userId: "u",
+      scope: {
+        taskText: recall.getLatestUserTaskText(
+          messages as never,
+          goalObjective,
+        ),
+      },
+    });
+    return [...section.matchAll(/^- \[([^\]]+)\]/gm)].map((match) => match[1]);
+  };
+
+  it.each([
+    "continue",
+    "keep going",
+    "carry on",
+    "go on",
+    "resume",
+    "Continue.",
+  ])("keeps the target's notes for %j", async (latest) => {
+    await expect(
+      recalledFor([start, answer(), say("keep going"), answer(), say(latest)]),
+    ).resolves.toEqual(["shop-note"]);
+  });
+
+  it.each([
+    [
+      "a host sent mid-run",
+      [answer("switch to beta.example.com")],
+      ["beta-note"],
+    ],
+    ["a client sent mid-run", [answer("now test Umbrella Corp")], []],
+    [
+      "a client sent mid-run, then a continuation mid-run",
+      [answer("now test Umbrella Corp", "keep going")],
+      [],
+    ],
+    ["a saved label", [answer(), say("Zulu Bank next please")], ["zulu-note"]],
+    ["a client without notes", [answer(), say("now test Umbrella Corp")], []],
+    [
+      "a client not named again",
+      [answer(), say("go back to the first client")],
+      [],
+    ],
+    ["only an attachment", [answer(), { ...say(), parts: [attachment] }], []],
+    ["a step without a target", [answer(), say("test /admin next")], []],
+  ])("stops at the last other message: %s", async (_, moved, expected) => {
+    await expect(
+      recalledFor([start, ...moved, answer(), say("continue")]),
+    ).resolves.toEqual(expected);
+  });
+
+  it.each([
+    ["yes", say("yes")],
+    ["ok", say("ok")],
+    ["test /admin next", say("test /admin next")],
+    [
+      "continue with an attachment",
+      { ...say("continue"), parts: [text("continue"), attachment] },
+    ],
+  ])("does not look back for %j", async (_, latest) => {
+    await expect(recalledFor([start, answer(), latest])).resolves.toEqual([]);
+  });
+
+  it("looks past the notes the server adds to a stopped request", async () => {
+    await expect(
+      recalledFor([start, answer(STOPPED_REQUEST_NOTE), say("continue")]),
+    ).resolves.toEqual(["shop-note"]);
+    await expect(
+      recalledFor([
+        start,
+        say("continue", STOPPED_REQUEST_NOTE),
+        say("continue"),
+      ]),
+    ).resolves.toEqual(["shop-note"]);
+  });
+
+  it("does not take a goal's automatic continuation for the user's message", async () => {
+    // Saved history comes back without the isAutoContinue marker.
+    const automatic = {
+      ...say("Automatic goal continuation. Goal: Check shop.example.com"),
+      id: "goal-continue:run-2",
+    };
+    await expect(
+      recalledFor([
+        start,
+        answer("switch to beta.example.com"),
+        automatic,
+        answer(),
+        say("continue"),
+      ]),
+    ).resolves.toEqual(["beta-note"]);
+  });
+
+  it("uses the goal only when the history holds no other user message", async () => {
+    const summary = say("<context_summary>\nEarlier work\n</context_summary>");
+    const goal = "Check shop.example.com";
+    await expect(
+      recalledFor([summary, answer(), say("continue")], goal),
+    ).resolves.toEqual(["shop-note"]);
+    await expect(
+      recalledFor(
+        [summary, say("now test Umbrella Corp"), answer(), say("continue")],
+        goal,
+      ),
+    ).resolves.toEqual([]);
+  });
 });

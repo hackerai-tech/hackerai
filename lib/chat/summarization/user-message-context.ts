@@ -68,7 +68,7 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
     ? (value as Record<string, unknown>)
     : undefined;
 
-const isServerGeneratedContinuation = (message: UIMessage): boolean =>
+export const isServerGeneratedContinuation = (message: UIMessage): boolean =>
   message.id.startsWith("goal-continue:") ||
   (message.metadata as { isAutoContinue?: unknown } | undefined)
     ?.isAutoContinue === true;
