@@ -25,6 +25,12 @@ jest.mock("@tauri-apps/api/event", () => ({
     mockListen(event, handler),
 }));
 
+const mockCaptureAuthenticatedEvent = jest.fn();
+jest.mock("@/lib/analytics/client", () => ({
+  captureAuthenticatedEvent: (...args: unknown[]) =>
+    mockCaptureAuthenticatedEvent(...args),
+}));
+
 function setDocumentVisibility(state: DocumentVisibilityState) {
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
@@ -261,6 +267,58 @@ describe("visual-activity", () => {
     });
 
     expect(lateUnlisten).toHaveBeenCalledTimes(1);
+  });
+
+  it("contains rejected Tauri unlisten calls and still tracks the window after resubscribing", async () => {
+    win.__TAURI_INTERNALS__ = {};
+    const flush = () =>
+      act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    // Tauri types unlisten as void, but it returns the native command's promise.
+    const rejectUnlisten = () =>
+      Promise.reject("Command plugin:event|unlisten not allowed by ACL");
+    mockInvoke.mockResolvedValue(true);
+
+    const unlisten = jest.fn(rejectUnlisten);
+    mockListen.mockResolvedValueOnce(unlisten);
+    subscribeVisualActivity(jest.fn());
+    await flush();
+    __resetVisualActivityForTests();
+    expect(unlisten).toHaveBeenCalledTimes(1);
+
+    const lateUnlisten = jest.fn(rejectUnlisten);
+    let resolveListen!: (fn: () => void) => void;
+    mockListen.mockReturnValueOnce(
+      new Promise<() => void>((resolve) => {
+        resolveListen = resolve;
+      }),
+    );
+    subscribeVisualActivity(jest.fn());
+    await flush();
+    __resetVisualActivityForTests();
+    resolveListen(lateUnlisten);
+    await flush();
+    expect(lateUnlisten).toHaveBeenCalledTimes(1);
+
+    let handler: ((event: { payload: unknown }) => void) | undefined;
+    mockListen.mockImplementationOnce(async (_eventName, cb) => {
+      handler = cb;
+      return jest.fn();
+    });
+    const listener = jest.fn();
+    subscribeVisualActivity(listener);
+    await flush();
+    act(() => handler?.({ payload: { visible: false } }));
+    expect(isVisuallyActive()).toBe(false);
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const failure = [
+      "desktop_event_cleanup_failed",
+      { operation: "window_visibility", reason: "acl_denied" },
+    ];
+    expect(mockCaptureAuthenticatedEvent.mock.calls).toEqual([
+      failure,
+      failure,
+    ]);
   });
 
   it("coalesces multiple active useVisibleSecondTick subscribers into one timer, pauses when hidden, snaps on resume, and stops at zero subscribers", () => {

@@ -8,6 +8,8 @@
  * Web Locks the feature is unavailable rather than unsafely deduplicated.
  */
 
+import { disposeDesktopEventListener } from "@/lib/utils/desktop-event-cleanup";
+
 export type PendingAgentInput = { chatId: string; requestId: string };
 
 export type AgentInputPermission =
@@ -439,12 +441,13 @@ export async function listenForDesktopNotificationOpen(
 ): Promise<() => void> {
   try {
     const { listen } = await import("@tauri-apps/api/event");
-    return await listen<string>(
+    const unlisten = await listen<string>(
       AGENT_INPUT_NOTIFICATION_OPEN_EVENT,
       (event) => {
         if (typeof event.payload === "string") openChat(event.payload);
       },
     );
+    return () => disposeDesktopEventListener(unlisten, "notification_open");
   } catch {
     return () => undefined;
   }

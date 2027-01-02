@@ -30,6 +30,7 @@ import {
 import { isEnvironmentPreference } from "@/lib/sandbox/environment";
 import { hasPendingSavedLoginReauthCloud } from "@/app/hooks/useSavedLogins";
 import { isUnauthenticatedConvexError } from "@/lib/auth/expected-auth-errors";
+import { disposeDesktopEventListener } from "@/lib/utils/desktop-event-cleanup";
 import { isSigningOut, onSignOut } from "@/lib/utils/sign-out-intent";
 import { DesktopRelayTelemetry } from "@/lib/analytics/desktop-relay";
 import {
@@ -1330,7 +1331,7 @@ export function useSandboxPreference(
       .then((unlisten) => {
         if (!unlisten) return;
         if (wakeListenerDisposed) {
-          unlisten();
+          disposeDesktopEventListener(unlisten, "system_wake");
         } else {
           unlistenWake = unlisten;
         }
@@ -1343,7 +1344,8 @@ export function useSandboxPreference(
     document.addEventListener("visibilitychange", resumeRecovery);
     return () => {
       wakeListenerDisposed = true;
-      unlistenWake?.();
+      if (unlistenWake)
+        disposeDesktopEventListener(unlistenWake, "system_wake");
       unlistenWake = null;
       window.removeEventListener("online", resumeRecovery);
       window.removeEventListener("focus", resumeRecovery);

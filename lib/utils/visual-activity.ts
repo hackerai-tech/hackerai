@@ -1,6 +1,7 @@
 "use client";
 
 import { useSyncExternalStore } from "react";
+import { disposeDesktopEventListener } from "@/lib/utils/desktop-event-cleanup";
 
 const DESKTOP_WINDOW_VISIBILITY_EVENT = "desktop-window-visibility";
 const GET_DESKTOP_WINDOW_VISIBLE_COMMAND = "get_desktop_window_visible";
@@ -135,7 +136,7 @@ function startDesktopVisibilityBridge(): void {
         },
       );
       if (generation !== desktopBridgeGeneration) {
-        unlisten();
+        disposeDesktopEventListener(unlisten, "window_visibility");
         return;
       }
       desktopUnlisten = unlisten;
@@ -287,7 +288,7 @@ export function __resetVisualActivityForTests(): void {
   if (desktopUnlisten) {
     const unlisten = desktopUnlisten;
     desktopUnlisten = null;
-    unlisten();
+    disposeDesktopEventListener(unlisten, "window_visibility");
   }
   desktopBridgeStarted = false;
   desktopWindowVisible = true;
