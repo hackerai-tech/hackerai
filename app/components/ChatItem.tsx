@@ -109,6 +109,7 @@ import {
   SidebarActiveTaskIcon,
   SidebarActiveTaskLines,
 } from "./SidebarActiveTaskContent";
+import { useHoldActiveTasks } from "./SidebarActiveTasksHold";
 import { SidebarTaskAge } from "./SidebarTaskAge";
 import type { SidebarInputReason } from "./sidebar-chat-status";
 import {
@@ -600,6 +601,13 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     showMoveProjectDialog ||
     showCreateProjectDialog ||
     showDeleteDialog;
+  const isInUse =
+    hasOpenTaskDialog ||
+    isDropdownOpen ||
+    isContextMenuOpen ||
+    isInlineRenaming ||
+    isDragging;
+  useHoldActiveTasks(isInUse);
 
   const handleClick = (event?: React.MouseEvent) => {
     // Don't navigate if dialog is open or dropdown is open
@@ -974,15 +982,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     <div
       ref={setRowRef}
       style={
-        isDropdownOpen ||
-        isContextMenuOpen ||
-        isInlineRenaming ||
-        showRenameDialog ||
-        showShareDialog ||
-        showMoveProjectDialog ||
-        showCreateProjectDialog ||
-        showDeleteDialog ||
-        isDragging
+        isInUse
           ? undefined
           : {
               contentVisibility: "auto",

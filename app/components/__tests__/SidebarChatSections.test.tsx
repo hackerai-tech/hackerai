@@ -134,12 +134,23 @@ jest.mock("../SidebarHistory", () => ({
   ),
 }));
 
-jest.mock("../ChatItem", () => ({
-  __esModule: true,
-  default: ({ id, activeDetail }: { id: string; activeDetail?: string }) => (
-    <span data-testid={`active-task-${id}`}>{activeDetail}</span>
-  ),
-}));
+let mockTaskInUse: string | undefined;
+jest.mock("../ChatItem", () => {
+  const { useHoldActiveTasks } = jest.requireActual<
+    typeof import("../SidebarActiveTasksHold")
+  >("../SidebarActiveTasksHold");
+  const MockChatItem = ({
+    id,
+    activeDetail,
+  }: {
+    id: string;
+    activeDetail?: string;
+  }) => {
+    useHoldActiveTasks(mockTaskInUse === id);
+    return <span data-testid={`active-task-${id}`}>{activeDetail}</span>;
+  };
+  return { __esModule: true, default: MockChatItem };
+});
 
 const { SidebarChatSections } =
   require("../SidebarChatSections") as typeof import("../SidebarChatSections");
@@ -176,6 +187,7 @@ describe("SidebarChatSections", () => {
     mockDroppableData.clear();
     mockOverDropId = undefined;
     mockActiveTasks = undefined;
+    mockTaskInUse = undefined;
     mockPointerWithin.mockReturnValue([]);
     mockRectIntersection.mockReturnValue([]);
     mockPinChat.mockResolvedValue(null);
@@ -299,6 +311,33 @@ describe("SidebarChatSections", () => {
       screen.queryByTestId("sidebar-active-section"),
     ).not.toBeInTheDocument();
     expect(screen.getByTestId("section-chat-pinned-chat")).toBeInTheDocument();
+  });
+
+  it("keeps a task in its section while its row is in use", () => {
+    const props = { chats, projects, paginationStatus: "Exhausted" as const };
+    mockActiveTasks = [
+      {
+        _id: "task-doc",
+        id: "task-chat",
+        title: "Task",
+        active_trigger_run_id: "run",
+      },
+    ];
+    // Such as an open rename dialog, which lives in the row.
+    mockTaskInUse = "task-chat";
+    const { rerender } = render(<SidebarChatSections {...props} />);
+
+    mockActiveTasks = [];
+    rerender(<SidebarChatSections {...props} chats={[...chats]} />);
+    expect(screen.getByTestId("active-task-task-chat")).toBeInTheDocument();
+    expect(
+      screen.queryByTestId("section-chat-task-chat"),
+    ).not.toBeInTheDocument();
+
+    mockTaskInUse = undefined;
+    rerender(<SidebarChatSections {...props} chats={[...chats]} />);
+    expect(screen.queryByTestId("active-task-task-chat")).toBeNull();
+    expect(screen.getByTestId("section-chat-task-chat")).toBeInTheDocument();
   });
 
   it("never folds away a task that needs the user", () => {

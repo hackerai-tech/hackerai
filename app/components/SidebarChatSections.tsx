@@ -34,7 +34,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { useActiveTasks, usePinChat, useUnpinChat } from "@/app/hooks/useChats";
+import { usePinChat, useUnpinChat } from "@/app/hooks/useChats";
 import { useRecentIdleProjectTasks } from "@/app/hooks/useProjects";
 import type { SidebarTaskRun } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
@@ -49,6 +49,10 @@ import {
   SidebarActiveTasks,
   SidebarActiveTasksSummary,
 } from "./SidebarActiveTasks";
+import {
+  HoldActiveTasksProvider,
+  useHeldActiveTasks,
+} from "./SidebarActiveTasksHold";
 import SidebarHistory, { type SidebarPaginationStatus } from "./SidebarHistory";
 import { SidebarProjects } from "./SidebarProjects";
 import {
@@ -212,7 +216,7 @@ export function SidebarChatSections({
   const startNewChat = useStartNewChat();
   const pinChat = usePinChat();
   const unpinChat = useUnpinChat();
-  const activeTasks = useActiveTasks();
+  const { activeTasks, hold } = useHeldActiveTasks();
   // A task is in one section at a time: Active while it runs or waits.
   const otherChats = useMemo(() => {
     const activeIds = new Set(activeTasks?.map((task) => task.id));
@@ -318,126 +322,128 @@ export function SidebarChatSections({
   );
 
   return (
-    <DndContext
-      sensors={sensors}
-      collisionDetection={sidebarChatCollisionDetection}
-      onDragStart={handleDragStart}
-      onDragCancel={handleDragCancel}
-      onDragEnd={handleDragEnd}
-    >
-      <div
-        className="flex min-h-full flex-col gap-3 pb-3"
-        data-testid="sidebar-chat-sections"
+    <HoldActiveTasksProvider value={hold}>
+      <DndContext
+        sensors={sensors}
+        collisionDetection={sidebarChatCollisionDetection}
+        onDragStart={handleDragStart}
+        onDragCancel={handleDragCancel}
+        onDragEnd={handleDragEnd}
       >
-        {activeTasks?.length ? (
-          <CollapsibleChatSection
-            title="Active"
-            open={isActiveOpen}
-            onOpenChange={setIsActiveOpen}
-            testId="sidebar-active-section"
-            action={
-              isActiveOpen ? null : (
-                <SidebarActiveTasksSummary tasks={activeTasks} />
-              )
-            }
-          >
-            <SidebarActiveTasks tasks={activeTasks} />
-          </CollapsibleChatSection>
-        ) : null}
+        <div
+          className="flex min-h-full flex-col gap-3 pb-3"
+          data-testid="sidebar-chat-sections"
+        >
+          {activeTasks?.length ? (
+            <CollapsibleChatSection
+              title="Active"
+              open={isActiveOpen}
+              onOpenChange={setIsActiveOpen}
+              testId="sidebar-active-section"
+              action={
+                isActiveOpen ? null : (
+                  <SidebarActiveTasksSummary tasks={activeTasks} />
+                )
+              }
+            >
+              <SidebarActiveTasks tasks={activeTasks} />
+            </CollapsibleChatSection>
+          ) : null}
 
-        {hasPinnedItems || activeTask ? (
+          {hasPinnedItems || activeTask ? (
+            <CollapsibleChatSection
+              title="Pinned"
+              dropId={SIDEBAR_PINNED_DROP_ID}
+              onDrop={handlePinnedDrop}
+              open={isPinnedOpen}
+              onOpenChange={setIsPinnedOpen}
+              testId="sidebar-pinned-section"
+            >
+              <SidebarHistory
+                chats={pinnedChats}
+                containerRef={containerRef}
+                showEmptyState={false}
+                testId="sidebar-pinned-chat-list"
+              />
+              <SidebarProjects
+                projects={pinnedProjects}
+                recentTasksByProject={recentTasksByProject}
+                openProjectIds={openProjectIds}
+                onProjectOpenChange={handleProjectOpenChange}
+                onCollapseProjects={handleCollapseProjects}
+                onCloseOverlay={onCloseOverlay}
+                variant="pinned-list"
+              />
+            </CollapsibleChatSection>
+          ) : null}
+
+          <SidebarProjects
+            projects={unpinnedProjects}
+            recentTasksByProject={recentTasksByProject}
+            openProjectIds={openProjectIds}
+            onProjectOpenChange={handleProjectOpenChange}
+            onCollapseProjects={handleCollapseProjects}
+            onCloseOverlay={onCloseOverlay}
+            paginationStatus={projectPaginationStatus}
+            loadMore={loadMoreProjects}
+          />
+
           <CollapsibleChatSection
-            title="Pinned"
-            dropId={SIDEBAR_PINNED_DROP_ID}
-            onDrop={handlePinnedDrop}
-            open={isPinnedOpen}
-            onOpenChange={setIsPinnedOpen}
-            testId="sidebar-pinned-section"
+            title="Tasks"
+            dropId={SIDEBAR_TASKS_DROP_ID}
+            onDrop={handleTasksDrop}
+            open={isTasksOpen}
+            onOpenChange={setIsTasksOpen}
+            testId="sidebar-tasks-section"
+            action={
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon"
+                    className="size-8 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/chat-section:opacity-100 group-focus-within/chat-section:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 touch-device:!opacity-100"
+                    onClick={() => startNewChat()}
+                    aria-label="Start new task"
+                  >
+                    <SquarePen className="size-[18px]" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent
+                  side="top"
+                  sideOffset={8}
+                  className="border-0 bg-black px-3 py-1.5 text-sm text-white shadow-md [&_svg]:bg-black [&_svg]:fill-black"
+                >
+                  New task
+                </TooltipContent>
+              </Tooltip>
+            }
           >
             <SidebarHistory
-              chats={pinnedChats}
+              chats={taskChats}
+              paginationStatus={paginationStatus}
+              loadMore={loadMore}
               containerRef={containerRef}
-              showEmptyState={false}
-              testId="sidebar-pinned-chat-list"
-            />
-            <SidebarProjects
-              projects={pinnedProjects}
-              recentTasksByProject={recentTasksByProject}
-              openProjectIds={openProjectIds}
-              onProjectOpenChange={handleProjectOpenChange}
-              onCollapseProjects={handleCollapseProjects}
-              onCloseOverlay={onCloseOverlay}
-              variant="pinned-list"
+              showEmptyState={
+                projects !== undefined &&
+                projects.length === 0 &&
+                pinnedChats.length === 0 &&
+                !activeTasks?.length
+              }
             />
           </CollapsibleChatSection>
-        ) : null}
-
-        <SidebarProjects
-          projects={unpinnedProjects}
-          recentTasksByProject={recentTasksByProject}
-          openProjectIds={openProjectIds}
-          onProjectOpenChange={handleProjectOpenChange}
-          onCollapseProjects={handleCollapseProjects}
-          onCloseOverlay={onCloseOverlay}
-          paginationStatus={projectPaginationStatus}
-          loadMore={loadMoreProjects}
-        />
-
-        <CollapsibleChatSection
-          title="Tasks"
-          dropId={SIDEBAR_TASKS_DROP_ID}
-          onDrop={handleTasksDrop}
-          open={isTasksOpen}
-          onOpenChange={setIsTasksOpen}
-          testId="sidebar-tasks-section"
-          action={
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="icon"
-                  className="size-8 rounded-lg text-sidebar-foreground/45 opacity-0 transition-opacity hover:bg-sidebar-accent hover:text-sidebar-foreground group-hover/chat-section:opacity-100 group-focus-within/chat-section:opacity-100 focus-visible:opacity-100 focus-visible:ring-2 touch-device:!opacity-100"
-                  onClick={() => startNewChat()}
-                  aria-label="Start new task"
-                >
-                  <SquarePen className="size-[18px]" />
-                </Button>
-              </TooltipTrigger>
-              <TooltipContent
-                side="top"
-                sideOffset={8}
-                className="border-0 bg-black px-3 py-1.5 text-sm text-white shadow-md [&_svg]:bg-black [&_svg]:fill-black"
-              >
-                New task
-              </TooltipContent>
-            </Tooltip>
-          }
-        >
-          <SidebarHistory
-            chats={taskChats}
-            paginationStatus={paginationStatus}
-            loadMore={loadMore}
-            containerRef={containerRef}
-            showEmptyState={
-              projects !== undefined &&
-              projects.length === 0 &&
-              pinnedChats.length === 0 &&
-              !activeTasks?.length
-            }
-          />
-        </CollapsibleChatSection>
-      </div>
-      <DragOverlay>
-        {activeTask ? (
-          <div
-            className="max-w-64 truncate rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2 text-sm font-medium text-sidebar-foreground shadow-lg"
-            dir="auto"
-          >
-            {activeTask.title}
-          </div>
-        ) : null}
-      </DragOverlay>
-    </DndContext>
+        </div>
+        <DragOverlay>
+          {activeTask ? (
+            <div
+              className="max-w-64 truncate rounded-lg border border-sidebar-border bg-sidebar-accent px-3 py-2 text-sm font-medium text-sidebar-foreground shadow-lg"
+              dir="auto"
+            >
+              {activeTask.title}
+            </div>
+          ) : null}
+        </DragOverlay>
+      </DndContext>
+    </HoldActiveTasksProvider>
   );
 }
