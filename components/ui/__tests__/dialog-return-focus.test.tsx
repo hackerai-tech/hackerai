@@ -8,8 +8,9 @@ type ContentProps = React.ComponentProps<typeof DialogContent>;
 
 function Search({
   showOpener = true,
+  autoFocus,
   ...content
-}: { showOpener?: boolean } & ContentProps) {
+}: { showOpener?: boolean; autoFocus?: boolean } & ContentProps) {
   const [open, setOpen] = useState(false);
   return (
     <>
@@ -20,7 +21,7 @@ function Search({
       <Dialog open={open} onOpenChange={setOpen}>
         <DialogContent aria-describedby={undefined} {...content}>
           <DialogTitle>Search</DialogTitle>
-          <input aria-label="Query" />
+          <input aria-label="Query" autoFocus={autoFocus} />
         </DialogContent>
       </Dialog>
     </>
@@ -41,14 +42,32 @@ const openAndClose = async (close = "{Escape}") => {
   await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
 };
 
-it.each(["{Escape}", "button"])(
-  "returns focus to the control that opened a dialog without a trigger (%s)",
-  async (close) => {
-    render(<Search />);
+it.each([
+  ["{Escape}", false],
+  ["{Escape}", true],
+  ["button", true],
+])(
+  "returns focus to the control that opened a dialog without a trigger (%s, autoFocus %s)",
+  async (close, autoFocus) => {
+    render(<Search autoFocus={autoFocus} />);
     await openAndClose(close);
     expect(opener()).toHaveFocus();
   },
 );
+
+it("does not focus a control that was clicked, which would show its tooltip", async () => {
+  render(<Search />);
+  const user = userEvent.setup();
+  // jsdom reports a clicked button as focused from the keyboard.
+  const button = opener();
+  const matches = button.matches.bind(button);
+  button.matches = (selector: string) =>
+    selector !== ":focus-visible" && matches(selector);
+  await user.click(button);
+  await user.keyboard("{Escape}");
+  await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
+  expect(document.body).toHaveFocus();
+});
 
 it("leaves focus where the caller or the page already put it", async () => {
   const message = () => screen.getByRole("textbox", { name: "Message" });

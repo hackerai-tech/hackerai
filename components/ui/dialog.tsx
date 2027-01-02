@@ -46,46 +46,57 @@ function DialogOverlay({
   );
 }
 
+/**
+ * Radix returns focus only to a DialogTrigger, and most dialogs open from
+ * state. This mounts when the dialog opens, before a field in it takes focus.
+ */
+function ReturnFocusContent({
+  onCloseAutoFocus,
+  ...props
+}: React.ComponentProps<typeof DialogPrimitive.Content>) {
+  const [opener] = React.useState(() => document.activeElement);
+  // After a click, returning focus would only open the button's tooltip.
+  const [usedKeyboard] = React.useState(() =>
+    opener?.matches(":focus-visible"),
+  );
+  return (
+    <DialogPrimitive.Content
+      {...props}
+      onCloseAutoFocus={(event) => {
+        onCloseAutoFocus?.(event);
+        // Leave focus alone if something else has already taken it.
+        if (
+          !event.defaultPrevented &&
+          usedKeyboard &&
+          opener instanceof HTMLElement &&
+          opener.isConnected &&
+          document.activeElement === document.body
+        )
+          opener.focus({ preventScroll: true });
+      }}
+    />
+  );
+}
+
 function DialogContent({
   className,
   children,
   showCloseButton = true,
   overlayClassName,
-  onOpenAutoFocus,
-  onCloseAutoFocus,
   ...props
 }: React.ComponentProps<typeof DialogPrimitive.Content> & {
   showCloseButton?: boolean;
   overlayClassName?: string;
 }) {
-  const openedFrom = React.useRef<Element | null>(null);
   return (
     <DialogPortal data-slot="dialog-portal">
       <DialogOverlay className={overlayClassName} />
-      <DialogPrimitive.Content
+      <ReturnFocusContent
         data-slot="dialog-content"
         className={cn(
           "bg-background data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 fixed top-[50%] left-[50%] z-[60] w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-lg border p-6 shadow-lg duration-200 sm:max-w-lg",
           className,
         )}
-        onOpenAutoFocus={(event) => {
-          openedFrom.current = document.activeElement;
-          onOpenAutoFocus?.(event);
-        }}
-        onCloseAutoFocus={(event) => {
-          onCloseAutoFocus?.(event);
-          const opener = openedFrom.current;
-          openedFrom.current = null;
-          // Radix only returns focus to a DialogTrigger, and most dialogs open
-          // from state. Leave focus alone if something else has taken it.
-          if (
-            !event.defaultPrevented &&
-            opener instanceof HTMLElement &&
-            opener.isConnected &&
-            document.activeElement === document.body
-          )
-            opener.focus({ preventScroll: true });
-        }}
         {...props}
       >
         {children}
@@ -98,7 +109,7 @@ function DialogContent({
             <span className="sr-only">Close</span>
           </DialogPrimitive.Close>
         )}
-      </DialogPrimitive.Content>
+      </ReturnFocusContent>
     </DialogPortal>
   );
 }
