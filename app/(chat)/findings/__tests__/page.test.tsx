@@ -859,9 +859,16 @@ describe("FindingsPage", () => {
       selectLoaded();
       expect(selectionBar().getByText("10 selected")).toBeVisible();
 
+      // The ten new picks take the place of the last ten that are not loaded.
+      showFindings(rows(0, 50), "CanLoadMore");
+      view.rerender(<Page />);
+      expect(selectionBar().getByText("40 selected")).toBeVisible();
+
+      // Loading the next page keeps every checked row.
       showFindings(rows(0, 60));
       view.rerender(<Page />);
       expect(selectionBar().getByText("50 selected")).toBeVisible();
+      expect(row(39)).toBeChecked();
       expect(row(59)).toBeChecked();
 
       // Unchecking one row does not check another in its place.

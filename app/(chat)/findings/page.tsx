@@ -635,19 +635,20 @@ function FindingsPageContent() {
   // loaded after a new sort. Only listed rows count as selected or exported;
   // the others stay in selection.ids in case they are loaded again.
   const selectedIds = isSelecting
-    ? selection.ids
-        .filter((id) => loadedIdSet.has(id))
-        .slice(0, MAX_SELECTED_FINDINGS)
+    ? selection.ids.filter((id) => loadedIdSet.has(id))
     : NO_SELECTION;
   const selectedIdSet = new Set(selectedIds);
   const allLoadedSelected =
     loadedIds.length > 0 && selectedIds.length === loadedIds.length;
-  // Checked rows come first, so the limit never swaps them for other rows.
+  // The limit covers rows that are not loaded too, after the checked ones, so
+  // loading them never goes over it or swaps a checked row for another.
   const setCheckedIds = (ids: string[]) =>
-    setSelectedIds([
-      ...ids,
-      ...selection.ids.filter((id) => !loadedIdSet.has(id)),
-    ]);
+    setSelectedIds(
+      [...ids, ...selection.ids.filter((id) => !loadedIdSet.has(id))].slice(
+        0,
+        MAX_SELECTED_FINDINGS,
+      ),
+    );
 
   const toggleFindingSelection = (findingId: string) => {
     if (selectedIdSet.has(findingId)) {
