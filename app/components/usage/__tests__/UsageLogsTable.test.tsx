@@ -279,4 +279,82 @@ describe("UsageLogsTable", () => {
     expect(revokeObjectURL).toHaveBeenCalledWith("blob:usage-export");
     expect(anchorClick).toHaveBeenCalledTimes(1);
   });
+
+  describe("custom date range", () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ now: new Date(2026, 10, 20, 12) });
+    });
+    afterEach(() => {
+      jest.useRealTimers();
+    });
+
+    const rangeButton = () =>
+      screen.getByRole("button", { name: "Pick custom date range" });
+    const day = (label: string) =>
+      screen.getByRole("button", { name: new RegExp(label) });
+    // The picker opens on the month where the shown range starts.
+    const openPicker = () => fireEvent.click(rangeButton());
+
+    const renderTable = () =>
+      render(
+        <TooltipProvider>
+          <UsageLogsTable />
+        </TooltipProvider>,
+      );
+
+    it("keeps the shown range until Apply", () => {
+      renderTable();
+      expect(rangeButton()).toHaveTextContent("Oct 21 - Nov 20");
+
+      openPicker();
+      fireEvent.click(day("October 5th"));
+      fireEvent.click(day("October 9th"));
+      expect(rangeButton()).toHaveTextContent("Oct 21 - Nov 20");
+
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+      expect(rangeButton()).toHaveTextContent("Oct 5 - Oct 9");
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    });
+
+    it.each([
+      [
+        "Cancel",
+        () => fireEvent.click(screen.getByRole("button", { name: "Cancel" })),
+      ],
+      [
+        "Escape",
+        () => fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" }),
+      ],
+    ])("discards the picked days on %s", (_label, leavePicker) => {
+      renderTable();
+      openPicker();
+      fireEvent.click(day("October 5th"));
+      leavePicker();
+
+      expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+      expect(rangeButton()).toHaveTextContent("Oct 21 - Nov 20");
+
+      // Reopening starts clean instead of offering the discarded days.
+      openPicker();
+      expect(day("October 5th")).not.toHaveAccessibleName(/selected/);
+      expect(screen.getByRole("button", { name: "Apply" })).toBeDisabled();
+    });
+
+    it("returns to the applied custom range when a later edit is cancelled", () => {
+      renderTable();
+      openPicker();
+      fireEvent.click(day("October 5th"));
+      fireEvent.click(day("October 9th"));
+      fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+
+      openPicker();
+      fireEvent.click(day("October 14th"));
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(rangeButton()).toHaveTextContent("Oct 5 - Oct 9");
+
+      openPicker();
+      expect(day("October 5th")).toHaveAccessibleName(/selected/);
+      expect(day("October 14th")).not.toHaveAccessibleName(/selected/);
+    });
+  });
 });
