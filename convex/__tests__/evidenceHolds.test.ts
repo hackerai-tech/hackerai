@@ -38,6 +38,7 @@ import { resolveBySource } from "../userSuspensions";
 import { getStatusForUser } from "../deletions";
 import { purgeExpired } from "../newPayerReviews";
 import { purgeExpiredUnattachedFiles } from "../fileStorage";
+import { deleteFinding } from "../findings";
 import {
   archiveDocument,
   getEvidenceHold,
@@ -637,6 +638,61 @@ describe("kept copies", () => {
         archived_by: "notes:edit",
         preserve_until: yearsAfter(NOW - DAY, 1),
       }),
+    ]);
+  });
+
+  it("copies a held account's chat message before removing a deleted finding's card", async () => {
+    const fake = database();
+    await review(fake, "flagged", "in_1", "suspicious", NOW - DAY);
+    const card = {
+      type: "tool-create_vulnerability_report",
+      toolCallId: "card",
+      input: { title: "IDOR" },
+    };
+    const text = { type: "text", text: "Summary" };
+    for (const userId of ["flagged", "clean"]) {
+      await fake.db.insert("messages", {
+        id: `message-${userId}`,
+        chat_id: `chat-${userId}`,
+        user_id: userId,
+        role: "assistant",
+        update_time: 1,
+        parts: [text, card],
+      });
+      await fake.db.insert("findings", {
+        finding_id: `finding-${userId}`,
+        user_id: userId,
+        chat_id: `chat-${userId}`,
+        message_id: `message-${userId}`,
+        tool_call_id: "card",
+      });
+      await run(
+        deleteFinding,
+        {
+          ...fake,
+          auth: { getUserIdentity: async () => ({ subject: userId }) },
+        },
+        { findingId: `finding-${userId}` },
+      );
+    }
+
+    expect(fake.tables.messages.map((row) => row.parts)).toEqual([
+      [text],
+      [text],
+    ]);
+    const copies = fake.tables.data_hold_archive;
+    expect(copies).toEqual([
+      expect.objectContaining({
+        user_id: "flagged",
+        table: "messages",
+        document_id: fake.tables.messages[0]._id,
+        change: "overwritten",
+        preserve_until: yearsAfter(NOW - DAY, 1),
+      }),
+    ]);
+    expect(JSON.parse(new TextDecoder().decode(copies[0].data)).parts).toEqual([
+      text,
+      card,
     ]);
   });
 
