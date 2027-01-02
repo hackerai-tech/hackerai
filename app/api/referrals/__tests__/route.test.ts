@@ -1,5 +1,6 @@
 import { describe, it, expect, jest, beforeEach } from "@jest/globals";
 import { mockMutation as mockConvexMutation } from "convex/browser";
+import { ConvexError } from "convex/values";
 
 const mockGetUserIDAndPro = jest.fn();
 
@@ -77,6 +78,23 @@ describe("GET /api/referrals", () => {
       "Referral links are currently available to paid customers.",
     );
     expect(mockConvexMutation).not.toHaveBeenCalled();
+  });
+
+  it("explains when an account cannot have a referral link", async () => {
+    mockConvexMutation.mockRejectedValue(
+      new ConvexError({
+        code: "REFERRAL_REFERRER_INELIGIBLE",
+        message: "Referral links are not available for this account.",
+      }) as never,
+    );
+    const { GET } = await import("../route");
+
+    const response = await GET({} as any);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({
+      error: "Referral links are not available for this account.",
+    });
   });
 
   it.each([

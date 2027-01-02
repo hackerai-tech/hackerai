@@ -7,12 +7,13 @@ import {
 import { ConvexError, v } from "convex/values";
 import { validateServiceKey } from "./lib/utils";
 import { convexLogger } from "./lib/logger";
-import type { Id } from "./_generated/dataModel";
+import type { Doc, Id } from "./_generated/dataModel";
 import {
   extraUsageDollarsToPoints,
   extraUsagePointsToDollars,
 } from "./lib/extraUsagePricing";
 import { addPersonalCredits } from "./lib/personalCredits";
+import { isUserBlockedFromChatHistory } from "./lib/suspensionGuards";
 
 const paidTierValidator = v.union(
   v.literal("pro"),
@@ -61,16 +62,21 @@ const isReferralCodeReactivateable = (referralCode: {
   referralCode.deactivated_reason === SUBSCRIPTION_ENDED_REASON ||
   referralCode.deactivated_reason === INELIGIBLE_REFERRER_REASON;
 
-const referralCodeBlockedReason = (
-  referralCode: {
-    status: "active" | "deactivated";
-    referrer_subscription_tier?: ReferrerTier;
-  } | null,
-) => {
-  if (!referralCode || referralCode.status !== "active") {
+/** Why a code cannot be used right now, or undefined when it can. */
+const referralCodeBlockedReason = async (
+  ctx: QueryCtx | MutationCtx,
+  referralCode: Doc<"referral_codes"> | null,
+): Promise<string | undefined> => {
+  if (
+    !referralCode ||
+    referralCode.status !== "active" ||
+    (await isUserBlockedFromChatHistory(ctx, referralCode.user_id))
+  ) {
     return "invalid_or_inactive_referral_code";
   }
-  return INELIGIBLE_REFERRER_REASON;
+  return isReferralCodeUsable(referralCode)
+    ? undefined
+    : INELIGIBLE_REFERRER_REASON;
 };
 
 const rewardTierForReferralCode = (
@@ -291,6 +297,13 @@ export const getOrCreateReferralCode = mutation({
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
 
+    if (await isUserBlockedFromChatHistory(ctx, args.userId)) {
+      throw new ConvexError({
+        code: "REFERRAL_REFERRER_INELIGIBLE",
+        message: "Referral links are not available for this account.",
+      });
+    }
+
     const now = Date.now();
     const isEligibleReferrer = QUALIFYING_TIERS.has(
       args.subscriptionTier as PaidTier,
@@ -459,7 +472,7 @@ export const getReferralInvite = query({
 
     return {
       code: referralCode.code,
-      active: isReferralCodeUsable(referralCode),
+      active: !(await referralCodeBlockedReason(ctx, referralCode)),
       referrerUserId: referralCode.user_id,
     };
   },
@@ -618,8 +631,8 @@ export const attributeReferredSignup = mutation({
       .withIndex("by_code", (q) => q.eq("code", args.referralCode))
       .first();
 
-    if (!referralCode || !isReferralCodeUsable(referralCode)) {
-      const reason = referralCodeBlockedReason(referralCode);
+    const reason = await referralCodeBlockedReason(ctx, referralCode);
+    if (!referralCode || reason) {
       await insertRewardLog(ctx, {
         idempotencyKey: `referral_signup_blocked:${args.referredUserId}:${args.referralCode}:${reason}`,
         rewardType: "referred_signup",
@@ -1029,8 +1042,8 @@ export const awardConversionReward = mutation({
       .withIndex("by_code", (q) => q.eq("code", attribution.referral_code))
       .first();
 
-    if (!referralCode || !isReferralCodeUsable(referralCode)) {
-      const reason = referralCodeBlockedReason(referralCode);
+    const reason = await referralCodeBlockedReason(ctx, referralCode);
+    if (!referralCode || reason) {
       await ctx.db.patch(attribution._id, {
         conversion_reward_status: "withheld",
         withheld_reason: reason,

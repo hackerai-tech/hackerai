@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { randomBytes } from "crypto";
+import { ConvexError } from "convex/values";
 import { getConvexClient } from "@/lib/db/convex-client";
 import { api } from "@/convex/_generated/api";
 import { getUserIDAndPro } from "@/lib/auth/get-user-id";
@@ -91,6 +92,15 @@ export async function GET(req: NextRequest) {
         error.message.includes("Referral code collision")
       ) {
         continue;
+      }
+      if (
+        error instanceof ConvexError &&
+        error.data?.code === "REFERRAL_REFERRER_INELIGIBLE"
+      ) {
+        return NextResponse.json(
+          { error: error.data.message },
+          { status: 403 },
+        );
       }
       throw error;
     }
