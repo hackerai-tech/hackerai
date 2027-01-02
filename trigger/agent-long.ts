@@ -5388,6 +5388,13 @@ export const agentLongTask = task({
             // are large enough that the user should explicitly decide whether to
             // continue.
             const offerAutoContinue = (messageId: string) => {
+              // An approval or question nobody answered waits for the user. A
+              // failed wait is different: they replied, so the run can ask again.
+              if (
+                stopSignal.source === "approval_timeout" ||
+                stopSignal.source === "wait_for_user_timeout"
+              )
+                return;
               const autoContinueStopSource = getAgentAutoContinueStopSource({
                 stoppedDueToStepLimit: state.stoppedDueToStepLimit,
                 finishReason: state.streamFinishReason,

@@ -15,6 +15,10 @@ import {
 } from "@/lib/chat/abort-persistence";
 import { createAgentCancellationReporting } from "@/lib/analytics/agent-cancellation-reporting";
 import { stripAgentLongHeartbeatParts } from "@/lib/chat/agent-long-heartbeat";
+import {
+  createAgentStopSignal,
+  type AgentStopSignalSource,
+} from "@/lib/chat/agent-stop-signal";
 import { getAgentAutoContinueStopSource } from "@/lib/chat/stop-conditions";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
 import { writeAutoContinue } from "@/lib/utils/stream-writer-utils";
@@ -38,7 +42,7 @@ const visit = (node: ts.Node) => {
 };
 visit(source);
 const code = ts.transpileModule(
-  `${declarations.join("\n")} return finalizeRetryStream;`,
+  `${declarations.join("\n")} return { offerAutoContinue, finalizeRetryStream };`,
   { compilerOptions: { target: ts.ScriptTarget.ES2022 } },
 ).outputText;
 
@@ -56,6 +60,8 @@ async function finish({
   aborted = false,
   cancelled = false,
   whileBilling,
+  stoppedBy,
+  normalFinish = false,
   files = [],
   state: stateOverrides = {},
   ...overrides
@@ -64,6 +70,12 @@ async function finish({
   aborted?: boolean;
   cancelled?: boolean;
   whileBilling?: "trigger signal" | "cancel hook";
+  stoppedBy?: Exclude<
+    AgentStopSignalSource,
+    "agent_run_spend_cap" | "budget_monitor" | "unattributed"
+  >;
+  /** Make the decision as the normal finish does, after its own save. */
+  normalFinish?: boolean;
   files?: { fileId: string }[];
   state?: Record<string, unknown>;
   activeGoal?: object;
@@ -83,6 +95,11 @@ async function finish({
   const updateChat = jest.fn();
   const nothing = () => undefined;
   const signal = { aborted: cancelled };
+  const stopSignal = createAgentStopSignal({
+    onAbort: nothing,
+    getStreamState: nothing,
+  });
+  if (stoppedBy) stopSignal.abort(stoppedBy);
   const cancellationReporting = createAgentCancellationReporting({
     posthog: null,
   } as never);
@@ -157,7 +174,7 @@ async function finish({
     messagesForAccounting: [],
     baseTodos: [],
     titlePromise: undefined,
-    stopSignal: {},
+    stopSignal,
     providerRecoveryAttempts: 0,
     ctxMaxTokens: 200_000,
     goalFinalMessages: [],
@@ -209,12 +226,17 @@ async function finish({
     ),
     ...overrides,
   };
-  const finalizeRetryStream = new Function(...Object.keys(scope), code)(
-    ...Object.values(scope),
-  );
+  const { offerAutoContinue, finalizeRetryStream } = new Function(
+    ...Object.keys(scope),
+    code,
+  )(...Object.values(scope));
+  if (normalFinish) {
+    offerAutoContinue("answer");
+    return { state, order, saves, written, checkpoints, updateChat };
+  }
   await finalizeRetryStream({
     retryMessages: [{ id: "retry", role: "assistant", parts }],
-    retryAborted: aborted,
+    retryAborted: aborted || stoppedBy !== undefined,
     retryMessageId: "retry",
     retryStartTime: 0,
     retryProviderErrors: { release: () => order.push("release") },
@@ -289,6 +311,43 @@ describe("automatic continuation after a recovery leg", () => {
     });
     expect(written).not.toContain("data-auto-continue");
   });
+});
+
+describe.each([
+  ["a normal run", true],
+  ["a recovery leg", false],
+])("when %s stops to wait for the user", (_, normalFinish) => {
+  // The step that asked is complete, so each stop still reads "tool-calls".
+  const state = { streamFinishReason: "tool-calls" };
+
+  it.each(["approval_timeout", "wait_for_user_timeout"] as const)(
+    "does not continue without them after %s",
+    async (stoppedBy) => {
+      const { written } = await finish({ normalFinish, stoppedBy, state });
+      expect(written).not.toContain("data-auto-continue");
+    },
+  );
+
+  it("continues when they replied but the wait failed", async () => {
+    const { written } = await finish({
+      normalFinish,
+      stoppedBy: "wait_for_user",
+      state,
+    });
+    expect(written).toContain("data-auto-continue");
+  });
+});
+
+it("still continues a normal run after a context overflow", async () => {
+  const { written } = await finish({
+    normalFinish: true,
+    state: {
+      streamFinishReason: "context-limit",
+      stoppedDueToTokenExhaustion: true,
+      providerError: new Error("prompt is too long"),
+    },
+  });
+  expect(written).toContain("data-auto-continue");
 });
 
 describe("what a stopped recovery leg saves", () => {
