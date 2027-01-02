@@ -71,6 +71,10 @@ describe("SharedMessages", () => {
       expect(
         screen.getByText("Second message").closest(".overflow-hidden"),
       ).toBeNull();
+      // The message bubble hides what does not fit, so long links must wrap.
+      expect(
+        screen.getByText("First message").closest(".whitespace-pre-wrap"),
+      ).toHaveClass("break-words");
     });
   });
 

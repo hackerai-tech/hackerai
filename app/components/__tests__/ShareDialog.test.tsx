@@ -454,5 +454,18 @@ describe("ShareDialog", () => {
 
       expect(screen.getByText(longTitle)).toBeInTheDocument();
     });
+
+    it("wraps a long link in the preview of a shared message", async () => {
+      const link = `https://example.com/${"a".repeat(200)}`;
+      mockUseQueryFn.mockReturnValue([
+        { id: "m1", role: "user", parts: [{ type: "text", text: link }] },
+      ]);
+
+      await renderOpenAndSettle();
+
+      expect(
+        screen.getByText(link).closest(".overflow-hidden")?.firstElementChild,
+      ).toHaveClass("break-words");
+    });
   });
 });
