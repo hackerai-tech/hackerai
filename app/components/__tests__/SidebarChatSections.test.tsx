@@ -64,7 +64,9 @@ jest.mock("@dnd-kit/core", () => ({
   useSensors: (...sensors: unknown[]) => sensors,
 }));
 
+let mockActiveTasks: Array<Record<string, unknown>> | undefined;
 jest.mock("@/app/hooks/useChats", () => ({
+  useActiveTasks: () => mockActiveTasks,
   usePinChat: () => mockPinChat,
   useUnpinChat: () => mockUnpinChat,
 }));
@@ -132,6 +134,13 @@ jest.mock("../SidebarHistory", () => ({
   ),
 }));
 
+jest.mock("../ChatItem", () => ({
+  __esModule: true,
+  default: ({ id, activeDetail }: { id: string; activeDetail?: string }) => (
+    <span data-testid={`active-task-${id}`}>{activeDetail}</span>
+  ),
+}));
+
 const { SidebarChatSections } =
   require("../SidebarChatSections") as typeof import("../SidebarChatSections");
 
@@ -166,6 +175,7 @@ describe("SidebarChatSections", () => {
     jest.clearAllMocks();
     mockDroppableData.clear();
     mockOverDropId = undefined;
+    mockActiveTasks = undefined;
     mockPointerWithin.mockReturnValue([]);
     mockRectIntersection.mockReturnValue([]);
     mockPinChat.mockResolvedValue(null);
@@ -230,6 +240,83 @@ describe("SidebarChatSections", () => {
       expect.any(Function),
     );
     expect(mockDndContextProps.sensors).toHaveLength(3);
+  });
+
+  it("shows a running task only under Active, which comes first", () => {
+    const props = { chats, projects, paginationStatus: "Exhausted" as const };
+    mockActiveTasks = [
+      {
+        _id: "pinned-doc",
+        id: "pinned-chat",
+        title: "Pinned target",
+        pinned_at: 1,
+        active_trigger_run_id: "run",
+        detail: "Checking DNS for 3 hosts",
+      },
+      {
+        _id: "project-task",
+        id: "project-task",
+        title: "In a project",
+        active_trigger_run_id: "run",
+        project_name: "Acme API review",
+      },
+    ];
+    const { rerender } = render(<SidebarChatSections {...props} />);
+
+    expect(
+      screen.getByTestId("sidebar-chat-sections").firstElementChild,
+    ).toHaveAttribute("data-testid", "sidebar-active-section");
+    expect(screen.getByTestId("active-task-pinned-chat")).toHaveTextContent(
+      "Checking DNS for 3 hosts",
+    );
+    // With nothing to say, the second line names the project.
+    expect(screen.getByTestId("active-task-project-task")).toHaveTextContent(
+      "Acme API review",
+    );
+    expect(
+      screen.queryByTestId("section-chat-pinned-chat"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("section-chat-task-chat")).toBeInTheDocument();
+
+    mockActiveTasks = [];
+    rerender(<SidebarChatSections {...props} chats={[...chats]} />);
+    expect(
+      screen.queryByTestId("sidebar-active-section"),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId("section-chat-pinned-chat")).toBeInTheDocument();
+  });
+
+  it("never folds away a task that needs the user", () => {
+    const waiting = Array.from({ length: 6 }, (_, index) => ({
+      _id: `waiting-${index}`,
+      id: `waiting-${index}`,
+      title: "Waiting",
+      active_agent_approval_pending: true,
+    }));
+    const working = Array.from({ length: 2 }, (_, index) => ({
+      _id: `working-${index}`,
+      id: `working-${index}`,
+      title: "Working",
+      active_trigger_run_id: "run",
+    }));
+    mockActiveTasks = [...waiting, ...working];
+    render(
+      <SidebarChatSections
+        chats={chats}
+        projects={projects}
+        paginationStatus="Exhausted"
+      />,
+    );
+
+    expect(screen.getAllByTestId(/^active-task-waiting/)).toHaveLength(6);
+    expect(screen.queryByTestId("active-task-working-0")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "2 more working" }));
+    expect(screen.getAllByTestId(/^active-task-working/)).toHaveLength(2);
+
+    fireEvent.click(screen.getByRole("button", { name: "Active" }));
+    expect(screen.getByTestId("sidebar-active-summary")).toHaveTextContent(
+      "6 need you · 2 working",
+    );
   });
 
   it("restores expanded projects across pinned and regular lists", async () => {

@@ -34,7 +34,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { usePinChat, useUnpinChat } from "@/app/hooks/useChats";
+import { useActiveTasks, usePinChat, useUnpinChat } from "@/app/hooks/useChats";
 import { useRecentIdleProjectTasks } from "@/app/hooks/useProjects";
 import type { SidebarTaskRun } from "@/app/hooks/useSidebarTaskUnreadCompletion";
 import { useStartNewChat } from "@/app/hooks/useStartNewChat";
@@ -45,6 +45,10 @@ import {
   subscribeOpenSidebarProjectIds,
   writeOpenSidebarProjectIds,
 } from "@/lib/utils/client-storage";
+import {
+  SidebarActiveTasks,
+  SidebarActiveTasksSummary,
+} from "./SidebarActiveTasks";
 import SidebarHistory, { type SidebarPaginationStatus } from "./SidebarHistory";
 import { SidebarProjects } from "./SidebarProjects";
 import {
@@ -82,8 +86,9 @@ interface SidebarChatSectionsProps {
 interface CollapsibleChatSectionProps {
   action?: ReactNode;
   children: ReactNode;
-  dropId: string;
-  onDrop: SidebarChatDropData["onDrop"];
+  /** Without these, tasks cannot be dropped on the section. */
+  dropId?: string;
+  onDrop?: SidebarChatDropData["onDrop"];
   open: boolean;
   onOpenChange: (open: boolean) => void;
   testId: string;
@@ -109,13 +114,14 @@ function CollapsibleChatSection({
   title,
 }: CollapsibleChatSectionProps) {
   const contentId = useId();
-  const dropData: SidebarChatDropData = {
+  const dropData: SidebarChatDropData | undefined = onDrop && {
     type: "sidebar-chat-drop",
     onDrop,
   };
   const { isOver, setNodeRef } = useDroppable({
-    id: dropId,
+    id: dropId ?? contentId,
     data: dropData,
+    disabled: !dropData,
   });
 
   return (
@@ -179,6 +185,7 @@ export function SidebarChatSections({
   containerRef,
   onCloseOverlay,
 }: SidebarChatSectionsProps) {
+  const [isActiveOpen, setIsActiveOpen] = useState(true);
   const [isPinnedOpen, setIsPinnedOpen] = useState(true);
   const [isTasksOpen, setIsTasksOpen] = useState(true);
   const openProjectIdsSnapshot = useSyncExternalStore(
@@ -205,13 +212,19 @@ export function SidebarChatSections({
   const startNewChat = useStartNewChat();
   const pinChat = usePinChat();
   const unpinChat = useUnpinChat();
+  const activeTasks = useActiveTasks();
+  // A task is in one section at a time: Active while it runs or waits.
+  const otherChats = useMemo(() => {
+    const activeIds = new Set(activeTasks?.map((task) => task.id));
+    return chats.filter((chat) => !activeIds.has(chat.id));
+  }, [activeTasks, chats]);
   const pinnedChats = useMemo(
-    () => chats.filter((chat) => chat.pinned_at != null),
-    [chats],
+    () => otherChats.filter((chat) => chat.pinned_at != null),
+    [otherChats],
   );
   const taskChats = useMemo(
-    () => chats.filter((chat) => chat.pinned_at == null),
-    [chats],
+    () => otherChats.filter((chat) => chat.pinned_at == null),
+    [otherChats],
   );
   const pinnedProjects = useMemo(
     () => projects?.filter((project) => project.pinned_at != null),
@@ -316,6 +329,22 @@ export function SidebarChatSections({
         className="flex min-h-full flex-col gap-3 pb-3"
         data-testid="sidebar-chat-sections"
       >
+        {activeTasks?.length ? (
+          <CollapsibleChatSection
+            title="Active"
+            open={isActiveOpen}
+            onOpenChange={setIsActiveOpen}
+            testId="sidebar-active-section"
+            action={
+              isActiveOpen ? null : (
+                <SidebarActiveTasksSummary tasks={activeTasks} />
+              )
+            }
+          >
+            <SidebarActiveTasks tasks={activeTasks} />
+          </CollapsibleChatSection>
+        ) : null}
+
         {hasPinnedItems || activeTask ? (
           <CollapsibleChatSection
             title="Pinned"
@@ -393,7 +422,8 @@ export function SidebarChatSections({
             showEmptyState={
               projects !== undefined &&
               projects.length === 0 &&
-              pinnedChats.length === 0
+              pinnedChats.length === 0 &&
+              !activeTasks?.length
             }
           />
         </CollapsibleChatSection>

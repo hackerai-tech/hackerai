@@ -267,6 +267,7 @@ jest.mock("../../hooks/useDocumentDragAndDrop", () => ({
 }));
 
 jest.mock("../../hooks/useChats", () => ({
+  useActiveTasks: () => undefined,
   useChats: () => ({
     results: [],
     status: "Exhausted",

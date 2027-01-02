@@ -1206,6 +1206,8 @@ export type AgentStreamContext = {
     hasImageInputs?: boolean,
   ) => void;
   onModelStreamFinish?: () => void;
+  /** Called as each tool call starts; must not throw or block. */
+  onToolCallStart?: (toolName: string, input: unknown) => void;
   onModelChunk?: () => void;
   /** Content-free lifecycle and delta widths for the worker's sampled memory log. */
   onMemoryActivity?: (activity: AgentMemoryActivity) => void;
@@ -2913,6 +2915,7 @@ export async function createAgentStream(
         ...(toolStartFamily && { toolStartFamily }),
       });
       ctx.onModelStreamFinish?.();
+      ctx.onToolCallStart?.(event.toolCall.toolName, event.toolCall.input);
     },
 
     prepareStep: async ({ steps, messages, stepNumber }) => {

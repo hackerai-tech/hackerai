@@ -531,6 +531,19 @@ export default defineSchema({
       filterFields: ["user_id"],
     }),
 
+  // What each running task is doing now, for the sidebar's Active list. Kept
+  // off the chat row so a new step does not re-run every query that reads it.
+  // The row goes away with its run.
+  active_run_steps: defineTable({
+    chat_id: v.string(),
+    user_id: v.string(),
+    run_id: v.string(),
+    started_at: v.number(),
+    step: v.optional(v.string()),
+  })
+    .index("by_chat_id", ["chat_id"])
+    .index("by_user_id", ["user_id"]),
+
   // One private cloud Chromium owner per Agent tool factory. Browser paths and
   // sandbox identifiers are returned only to service-authenticated functions.
   browser_handoffs: defineTable({

@@ -631,6 +631,52 @@ describe("ChatItem project actions", () => {
     ).toHaveClass("pr-9");
   });
 
+  it("says on the second line what an active task is doing and for how long", () => {
+    render(
+      <ChatItem
+        id="chat-1"
+        title="Subdomain recon"
+        isStreaming
+        activeDetail="Checking DNS for 3 hosts"
+        runStartedAt={Date.now() - 6 * 60_000}
+        findingCount={2}
+      />,
+    );
+
+    expect(screen.getByTestId("active-task-detail")).toHaveTextContent(
+      "Checking DNS for 3 hosts",
+    );
+    expect(screen.getByTestId("active-task-status")).toHaveTextContent(
+      "Working 6m",
+    );
+    expect(screen.getByTestId("chat-item-finding-count")).toHaveTextContent(
+      "2",
+    );
+    const row = screen.getByRole("button", {
+      name: "Open task: Subdomain recon, working, Checking DNS for 3 hosts, 2 findings",
+    });
+    // The menu takes the status's place, as the age does on other rows.
+    fireEvent.mouseEnter(row);
+    expect(screen.queryByTestId("active-task-status")).not.toBeInTheDocument();
+    expect(screen.getByTestId("active-task-detail")).toBeInTheDocument();
+  });
+
+  it("keeps an active task with nothing to say on one line", () => {
+    render(
+      <ChatItem
+        id="chat-1"
+        title="Port scan"
+        needsInputReason="approval"
+        activeDetail=""
+      />,
+    );
+
+    expect(screen.queryByTestId("active-task-detail")).not.toBeInTheDocument();
+    expect(screen.getByTestId("active-task-status")).toHaveTextContent(
+      "Approval",
+    );
+  });
+
   it("shows the input status without a completion dot", () => {
     markSidebarTaskVisited("chat-1", 1_000);
     render(

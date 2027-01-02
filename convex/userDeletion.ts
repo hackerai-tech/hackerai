@@ -73,6 +73,7 @@ export const USER_DELETION_TABLE_POLICY = {
     "saved_login_envelopes",
     "saved_logins",
     "browser_handoffs",
+    "active_run_steps",
     "checkout_recovery_emails",
     "renewal_switch_emails",
     "top_customer_emails",
@@ -709,6 +710,11 @@ async function cleanupUserDataForUser(
   >(ctx, budget, "browser_handoffs", "by_user_id", (q) =>
     q.eq("user_id", userId),
   );
+  const activeRunStepsBatch = await collectByIndexBatch<
+    Doc<"active_run_steps">
+  >(ctx, budget, "active_run_steps", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
   const checkoutRecoveryEmailsBatch = await collectByIndexBatch<
     Doc<"checkout_recovery_emails">
   >(ctx, budget, "checkout_recovery_emails", "by_user_and_created", (q) =>
@@ -887,6 +893,7 @@ async function cleanupUserDataForUser(
     savedLoginEnvelopesBatch,
     savedLoginsBatch,
     browserHandoffsBatch,
+    activeRunStepsBatch,
     checkoutRecoveryEmailsBatch,
     emailOptOutsBatch,
     dataHoldsBatch,
@@ -1227,6 +1234,13 @@ async function cleanupUserDataForUser(
     stats,
     "browser_handoffs",
     browserHandoffsBatch.docs,
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "active_run_steps",
+    activeRunStepsBatch.docs,
     mode,
   );
   await deleteDocs(

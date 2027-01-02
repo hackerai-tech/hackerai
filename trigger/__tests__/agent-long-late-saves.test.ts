@@ -50,6 +50,7 @@ const others = [
   "runtimeSettlementWatchdog",
   "memoryTelemetry",
   "activeRuntimeBudget",
+  "runStepReporter",
   "subagentsEnabled",
   "phLogger",
   "cleanupBrowserSessions",

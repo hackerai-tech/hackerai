@@ -40,6 +40,7 @@ jest.mock("@/app/contexts/GlobalState", () => ({
   }),
 }));
 jest.mock("@/app/hooks/useChats", () => ({
+  useActiveTasks: () => undefined,
   useChats: () => {
     if (mockHistoryError) throw new Error("History unavailable");
     return {

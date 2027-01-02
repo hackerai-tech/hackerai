@@ -88,20 +88,28 @@ const makeCtx = (
 ) => {
   const first = jest.fn<any>().mockResolvedValue(chat);
   const withIndex = jest.fn(() => ({ first }));
+  const deleteRow = jest.fn<any>().mockResolvedValue(undefined);
   const query = jest.fn((table: string) =>
-    table === "user_deletion_fences"
-      ? {
-          withIndex: jest.fn(() => ({
-            first: jest
-              .fn<any>()
-              .mockResolvedValue(deletionFenced ? { _id: "fence-1" } : null),
-          })),
-        }
-      : { withIndex },
+    table === "active_run_steps"
+      ? { withIndex: () => ({ unique: async () => ({ _id: "step-1" }) }) }
+      : table === "user_deletion_fences"
+        ? {
+            withIndex: jest.fn(() => ({
+              first: jest
+                .fn<any>()
+                .mockResolvedValue(deletionFenced ? { _id: "fence-1" } : null),
+            })),
+          }
+        : { withIndex },
   );
   const patch = jest.fn<any>().mockResolvedValue(undefined);
   const insert = jest.fn<any>().mockResolvedValue("new-row");
-  return { ctx: { db: { query, patch, insert } } as any, patch, insert };
+  return {
+    ctx: { db: { query, patch, insert, delete: deleteRow } } as any,
+    patch,
+    insert,
+    deleteRow,
+  };
 };
 
 const { enqueue } =
@@ -657,6 +665,7 @@ describe("Agent approval lifecycle guards", () => {
         ],
         model_history: [{ _id: "history-1", chat_id: "chat-1" }],
         agent_goals: [{ _id: "goal-1", chatId: "chat-1" }],
+        active_run_steps: [{ _id: "step-1", chat_id: "chat-1" }],
         // 99 settled steers of 20,000 CJK characters (about 60 kB each).
         agent_steers: Array.from({ length: 99 }, (_, index) => ({
           _id: `steer-${index}`,
@@ -759,6 +768,7 @@ describe("Agent approval lifecycle guards", () => {
       for (const table of [
         "model_history",
         "agent_goals",
+        "active_run_steps",
         "agent_steers",
         "finding_bounty_reports",
       ])
@@ -1011,8 +1021,8 @@ describe("Agent approval lifecycle guards", () => {
     );
   });
 
-  it("records the finish time when clearing an active Agent run", async () => {
-    const { ctx, patch } = makeCtx({
+  it("records the finish time and drops the sidebar step when clearing an active Agent run", async () => {
+    const { ctx, patch, deleteRow } = makeCtx({
       _id: "chat-doc-1",
       id: "chat-1",
       user_id: "user-1",
@@ -1034,6 +1044,7 @@ describe("Agent approval lifecycle guards", () => {
         last_run_finished_at: expect.any(Number),
       }),
     );
+    expect(deleteRow).toHaveBeenCalledWith("step-1");
   });
 
   it("does not record a finish when only clearing an orphaned approval session", async () => {
