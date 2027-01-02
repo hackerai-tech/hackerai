@@ -661,7 +661,8 @@ describe("ChatItem project actions", () => {
     expect(screen.getByTestId("active-task-detail")).toBeInTheDocument();
   });
 
-  it("shows the status again when the pointer leaves a clicked task", () => {
+  it("shows the status again when the pointer leaves a clicked task", async () => {
+    const user = userEvent.setup();
     render(
       <ChatItem
         id="chat-1"
@@ -680,10 +681,10 @@ describe("ChatItem project actions", () => {
     fireEvent.mouseLeave(row);
     expect(screen.getByTestId("active-task-status")).toBeInTheDocument();
 
-    fireEvent.keyDown(row, { key: "Tab" });
+    await user.tab();
     expect(
       screen.getByRole("button", { name: "Open task options" }),
-    ).toBeInTheDocument();
+    ).toHaveFocus();
   });
 
   it("keeps an active task with nothing to say on one line", () => {
