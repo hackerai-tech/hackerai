@@ -615,6 +615,7 @@ export const reserveForBackend = mutation({
       auto_review_rollout_phase: args.autoReviewRolloutPhase,
       auto_review_authorization_context: args.autoReviewAuthorizationContext,
       auto_review_conversation_context: args.autoReviewConversationContext,
+      user_words_recorded: true,
       selected_model: args.selectedModel,
       selected_model_override: effectiveSelectedModelOverride,
       billing_policy: args.billingPolicy,

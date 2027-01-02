@@ -60,6 +60,7 @@ export type PersistedSubagent = {
   auto_review_rollout_phase?: "shadow" | "enforce";
   auto_review_authorization_context?: AgentAutoReviewAuthorizationContext;
   auto_review_conversation_context?: AgentAutoReviewConversationContext;
+  user_words_recorded?: boolean;
   selected_model?: string;
   selected_model_override?: string;
   billing_policy?: SubagentBillingPolicy;

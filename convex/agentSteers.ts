@@ -112,7 +112,10 @@ export const create = mutation({
           .lt("settled_at", now - AGENT_STEER_TOMBSTONE_TTL_MS),
       )
       .take(AGENT_STEER_SCAN_LIMIT);
-    for (const row of expired) await ctx.db.delete(row._id);
+    // A run can wait for its user longer than that, and its helpers still read
+    // what the user told it (`listRunUserWordsForBackend`).
+    for (const row of expired)
+      if (row.run_id !== runId) await ctx.db.delete(row._id);
     if (
       (await openSteersForChat(ctx, args.chatId)).length >=
       AGENT_STEER_MAX_PENDING
@@ -298,7 +301,11 @@ export const changePending = mutation({
     )
       return "unavailable" as const;
     const write = async (value: { text?: string; edit_id?: string }) => {
-      if (steer) await ctx.db.patch(steer._id, value);
+      if (steer)
+        await ctx.db.patch(steer._id, {
+          ...value,
+          ...(value.text !== undefined && { edited_at: Date.now() }),
+        });
       else if (queued) await ctx.db.patch(queued._id, value);
     };
 
@@ -403,10 +410,12 @@ export const peekPendingForBackend = query({
 });
 
 /**
- * What the user has told the chat's active run, oldest first: steers it has or
- * has not read, replies to its questions and browser takeover notes. Like the
- * reads above, it reads the chat only when there is something to return. Not
- * `complete` when some of it is missing.
+ * What the user has told the chat's active run, in the order they last wrote
+ * it: steers it has or has not read, replies to its questions and browser
+ * takeover notes. Words the user took back are marked, because a helper may
+ * have been created with them. Like the reads above, it reads the chat only
+ * when there is something to return. Not `complete` when some of it is
+ * missing or still being edited.
  */
 export const listRunUserWordsForBackend = query({
   args: {
@@ -416,7 +425,14 @@ export const listRunUserWordsForBackend = query({
     runId: v.string(),
   },
   returns: v.object({
-    words: v.array(v.object({ text: v.string(), createdAt: v.number() })),
+    words: v.array(
+      v.object({
+        text: v.string(),
+        createdAt: v.number(),
+        editedAt: v.optional(v.number()),
+        withdrawn: v.optional(v.boolean()),
+      }),
+    ),
     complete: v.boolean(),
   }),
   handler: async (ctx, args) => {
@@ -429,20 +445,27 @@ export const listRunUserWordsForBackend = query({
     const chat = await getOwnedChat(ctx, args.chatId, args.userId);
     if (!chat || chat.active_trigger_run_id !== args.runId)
       return { words: [], complete: false };
-    const said = rows
+    const writtenAt = (row: SteerRow) => row.edited_at ?? row.created_at;
+    const words = rows
       .filter(
-        (row) =>
-          row.chat_id === args.chatId &&
-          row.user_id === args.userId &&
-          row.edit_id === undefined &&
-          row.withdrawn_at === undefined,
+        (row) => row.chat_id === args.chatId && row.user_id === args.userId,
       )
-      .sort((a, b) => a.created_at - b.created_at);
+      .sort((a, b) => writtenAt(a) - writtenAt(b));
     return {
-      words: said.map((row) => ({ text: row.text, createdAt: row.created_at })),
-      // A reply accepted by an older web server was recorded without its text.
+      words: words.map((row) => ({
+        text: row.text,
+        createdAt: row.created_at,
+        ...(row.edited_at !== undefined && { editedAt: row.edited_at }),
+        ...(row.withdrawn_at !== undefined && { withdrawn: true }),
+      })),
       complete:
-        rows.length <= AGENT_STEER_SCAN_LIMIT && said.every((row) => row.text),
+        rows.length <= AGENT_STEER_SCAN_LIMIT &&
+        words.every(
+          (row) =>
+            row.withdrawn_at !== undefined ||
+            // An older web server accepts a reply without recording its text.
+            (row.edit_id === undefined && row.text !== ""),
+        ),
     };
   },
 });

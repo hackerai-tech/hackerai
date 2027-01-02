@@ -542,7 +542,11 @@ describe("subagent reservation", () => {
     });
     expect(insert).toHaveBeenCalledWith(
       "subagent_runs",
-      expect.objectContaining({ cost_limit_dollars: expect.any(Number) }),
+      expect.objectContaining({
+        cost_limit_dollars: expect.any(Number),
+        // Without it, every approval review of the child asks the user.
+        user_words_recorded: true,
+      }),
     );
     expect(insert.mock.calls[0]?.[1].cost_limit_dollars).toBeCloseTo(0.6);
   });

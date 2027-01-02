@@ -373,9 +373,13 @@ describe("agent steers", () => {
     await create("b");
     expect(rows.agent_steers.map((row) => row.id)).toEqual(["a", "b"]);
     now.mockReturnValue(1_000 + 8 * 60 * 60 * 1000);
+    // A run that waits for its user that long still needs what it was told.
     await create("c");
+    expect(rows.agent_steers.map((row) => row.id)).toEqual(["a", "b", "c"]);
+    rows.chats[0].active_trigger_run_id = "run-2";
+    await create("d");
     now.mockRestore();
-    expect(rows.agent_steers.map((row) => row.id)).toEqual(["b", "c"]);
+    expect(rows.agent_steers.map((row) => row.id)).toEqual(["b", "c", "d"]);
   });
 
   it("finds open steers behind a full window of recent settled rows", async () => {
@@ -1220,7 +1224,7 @@ describe("editing unread steers and queued messages", () => {
           ...args,
         } as never,
       ) as Promise<{
-        words: Array<{ text: string; createdAt: number }>;
+        words: Array<Record<string, unknown>>;
         complete: boolean;
       }>;
     const now = jest.spyOn(Date, "now");
@@ -1239,6 +1243,21 @@ describe("editing unread steers and queued messages", () => {
       await f.create("unread", "Only look at /api.");
       await f.create("removed", "Never mind.");
       await f.change({ id: "removed", action: "remove" });
+      await f.create("edited", "Skip /old.");
+      const edit = { id: "edited", editId: "edit-1" };
+      await f.change({ ...edit, action: "begin", text: "Skip /old." });
+      // What the user is still rewriting may change the scope.
+      await expect(read()).resolves.toMatchObject({ complete: false });
+      now.mockReturnValue(4_000);
+      await recordRunUserWords(f.ctx as never, {
+        id: "later-reply",
+        chatId: "chat",
+        userId: "owner",
+        runId: "run-1",
+        text: "Yes, go on.",
+      });
+      now.mockReturnValue(5_000);
+      await f.change({ ...edit, action: "save", text: "Skip /new." });
       // A saved response shows the first one, so no open read returns it.
       await retireSavedSteers(f.ctx as never, {
         chatId: "chat",
@@ -1259,12 +1278,17 @@ describe("editing unread steers and queued messages", () => {
         { text: "Skip /admin.", createdAt: 1_000 },
         { text: "No, not that host.", createdAt: 2_000 },
         { text: "Only look at /api.", createdAt: 3_000 },
+        { text: "Never mind.", createdAt: 3_000, withdrawn: true },
+        { text: "Yes, go on.", createdAt: 4_000 },
+        // The edit is newer than the reply, so it comes last.
+        { text: "Skip /new.", createdAt: 3_000, editedAt: 5_000 },
       ],
       complete: true,
     });
     // The recorded reply is not a steer: no run claims it, no queue gets it.
     await expect(f.claim()).resolves.toEqual([
       expect.objectContaining({ id: "unread" }),
+      expect.objectContaining({ id: "edited" }),
     ]);
 
     await expect(read({ userId: "someone-else" })).resolves.toEqual({

@@ -2922,6 +2922,9 @@ export default defineSchema({
     auto_review_conversation_context: v.optional(
       agentAutoReviewConversationContextValidator,
     ),
+    // Set when the backend that created this row also records what the user
+    // tells the run later (`recordRunUserWords`).
+    user_words_recorded: v.optional(v.boolean()),
     selected_model: v.optional(v.string()),
     selected_model_override: v.optional(v.string()),
     // Optional only for rows queued before billing classification was stored.
@@ -3134,6 +3137,8 @@ export default defineSchema({
     /** Held by a user edit (`changePending`): no run reads it and nothing
      * moves it until that edit saves, cancels or removes it. */
     edit_id: v.optional(v.string()),
+    /** Set when a user edit last changed the text. */
+    edited_at: v.optional(v.number()),
   })
     .index("by_steer_id", ["id"])
     .index("by_chat_id", ["chat_id"])

@@ -24,12 +24,14 @@ const row = {
     [],
     { followUps: [scope, earlier] },
   ),
+  user_words_recorded: true,
 };
 const joined = (...texts: string[]) => texts.join(USER_INSTRUCTION_SEPARATOR);
-const word = (text: string, sinceCreated: number) => ({
-  text,
-  createdAt: CREATED_AT + sinceCreated,
-});
+const word = (
+  text: string,
+  sinceCreated: number,
+  more: { editedAt?: number; withdrawn?: boolean } = {},
+) => ({ text, createdAt: CREATED_AT + sinceCreated, ...more });
 const told = (words: Array<ReturnType<typeof word>>, complete = true) =>
   mockQuery.mockResolvedValue({ words, complete });
 
@@ -77,6 +79,34 @@ it("puts a word the save never had before the newer saved one", async () => {
     text: joined(scope, "Skip /admin.", earlier),
     complete: true,
   });
+});
+
+it("drops a saved message the user took back", async () => {
+  told([word(earlier, -60_000, { withdrawn: true }), word("Skip /admin.", 10)]);
+  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
+    text: joined(scope, "Skip /admin."),
+    complete: true,
+  });
+});
+
+it("is incomplete when the user edited a message the child may have been created with", async () => {
+  told([
+    word("Staging is out of scope.", -60_000, { editedAt: CREATED_AT + 10 }),
+  ]);
+  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
+    complete: false,
+  });
+});
+
+it("is incomplete for a child from a backend that did not record the user's words", async () => {
+  // It can have accepted a reply that this read does not return.
+  told([]);
+  await expect(
+    readSubagentAuthorizationContext({
+      ...row,
+      user_words_recorded: undefined,
+    }),
+  ).resolves.toMatchObject({ complete: false });
 });
 
 it("is incomplete when a word could be older or newer than the last saved one", async () => {

@@ -22,6 +22,17 @@ export const readOpenRunSteers = async (run: {
     )
   ).steers;
 
+export type RunUserWords = {
+  words: Array<{
+    text: string;
+    createdAt: number;
+    editedAt?: number;
+    /** The user took it back before the run read it. */
+    withdrawn?: boolean;
+  }>;
+  complete: boolean;
+};
+
 /**
  * What the user has told a run so far, in order, including replies to its
  * questions and browser notes. Throws when it cannot be read, also from a
@@ -31,10 +42,7 @@ export const readRunUserWords = (run: {
   userId: string;
   chatId: string;
   runId: string;
-}): Promise<{
-  words: Array<{ text: string; createdAt: number }>;
-  complete: boolean;
-}> =>
+}): Promise<RunUserWords> =>
   getConvexClient(AbortSignal.timeout(CLAIM_TIMEOUT_MS)).query(
     api.agentSteers.listRunUserWordsForBackend,
     { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...run },
