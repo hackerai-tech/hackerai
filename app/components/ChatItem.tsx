@@ -433,6 +433,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   const [showMoveProjectDialog, setShowMoveProjectDialog] = useState(false);
   const [showCreateProjectDialog, setShowCreateProjectDialog] = useState(false);
   const [showDeleteDialog, setShowDeleteDialog] = useState(false);
+  const [isDialogOpening, setIsDialogOpening] = useState(false);
   const [editTitle, setEditTitle] = useState(taskTitle);
   const [isRenaming, setIsRenaming] = useState(false);
   // Desktop: menu opened at the pointer, and the title edited in place.
@@ -583,11 +584,18 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
   };
 
   const scheduleAfterDropdownClose = (openDialog: () => void) => {
+    // Keeps the row in use between the menu and its dialog. Otherwise a task
+    // whose run just ended moves to another section and the dialog is lost.
+    setIsDialogOpening(true);
+    const open = () => {
+      setIsDialogOpening(false);
+      openDialog();
+    };
     if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(() => requestAnimationFrame(openDialog));
+      requestAnimationFrame(() => requestAnimationFrame(open));
       return;
     }
-    setTimeout(openDialog, 16);
+    setTimeout(open, 16);
   };
 
   const closeMenus = () => {
@@ -603,6 +611,7 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
     showDeleteDialog;
   const isInUse =
     hasOpenTaskDialog ||
+    isDialogOpening ||
     isDropdownOpen ||
     isContextMenuOpen ||
     isInlineRenaming ||

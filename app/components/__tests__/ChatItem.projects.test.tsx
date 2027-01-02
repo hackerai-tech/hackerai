@@ -87,7 +87,9 @@ jest.mock("convex/react", () => ({
   useConvex: () => ({ query: jest.fn().mockResolvedValue("complete") }),
   useMutation: () => mockRenameChat,
 }));
+let mockActiveTasks: unknown[] = [];
 jest.mock("@/app/hooks/useChats", () => ({
+  useActiveTasks: () => mockActiveTasks,
   usePinChat: () => jest.fn(),
   useUnpinChat: () => jest.fn(),
 }));
@@ -141,6 +143,8 @@ jest.mock("../MoveChatToProjectDialog", () => ({
 
 const ChatItem = require("../ChatItem")
   .default as typeof import("../ChatItem").default;
+const { HoldActiveTasksProvider, useHeldActiveTasks } =
+  require("../SidebarActiveTasksHold") as typeof import("../SidebarActiveTasksHold");
 
 function KeyboardDragHarness({ children }: { children: ReactNode }) {
   const sensors = useSensors(useSensor(KeyboardSensor));
@@ -389,6 +393,39 @@ describe("ChatItem project actions", () => {
     await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
     return screen.findByLabelText("Task name");
   }
+
+  it("opens Rename for a task whose run ended while its menu was open", async () => {
+    const user = userEvent.setup();
+    // Like the sidebar: a task has a separate row in each section.
+    function Sections() {
+      const { activeTasks, hold } = useHeldActiveTasks();
+      const section = activeTasks?.length ? "Active" : "Tasks";
+      return (
+        <HoldActiveTasksProvider value={hold}>
+          <section key={section} aria-label={section}>
+            <ChatItem id="chat-1" title="Recon notes" />
+          </section>
+        </HoldActiveTasksProvider>
+      );
+    }
+    mockActiveTasks = [{ id: "chat-1" }];
+    const { rerender } = render(<Sections />);
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
+    await user.click(screen.getByRole("button", { name: "Open task options" }));
+    const rename = await screen.findByRole("menuitem", { name: "Rename" });
+
+    mockActiveTasks = [];
+    rerender(<Sections />);
+    await user.click(rename);
+
+    expect(await screen.findByLabelText("Task name")).toHaveValue(
+      "Recon notes",
+    );
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(
+      await screen.findByRole("region", { name: "Tasks" }),
+    ).toBeInTheDocument();
+  });
 
   it.each(["Recon notes", " Recon notes "])(
     "keeps a newer incoming title when the opened draft was left untouched (%j)",
