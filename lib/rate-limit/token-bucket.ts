@@ -2582,6 +2582,13 @@ export const stashTierChangeBucketState = async (
   options: {
     identity: TierChangeIdentity;
     oldCycleAllocationPoints?: number;
+    /**
+     * New Stripe monthly period end (unix seconds) when a cross-tier update
+     * moves from an annual timer-refilled plan onto a fresh monthly billing
+     * period. Replaces the old annual 30-day rolling timer so the monthly
+     * bucket does not expire early and lock out usage until the next renewal.
+     */
+    targetPeriodEndSeconds?: number;
   },
 ): Promise<TierChangeBucketState | null> => {
   const redis = createRedisClient();
@@ -2600,8 +2607,13 @@ export const stashTierChangeBucketState = async (
 
   const { monthly } = createRateLimiter(redis, userId, oldTier);
   const snapshot = await monthly.limiter.limit(monthly.key, { rate: 0 });
-  const resetAtMs =
-    Number.isFinite(snapshot.reset) && snapshot.reset > Date.now()
+  const hasTargetPeriodEnd =
+    options.targetPeriodEndSeconds !== undefined &&
+    Number.isFinite(options.targetPeriodEndSeconds) &&
+    options.targetPeriodEndSeconds > 0;
+  const resetAtMs = hasTargetPeriodEnd
+    ? Math.floor(options.targetPeriodEndSeconds! * 1000)
+    : Number.isFinite(snapshot.reset) && snapshot.reset > Date.now()
       ? snapshot.reset
       : Date.now() + THIRTY_DAYS_MS;
   const stashKey = tierChangeStashKey(userId, options.identity.transitionId);

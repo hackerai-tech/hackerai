@@ -1405,6 +1405,105 @@ try {
       assert.equal(command("HGET", initKey, "nextCycleAllocation"), null);
     },
   );
+  await check(
+    "annual-to-monthly tier upgrades keep the new monthly period deadline past the old annual timer",
+    () => {
+      const oldKey = "annual-to-monthly-old";
+      const newKey = "annual-to-monthly-new";
+      const stashKey = `${newKey}:stash`;
+      const claimKey = `${newKey}:claim`;
+      const completedKey = `${newKey}:completed`;
+      const proMax = 250000;
+      const proPlusMax = 600000;
+      const newMonthlyPeriodEndMs = start + 30 * day;
+
+      // Seed an annual Pro bucket on day 28 (2 days left on old timer, $15 used).
+      evalLua(initLua, oldKey, [
+        100000,
+        proMax,
+        290000,
+        start - 28 * day,
+        start - 28 * day,
+        35 * 86400,
+        0,
+      ]);
+
+      // Stash carries old consumed credits ($15) with the new monthly period end (start + 30d).
+      const stashedRaw = command(
+        "EVAL",
+        stashTierChangeLua,
+        3,
+        oldKey,
+        stashKey,
+        completedKey,
+        proMax,
+        newMonthlyPeriodEndMs,
+        "pro",
+        86400,
+        "sub_annual_to_monthly",
+        "pro-plus",
+        "in_annual_to_monthly",
+        proMax,
+        290000,
+      );
+      assert.ok(stashedRaw);
+      const stashed = JSON.parse(stashedRaw);
+      assert.equal(stashed.resetAtMs, newMonthlyPeriodEndMs);
+      assert.equal(stashed.consumedCredits, 150000);
+
+      command("SET", claimKey, stashedRaw);
+      assert.deepEqual(
+        command(
+          "EVAL",
+          applyTierChangeLua,
+          4,
+          newKey,
+          stashKey,
+          claimKey,
+          completedKey,
+          stashedRaw,
+          450000,
+          proPlusMax,
+          proPlusMax,
+          start,
+          start,
+          35 * 86400,
+          86400,
+          newMonthlyPeriodEndMs,
+          150000,
+          proPlusMax,
+          proPlusMax,
+        ),
+        [1, 450000],
+      );
+      assert.equal(
+        command("HGET", newKey, "billingPeriodEndMs"),
+        String(newMonthlyPeriodEndMs),
+      );
+
+      // Day 3 (past the old 2-day annual timer): monthly bucket stays active.
+      assert.deepEqual(
+        evalLua(limitLua, newKey, [
+          proPlusMax,
+          30 * day,
+          start + 3 * day,
+          50000,
+        ]),
+        [1, 400000, newMonthlyPeriodEndMs, proPlusMax],
+      );
+
+      // Day 30 (at the real monthly period end): bucket hard-zeroes awaiting renewal.
+      assert.deepEqual(
+        evalLua(limitLua, newKey, [
+          proPlusMax,
+          30 * day,
+          newMonthlyPeriodEndMs,
+          1000,
+        ]),
+        [0, 0, newMonthlyPeriodEndMs, proPlusMax],
+      );
+    },
+  );
   console.log(`${cases} real Redis ledger scenarios passed`);
 } finally {
   try {

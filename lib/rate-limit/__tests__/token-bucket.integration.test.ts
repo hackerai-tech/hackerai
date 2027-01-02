@@ -319,6 +319,96 @@ describe("token-bucket async functions", () => {
       );
     });
 
+    it("uses targetPeriodEndSeconds instead of the old annual rolling timer when switching annual to monthly", async () => {
+      const oldAnnualResetAtMs = Date.now() + 2 * 24 * 60 * 60 * 1000;
+      const newMonthlyPeriodEndSeconds =
+        Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60;
+      const expectedResetAtMs = newMonthlyPeriodEndSeconds * 1000;
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 100_000,
+        reset: oldAnnualResetAtMs,
+        limit: 250_000,
+      });
+      mockEvalFn.mockResolvedValueOnce(
+        tierChangeState({
+          remaining: 100_000,
+          cycleAllocation: 250_000,
+          oldPlanMax: 250_000,
+          consumedCredits: 150_000,
+          resetAtMs: expectedResetAtMs,
+        }),
+      );
+      const { stashTierChangeBucketState } = getIsolatedModule();
+
+      const stashed = await stashTierChangeBucketState("user-123", "pro", {
+        identity,
+        oldCycleAllocationPoints: 250_000,
+        targetPeriodEndSeconds: newMonthlyPeriodEndSeconds,
+      });
+
+      expect(stashed?.resetAtMs).toBe(expectedResetAtMs);
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Array),
+        [
+          250_000,
+          expectedResetAtMs,
+          "pro",
+          86_400,
+          "sub_upgrade",
+          "pro-plus",
+          "in_upgrade",
+          250_000,
+          290_000,
+        ],
+      );
+    });
+
+    it("preserves an already-expired targetPeriodEndSeconds so delayed annual-to-monthly webhooks are rejected", async () => {
+      const oldAnnualResetAtMs = Date.now() + 10 * 24 * 60 * 60 * 1000;
+      const expiredPeriodEndSeconds = Math.floor(Date.now() / 1000) - 60;
+      const expectedResetAtMs = expiredPeriodEndSeconds * 1000;
+      mockLimitFn.mockResolvedValueOnce({
+        success: true,
+        remaining: 100_000,
+        reset: oldAnnualResetAtMs,
+        limit: 250_000,
+      });
+      mockEvalFn.mockResolvedValueOnce(
+        tierChangeState({
+          remaining: 100_000,
+          cycleAllocation: 250_000,
+          oldPlanMax: 250_000,
+          consumedCredits: 150_000,
+          resetAtMs: expectedResetAtMs,
+        }),
+      );
+      const { stashTierChangeBucketState } = getIsolatedModule();
+
+      await stashTierChangeBucketState("user-123", "pro", {
+        identity,
+        oldCycleAllocationPoints: 250_000,
+        targetPeriodEndSeconds: expiredPeriodEndSeconds,
+      });
+
+      expect(mockEvalFn).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.any(Array),
+        [
+          250_000,
+          expectedResetAtMs,
+          "pro",
+          86_400,
+          "sub_upgrade",
+          "pro-plus",
+          "in_upgrade",
+          250_000,
+          290_000,
+        ],
+      );
+    });
+
     it("applies only the prorated Pro→Pro+ difference and preserves reset", async () => {
       const resetAtMs = Date.now() + 12 * 24 * 60 * 60 * 1000;
       const periodEndSeconds = Math.ceil(resetAtMs / 1000);

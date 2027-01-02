@@ -7712,6 +7712,94 @@ describe("POST /api/subscription/webhook", () => {
           oldCycleAllocationPoints: PRO_29_MONTHLY_INCLUDED_USAGE_POINTS,
         }),
       );
+      expect(
+        mockStashTierChangeBucketState.mock.calls[0][2],
+      ).not.toHaveProperty("targetPeriodEndSeconds");
+    });
+
+    it("passes targetPeriodEndSeconds when stashing an annual-to-monthly tier upgrade", async () => {
+      const nowSeconds = Math.floor(Date.now() / 1000);
+      const newMonthlyPeriodEnd = nowSeconds + 30 * 24 * 60 * 60;
+      mockConstructEvent.mockReturnValue({
+        id: "evt_annual_to_monthly_upgrade",
+        type: "customer.subscription.updated",
+        created: nowSeconds,
+        data: {
+          previous_attributes: {
+            items: {
+              data: [
+                {
+                  quantity: 1,
+                  price: {
+                    id: "price_pro_yearly_288",
+                    lookup_key: "pro-yearly-plan",
+                    currency: "usd",
+                    unit_amount: 28800,
+                    type: "recurring",
+                    recurring: {
+                      interval: "year",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+          object: {
+            id: "sub_annual_to_monthly",
+            customer: "cus_annual_to_monthly",
+            status: "active",
+            latest_invoice: "in_annual_to_monthly",
+            metadata: {},
+            items: {
+              data: [
+                {
+                  quantity: 1,
+                  current_period_start: nowSeconds,
+                  current_period_end: newMonthlyPeriodEnd,
+                  price: {
+                    id: "price_pro_plus_60",
+                    lookup_key: "pro-plus-monthly-plan",
+                    currency: "usd",
+                    unit_amount: 6000,
+                    type: "recurring",
+                    recurring: {
+                      interval: "month",
+                      interval_count: 1,
+                      usage_type: "licensed",
+                    },
+                  },
+                },
+              ],
+            },
+          },
+        },
+      });
+      mockRetrieveCustomer.mockResolvedValue({
+        deleted: false,
+        id: "cus_annual_to_monthly",
+        metadata: { workOSOrganizationId: "org_annual_to_monthly" },
+      });
+      mockListMemberships.mockResolvedValue({
+        autoPagination: jest
+          .fn()
+          .mockResolvedValue([{ userId: "user_annual_to_monthly" }]),
+      });
+      mockRetrieveInvoice.mockResolvedValue({
+        id: "in_annual_to_monthly",
+        status: "open",
+      });
+
+      const { POST } = await import("../route");
+      expect((await POST(makeWebhookRequest())).status).toBe(200);
+      expect(mockStashTierChangeBucketState).toHaveBeenCalledWith(
+        "user_annual_to_monthly",
+        "pro",
+        expect.objectContaining({
+          targetPeriodEndSeconds: newMonthlyPeriodEnd,
+        }),
+      );
     });
   });
 });
