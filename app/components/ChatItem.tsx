@@ -1005,8 +1005,9 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
         setIsHovered(false);
         cancelPrefetch();
       }}
-      onFocus={() => {
-        setIsFocusedWithin(true);
+      onFocus={(event) => {
+        // A click focuses the row too, but the menu should go with the pointer.
+        if (event.target.matches(":focus-visible")) setIsFocusedWithin(true);
         schedulePrefetch();
       }}
       onBlur={(event) => {
@@ -1016,7 +1017,11 @@ const ChatItemContent: React.FC<ChatItemContentProps> = ({
         }
       }}
       onClick={handleClick}
-      onKeyDown={handleKeyDown}
+      onKeyDown={(event) => {
+        // After a click, Tab must still reach the menu button.
+        if (event.target === event.currentTarget) setIsFocusedWithin(true);
+        handleKeyDown(event);
+      }}
       title={activeDetail ? `${taskTitle}\n${activeDetail}` : taskTitle}
       role="button"
       tabIndex={0}

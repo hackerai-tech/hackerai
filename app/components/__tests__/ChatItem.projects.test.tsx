@@ -168,7 +168,7 @@ describe("ChatItem project actions", () => {
       />,
     );
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     const optionsButton = screen.getByRole("button", {
       name: "Open task options",
     });
@@ -202,7 +202,7 @@ describe("ChatItem project actions", () => {
     ];
     render(<ChatItem id="chat-1" title="Target notes" />);
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
 
     const moveTrigger = await screen.findByRole("menuitem", {
@@ -280,7 +280,7 @@ describe("ChatItem project actions", () => {
     ];
     render(<ChatItem id="chat-1" title="Target notes" />);
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
     const moveTrigger = await screen.findByRole("menuitem", {
       name: "Move to project",
@@ -328,7 +328,7 @@ describe("ChatItem project actions", () => {
     ];
     render(<ChatItem id="chat-1" title="Target notes" />);
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
     let moveTrigger = await screen.findByRole("menuitem", {
       name: "Move to project",
@@ -356,7 +356,7 @@ describe("ChatItem project actions", () => {
     const user = userEvent.setup();
     render(<ChatItem id="chat-1" title="Target notes" />);
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
     await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
 
@@ -370,7 +370,7 @@ describe("ChatItem project actions", () => {
     const user = userEvent.setup();
     render(<ChatItem id="chat-1" title="New Chat" />);
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
     await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
 
@@ -384,7 +384,7 @@ describe("ChatItem project actions", () => {
   });
 
   async function openRenameDialog(user: ReturnType<typeof userEvent.setup>) {
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
     await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
     return screen.findByLabelText("Task name");
@@ -661,6 +661,31 @@ describe("ChatItem project actions", () => {
     expect(screen.getByTestId("active-task-detail")).toBeInTheDocument();
   });
 
+  it("shows the status again when the pointer leaves a clicked task", () => {
+    render(
+      <ChatItem
+        id="chat-1"
+        title="Subdomain recon"
+        isStreaming
+        activeDetail="Checking DNS for 3 hosts"
+      />,
+    );
+    const row = screen.getByRole("button", { name: /Open task:/ });
+    // jsdom counts every focus as keyboard focus.
+    jest.spyOn(row, "matches").mockReturnValue(false);
+
+    fireEvent.mouseEnter(row);
+    act(() => row.focus());
+    expect(screen.queryByTestId("active-task-status")).not.toBeInTheDocument();
+    fireEvent.mouseLeave(row);
+    expect(screen.getByTestId("active-task-status")).toBeInTheDocument();
+
+    fireEvent.keyDown(row, { key: "Tab" });
+    expect(
+      screen.getByRole("button", { name: "Open task options" }),
+    ).toBeInTheDocument();
+  });
+
   it("keeps an active task with nothing to say on one line", () => {
     render(
       <ChatItem
@@ -849,7 +874,7 @@ describe("ChatItem project actions", () => {
 
     expect(screen.queryByTestId("chat-item-pin-icon")).not.toBeInTheDocument();
 
-    fireEvent.focus(screen.getByRole("button", { name: /Open task:/ }));
+    act(() => screen.getByRole("button", { name: /Open task:/ }).focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
 
     expect(
@@ -885,7 +910,7 @@ describe("ChatItem desktop interactions", () => {
       true,
     );
     expect(screen.queryByRole("menu")).not.toBeInTheDocument();
-    fireEvent.focus(row());
+    act(() => row().focus());
     await user.click(screen.getByRole("button", { name: "Open task options" }));
     await screen.findByRole("menuitem", { name: "Rename" });
     expect(
@@ -1018,7 +1043,7 @@ describe("ChatItem desktop interactions", () => {
     const user = userEvent.setup();
     render(<ChatItem id="chat-1" title="Target notes" />);
 
-    fireEvent.focus(row());
+    act(() => row().focus());
     fireEvent.keyDown(row(), { key: "F2" });
     const input = screen.getByRole("textbox", { name: "Task name" });
     await user.type(input, " draft");
@@ -1090,7 +1115,7 @@ describe("ChatItem delete navigation", () => {
 
   async function startDeletingTaskA(user: ReturnType<typeof userEvent.setup>) {
     const row = screen.getByRole("button", { name: "Open task: Task A" });
-    fireEvent.focus(row);
+    act(() => row.focus());
     await user.click(
       within(row).getByRole("button", { name: "Open task options" }),
     );
