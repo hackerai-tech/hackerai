@@ -1,5 +1,12 @@
 import "@testing-library/jest-dom";
-import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  createEvent,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from "@testing-library/react";
 import { useState } from "react";
 import { ImageViewer } from "../ImageViewer";
 
@@ -306,6 +313,49 @@ describe("ImageViewer wheel zoom", () => {
 
     wheelOverImage({ ctrlKey: true, deltaX: 0, deltaY: -2 });
     expect(zoomLabel()).toHaveTextContent("150%");
+  });
+
+  // Browsers read this before the first touch. jsdom has no touch scrolling.
+  it("keeps finger drags for moving the image only while it is enlarged", () => {
+    const canvas = screen.getByText("Image Viewer").parentElement;
+    expect(canvas).not.toHaveClass("touch-pinch-zoom");
+
+    wheelOverImage({ deltaY: -100 });
+    expect(zoomLabel()).toHaveTextContent("125%");
+    expect(canvas).toHaveClass("touch-pinch-zoom");
+  });
+
+  it("moves with one finger and does not jump when a second one lands", () => {
+    const canvas = screen.getByText("Image Viewer").parentElement!;
+    canvas.setPointerCapture = jest.fn();
+    const fire = (type: "pointerDown" | "pointerMove", id: number, x: number) =>
+      fireEvent(
+        canvas,
+        Object.defineProperties(createEvent[type](canvas), {
+          button: { value: 0 },
+          pointerId: { value: id },
+          clientX: { value: x },
+          clientY: { value: 0 },
+        }),
+      );
+    const left = () =>
+      parseFloat(
+        canvas
+          .querySelector<HTMLElement>(".select-none")!
+          .style.transform.replace("translate3d(", ""),
+      );
+    wheelOverImage({ deltaY: -100 });
+    const start = left();
+
+    fire("pointerDown", 1, 200);
+    fire("pointerMove", 1, 230);
+    expect(left()).toBe(start + 30);
+
+    fire("pointerDown", 2, 300);
+    fire("pointerMove", 1, 231);
+    expect(left()).toBe(start + 30);
+    fire("pointerMove", 2, 310);
+    expect(left()).toBe(start + 40);
   });
 });
 

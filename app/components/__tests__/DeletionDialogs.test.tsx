@@ -80,3 +80,12 @@ it.each([false, true])(
     expect(mockMutation).toHaveBeenCalledTimes(1);
   },
 );
+
+// An unbroken address set the width of the whole table, which pushed the
+// Remove buttons of every note out of the dialog. jsdom has no layout.
+it("lets a long address in a note wrap anywhere", () => {
+  render(<ManageNotesDialog open onOpenChange={jest.fn()} />);
+  expect(screen.getByText("Saved note").closest("td")).toHaveClass(
+    "[overflow-wrap:anywhere]",
+  );
+});
