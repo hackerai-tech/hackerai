@@ -12,6 +12,7 @@ import {
 } from "@/lib/api/agent-approval-session";
 import { createAgentRunCorrelationToken } from "@/lib/api/agent-run-correlation";
 import { ChatSDKError } from "@/lib/errors";
+import { assertUserCanAccessChatHistory } from "@/lib/suspensions";
 
 import { recoverCrashedAgentRun } from "./agent-crash-recovery";
 import { AgentCrashRecoveryReplayLimitError } from "./agent-crash-recovery-error";
@@ -107,7 +108,10 @@ export const createAgentResumeGet =
       }
 
       stage = "get_chat";
-      const chat = await getChatStatusForBackend({ id: chatId });
+      const [chat] = await Promise.all([
+        getChatStatusForBackend({ id: chatId }),
+        assertUserCanAccessChatHistory(userId, { retryNetworkFailure: true }),
+      ]);
       if (!chat || chat.user_id !== userId) {
         reportResumeDenial(
           req,

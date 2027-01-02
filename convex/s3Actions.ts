@@ -298,6 +298,7 @@ export const getFileUrlAction = action({
         internal.fileStorage.getFileById,
         {
           fileId: args.fileId,
+          readerId: identity.subject,
         },
       );
 
@@ -547,6 +548,7 @@ export const getFileUrlsBatchAction = action({
     try {
       files = await ctx.runQuery(internal.fileStorage.getFilesByIds, {
         fileIds: args.fileIds,
+        readerId: identity.subject,
       });
     } catch (error) {
       convexLogger.error("file_batch_lookup_failed", {

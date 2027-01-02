@@ -6,9 +6,11 @@ jest.mock("../lib/evidenceHolds", () => ({
   evidenceHoldLookup: () => async () => null,
   preserveBeforeOverwrite: async () => undefined,
 }));
-// Ban and reservation-cap checks are covered in fileStorage.reservations.test.ts.
+// Ban and reservation-cap checks are covered in fileStorage.reservations.test.ts
+// and historyReadAccess.test.ts.
 jest.mock("../lib/suspensionGuards", () => ({
   assertUserCanAccessChatHistory: async () => undefined,
+  isUserBlockedFromChatHistory: async () => false,
 }));
 jest.mock("../lib/serviceFunctions", () => ({
   mutation: jest.fn((config: any) => config),

@@ -20,6 +20,7 @@ const mockCreatePublicToken =
   jest.fn<typeof import("@trigger.dev/sdk").auth.createPublicToken>();
 const mockCloseAgentApprovalSession = jest.fn();
 const mockHandleAgentRouteError = jest.fn();
+const mockAssertHistoryAccess = jest.fn<(userId: string) => Promise<void>>();
 
 jest.mock("@/lib/api/agent-crash-recovery", () => ({
   recoverCrashedAgentRun: (...args: unknown[]) => mockRecover(...args),
@@ -67,6 +68,11 @@ jest.mock("@/lib/db/actions", () => ({
   setActiveTriggerRun: mockSetActiveTriggerRun,
 }));
 
+jest.mock("@/lib/suspensions", () => ({
+  assertUserCanAccessChatHistory: (userId: string) =>
+    mockAssertHistoryAccess(userId),
+}));
+
 jest.mock("@/lib/api/agent-approval-session", () => ({
   AGENT_APPROVAL_PROTOCOL_VERSION: 2,
   AGENT_APPROVAL_TOKEN_EXPIRATION: "1m",
@@ -108,6 +114,7 @@ describe("agent resume route", () => {
       throw new Error("unexpected route error");
     }) as never);
     mockRecover.mockResolvedValue("recovered" as never);
+    mockAssertHistoryAccess.mockReset().mockResolvedValue(undefined);
     mockGetUserIDAndPro.mockResolvedValue({ userId: "user-1" } as never);
   });
 
@@ -413,6 +420,26 @@ describe("agent resume route", () => {
       expect(mockCloseAgentApprovalSession).not.toHaveBeenCalled();
     }
     expect(mockRecover).not.toHaveBeenCalled();
+    expect(mockCreatePublicToken).not.toHaveBeenCalled();
+  });
+
+  it("refuses an active run without history access", async () => {
+    mockGetChatById.mockResolvedValue({
+      user_id: "user-1",
+      active_trigger_run_id: "run-1",
+    } as never);
+    mockAssertHistoryAccess.mockRejectedValue(
+      new ChatSDKError("forbidden:chat"),
+    );
+    const { createAgentResumeGet } = await import("../agent-resume-route");
+
+    const response = await createAgentResumeGet({ endpoint: "/api/agent" })(
+      requestFor("chat-1"),
+    );
+
+    expect(response.status).toBe(403);
+    expect(mockAssertHistoryAccess).toHaveBeenCalledWith("user-1");
+    expect(mockRunsRetrieve).not.toHaveBeenCalled();
     expect(mockCreatePublicToken).not.toHaveBeenCalled();
   });
 

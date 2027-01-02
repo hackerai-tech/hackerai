@@ -17,6 +17,7 @@ import {
 } from "./lib/browserHandoffState";
 import { recordRunUserWords } from "./lib/agentSteers";
 import { syncGoalInputTiming } from "./lib/goalInputTiming";
+import { isUserBlockedFromChatHistory } from "./lib/suspensionGuards";
 import { hasSavedLoginRuntimeIsolation } from "../lib/security/saved-login-runtime-isolation";
 import {
   browserLoginSaveRequestValidator,
@@ -218,7 +219,8 @@ export const getForUser = query({
     if (
       !row ||
       row.user_id !== identity.subject ||
-      !(await currentOwner(ctx, row))
+      !(await currentOwner(ctx, row)) ||
+      (await isUserBlockedFromChatHistory(ctx, identity.subject))
     )
       return null;
     return publicView(row);
@@ -339,7 +341,12 @@ export const registerForBackend = mutation({
 });
 
 export const getForBackend = query({
-  args: { ...serviceSessionArgs, allowEnded: v.optional(v.boolean()) },
+  args: {
+    ...serviceSessionArgs,
+    allowEnded: v.optional(v.boolean()),
+    // The signed-in user is asking, not the Agent worker.
+    forViewer: v.optional(v.boolean()),
+  },
   returns: v.union(privateSession, v.null()),
   handler: async (ctx, args) => {
     validateServiceKey(args.serviceKey);
@@ -350,6 +357,11 @@ export const getForBackend = query({
       args.allowEnded,
     );
     if (!row) return null;
+    if (
+      args.forViewer &&
+      (await isUserBlockedFromChatHistory(ctx, args.userId))
+    )
+      return null;
     // Child runs return their own result lifecycle and never get a deadline.
     const abandonAfter =
       row.agent_id === "parent" && row.state !== "closed"
