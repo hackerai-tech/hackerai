@@ -128,7 +128,7 @@ fn task_windows<R: Runtime>(app: &tauri::AppHandle<R>) -> Vec<tauri::WebviewWind
         .collect()
 }
 
-/// The middle of `area` (x, y, width, height), or the next clear place along the diagonal.
+/// The middle of `area` (x, y, width, height), or the next place that hides no title bar.
 fn free_position(area: [f64; 4], open: &[(f64, f64)]) -> Option<(f64, f64)> {
     let along = |start: f64, room: f64, step: u8| {
         start + (room.max(0.0) / 2.0 + f64::from(step) * WINDOW_STEP) % (room.max(0.0) + 1.0)
@@ -140,7 +140,7 @@ fn free_position(area: [f64; 4], open: &[(f64, f64)]) -> Option<(f64, f64)> {
         })
         .find(|(x, y)| {
             open.iter()
-                .all(|at| (at.0 - x).abs().max((at.1 - y).abs()) >= WINDOW_STEP)
+                .all(|at| (at.0 - x).abs().max(y - at.1) >= WINDOW_STEP)
         })
 }
 
@@ -311,18 +311,18 @@ mod tests {
 
     #[test]
     fn a_new_window_never_hides_an_open_one() {
-        // A large display, and a laptop to the left with no spare height.
-        for area in [[0.0, 25.0, 1920.0, 1055.0], [-1280.0, 25.0, 1280.0, 775.0]] {
+        // A narrow display, and a laptop to the left with no spare height.
+        for area in [[0.0, 25.0, 1280.0, 1055.0], [-1280.0, 25.0, 1280.0, 775.0]] {
             let mut open = Vec::new();
             for _ in 0..MAX_TASK_WINDOWS {
                 let (x, y) = free_position(area, &open).expect("a free place");
-                assert!(!open.contains(&(x, y)) && (y == area[1] || y + 812.0 <= 1080.0));
+                let hides = |at: &(f64, f64)| (at.0 - x).abs().max(y - at.1) < 28.0;
+                assert!(!open.iter().any(hides) && (y == area[1] || y + 812.0 <= 1080.0));
                 assert!(x >= area[0] && x + WINDOW_SIZE.0 <= area[0] + area[2]);
                 open.push((x, y));
             }
         }
-        let small = [0.0, 25.0, 1024.0, 700.0];
-        assert_eq!(free_position(small, &[(0.0, 25.0)]), None);
+        assert_eq!(free_position([0.0; 4], &[(0.0, 0.0)]), None);
     }
 
     fn build_app() -> tauri::App<MockRuntime> {
