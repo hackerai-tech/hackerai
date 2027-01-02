@@ -2,6 +2,7 @@
 
 import { useEffect, useRef } from "react";
 import { toast } from "sonner";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
 /**
  * Shows a sonner toast after a user returns from Stripe Checkout for extra
@@ -11,14 +12,17 @@ import { toast } from "sonner";
  * land with a matching pending param while the webhook completes the credit.
  *
  * Strips the params from the URL after firing so a reload doesn't re-show it.
+ * Waits for a signed-in user, and leaves the URL untouched until then.
  * Reads directly from window.location to match the existing page pattern and
  * avoid forcing a Suspense boundary via next/navigation's useSearchParams.
  */
 export function ExtraUsagePurchaseToast() {
+  const { user } = useAuth();
+  const signedIn = Boolean(user);
   const firedRef = useRef(false);
 
   useEffect(() => {
-    if (firedRef.current) return;
+    if (!signedIn || firedRef.current) return;
 
     const url = new URL(window.location.href);
     const isTeamPurchase =
@@ -69,7 +73,7 @@ export function ExtraUsagePurchaseToast() {
       "",
       url.pathname + url.search + url.hash,
     );
-  }, []);
+  }, [signedIn]);
 
   return null;
 }

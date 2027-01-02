@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom";
 import { act, screen } from "@testing-library/react";
+import { useAuth } from "@workos-inc/authkit-nextjs/components";
 import type { ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { toast } from "sonner";
@@ -59,8 +60,15 @@ jest.mock("../hooks/usePentestgptMigration", () => ({
   usePentestgptMigration: () => ({ isMigrating: false, migrate: jest.fn() }),
 }));
 
+const setSignedIn = (signedIn: boolean) =>
+  jest.mocked(useAuth).mockReturnValue({
+    user: signedIn ? { id: "user-1" } : null,
+  } as ReturnType<typeof useAuth>);
+
 describe("returning from an extra usage checkout", () => {
   let root: Root;
+
+  beforeEach(() => setSignedIn(true));
 
   const openPage = async (
     path: string,
@@ -123,6 +131,25 @@ describe("returning from an extra usage checkout", () => {
     expect(await screen.findAllByText("Payment successful")).toHaveLength(1);
     expect(window.location.search).toBe("");
   });
+
+  it.each(["/", "/findings"])(
+    "keeps the address and stays silent on %s until the visitor is signed in",
+    async (pathname) => {
+      const address = `${pathname}?extra-usage-purchased=true&amount=15`;
+      setSignedIn(false);
+      await openPage(address);
+
+      expect(screen.queryByText(/^Payment /)).not.toBeInTheDocument();
+      expect(window.location.pathname + window.location.search).toBe(address);
+
+      setSignedIn(true);
+      const layout = await RootLayout({ children: <main>Page</main> });
+      await act(async () => root.render(layout));
+
+      expect(await screen.findAllByText("Payment successful")).toHaveLength(1);
+      expect(window.location.search).toBe("");
+    },
+  );
 
   it("stays silent on a visit that is not a checkout return", async () => {
     await openPage("/c/stopped-chat?amount=15");
