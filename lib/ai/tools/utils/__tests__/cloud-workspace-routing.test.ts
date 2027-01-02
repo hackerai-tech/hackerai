@@ -1,6 +1,7 @@
 import { Sandbox } from "@e2b/code-interpreter";
 import { resolveCloudWorkspaceRegion } from "../cloud-workspace-routing";
 import { CloudWorkspaceUnavailableError } from "../cloud-workspace-guard";
+import { ChatSDKError } from "@/lib/errors";
 import {
   CloudAcquisitionBudget,
   CloudAcquisitionTimeoutError,
@@ -596,6 +597,112 @@ it("removes phase observers after successful routing", async () => {
   );
   controller.abort(new DOMException("later abort", "AbortError"));
   expect(warning).not.toHaveBeenCalled();
+});
+
+describe("a stopped recovery that only Support can resolve", () => {
+  const supportRequired = {
+    version: 1,
+    phase: "recovery",
+    token: "private-recovery-token",
+    operatorId: "private-operator",
+    sandboxId: "private-sandbox",
+    region: "us-east-1",
+    startedAt: "2026-01-01T00:00:00.000Z",
+    previous: null,
+    step: "support_required",
+  };
+  const reject = (explainSupportRequired?: boolean) =>
+    resolveCloudWorkspaceRegion({
+      userId: "owner",
+      preferredRegion: "us-east-1",
+      ...(explainSupportRequired === undefined
+        ? {}
+        : { explainSupportRequired }),
+    }).then(
+      () => {
+        throw new Error("expected routing to be denied");
+      },
+      (error) => error,
+    );
+  const expectBlockedOnce = () => {
+    expect(warning.mock.calls).toEqual([
+      [
+        "Cloud workspace routing unavailable",
+        {
+          event: "cloud_workspace_routing_unavailable",
+          reason: "workspace_blocked",
+          user_id: "owner",
+        },
+      ],
+    ]);
+  };
+  const expectUntouched = () => {
+    // The denial comes from the one state read, before any other lookup.
+    expect(mockGet.mock.calls).toEqual([[stateKey]]);
+    expect(Sandbox.list).not.toHaveBeenCalled();
+    expect(mockSet).not.toHaveBeenCalled();
+    expect(mockEval).not.toHaveBeenCalled();
+  };
+
+  it("gives an opted-in caller Support guidance from the same single read", async () => {
+    mockData.set(stateKey, supportRequired);
+    const error = await reject(true);
+    expect(error).toBeInstanceOf(ChatSDKError);
+    expect(error).toMatchObject({ type: "bad_request", surface: "sandbox" });
+    expect(error.metadata).toBeUndefined();
+    expect(error.cause).toMatch(/contact support/i);
+    expect(error.cause).toMatch(/recovery is on hold/i);
+    expect(error.cause).toMatch(/retrying will not help/i);
+    expect(
+      JSON.stringify([error, error.cause, warning.mock.calls]),
+    ).not.toMatch(/private-|support_required/);
+    expectBlockedOnce();
+    expectUntouched();
+  });
+
+  it.each([undefined, false])(
+    "keeps the existing denial for a caller that did not opt in (%s)",
+    async (explainSupportRequired) => {
+      mockData.set(stateKey, supportRequired);
+      expect(await reject(explainSupportRequired)).toBeInstanceOf(
+        CloudWorkspaceUnavailableError,
+      );
+      expectBlockedOnce();
+      expectUntouched();
+    },
+  );
+
+  it.each([
+    ["recovery that has not started", { ...supportRequired, step: undefined }],
+    [
+      "recovery still in progress",
+      { ...supportRequired, step: "reboot_requested" },
+    ],
+    [
+      "cleanup carrying the same step",
+      {
+        version: 1,
+        phase: "cleanup",
+        token: "private-cleanup-token",
+        step: "support_required",
+      },
+    ],
+  ])("keeps the existing denial when opted in for %s", async (_name, state) => {
+    mockData.set(stateKey, state);
+    expect(await reject(true)).toBeInstanceOf(CloudWorkspaceUnavailableError);
+    expectBlockedOnce();
+    expectUntouched();
+  });
+
+  it("does not trust the step of a recovery record that fails validation", async () => {
+    mockData.set(stateKey, { ...supportRequired, operatorId: "" });
+    expect(await reject(true)).toBeInstanceOf(CloudWorkspaceUnavailableError);
+    expect(warning).toHaveBeenCalledWith(
+      "Cloud workspace routing operation failed",
+      expect.objectContaining({ phase: "workspace_state_read" }),
+    );
+    expectUntouched();
+  });
 });
 
 it("offers an explicit workspace choice instead of a generic startup failure for two existing regions", async () => {

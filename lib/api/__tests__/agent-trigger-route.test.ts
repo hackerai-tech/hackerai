@@ -1846,6 +1846,125 @@ describe("web request correlation at Agent dispatch", () => {
       expect(sessions.start).not.toHaveBeenCalled();
     },
   );
+  describe("a Cloud workspace held by recovery, through the real routing", () => {
+    const stateKey = "cloud_workspace_migration:v1:user-1";
+    const supportRequired = {
+      version: 1,
+      phase: "recovery",
+      token: "private-recovery-token",
+      operatorId: "private-operator",
+      sandboxId: "private-sandbox",
+      region: "us-east-1",
+      startedAt: "2026-01-01T00:00:00.000Z",
+      previous: null,
+      step: "support_required",
+    };
+    const routingWarning = [
+      "Cloud workspace routing unavailable",
+      {
+        event: "cloud_workspace_routing_unavailable",
+        reason: "workspace_blocked",
+        user_id: "user-1",
+      },
+    ];
+    const get = jest.fn<any>();
+    const write = jest.fn<any>();
+
+    beforeEach(() => {
+      mockResolveWorkspaceRegion.mockImplementation(
+        jest.requireActual<any>("@/lib/ai/tools/utils/cloud-workspace-routing")
+          .resolveCloudWorkspaceRegion,
+      );
+      get.mockReset();
+      write.mockReset();
+      mockSharedRedis = { get, set: write, eval: write };
+    });
+    afterEach(() => {
+      mockSharedRedis = null;
+    });
+
+    const expectNothingStarted = () => {
+      // Routing denies on its own read; nothing re-reads or changes the state.
+      expect(get.mock.calls.filter(([key]) => key === stateKey)).toHaveLength(
+        1,
+      );
+      expect(write).not.toHaveBeenCalled();
+      expect(mockHandleInitialChatAndUserMessage).not.toHaveBeenCalled();
+      expect(mockTriggerTask).not.toHaveBeenCalled();
+      expect(sessions.start).not.toHaveBeenCalled();
+    };
+
+    it.each([
+      ["/api/agent", "e2b"],
+      ["/api/agent", undefined],
+      ["/api/agent-long", "e2b"],
+      ["/api/agent-long", undefined],
+    ] as const)(
+      "tells the customer to contact Support from %s (choice %s) without dispatch",
+      async (endpoint, sandboxPreference) => {
+        get.mockImplementation(async (key: string) =>
+          key === stateKey ? supportRequired : null,
+        );
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        const error = jest.spyOn(console, "error").mockImplementation(() => {});
+        const response = await start(endpoint, "full_access", requestId, {
+          sandboxPreference,
+        });
+
+        expect(response.status).toBe(400);
+        const body = (await response.json()) as Record<string, unknown>;
+        // No metadata, so the client keeps its ordinary error display.
+        expect(Object.keys(body).sort()).toEqual(["cause", "code", "message"]);
+        expect(body.code).toBe("bad_request:sandbox");
+        for (const text of [body.message, body.cause]) {
+          expect(text).toMatch(/contact support/i);
+          expect(text).toMatch(/recovery is on hold/i);
+          expect(text).toMatch(/retrying will not help/i);
+        }
+        expect(JSON.stringify([body, warn.mock.calls])).not.toContain(
+          "private-",
+        );
+        expect(warn.mock.calls[0]).toEqual(routingWarning);
+        expectStartBadRequestWarning(
+          { mock: { calls: warn.mock.calls.slice(1) } },
+          endpoint,
+          { stage: "workspace_routing" },
+        );
+        expect(error).not.toHaveBeenCalled();
+        expectNothingStarted();
+      },
+    );
+
+    it.each([
+      ["/api/agent", { ...supportRequired, step: "reboot_requested" }],
+      ["/api/agent-long", { ...supportRequired, step: undefined }],
+      [
+        "/api/agent",
+        { version: 1, phase: "cleanup", token: "private-cleanup-token" },
+      ],
+    ] as const)(
+      "keeps the generic failure from %s for another blocked state (%#)",
+      async (endpoint, state) => {
+        get.mockImplementation(async (key: string) =>
+          key === stateKey ? state : null,
+        );
+        const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+        jest.spyOn(console, "error").mockImplementation(() => {});
+        const response = await start(endpoint, "full_access", requestId, {
+          sandboxPreference: "e2b",
+        });
+
+        expect(response.status).toBe(500);
+        expect(await response.json()).toEqual({
+          code: "bad_request:api",
+          message: "Something went wrong. Please try again later.",
+          cause: "Failed to start agent run",
+        });
+        expect(warn.mock.calls).toEqual([routingWarning]);
+        expectNothingStarted();
+      },
+    );
+  });
   it("does not route Desktop requests through the Cloud binding", async () => {
     mockResolveWorkspaceRegion.mockRejectedValue(
       new Error("must not discover cloud"),
