@@ -187,4 +187,65 @@ describe("Terminal guidance, sidebar resize, and TaskFind", () => {
     expect(find("Alpha Gamma")).toBe("1 of 1");
     expect(find("Alpha Beta")).toBe("No matches");
   });
+
+  it("steps through matches with the keyboard from anywhere in the task", () => {
+    render(
+      <>
+        <textarea aria-label="Message" />
+        <div className="xterm">
+          <textarea aria-label="Terminal" />
+        </div>
+        <TaskFind
+          messages={
+            ["m1", "m2", "m3"].map((id) => ({
+              id,
+              role: "assistant",
+              parts: [{ type: "text", text: "Alpha" }],
+            })) as unknown as ChatMessage[]
+          }
+          reveal={() => true}
+          highlight={jest.fn()}
+        />
+      </>,
+    );
+    const message = screen.getByRole("textbox", { name: "Message" });
+    // False when the shortcut was handled, so the browser does not act on it.
+    const press = (target: Element, shiftKey = false) =>
+      fireEvent.keyDown(target, {
+        key: shiftKey ? "G" : "g",
+        ctrlKey: true,
+        shiftKey,
+      });
+    // Find is closed, so the keys are left alone.
+    expect(press(message)).toBe(true);
+
+    fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+    fireEvent.change(screen.getByRole("textbox", { name: "Find in task" }), {
+      target: { value: "Alpha" },
+    });
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("3 of 3");
+
+    message.focus();
+    expect(press(message)).toBe(false);
+    expect(status).toHaveTextContent("1 of 3");
+    press(message);
+    expect(status).toHaveTextContent("2 of 3");
+    expect(press(message, true)).toBe(false);
+    expect(status).toHaveTextContent("1 of 3");
+    expect(message).toHaveFocus();
+
+    // The terminal keeps Ctrl+G.
+    expect(press(screen.getByRole("textbox", { name: "Terminal" }))).toBe(true);
+    // The open sidebar covers the task.
+    const sidebar = document.createElement("div");
+    sidebar.dataset.shortcutsScope = "navigation";
+    document.body.append(sidebar);
+    expect(press(message)).toBe(true);
+    sidebar.remove();
+    expect(status).toHaveTextContent("1 of 3");
+
+    fireEvent.click(screen.getByRole("button", { name: "Close find" }));
+    expect(press(message)).toBe(true);
+  });
 });
