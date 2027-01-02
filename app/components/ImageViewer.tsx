@@ -206,7 +206,8 @@ export const ImageViewer = ({
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const dragStart = dragStartRef.current;
-    if (!dragStart) return;
+    // A second finger takes over the drag, so the first must not move it too.
+    if (dragStart?.pointerId !== e.pointerId) return;
 
     if (
       Math.abs(e.clientX - dragStart.x) > 3 ||
