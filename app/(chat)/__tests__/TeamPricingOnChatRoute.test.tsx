@@ -47,10 +47,6 @@ jest.mock("next/navigation", () => ({
   useRouter: () => ({ replace: jest.fn() }),
 }));
 
-jest.mock("@/app/hooks/usePentestgptMigration", () => ({
-  usePentestgptMigration: () => ({ isMigrating: false, migrate: jest.fn() }),
-}));
-
 jest.mock("@/app/contexts/ChatRoutePresentationContext", () => ({
   ChatRoutePresentationProvider: ({
     children,

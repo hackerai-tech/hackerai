@@ -35,7 +35,6 @@ jest.mock("../contexts/GlobalState", () => ({
   GlobalStateProvider: mockPassThrough,
   useGlobalState: () => ({
     teamWelcomeDialogOpen: false,
-    migrateFromPentestgptDialogOpen: false,
   }),
 }));
 jest.mock("../contexts/AgentAutoReviewAvailabilityContext", () => ({
@@ -64,9 +63,6 @@ jest.mock("../components/IntercomSessionCleanup", () => ({
 }));
 jest.mock("../components/VisualActivityController", () => ({
   VisualActivityController: () => null,
-}));
-jest.mock("../hooks/usePentestgptMigration", () => ({
-  usePentestgptMigration: () => ({ isMigrating: false, migrate: jest.fn() }),
 }));
 
 const setSignedIn = (signedIn: boolean) =>

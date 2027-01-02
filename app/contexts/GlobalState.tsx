@@ -377,10 +377,6 @@ interface GlobalStateType {
   teamWelcomeDialogOpen: boolean;
   setTeamWelcomeDialogOpen: (open: boolean) => void;
 
-  // PentestGPT migration confirm dialog state
-  migrateFromPentestgptDialogOpen: boolean;
-  setMigrateFromPentestgptDialogOpen: (open: boolean) => void;
-
   // Server-derived hint indicating whether the regional subscription-first gate
   // could apply to this request so non-regional Free users skip the loading flash.
   regionalSubscriptionFirstPossible: boolean;
@@ -1218,14 +1214,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     const urlParams = new URLSearchParams(window.location.search);
     return urlParams.get("team-welcome") === "true";
   });
-
-  // Initialize PentestGPT migration confirm dialog from URL parameter
-  const [migrateFromPentestgptDialogOpen, setMigrateFromPentestgptDialogOpen] =
-    useState(() => {
-      if (typeof window === "undefined") return false;
-      const urlParams = new URLSearchParams(window.location.search);
-      return urlParams.get("confirm-migrate-pentestgpt") === "true";
-    });
 
   useEffect(() => {
     // Save state on desktop
@@ -2071,25 +2059,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     };
   }, [teamWelcomeDialogOpen]);
 
-  // Listen for URL changes to sync PentestGPT migration confirm dialog state
-  useEffect(() => {
-    const handleUrlChange = () => {
-      if (typeof window === "undefined") return;
-      const urlParams = new URLSearchParams(window.location.search);
-      const shouldOpen = urlParams.get("confirm-migrate-pentestgpt") === "true";
-
-      if (migrateFromPentestgptDialogOpen !== shouldOpen) {
-        setMigrateFromPentestgptDialogOpen(shouldOpen);
-      }
-    };
-
-    window.addEventListener("popstate", handleUrlChange);
-
-    return () => {
-      window.removeEventListener("popstate", handleUrlChange);
-    };
-  }, [migrateFromPentestgptDialogOpen]);
-
   const clearUploadedFiles = useCallback(() => {
     setUploadedFiles([]);
   }, [setUploadedFiles]);
@@ -2408,24 +2377,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
     }
   }, []);
 
-  // Custom setter for PentestGPT migration confirm dialog that also updates URL
-  const setMigrateFromPentestgptDialogOpenWithUrl = useCallback(
-    (open: boolean) => {
-      setMigrateFromPentestgptDialogOpen(open);
-
-      if (typeof window !== "undefined") {
-        const url = new URL(window.location.href);
-        if (open) {
-          url.searchParams.set("confirm-migrate-pentestgpt", "true");
-        } else {
-          url.searchParams.delete("confirm-migrate-pentestgpt");
-        }
-        window.history.replaceState({}, "", url.toString());
-      }
-    },
-    [],
-  );
-
   const sidebarMatchSnapshotRef = useRef<SidebarToolMatchSnapshot>({
     sidebarOpen,
     sidebarContent,
@@ -2582,10 +2533,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       teamWelcomeDialogOpen,
       setTeamWelcomeDialogOpen: setTeamWelcomeDialogOpenWithUrl,
 
-      migrateFromPentestgptDialogOpen,
-      setMigrateFromPentestgptDialogOpen:
-        setMigrateFromPentestgptDialogOpenWithUrl,
-
       setChatReset,
       setChatNavigationHandler,
 
@@ -2657,8 +2604,6 @@ const GlobalStateProviderInner: React.FC<GlobalStateProviderProps> = ({
       teamPricingDialogOpen,
       teamWelcomeDialogOpen,
       setTeamWelcomeDialogOpenWithUrl,
-      migrateFromPentestgptDialogOpen,
-      setMigrateFromPentestgptDialogOpenWithUrl,
       setChatReset,
       setChatNavigationHandler,
       hasUserDismissedRateLimitWarning,
