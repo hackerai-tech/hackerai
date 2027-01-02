@@ -48,10 +48,7 @@ import { SKIP_TRIGGER_RUN_DATA_DOWNLOAD_OPTIONS } from "@/lib/api/trigger-run-re
 import { waitForAgentUiStream } from "@/lib/chat/consume-agent-ui-stream";
 import { createTools } from "@/lib/ai/tools";
 import type { LocalConnectionPin } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
-import {
-  createTrackedProvider,
-  supportsMultimodalToolResults,
-} from "@/lib/ai/providers";
+import { createTrackedProvider } from "@/lib/ai/providers";
 import { addPromptCacheBreakpoints } from "@/lib/ai/prompt-cache";
 import { buildSystemPrompt } from "@/lib/api/chat-stream-helpers";
 import {
@@ -2309,9 +2306,7 @@ export const subagentTask = task({
                       undefined,
                       {
                         subscription: row.subscription,
-                        // A vision route keeps a vision-capable switch.
-                        hasImageInputs:
-                          supportsMultimodalToolResults(activeModelName),
+                        hasImageInputs: modelContext.hasImages(),
                       },
                     );
                     setCurrentModelName(activeModelName);
