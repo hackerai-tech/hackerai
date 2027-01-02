@@ -7,6 +7,7 @@ import {
 import { CloudWorkspaceSelectionRequiredError } from "./cloud-workspace-selection-error";
 import type { TriggerRunRegion } from "@/lib/api/trigger-region";
 import { readFailures } from "@/lib/cloud-recovery/store";
+import { ChatSDKError } from "@/lib/errors";
 import { createRedisClient } from "@/lib/rate-limit/redis";
 import {
   CloudWorkspaceUnavailableError,
@@ -26,10 +27,16 @@ export async function resolveCloudWorkspaceRegion({
   userId,
   preferredRegion,
   signal,
+  explainSupportRequired = false,
 }: {
   userId: string;
   preferredRegion: TriggerRunRegion;
   signal?: AbortSignal;
+  /**
+   * Deny a recovery that only Support can resolve with a customer-facing error
+   * instead of the generic one. For callers that answer a person directly.
+   */
+  explainSupportRequired?: boolean;
 }): Promise<TriggerRunRegion> {
   let reportedFailure = false;
   const unavailable = (
@@ -143,8 +150,19 @@ export async function resolveCloudWorkspaceRegion({
       reconcileWorkspaceCreation(userId, creating, signal),
     );
   }
-  if (workspace && workspace.phase !== "e2b")
-    throw unavailable("workspace_blocked");
+  if (workspace && workspace.phase !== "e2b") {
+    const denial = unavailable("workspace_blocked");
+    if (
+      explainSupportRequired &&
+      workspace.phase === "recovery" &&
+      workspace.step === "support_required"
+    )
+      throw new ChatSDKError(
+        "bad_request:sandbox",
+        "Agent can’t start while Cloud workspace recovery is on hold. Retrying will not help. Contact Support to continue.",
+      );
+    throw denial;
+  }
   const failed = await observeOperation("recovery_evidence_read", () =>
     readFailures(userId),
   );

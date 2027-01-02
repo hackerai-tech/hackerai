@@ -894,6 +894,7 @@ export const createAgentTriggerPost = ({
               userId,
               preferredRegion: requestTriggerRegion,
               signal: req.signal,
+              explainSupportRequired: true,
             })
           : ownComputerRunRegion(userId, requestTriggerRegion);
 
