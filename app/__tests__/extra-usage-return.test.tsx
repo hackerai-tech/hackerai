@@ -15,6 +15,15 @@ jest.mock("next/font/google", () => ({
   Geist: () => ({ variable: "" }),
   Geist_Mono: () => ({ variable: "" }),
 }));
+const mockRouter = {
+  replace: jest.fn((href: string) =>
+    window.history.replaceState(null, "", href),
+  ),
+};
+jest.mock("next/navigation", () => ({
+  ...jest.requireActual("next/navigation"),
+  useRouter: () => mockRouter,
+}));
 jest.mock("next/headers", () => ({
   cookies: async () => ({ get: () => undefined }),
   headers: async () => new Headers(),
@@ -74,7 +83,7 @@ describe("returning from an extra usage checkout", () => {
     path: string,
     page: ReactNode = <main>Page</main>,
   ) => {
-    window.history.replaceState({ tree: "next" }, "", path);
+    window.history.replaceState(null, "", path);
     const layout = await RootLayout({ children: page });
     // The layout renders <html>, so it needs the document as its container.
     await act(async () => {
@@ -107,8 +116,11 @@ describe("returning from an extra usage checkout", () => {
       expect(window.location.pathname).toBe(pathname);
       expect(window.location.search).toBe(remainingSearch);
       expect(window.location.hash).toBe("#top");
-      // The Next.js router keeps its own state in the history entry.
-      expect(window.history.state).toEqual({ tree: "next" });
+      // The router would put back parameters removed without telling it.
+      expect(mockRouter.replace).toHaveBeenCalledWith(
+        `${pathname}${remainingSearch}#top`,
+        { scroll: false },
+      );
     },
   );
 

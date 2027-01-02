@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef } from "react";
+import { useRouter } from "next/navigation";
 import { toast } from "sonner";
 import { useAuth } from "@workos-inc/authkit-nextjs/components";
 
@@ -17,6 +18,7 @@ import { useAuth } from "@workos-inc/authkit-nextjs/components";
  * avoid forcing a Suspense boundary via next/navigation's useSearchParams.
  */
 export function ExtraUsagePurchaseToast() {
+  const router = useRouter();
   const { user } = useAuth();
   const signedIn = Boolean(user);
   const firedRef = useRef(false);
@@ -66,14 +68,10 @@ export function ExtraUsagePurchaseToast() {
     url.searchParams.delete("team-extra-usage-purchased");
     url.searchParams.delete("team-extra-usage-pending");
     url.searchParams.delete("amount");
-    // Preserve Next.js App Router's internal history state (routing tree,
-    // scroll restoration) — passing {} would clobber it.
-    window.history.replaceState(
-      window.history.state,
-      "",
-      url.pathname + url.search + url.hash,
-    );
-  }, [signedIn]);
+    // Go through the router: it keeps its own copy of the URL and would put
+    // the params back on its next update, such as a session refresh.
+    router.replace(url.pathname + url.search + url.hash, { scroll: false });
+  }, [signedIn, router]);
 
   return null;
 }
