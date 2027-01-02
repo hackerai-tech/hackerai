@@ -2922,9 +2922,10 @@ export default defineSchema({
     auto_review_conversation_context: v.optional(
       agentAutoReviewConversationContextValidator,
     ),
-    // Set when the backend that created this row also records what the user
-    // tells the run later (`recordRunUserWords`).
-    user_words_recorded: v.optional(v.boolean()),
+    // Length of the part of the text above that was written before this run.
+    // The rest is also in `agent_steers`, where a review reads it live. Absent
+    // when an older backend created the row and may have missed some of it.
+    auto_review_history_chars: v.optional(v.number()),
     selected_model: v.optional(v.string()),
     selected_model_override: v.optional(v.string()),
     // Optional only for rows queued before billing classification was stored.

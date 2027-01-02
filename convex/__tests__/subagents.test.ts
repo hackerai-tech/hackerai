@@ -204,6 +204,7 @@ const args = {
     omittedUserMessageCount: 1,
     truncatedUserMessageCount: 1,
   },
+  autoReviewHistoryChars: 17,
   autoReviewConversationContext: {
     text: "Test the target",
     complete: true,
@@ -542,11 +543,7 @@ describe("subagent reservation", () => {
     });
     expect(insert).toHaveBeenCalledWith(
       "subagent_runs",
-      expect.objectContaining({
-        cost_limit_dollars: expect.any(Number),
-        // Without it, every approval review of the child asks the user.
-        user_words_recorded: true,
-      }),
+      expect.objectContaining({ cost_limit_dollars: expect.any(Number) }),
     );
     expect(insert.mock.calls[0]?.[1].cost_limit_dollars).toBeCloseTo(0.6);
   });
@@ -675,6 +672,7 @@ describe("subagent reservation", () => {
           omittedUserMessageCount: 1,
           truncatedUserMessageCount: 1,
         },
+        auto_review_history_chars: 17,
         auto_review_conversation_context: {
           text: "Test the target",
           complete: true,

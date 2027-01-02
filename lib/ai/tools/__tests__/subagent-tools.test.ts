@@ -194,6 +194,11 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     mockConvexMutation
       .mockRejectedValueOnce(
         new Error(
+          "ArgumentValidationError: Object contains extra field `autoReviewHistoryChars`.",
+        ),
+      )
+      .mockRejectedValueOnce(
+        new Error(
           "ArgumentValidationError: Object contains extra field `selectedModelOverride`.",
         ),
       )
@@ -219,6 +224,7 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       parentSelectedModel: "hackerai-fast",
       billingPolicy: "included_or_extra",
       triggerRegion: "us-east-1",
+      autoReviewHistoryChars: 26,
     });
 
     const result = await delegateTool.execute!(
@@ -238,14 +244,18 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
     );
 
     expect(result).toMatchObject({ success: true });
-    expect(mockConvexMutation).toHaveBeenCalledTimes(2);
+    expect(mockConvexMutation).toHaveBeenCalledTimes(3);
     expect(mockConvexMutation.mock.calls[0]?.[1]).toEqual(
       expect.objectContaining({
         selectedModel: DEEPSEEK_FLASH_LATEST_MODEL_KEY,
         selectedModelOverride: "hackerai-fast",
+        autoReviewHistoryChars: 26,
       }),
     );
     expect(mockConvexMutation.mock.calls[1]?.[1]).not.toHaveProperty(
+      "autoReviewHistoryChars",
+    );
+    expect(mockConvexMutation.mock.calls[2]?.[1]).not.toHaveProperty(
       "selectedModelOverride",
     );
     expect(mockTasksTrigger).toHaveBeenCalledWith(

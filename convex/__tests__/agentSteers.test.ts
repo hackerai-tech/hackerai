@@ -1275,13 +1275,13 @@ describe("editing unread steers and queued messages", () => {
     }
     await expect(read()).resolves.toEqual({
       words: [
-        { text: "Skip /admin.", createdAt: 1_000 },
-        { text: "No, not that host.", createdAt: 2_000 },
-        { text: "Only look at /api.", createdAt: 3_000 },
-        { text: "Never mind.", createdAt: 3_000, withdrawn: true },
-        { text: "Yes, go on.", createdAt: 4_000 },
+        { text: "Skip /admin." },
+        { text: "No, not that host." },
+        { text: "Only look at /api." },
+        { text: "Never mind.", withdrawn: true },
+        { text: "Yes, go on." },
         // The edit is newer than the reply, so it comes last.
-        { text: "Skip /new.", createdAt: 3_000, editedAt: 5_000 },
+        { text: "Skip /new." },
       ],
       complete: true,
     });
@@ -1290,6 +1290,12 @@ describe("editing unread steers and queued messages", () => {
       expect.objectContaining({ id: "unread" }),
       expect.objectContaining({ id: "edited" }),
     ]);
+
+    // A reply that may not have reached the run yet cannot authorize anything.
+    f.rows.chats[0].active_agent_user_wait = { status: "submitting" };
+    await expect(read()).resolves.toMatchObject({ complete: false });
+    f.rows.chats[0].active_agent_user_wait = { status: "waiting" };
+    await expect(read()).resolves.toMatchObject({ complete: true });
 
     await expect(read({ userId: "someone-else" })).resolves.toEqual({
       words: [],

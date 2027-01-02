@@ -23,13 +23,8 @@ export const readOpenRunSteers = async (run: {
   ).steers;
 
 export type RunUserWords = {
-  words: Array<{
-    text: string;
-    createdAt: number;
-    editedAt?: number;
-    /** The user took it back before the run read it. */
-    withdrawn?: boolean;
-  }>;
+  /** `withdrawn`: the user took it back before the run read it. */
+  words: Array<{ text: string; withdrawn?: boolean }>;
   complete: boolean;
 };
 

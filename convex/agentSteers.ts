@@ -415,7 +415,7 @@ export const peekPendingForBackend = query({
  * takeover notes. Words the user took back are marked, because a helper may
  * have been created with them. Like the reads above, it reads the chat only
  * when there is something to return. Not `complete` when some of it is
- * missing or still being edited.
+ * missing, still being edited or not yet delivered.
  */
 export const listRunUserWordsForBackend = query({
   args: {
@@ -426,12 +426,7 @@ export const listRunUserWordsForBackend = query({
   },
   returns: v.object({
     words: v.array(
-      v.object({
-        text: v.string(),
-        createdAt: v.number(),
-        editedAt: v.optional(v.number()),
-        withdrawn: v.optional(v.boolean()),
-      }),
+      v.object({ text: v.string(), withdrawn: v.optional(v.boolean()) }),
     ),
     complete: v.boolean(),
   }),
@@ -454,12 +449,12 @@ export const listRunUserWordsForBackend = query({
     return {
       words: words.map((row) => ({
         text: row.text,
-        createdAt: row.created_at,
-        ...(row.edited_at !== undefined && { editedAt: row.edited_at }),
         ...(row.withdrawn_at !== undefined && { withdrawn: true }),
       })),
       complete:
         rows.length <= AGENT_STEER_SCAN_LIMIT &&
+        // Recorded with its claim, but sending it to the run can still fail.
+        chat.active_agent_user_wait?.status !== "submitting" &&
         words.every(
           (row) =>
             row.withdrawn_at !== undefined ||

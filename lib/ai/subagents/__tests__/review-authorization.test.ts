@@ -12,48 +12,39 @@ jest.mock("@/lib/db/convex-client", () => ({
   }),
 }));
 
-const CREATED_AT = 100_000;
 const scope = "Test app.example.test only.";
 const earlier = "Staging is in scope.";
-const row = {
+const joined = (...texts: string[]) => texts.join(USER_INSTRUCTION_SEPARATOR);
+/** A child created after the user had told the run `followUps`. */
+const child = (...followUps: string[]) => ({
   user_id: "user-1",
   chat_id: "chat-1",
   parent_trigger_run_id: "run-parent",
-  created_at: CREATED_AT,
   auto_review_authorization_context: extractAgentAutoReviewAuthorizationContext(
     [],
-    { followUps: [scope, earlier] },
+    { followUps: [scope, ...followUps] },
   ),
-  user_words_recorded: true,
-};
-const joined = (...texts: string[]) => texts.join(USER_INSTRUCTION_SEPARATOR);
-const word = (
-  text: string,
-  sinceCreated: number,
-  more: { editedAt?: number; withdrawn?: boolean } = {},
-) => ({ text, createdAt: CREATED_AT + sinceCreated, ...more });
-const told = (words: Array<ReturnType<typeof word>>, complete = true) =>
-  mockQuery.mockResolvedValue({ words, complete });
+  auto_review_history_chars: scope.length,
+});
+const told = (
+  words: Array<string | { text: string; withdrawn: true }>,
+  complete = true,
+) =>
+  mockQuery.mockResolvedValue({
+    words: words.map((word) =>
+      typeof word === "string" ? { text: word } : word,
+    ),
+    complete,
+  });
+const read = readSubagentAuthorizationContext;
 
 beforeEach(() => mockQuery.mockReset());
 
 it("adds what the user told the run since the child was created", async () => {
-  told([
-    word(earlier, -60_000),
-    // Sent during the save, so the child was created without it.
-    word("Skip /admin.", -20),
-    // Repeats the first message, but is the user's latest word.
-    word(scope, 10),
-    word("No, leave /billing alone.", 500),
-  ]);
-  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    text: joined(
-      scope,
-      earlier,
-      "Skip /admin.",
-      scope,
-      "No, leave /billing alone.",
-    ),
+  // The last one repeats the first message, but is the user's latest word.
+  told([earlier, "No, leave /billing alone.", scope]);
+  await expect(read(child(earlier))).resolves.toMatchObject({
+    text: joined(scope, earlier, "No, leave /billing alone.", scope),
     complete: true,
   });
   expect(mockQuery.mock.calls[0][1]).toMatchObject({
@@ -64,60 +55,48 @@ it("adds what the user told the run since the child was created", async () => {
 });
 
 it("keeps the saved words unchanged when the user said nothing new", async () => {
-  for (const words of [[], [word(earlier, -60_000)], [word(earlier, -5)]]) {
-    told(words);
-    await expect(readSubagentAuthorizationContext(row)).resolves.toEqual(
+  for (const followUps of [[], [earlier], [earlier, earlier]]) {
+    told(followUps);
+    const row = child(...followUps);
+    await expect(read(row)).resolves.toEqual(
       row.auto_review_authorization_context,
     );
   }
 });
 
-it("puts a word the save never had before the newer saved one", async () => {
+it("keeps the run's order for a word the child was created without", async () => {
   // For example a note the user left in another helper's browser.
-  told([word("Skip /admin.", -60_000), word(earlier, -30_000)]);
-  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
+  told(["Skip /admin.", earlier]);
+  await expect(read(child(earlier))).resolves.toMatchObject({
     text: joined(scope, "Skip /admin.", earlier),
     complete: true,
   });
 });
 
-it("drops a saved message the user took back", async () => {
-  told([word(earlier, -60_000, { withdrawn: true }), word("Skip /admin.", 10)]);
-  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    text: joined(scope, "Skip /admin."),
+it("drops a message the user took back, but not the same words from before the run", async () => {
+  told([
+    { text: earlier, withdrawn: true },
+    { text: scope, withdrawn: true },
+  ]);
+  await expect(read(child(earlier))).resolves.toMatchObject({
+    text: scope,
     complete: true,
   });
 });
 
-it("is incomplete when the user edited a message the child may have been created with", async () => {
-  told([
-    word("Staging is out of scope.", -60_000, { editedAt: CREATED_AT + 10 }),
-  ]);
-  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    complete: false,
-  });
-});
-
-it("is incomplete for a child from a backend that did not record the user's words", async () => {
-  // It can have accepted a reply that this read does not return.
-  told([]);
-  await expect(
-    readSubagentAuthorizationContext({
-      ...row,
-      user_words_recorded: undefined,
-    }),
-  ).resolves.toMatchObject({ complete: false });
-});
-
-it("is incomplete when a word could be older or newer than the last saved one", async () => {
-  // Either the saved first message, or a repeat of it that the save missed.
-  told([word(scope, -100)]);
-  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    complete: false,
-  });
-});
-
 it.each([
+  [
+    "a word it was created with is no longer listed",
+    // The user edited the message, or an older backend took the reply.
+    () => told(["Staging is out of scope."]),
+    child(earlier),
+  ],
+  [
+    "one of two equal words is not listed",
+    () => told([earlier]),
+    child(earlier, earlier),
+  ],
+  ["the backend cannot return all of them", () => told([], false), child()],
   [
     "the backend does not have this read yet",
     () =>
@@ -126,22 +105,22 @@ it.each([
           "Could not find public function for 'agentSteers:listRunUserWordsForBackend'.",
         ),
       ),
+    child(),
   ],
-  ["some of them are missing", () => told([], false)],
-])("is incomplete, so the user is asked, when %s", async (_case, arrange) => {
-  arrange();
-  await expect(readSubagentAuthorizationContext(row)).resolves.toMatchObject({
-    text: joined(scope, earlier),
-    complete: false,
-  });
-});
-
-it("stays incomplete when the child was saved without the user's words", async () => {
-  told([word("Go ahead.", 1)]);
-  await expect(
-    readSubagentAuthorizationContext({
-      ...row,
-      auto_review_authorization_context: undefined,
-    }),
-  ).resolves.toMatchObject({ complete: false });
-});
+  [
+    "an older backend created the child",
+    () => told([scope]),
+    { ...child(), auto_review_history_chars: undefined },
+  ],
+  [
+    "it was created without the user's words",
+    () => told(["Go ahead."]),
+    { ...child(), auto_review_authorization_context: undefined },
+  ],
+])(
+  "is incomplete, so the user is asked, when %s",
+  async (_case, arrange, row) => {
+    arrange();
+    await expect(read(row)).resolves.toMatchObject({ complete: false });
+  },
+);

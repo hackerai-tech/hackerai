@@ -3761,6 +3761,10 @@ export const agentLongTask = task({
                 approvalSessionId,
                 autoReviewAssignment,
                 readAutoReviewAuthorizationContext,
+                autoReviewHistoryChars:
+                  extractAgentAutoReviewAuthorizationContext(
+                    authorizationHistory.messages,
+                  ).text.length,
                 autoReviewConversationContext:
                   extractAgentAutoReviewConversationContext(
                     messagesForProcessing,

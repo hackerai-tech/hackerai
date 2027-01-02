@@ -106,6 +106,8 @@ export type SubagentToolsRuntimeConfig = {
   autoReviewAssignment?: AgentAutoReviewAssignment;
   /** Read as each child starts, so it includes what the user added mid-run. */
   readAutoReviewAuthorizationContext?: () => Promise<AgentAutoReviewAuthorizationContext>;
+  /** How much of that text was written before this run. */
+  autoReviewHistoryChars?: number;
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
 };
 
@@ -421,6 +423,7 @@ export const createDelegateTaskTool = (
         approvalSessionId: config.approvalSessionId,
         autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
         autoReviewAuthorizationContext,
+        autoReviewHistoryChars: config.autoReviewHistoryChars,
         autoReviewConversationContext: config.autoReviewConversationContext,
         capabilityBundles: parsed.capabilities,
         taskComplexity: parsed.complexity,
