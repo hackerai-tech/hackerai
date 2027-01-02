@@ -14,6 +14,7 @@ use crate::notifications::{is_chat_id, is_trusted_url, is_trusted_webview};
 const LABEL_PREFIX: &str = "task-";
 const MAX_TASK_WINDOWS: usize = 6;
 const WINDOW_SIZE: (f64, f64) = (1100.0, 780.0);
+const TITLE_BAR: f64 = 32.0;
 const WINDOW_STEP: f64 = 28.0;
 const UNAVAILABLE: &str = "Task windows are unavailable for this page";
 
@@ -127,8 +128,7 @@ fn task_windows<R: Runtime>(app: &tauri::AppHandle<R>) -> Vec<tauri::WebviewWind
         .collect()
 }
 
-/// The middle of `area` (x, y, width, height), or the first place along the
-/// diagonal from there that is a step away from every open window.
+/// The middle of `area` (x, y, width, height), or the next clear place along the diagonal.
 fn free_position(area: [f64; 4], open: &[(f64, f64)]) -> Option<(f64, f64)> {
     let along = |start: f64, room: f64, step: u8| {
         start + (room.max(0.0) / 2.0 + f64::from(step) * WINDOW_STEP) % (room.max(0.0) + 1.0)
@@ -136,7 +136,7 @@ fn free_position(area: [f64; 4], open: &[(f64, f64)]) -> Option<(f64, f64)> {
     (0..64)
         .map(|step| {
             let x = along(area[0], area[2] - WINDOW_SIZE.0, step);
-            (x, along(area[1], area[3] - WINDOW_SIZE.1, step))
+            (x, along(area[1], area[3] - WINDOW_SIZE.1 - TITLE_BAR, step))
         })
         .find(|(x, y)| {
             open.iter()
@@ -149,11 +149,12 @@ fn next_position<R: Runtime>(app: &tauri::AppHandle<R>) -> Option<(f64, f64)> {
     let scale = monitor.scale_factor();
     let at = monitor.work_area().position.to_logical::<f64>(scale);
     let size = monitor.work_area().size.to_logical::<f64>(scale);
-    let open: Vec<_> = task_windows(app)
-        .iter()
-        .filter_map(|window| window.outer_position().ok())
-        .map(|at| at.to_logical::<f64>(scale).into())
-        .collect();
+    let mut open = Vec::new();
+    for window in task_windows(app) {
+        let scale = window.scale_factor().ok()?;
+        let at = window.outer_position().ok()?.to_logical::<f64>(scale);
+        open.push((at.x, at.y));
+    }
     free_position([at.x, at.y, size.width, size.height], &open)
 }
 
@@ -184,10 +185,9 @@ fn open<R: Runtime>(app: &tauri::AppHandle<R>, target: url::Url) -> Result<(), S
     let mut builder =
         tauri::WebviewWindowBuilder::new(app, label, tauri::WebviewUrl::External(target));
     // macOS centers every window without a position, exactly over the last one.
-    if cfg!(target_os = "macos") && !windows.is_empty() {
-        if let Some((x, y)) = next_position(app) {
-            builder = builder.position(x, y);
-        }
+    let covered = cfg!(target_os = "macos") && !windows.is_empty();
+    if let Some(Some((x, y))) = covered.then(|| next_position(app)) {
+        builder = builder.position(x, y);
     }
     builder
         .title("HackerAI")
@@ -316,7 +316,7 @@ mod tests {
             let mut open = Vec::new();
             for _ in 0..MAX_TASK_WINDOWS {
                 let (x, y) = free_position(area, &open).expect("a free place");
-                assert!(!open.contains(&(x, y)) && y >= area[1]);
+                assert!(!open.contains(&(x, y)) && (y == area[1] || y + 812.0 <= 1080.0));
                 assert!(x >= area[0] && x + WINDOW_SIZE.0 <= area[0] + area[2]);
                 open.push((x, y));
             }
