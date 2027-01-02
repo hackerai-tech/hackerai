@@ -252,6 +252,18 @@ const RECALL_STOPWORDS = new Set(
   ),
 );
 
+// Vowel signs and other marks belong to the word around them in Hindi, Bengali
+// or Tamil. Thai, Lao, Khmer and Burmese are written without spaces, so their
+// marks still separate pieces; joining them would make one word of a sentence.
+// Emoji marks and variation selectors only change how a character is drawn.
+const WORD_CHAR =
+  "(?:[\\p{L}\\p{N}]|(?![\\p{Me}\\p{VS}\\p{sc=Thai}\\p{sc=Lao}\\p{sc=Khmer}\\p{sc=Myanmar}])\\p{M})";
+const WORD = new RegExp(`[\\p{L}\\p{N}]${WORD_CHAR}*`, "gu");
+
+/** The lowercase words that note retrieval and scoring compare. */
+export const recallWords = (text: string): string[] =>
+  text.normalize("NFKC").toLowerCase().match(WORD) ?? [];
+
 /**
  * Whether a lowercase word counts toward keyword relevance. Retrieval may
  * search broader words (e.g. short labels); scoring and excerpt centering
@@ -308,7 +320,7 @@ export function buildRecallExcerpt(
   for (const term of terms) {
     if (!term) continue;
     const found = new RegExp(
-      `(?<![\\p{L}\\p{N}])${escapeRegExp(term)}(?![\\p{L}\\p{N}])`,
+      `(?<!${WORD_CHAR})${escapeRegExp(term)}(?!${WORD_CHAR})`,
       "iu",
     ).exec(content);
     if (found && (matchAt < 0 || found.index < matchAt)) {

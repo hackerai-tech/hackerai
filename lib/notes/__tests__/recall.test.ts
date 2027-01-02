@@ -425,6 +425,50 @@ describe("recall lookup", () => {
   });
 });
 
+describe("words with combining marks", () => {
+  // "Show the payment page report" in Hindi, Bengali and Tamil.
+  it.each([
+    ["Hindi", "भुगतान पेज की रिपोर्ट दिखाओ", "रिपोर्ट"],
+    ["Bengali", "পেমেন্ট পেজের রিপোর্ট দেখাও", "রিপোর্ট"],
+    ["Tamil", "கட்டண பக்கத்தின் அறிக்கையை காட்டு", "அறிக்கையை"],
+  ])("recalls a relevant %s note", (_language, taskText, word) => {
+    const note = (note_id: string, title: string) =>
+      candidate({ note_id, title, target: undefined, excerpt: "" });
+    const selected = recall.selectRecallCandidates(
+      [note("match", word), note("other", "invoice export")],
+      taskText,
+    );
+    expect(selected.map((entry) => entry.candidate.note_id)).toEqual(["match"]);
+    expect(recall.searchTextFor(taskText).split(" ")).toEqual(
+      taskText.split(" "),
+    );
+  });
+
+  it("keeps Thai pieces short, since Thai has no spaces between words", () => {
+    // "Test the login system" and a note titled "Shop login system".
+    const selected = recall.selectRecallCandidates(
+      [
+        candidate({
+          title: "ระบบล็อกอินของร้าน",
+          target: undefined,
+          excerpt: "",
+        }),
+      ],
+      "ทดสอบระบบล็อกอิน",
+    );
+    expect(selected).toHaveLength(1);
+  });
+
+  it("does not search for an emoji's invisible marks", () => {
+    expect(recall.searchTextFor("⚠️ check login")).toBe("check login");
+    expect(recall.searchTextFor("1\uFE0F\u20E3 check login")).toBe(
+      "1 check login",
+    );
+    // The same for a mark that only picks a form of a Chinese character.
+    expect(recall.searchTextFor("漢字漢\u{E0100}")).toBe("漢字漢");
+  });
+});
+
 describe("retrieval query", () => {
   it("keeps short words and stopwords that can form a label, within bounds", () => {
     expect(recall.searchTextFor("Retest the Q4 login, then q4 again")).toBe(

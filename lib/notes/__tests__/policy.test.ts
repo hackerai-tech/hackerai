@@ -112,6 +112,16 @@ describe("recall search helpers", () => {
     ).toEqual({ text: expect.not.stringContaining(" … "), truncated: true });
   });
 
+  it("centers an excerpt on a whole Hindi word, not the start of a longer one", () => {
+    const content = `${"filler ".repeat(300)}रिपोर्टें then रिपोर्ट here${" tail".repeat(300)}`;
+    const { text } = buildRecallExcerpt(content, ["रिपोर्ट"], 1_200);
+    expect(text).toContain("रिपोर्ट here");
+    const long = `${"filler ".repeat(300)}रिपोर्टें${" tail".repeat(300)}`;
+    expect(buildRecallExcerpt(long, ["रिपोर्ट"], 1_200).text).not.toContain(
+      "रिपोर्टें",
+    );
+  });
+
   it("changes the content revision on a same-length edit", () => {
     expect(noteContentRevision("abcdefgh")).toBe(
       noteContentRevision("abcdefgh"),
