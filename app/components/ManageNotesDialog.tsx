@@ -139,7 +139,7 @@ const ManageNotesDialogContent = ({
                 <tbody>
                   {allNotes.map((note) => (
                     <tr key={note.note_id}>
-                      <td className="align-top px-3 text-left border-b-[0.5px] border-border/50">
+                      <td className="align-top px-3 text-left border-b-[0.5px] border-border/50 [overflow-wrap:anywhere]">
                         <div className="flex min-h-[40px] items-start">
                           <div className="py-2">
                             <div className="font-medium text-foreground">
