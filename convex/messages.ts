@@ -12,6 +12,7 @@ import {
   getAbliterationHistoryEntry,
   stripClientAbliterationRouting,
 } from "../lib/experiments/abliteration-history";
+import { internal } from "./_generated/api";
 import { query, mutation } from "./lib/serviceFunctions";
 import type { MutationCtx, QueryCtx } from "./lib/serviceFunctions";
 import {
@@ -54,6 +55,13 @@ import { stripProviderMetadataFromParts } from "../lib/chat/provider-metadata-sa
 import { isUserDeletionFenced } from "./lib/userDeletionFence";
 import { invalidateModelHistory } from "./lib/modelHistoryHelpers";
 import { scheduleUntrackedFileObjectDeletion } from "./lib/fileDeletion";
+import {
+  createLegacyFileRefScanBudget,
+  filterUnreferencedMessageFileIds,
+  recordMessageFileRefs,
+  reparentBranchedChildrenOnDelete,
+  type LegacyFileRefScanBudget,
+} from "./lib/messageFileReferences";
 import { preserveBeforeOverwrite } from "./lib/evidenceHolds";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import {
@@ -61,6 +69,7 @@ import {
   MAX_MESSAGE_SEARCH_QUERY_LENGTH,
   MIN_MESSAGE_SEARCH_QUERY_LENGTH,
 } from "../lib/utils/message-search";
+import { includesIgnoringCase } from "../lib/utils/text-match";
 
 /**
  * Extract text content from message parts for search and display
@@ -508,17 +517,22 @@ const tryFallbackSummary = async (
     const cutoffMsg = cutoffMessages[i];
     const retainedTailStartId =
       previousSummaries[i].retained_tail?.start_message_id;
-    const retainedTailStartExists =
+    const retainedTailStartMsg =
       !retainedTailStartId ||
-      retainedTailStartId === previousSummaries[i].summary_up_to_message_id ||
-      !!(await ctx.db
-        .query("messages")
-        .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
-        .first());
+      retainedTailStartId === previousSummaries[i].summary_up_to_message_id
+        ? cutoffMsg
+        : await ctx.db
+            .query("messages")
+            .withIndex("by_message_id", (q) => q.eq("id", retainedTailStartId))
+            .first();
+    const retainedTailPredatesDeletion =
+      !retainedTailStartId ||
+      (retainedTailStartMsg !== null &&
+        retainedTailStartMsg._creationTime < earliestDeletedTime);
 
     if (
       cutoffMsg &&
-      retainedTailStartExists &&
+      retainedTailPredatesDeletion &&
       cutoffMsg._creationTime < earliestDeletedTime
     ) {
       await ctx.db.patch(summaryId, {
@@ -624,11 +638,20 @@ const checkAndInvalidateSummary = async (
       return;
     }
 
+    const preservedBlockStart = summary.summary_text.indexOf(
+      "<preserved_user_message>",
+    );
+    const preservedBlock =
+      preservedBlockStart >= 0
+        ? summary.summary_text.slice(preservedBlockStart)
+        : "";
     const shouldInvalidate = deletedMessages.some(
       (msg) =>
         msg.creationTime <= cutoffMessage._creationTime ||
         (retainedTailStartMessageId != null &&
-          msg.id === retainedTailStartMessageId),
+          msg.id === retainedTailStartMessageId) ||
+        (preservedBlock.length > 0 &&
+          preservedBlock.includes(`"messageId":${JSON.stringify(msg.id)}`)),
     );
 
     if (shouldInvalidate) {
@@ -967,9 +990,17 @@ export const saveMessage = mutation({
             for (const file of files) {
               if (!file.is_attached) {
                 failureStage = "patch_existing_message_file_attachment";
-                await ctx.db.patch(file._id, { is_attached: true });
+                await ctx.db.patch(file._id, {
+                  is_attached: true,
+                });
               }
             }
+            await recordMessageFileRefs(ctx, {
+              userId: args.userId,
+              chatId: args.chatId,
+              messageId: args.id,
+              fileIds: newFileIds,
+            });
           }
         }
 
@@ -1246,8 +1277,18 @@ export const saveMessage = mutation({
       for (const file of newMessageFiles) {
         if (!file.is_attached) {
           failureStage = "patch_new_message_file_attachment";
-          await ctx.db.patch(file._id, { is_attached: true });
+          await ctx.db.patch(file._id, {
+            is_attached: true,
+          });
         }
+      }
+      if (fileIdsForSave && fileIdsForSave.length > 0) {
+        await recordMessageFileRefs(ctx, {
+          userId: args.userId,
+          chatId: args.chatId,
+          messageId: args.id,
+          fileIds: fileIdsForSave,
+        });
       }
 
       return null;
@@ -1826,16 +1867,24 @@ async function readTrailingResponseChain(
 }
 
 /**
- * Delete files a message no longer uses. A copied message only references the
- * original task's files, so those stay.
+ * Delete files a message no longer uses once no other surviving message in the
+ * same branch family still references them.
  */
 async function deleteMessageFiles(
   ctx: MutationCtx,
   message: Doc<"messages">,
   fileIds: Id<"files">[] = message.file_ids ?? [],
+  scanBudget?: LegacyFileRefScanBudget,
+  options?: { deletingMessage?: boolean; reparentIncomplete?: boolean },
 ): Promise<void> {
-  if (message.source_message_id) return;
-  for (const fileId of fileIds) {
+  const unreferencedFileIds = await filterUnreferencedMessageFileIds(
+    ctx,
+    message,
+    fileIds,
+    scanBudget,
+    options,
+  );
+  for (const fileId of unreferencedFileIds) {
     try {
       const file = await ctx.db.get(fileId);
       if (file) {
@@ -1847,6 +1896,28 @@ async function deleteMessageFiles(
       console.error(`Failed to delete file ${fileId}:`, error);
     }
   }
+}
+
+async function reparentBeforeInlineMessageDelete(
+  ctx: MutationCtx,
+  msg: Doc<"messages">,
+  scanBudget: LegacyFileRefScanBudget,
+): Promise<boolean> {
+  if (!msg.source_message_id) return false;
+  const reparent = await reparentBranchedChildrenOnDelete(ctx, msg, scanBudget);
+  if (reparent.hasMore) {
+    await ctx.scheduler.runAfter(
+      0,
+      internal.chats.reparentDetachedBranchChildrenBatch,
+      {
+        userId: msg.user_id,
+        oldParentMessageId: msg.id,
+        newParentMessageId: msg.source_message_id,
+      },
+    );
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -1877,11 +1948,19 @@ async function deleteTrailingResponseChain(
   }
 
   // Delete files and messages
+  const scanBudget = createLegacyFileRefScanBudget();
   for (const msg of messagesToDelete) {
+    const reparentIncomplete = await reparentBeforeInlineMessageDelete(
+      ctx,
+      msg,
+      scanBudget,
+    );
     await deleteMessageFiles(
       ctx,
       msg,
       msg.file_ids?.filter((fileId) => !protectedFileIds.has(fileId)),
+      scanBudget,
+      reparentIncomplete ? { reparentIncomplete: true } : undefined,
     );
     if (msg.feedback_id) {
       try {
@@ -1994,7 +2073,7 @@ async function assertRegenerateChainAccess(
   ctx: QueryCtx | MutationCtx,
   chatId: string,
   userId: string,
-): Promise<void> {
+) {
   const chat = await loadOwnedChat(ctx, chatId, userId);
   if (
     chat.deletion_started_at !== undefined ||
@@ -2006,6 +2085,7 @@ async function assertRegenerateChainAccess(
     });
   }
   await assertUserCanAccessChatHistory(ctx, userId);
+  return chat;
 }
 
 /**
@@ -2971,6 +3051,12 @@ export const searchMessages = query({
         });
       }
 
+      // Someone who types a task's name wants that task before messages that
+      // only mention it, so a title holding the whole query ranks first.
+      const TITLE_HAS_QUERY_SCORE = 4;
+      const titleHasQuery = (title: string) =>
+        includesIgnoringCase(title.replace(/\s+/g, " "), searchQuery);
+
       // Add chat title results (only if not already added via message).
       // We skip the "recent message preview" lookup to avoid an N+1 per
       // title-only match — clients render the chat title itself in that row.
@@ -2984,7 +3070,9 @@ export const searchMessages = query({
           );
           if (existingResult) {
             existingResult.match_type = "both";
-            existingResult.relevance_score = 3; // Both matches get highest score
+            existingResult.relevance_score = titleHasQuery(chat.title)
+              ? TITLE_HAS_QUERY_SCORE
+              : 3; // Both matches rank above a message match alone
             existingResult.updated_at = chat.update_time; // Use chat's update time
           }
         } else {
@@ -2996,7 +3084,10 @@ export const searchMessages = query({
             updated_at: chat.update_time,
             chat_title: chat.title,
             match_type: "title",
-            relevance_score: 1, // Title-only matches get lower score
+            // A title sharing only some of the words ranks last
+            relevance_score: titleHasQuery(chat.title)
+              ? TITLE_HAS_QUERY_SCORE
+              : 1,
           });
         }
       }
@@ -3176,7 +3267,7 @@ export const branchChat = mutation({
           parts: msg.parts,
           content: msg.content,
           file_ids: msg.file_ids,
-          source_message_id: msg.id,
+          source_message_id: msg.source_message_id ?? msg.id,
           is_hidden: msg.is_hidden,
           is_browser_handoff: msg.is_browser_handoff,
           update_time: Date.now(),
@@ -3189,6 +3280,14 @@ export const branchChat = mutation({
           trigger_run_id: msg.trigger_run_id,
           usage: msg.usage,
         });
+        if (msg.file_ids?.length) {
+          await recordMessageFileRefs(ctx, {
+            userId: user.subject,
+            chatId: newChatId,
+            messageId: newMessageId,
+            fileIds: msg.file_ids,
+          });
+        }
       }
 
       // Copy summary from original chat if it covers the copied messages
@@ -3206,6 +3305,191 @@ export const branchChat = mutation({
       console.error("Failed to branch chat:", error);
       throw error;
     }
+  },
+});
+
+/** Update the question and discard only its checked response in one transaction. */
+async function replaceEditedQuestion(
+  ctx: MutationCtx,
+  ownedChat: Doc<"chats">,
+  message: Doc<"messages">,
+  messages: Doc<"messages">[],
+  args: { newContent: string; fileIds?: string[]; todos?: RegenerateTodos },
+) {
+  // Determine which files to keep
+  const currentFileIds = message.file_ids || [];
+  let newFileIds: Id<"files">[] | undefined = undefined;
+  let filesToDelete: Id<"files">[] = [];
+
+  if (args.fileIds !== undefined) {
+    // Keep only the specified files
+    const keepSet = new Set(args.fileIds);
+    newFileIds = currentFileIds.filter((id) => keepSet.has(id as string));
+    filesToDelete = currentFileIds.filter((id) => !keepSet.has(id as string));
+  } else {
+    // Remove all files (existing behavior)
+    filesToDelete = currentFileIds;
+  }
+
+  const scanBudget = createLegacyFileRefScanBudget();
+  await deleteMessageFiles(ctx, message, filesToDelete, scanBudget, {
+    deletingMessage: false,
+  });
+
+  // Build new parts: text + remaining file parts
+  const newParts: any[] = [];
+  if (args.newContent.trim()) {
+    newParts.push({ type: "text", text: args.newContent });
+  }
+
+  // Keep file parts for remaining files
+  if (newFileIds && newFileIds.length > 0) {
+    const existingFileParts = message.parts.filter(
+      (part: any) =>
+        part.type === "file" &&
+        part.fileId &&
+        newFileIds!.some((id) => id === part.fileId),
+    );
+    newParts.push(...existingFileParts);
+  }
+
+  await invalidateModelHistory(ctx, message.chat_id);
+  await preserveBeforeOverwrite(
+    ctx.db,
+    "messages",
+    message,
+    "messages:regenerateWithNewContent",
+  );
+  await ctx.db.patch(message._id, {
+    parts:
+      newParts.length > 0
+        ? newParts
+        : [{ type: "text", text: args.newContent }],
+    content: args.newContent.trim() || undefined,
+    file_ids: newFileIds && newFileIds.length > 0 ? newFileIds : undefined,
+    user_stopped: undefined,
+    update_time: Date.now(),
+  });
+
+  // Check summary invalidation before deleting messages
+  await checkAndInvalidateSummary(ctx, message.chat_id, [
+    { id: message.id, creationTime: message._creationTime },
+    ...messages.map((m) => ({ id: m.id, creationTime: m._creationTime })),
+  ]);
+
+  for (const msg of messages) {
+    const reparentIncomplete = await reparentBeforeInlineMessageDelete(
+      ctx,
+      msg,
+      scanBudget,
+    );
+    await deleteMessageFiles(
+      ctx,
+      msg,
+      msg.file_ids ?? [],
+      scanBudget,
+      reparentIncomplete ? { reparentIncomplete: true } : undefined,
+    );
+
+    if (msg.feedback_id) {
+      try {
+        await ctx.db.delete(msg.feedback_id);
+      } catch (error) {
+        console.error(`Failed to delete feedback ${msg.feedback_id}:`, error);
+      }
+    }
+
+    await deleteLoadedDocument(ctx.db, "messages", msg);
+  }
+
+  // Keep the persisted todo snapshot consistent with the messages removed
+  // above. In particular, stopping an Agent run persists its todos before
+  // an edit discards that response; without this write, the reactive chat
+  // query can restore those stale todos in the UI.
+  if (args.todos !== undefined) {
+    await ctx.db.patch(ownedChat._id, {
+      todos: args.todos,
+      update_time: Date.now(),
+    });
+  }
+}
+
+/**
+ * Every saved reply is one the user asked to replace. A listed reply may be
+ * missing: an answer stopped by the edit itself is discarded, never saved.
+ */
+const holdsOnlyListedReplies = (
+  chain: Doc<"messages">[],
+  listed: Set<string>,
+  userId: string,
+): boolean =>
+  chain.every(
+    (msg) =>
+      (msg.user_id === undefined || msg.user_id === userId) &&
+      (msg.role !== "assistant" || listed.has(msg.id)),
+  );
+
+/** The Ask handler has admitted this edit. Recheck the owner and the saved
+ * turn here so a delayed request cannot erase an answer the user has not seen. */
+export const editFreeAskForBackend = mutation({
+  args: {
+    serviceKey: v.string(),
+    chatId: v.string(),
+    userId: v.string(),
+    requestStartedAt: v.number(),
+    messageId: v.string(),
+    newContent: v.string(),
+    fileIds: v.array(v.string()),
+    expectedAssistantIds: v.array(v.string()),
+    todos: regenerateTodosValidator,
+  },
+  returns: v.boolean(),
+  handler: async (ctx, args) => {
+    validateServiceKey(args.serviceKey);
+    const ownedChat = await assertRegenerateChainAccess(
+      ctx,
+      args.chatId,
+      args.userId,
+    );
+    // The subscriber may still be reading the Stop. Check in the same
+    // transaction as the replacement so a concurrent Stop wins on retry.
+    if (
+      ownedChat.canceled_at !== undefined &&
+      ownedChat.canceled_at >= args.requestStartedAt
+    )
+      return false;
+    const expected = args.expectedAssistantIds.length
+      ? expectedRegenerateIds(args.expectedAssistantIds)
+      : new Set<string>();
+    const chain: Doc<"messages">[] = [];
+    for await (const msg of ctx.db
+      .query("messages")
+      .withIndex("by_chat_id", (q) => q.eq("chat_id", args.chatId))
+      .order("desc")) {
+      if (msg.role === "user" && !msg.is_hidden) {
+        if (
+          msg.id !== args.messageId ||
+          msg.goal?.sent ||
+          (msg.user_id && msg.user_id !== args.userId) ||
+          !holdsOnlyListedReplies(chain, expected, args.userId) ||
+          !args.fileIds.every((id) =>
+            msg.file_ids?.some((fileId) => fileId === id),
+          )
+        )
+          break;
+        await replaceEditedQuestion(ctx, ownedChat, msg, chain.reverse(), args);
+        return true;
+      }
+      if (
+        chain.length >= MAX_REGENERATE_TAIL_RECORDS ||
+        (msg.role !== "assistant" && msg.role !== "user")
+      )
+        break;
+      chain.push(msg);
+    }
+    throw regenerateChainMismatch(
+      "This conversation changed before the edit was saved",
+    );
   },
 });
 
@@ -3366,94 +3650,7 @@ export const regenerateWithNewContent = mutation({
         throw new ConvexError("This message was not sent as a goal.");
       }
 
-      // Determine which files to keep
-      const currentFileIds = message.file_ids || [];
-      let newFileIds: Id<"files">[] | undefined = undefined;
-      let filesToDelete: Id<"files">[] = [];
-
-      if (args.fileIds !== undefined) {
-        // Keep only the specified files
-        const keepSet = new Set(args.fileIds);
-        newFileIds = currentFileIds.filter((id) => keepSet.has(id as string));
-        filesToDelete = currentFileIds.filter(
-          (id) => !keepSet.has(id as string),
-        );
-      } else {
-        // Remove all files (existing behavior)
-        filesToDelete = currentFileIds;
-      }
-
-      await deleteMessageFiles(ctx, message, filesToDelete);
-
-      // Build new parts: text + remaining file parts
-      const newParts: any[] = [];
-      if (args.newContent.trim()) {
-        newParts.push({ type: "text", text: args.newContent });
-      }
-
-      // Keep file parts for remaining files
-      if (newFileIds && newFileIds.length > 0) {
-        const existingFileParts = message.parts.filter(
-          (part: any) =>
-            part.type === "file" &&
-            part.fileId &&
-            newFileIds!.some((id) => id === part.fileId),
-        );
-        newParts.push(...existingFileParts);
-      }
-
-      await invalidateModelHistory(ctx, message.chat_id);
-      await preserveBeforeOverwrite(
-        ctx.db,
-        "messages",
-        message,
-        "messages:regenerateWithNewContent",
-      );
-      await ctx.db.patch(message._id, {
-        parts:
-          newParts.length > 0
-            ? newParts
-            : [{ type: "text", text: args.newContent }],
-        content: args.newContent.trim() || undefined,
-        file_ids: newFileIds && newFileIds.length > 0 ? newFileIds : undefined,
-        user_stopped: undefined,
-        update_time: Date.now(),
-      });
-
-      // Check summary invalidation before deleting messages
-      await checkAndInvalidateSummary(ctx, message.chat_id, [
-        { id: message.id, creationTime: message._creationTime },
-        ...messages.map((m) => ({ id: m.id, creationTime: m._creationTime })),
-      ]);
-
-      for (const msg of messages) {
-        await deleteMessageFiles(ctx, msg);
-
-        if (msg.feedback_id) {
-          try {
-            await ctx.db.delete(msg.feedback_id);
-          } catch (error) {
-            console.error(
-              `Failed to delete feedback ${msg.feedback_id}:`,
-              error,
-            );
-          }
-        }
-
-        await deleteLoadedDocument(ctx.db, "messages", msg);
-      }
-
-      // Keep the persisted todo snapshot consistent with the messages removed
-      // above. In particular, stopping an Agent run persists its todos before
-      // an edit discards that response; without this write, the reactive chat
-      // query can restore those stale todos in the UI.
-      if (args.todos !== undefined) {
-        await ctx.db.patch(ownedChat._id, {
-          todos: args.todos,
-          update_time: Date.now(),
-        });
-      }
-
+      await replaceEditedQuestion(ctx, ownedChat, message, messages, args);
       return editedGoalGeneration === undefined
         ? null
         : { goalGeneration: editedGoalGeneration };

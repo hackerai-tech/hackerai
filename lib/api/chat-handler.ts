@@ -26,13 +26,11 @@ import { ensureTeamSeat } from "@/lib/billing/team-seat-admission";
 import { formatToolStreamError } from "@/lib/chat/tool-stream-error";
 import { hasCompletedAssistantText } from "@/lib/analytics/free-activation";
 import {
-  enforceFreeAgentActivationAskAdmission,
-  evaluateFreeAgentActivation,
   isFinalAssistantSaveReceipt,
+  parseDeferredAskEdit,
   parseDeferredRegenerateAssistantIds,
-  persistThenRecordFreeAgentAskResponse,
-  type FreeAgentActivationEnrollment,
-} from "@/lib/activation/free-agent-activation.server";
+  persistAskResponse,
+} from "./ask-regeneration";
 import {
   appendProviderEmptyResponseFailure,
   getProviderOutputDiagnostics,
@@ -116,6 +114,7 @@ import {
   resolveAgentAbortSource,
   shutdownPostHog,
   type ChatLogger,
+  type DeferredAskEditRejection,
 } from "@/lib/api/chat-logger";
 import {
   createMidRunUsageSettler,
@@ -146,6 +145,7 @@ import { geolocation } from "@vercel/functions";
 import { AbliterationVisionError } from "@/lib/chat/abliteration-vision";
 import { NextRequest } from "next/server";
 import {
+  commitFreeAskEdit,
   commitFreeAskRegenerateChain,
   getMessagesByChatId,
   getNotes,
@@ -171,6 +171,10 @@ import {
   getAuxiliaryVisionRecoveryFailureDiagnostic,
 } from "@/lib/chat/auxiliary-vision";
 import { summarizeIncompleteToolParts } from "@/lib/chat/tool-abort-utils";
+import {
+  carryCheckpointToNextResponse,
+  persistLatestInRunCompactionAfterSave,
+} from "@/lib/chat/summarization/in-run-persistence";
 import {
   hasVisibleAssistantContent,
   shouldSkipAbortedMessageSave,
@@ -221,7 +225,10 @@ import {
   isProviderContentFilterFinishReason,
   isRetriableProviderStreamDisconnectError,
 } from "@/lib/utils/error-utils";
-import { getFailedOpenRouterProviderSlug } from "@/lib/api/provider-terminal-error";
+import {
+  getFailedOpenRouterProviderSlug,
+  getTerminalProviderStreamError,
+} from "@/lib/api/provider-terminal-error";
 import {
   getPaidRecoveryBillingRateCap,
   isPaidDeepSeekRecoveryModel,
@@ -294,6 +301,7 @@ export const createChatHandler = () => {
 
     // Wide event logger for structured logging
     let chatLogger: ChatLogger | undefined;
+    let editRejection: DeferredAskEditRejection | undefined;
     let outerChatId: string | undefined;
     let posthog: ReturnType<typeof PostHogClient> = null;
     let releaseFreeRunLock: (() => Promise<void>) | undefined;
@@ -347,6 +355,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate,
         limitRescue: rawLimitRescue,
         projectId: rawProjectId,
+        deferredAskEdit: rawEdit,
         deferredRegenerateAssistantIds: rawDeferredRegenerateAssistantIds,
       } = rawRequestBody as {
         messages: unknown;
@@ -361,6 +370,7 @@ export const createChatHandler = () => {
         useClientMessagesForRegenerate?: boolean;
         limitRescue?: unknown;
         projectId?: unknown;
+        deferredAskEdit?: unknown;
         deferredRegenerateAssistantIds?: unknown;
       };
       const mode = requireVercelChatMode(rawMode);
@@ -459,6 +469,20 @@ export const createChatHandler = () => {
       }
       usageRefundTracker.setUser(userId, subscription, organizationId);
       assertChatModeAccess({ mode, subscription });
+      const deferredAskEdit = parseDeferredAskEdit(rawEdit);
+      if (
+        deferredAskEdit &&
+        (subscription !== "free" ||
+          regenerate !== true ||
+          deferredRegenerateAssistantIds ||
+          requestMessages.length ||
+          useClientMessagesForRegenerate)
+      ) {
+        throw new ChatSDKError(
+          "bad_request:api",
+          "Invalid Free Ask edit request.",
+        );
+      }
       if (deferredRegenerateAssistantIds && subscription !== "free") {
         throw new ChatSDKError(
           "bad_request:api",
@@ -469,21 +493,12 @@ export const createChatHandler = () => {
           },
         );
       }
-      let freeAgentActivation: FreeAgentActivationEnrollment | undefined;
       if (subscription === "free") {
         const lock = await acquireFreeRunConcurrencyLock(
           freeUsageSubject,
           FREE_RUN_LOCK_TTL_SECONDS,
         );
         releaseFreeRunLock = lock.release;
-        // Under the run lock and before quota or provider work, so parallel
-        // tabs cannot pass the introduction limit. This route is Ask-only.
-        freeAgentActivation = await evaluateFreeAgentActivation({
-          request: req,
-          identity,
-          posthog: (posthog ??= PostHogClient()),
-        });
-        await enforceFreeAgentActivationAskAdmission(freeAgentActivation);
       }
       const userLocation = geolocation(req);
       const { triggerRegion: executionRegion } =
@@ -531,6 +546,7 @@ export const createChatHandler = () => {
           userId,
           subscription,
           newMessages: requestMessages,
+          deferredAskEdit,
           regenerate,
           mode,
           agentContextPolicy: getAgentContextPolicy({
@@ -542,6 +558,23 @@ export const createChatHandler = () => {
         }),
       ]);
       const { chat, isNewChat, fileTokens } = fetched;
+
+      if (deferredAskEdit) {
+        const question = fetched.truncatedMessages.at(-1);
+        if (!chat) editRejection = "chat_missing";
+        else if (!question) editRejection = "question_missing";
+        else if (question.role !== "user") editRejection = "unexpected_role";
+        else if (question.id !== deferredAskEdit.messageId)
+          editRejection = "question_id_mismatch";
+        else if (!question.parts.length) editRejection = "empty_parts";
+
+        if (editRejection) {
+          throw new ChatSDKError(
+            "bad_request:chat",
+            "This question changed. Reload and try again.",
+          );
+        }
+      }
 
       // Notes are injected right before streaming. Start the fetch now so it
       // overlaps the remaining preflight instead of adding a serial
@@ -622,7 +655,7 @@ export const createChatHandler = () => {
           : null;
       initialChatWritePromise?.catch(() => undefined);
 
-      if (subscription === "free") {
+      if (subscription === "free" && !deferredAskEdit) {
         await handleInitialChatAndUserMessage({
           chatId,
           userId,
@@ -781,16 +814,21 @@ export const createChatHandler = () => {
       let requestHasImages =
         countFileAttachments(fetched.truncatedMessages).imageCount > 0 ||
         uiMessagesContainImageViewResult(processedMessages);
-      const findingWorkflowToolsRelevant =
-        isAgentMode(mode) &&
-        shouldExposeFindingWorkflowTools(processedMessages);
-      const findingRetestAssignment = findingWorkflowToolsRelevant
-        ? isFindingRetestsEnabled(userId)
+      // Ask never receives retest or hunt tools.
+      const findingWorkflowToolsRelevant = isAgentMode(mode)
+        ? shouldExposeFindingWorkflowTools({
+            messages: processedMessages,
+            userId,
+            chatId,
+            isNewChat,
+          })
         : Promise.resolve(false);
-      // Ask never receives hunt tools.
-      const findingHuntAssignment = findingWorkflowToolsRelevant
-        ? isFindingHuntsEnabled(userId)
-        : Promise.resolve(false);
+      const findingRetestAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingRetestsEnabled(userId),
+      );
+      const findingHuntAssignment = findingWorkflowToolsRelevant.then(
+        (relevant) => relevant && isFindingHuntsEnabled(userId),
+      );
       // Ask never receives the bug bounty report tool.
       const findingBountyReportAssignment = isAgentMode(mode)
         ? isFindingBountyReportEnabled(userId)
@@ -901,8 +939,8 @@ export const createChatHandler = () => {
 
       chatLogger.getBuilder().setAssistantId(assistantMessageId);
 
-      // A potentially gated free Ask regeneration keeps the old answer saved
-      // through setup, generation, cancellation and persistence failures.
+      // Free Ask keeps the saved answer through setup, generation,
+      // cancellation and persistence failures.
       // Here, after every admission/preflight check, only verify (read-only)
       // that the owned trailing chain is exactly the one being replaced; the
       // old chain is deleted only after the replacement is durably saved.
@@ -938,6 +976,14 @@ export const createChatHandler = () => {
               })
         : undefined;
 
+      // A saved edit needs no initial message write. Delay the stream reset
+      // until admission checks pass, too.
+      if (deferredAskEdit)
+        await prepareForNewStream({
+          chatId,
+          preserveCancellationSince: requestStartedAt,
+        });
+
       // Start cancellation subscriber (Redis pub/sub with fallback to polling)
       let subscriberStopped = false;
       const cancellationSubscriber = await createCancellationSubscriber({
@@ -948,6 +994,29 @@ export const createChatHandler = () => {
           subscriberStopped = true;
         },
       });
+
+      // Apply edits only once the same request has passed quota, moderation
+      // and stream setup. A separate quota probe could race another request.
+      if (deferredAskEdit) {
+        try {
+          if (req.signal.aborted || userStopSignal.signal.aborted)
+            throw new ChatSDKError("bad_request:chat", "Edit canceled.");
+          if (todos !== undefined)
+            baseTodos = getBaseTodosForRequest(todos, { regenerate });
+          const committed = await commitFreeAskEdit({
+            requestStartedAt,
+            chatId,
+            userId,
+            edit: deferredAskEdit,
+            todos,
+          });
+          if (!committed)
+            throw new ChatSDKError("bad_request:chat", "Edit canceled.");
+        } catch (error) {
+          await cancellationSubscriber.stop();
+          throw error;
+        }
+      }
 
       const summarizationTracker = new SummarizationTracker();
       const visionSummaryRecovery = createVisionSummaryRecoveryController({
@@ -1367,6 +1436,14 @@ export const createChatHandler = () => {
             );
 
             state.sourceUiMessages = processedMessages;
+            if (fetched.preSummarizationDroppedMessages?.length) {
+              state.preSummarizationDroppedMessages =
+                subscription === "free"
+                  ? stripImageAttachments(
+                      fetched.preSummarizationDroppedMessages,
+                    )
+                  : fetched.preSummarizationDroppedMessages;
+            }
 
             // Mid-stream budget enforcement. Paid users use their subscription
             // bucket; free users use an internal monthly cost cap.
@@ -1400,6 +1477,7 @@ export const createChatHandler = () => {
                   subscription,
                   {
                     extraUsageConfig,
+                    monthlyUsageProgress: isAgentMode(mode),
                   },
                 )
               : null;
@@ -1591,9 +1669,6 @@ export const createChatHandler = () => {
                 await reportIncompleteAskUsageCost?.("settlement");
                 throw error;
               }
-              // The free run lock is released by each caller's finally, after
-              // the final assistant save and activation counting, so another
-              // tab cannot pass Ask admission before this response is counted.
             };
 
             const backgroundStreamWork = new Set<Promise<void>>();
@@ -2108,7 +2183,15 @@ export const createChatHandler = () => {
                                     mode,
                                     blockedProviderModel,
                                     fallbackModel,
-                                    { subscription },
+                                    {
+                                      subscription,
+                                      hasImageInputs:
+                                        requestHasImages ||
+                                        hasImageAttachmentForRecovery ||
+                                        uiMessagesContainImageViewResult(
+                                          messages,
+                                        ),
+                                    },
                                   )
                                 : fallbackModel;
                       const retryModelSlug =
@@ -2286,6 +2369,9 @@ export const createChatHandler = () => {
                         retryUsedFallbackModel =
                           retryUsesDifferentModel(selectedModel, retryModel) ||
                           providerContentBlocked;
+                        // The reset clears it. It belongs to this response if
+                        // it is saved below, else to the one that continues it.
+                        const preservedCheckpoint = state.latestInRunCompaction;
                         resetAgentStreamStateForRetry(state);
                         if (loopContinuation) {
                           state.finalMessages = [
@@ -2314,30 +2400,52 @@ export const createChatHandler = () => {
                             .map((file) => file.fileId);
                           for (const message of loopContinuation.messages) {
                             if (message.role !== "assistant") continue;
+                            const processed =
+                              summarizationTracker.processMessageForSave(
+                                message.id === loopRecoverySourceMessageId
+                                  ? markLoopRecoveryCheckpoint(
+                                      message,
+                                      retryMessageId,
+                                    )
+                                  : message,
+                              );
+                            let preservedParts:
+                              typeof processed.parts | undefined;
                             await observeFinish(
                               "save_message",
                               () =>
                                 saveMessage({
                                   chatId,
                                   userId,
-                                  message:
-                                    summarizationTracker.processMessageForSave(
-                                      message.id === loopRecoverySourceMessageId
-                                        ? markLoopRecoveryCheckpoint(
-                                            message,
-                                            retryMessageId,
-                                          )
-                                        : message,
-                                    ),
+                                  message: processed,
                                   extraFileIds: preservedFileIds,
                                   model: configuredModelId,
                                   mode,
                                   generationStartedAt: streamStartTime,
                                   generationTimeMs:
                                     fallbackStartTime - streamStartTime,
+                                  onPersistedParts: (parts) => {
+                                    preservedParts = parts;
+                                  },
                                 }),
                               "provider_retry",
                             );
+                            if (preservedCheckpoint && preservedParts) {
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processed.id,
+                                rawParts: processed.parts,
+                                savedParts: preservedParts,
+                                checkpoint: preservedCheckpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundStreamWork,
+                              });
+                            }
                           }
                         } else if (
                           emptyResponseContinuation ||
@@ -2374,6 +2482,11 @@ export const createChatHandler = () => {
                                 ],
                               },
                             ];
+                            state.latestInRunCompaction =
+                              carryCheckpointToNextResponse(
+                                preservedCheckpoint,
+                                { messageId: assistantMessageId, userId },
+                              );
                           }
                         } else if (shouldRetryWithVisionSummary) {
                           state.finalMessages = recoveredVisionMessages!;
@@ -2389,6 +2502,11 @@ export const createChatHandler = () => {
                             omitTrailingStepStartAssistantMessage(
                               imageRecovery.messages,
                             );
+                          state.latestInRunCompaction =
+                            carryCheckpointToNextResponse(preservedCheckpoint, {
+                              messageId: assistantMessageId,
+                              userId,
+                            });
                         } else {
                           // Ordinary failed-provider retries replace model usage;
                           // loop recovery and output-limit legs stay billed.
@@ -2465,6 +2583,17 @@ export const createChatHandler = () => {
                                   subscriberStopped = true;
                                 }
 
+                                const isPreemptiveAbort =
+                                  preemptiveTimeout?.isPreemptive() ?? false;
+                                const isUserInitiatedAbort = () =>
+                                  retryAborted &&
+                                  !isPreemptiveAbort &&
+                                  !state.stoppedDueToBudgetExhaustion &&
+                                  !state.stoppedDueToAgentRunSpendCap &&
+                                  !state.stoppedDueToElapsedTimeout;
+                                if (isUserInitiatedAbort())
+                                  state.streamFinishReason = undefined;
+
                                 const sandboxInfo =
                                   sandboxManager.getSandboxInfo();
                                 chatLogger!.setSandbox(sandboxInfo);
@@ -2504,24 +2633,14 @@ export const createChatHandler = () => {
                                   retryMessageId,
                                   "provider_retry",
                                 );
-                                const providerContentBlocked =
-                                  isProviderContentFilterFinishReason(
-                                    state.streamFinishReason,
-                                  );
-                                // A local browser safety read can fail during a
-                                // fallback leg; it is terminal, never success.
-                                // A failed prepareStep never sets an "error"
-                                // finish reason, so the error itself decides.
-                                const retryTerminalTrustedLocalReadError =
-                                  !retryAborted &&
-                                  isTrustedBrowserHandoffReadFailure(
-                                    state.providerError,
-                                  );
+                                // No other model follows a fallback, so any
+                                // provider failure left here is terminal.
+                                const retryTerminalError = retryAborted
+                                  ? undefined
+                                  : getTerminalProviderStreamError(state);
                                 const outcome = retryAborted
                                   ? "aborted"
-                                  : providerContentBlocked ||
-                                      retryTerminalTrustedLocalReadError ||
-                                      retryEmptyResponse
+                                  : retryTerminalError
                                     ? "error"
                                     : "success";
                                 captureAgentCompletionAnalytics({
@@ -2583,14 +2702,9 @@ export const createChatHandler = () => {
                                         getTodoManager().getRunMetrics(),
                                     }),
                                 });
-                                if (
-                                  providerContentBlocked ||
-                                  retryTerminalTrustedLocalReadError ||
-                                  retryEmptyResponse
-                                ) {
+                                if (retryTerminalError) {
                                   chatLogger!.emitUnexpectedError(
-                                    state.providerError ??
-                                      createProviderContentBlockedFinishReasonError(),
+                                    retryTerminalError,
                                   );
                                 } else {
                                   chatLogger!.emitSuccess({
@@ -2654,9 +2768,37 @@ export const createChatHandler = () => {
                                     (f) => f.fileId,
                                   );
 
+                                  const skipSave =
+                                    !isPreemptiveAbort &&
+                                    shouldSkipAbortedMessageSave({
+                                      isAborted: retryAborted,
+                                      shouldSkipSaveSignal:
+                                        cancellationSubscriber.shouldSkipSave(),
+                                      hasVisibleAssistantContent:
+                                        hasVisibleAssistantContent(
+                                          retryMessages,
+                                        ),
+                                      hasNewFiles: newFileIds.length > 0,
+                                      hasIncompleteToolCalls:
+                                        summarizeIncompleteToolParts(
+                                          retryMessages,
+                                        ).length > 0,
+                                      hasUsageToRecord: Boolean(
+                                        state.streamUsage,
+                                      ),
+                                    });
+                                  // On Stop, only patch an answer that is already saved.
+                                  const useUpdateOnly =
+                                    shouldUseUpdateOnlyForAbortedSave({
+                                      isAborted: retryAborted,
+                                      isUserInitiatedAbort:
+                                        isUserInitiatedAbort(),
+                                    })
+                                      ? true
+                                      : undefined;
+
                                   // Only save NEW assistant messages from retry (skip already-saved user messages)
-                                  await persistThenRecordFreeAgentAskResponse({
-                                    enrollment: freeAgentActivation,
+                                  await persistAskResponse({
                                     mode,
                                     succeeded:
                                       outcome === "success" &&
@@ -2672,13 +2814,17 @@ export const createChatHandler = () => {
                                       ),
                                     persist: async () => {
                                       let finalAssistantSaved = false;
-                                      for (const msg of retryMessages) {
+                                      for (const msg of skipSave
+                                        ? []
+                                        : retryMessages) {
                                         if (msg.role !== "assistant") continue;
 
                                         const processed =
                                           summarizationTracker.processMessageForSave(
                                             msg,
                                           );
+                                        let persistedRetryParts:
+                                          typeof processed.parts | undefined;
 
                                         const acknowledgement =
                                           await observeFinish(
@@ -2700,20 +2846,20 @@ export const createChatHandler = () => {
                                                 finishReason:
                                                   state.streamFinishReason,
                                                 userInitiatedAbort:
-                                                  retryAborted &&
-                                                  !(
-                                                    preemptiveTimeout?.isPreemptive() ??
-                                                    false
-                                                  ) &&
-                                                  !state.stoppedDueToBudgetExhaustion &&
-                                                  !state.stoppedDueToAgentRunSpendCap &&
-                                                  !state.stoppedDueToElapsedTimeout,
+                                                  isUserInitiatedAbort(),
+                                                updateOnly: useUpdateOnly,
                                                 abliterationRouting:
                                                   abliteratedTelemetry?.getRoutingMarker(
                                                     !retryAborted &&
                                                       state.streamFinishReason ===
                                                         "stop",
                                                   ),
+                                                onPersistedParts: useUpdateOnly
+                                                  ? undefined
+                                                  : (parts) => {
+                                                      persistedRetryParts =
+                                                        parts;
+                                                    },
                                               }),
                                             "provider_retry",
                                           );
@@ -2726,13 +2872,41 @@ export const createChatHandler = () => {
                                         ) {
                                           finalAssistantSaved = true;
                                         }
+                                        if (
+                                          persistedRetryParts &&
+                                          state.latestInRunCompaction
+                                        ) {
+                                          const checkpoint =
+                                            state.latestInRunCompaction;
+                                          state.latestInRunCompaction =
+                                            undefined;
+                                          await persistLatestInRunCompactionAfterSave(
+                                            {
+                                              chatId,
+                                              savedMessageId: processed.id,
+                                              rawParts: processed.parts,
+                                              savedParts: persistedRetryParts,
+                                              checkpoint,
+                                              maxTokens:
+                                                ctxMaxTokens ||
+                                                getMaxTokensForSubscription(
+                                                  subscription,
+                                                  { mode },
+                                                ),
+                                              registerBackgroundWork:
+                                                registerBackgroundStreamWork,
+                                            },
+                                          );
+                                          await drainBackgroundStreamWork();
+                                        }
                                       }
                                       return finalAssistantSaved;
                                     },
                                   });
 
                                   // Send file metadata via stream for resumable stream clients
-                                  sendFileMetadataToStream(accumulatedFiles);
+                                  if (!skipSave)
+                                    sendFileMetadataToStream(accumulatedFiles);
                                 }
 
                                 // Verify fallback produced valid content
@@ -3231,8 +3405,7 @@ export const createChatHandler = () => {
 
                       // Save messages (either full save or just append extraFileIds)
                       stepStart = beginStep("save_messages");
-                      await persistThenRecordFreeAgentAskResponse({
-                        enrollment: freeAgentActivation,
+                      await persistAskResponse({
                         mode,
                         succeeded:
                           outcome === "success" &&
@@ -3268,6 +3441,15 @@ export const createChatHandler = () => {
                             // only patch existing messages (add files/usage), don't create new ones.
                             // Budget/provider/system aborts must insert partial work if no row exists.
                             let acknowledgement: unknown;
+                            const useUpdateOnly =
+                              shouldUseUpdateOnlyForAbortedSave({
+                                isAborted,
+                                isUserInitiatedAbort,
+                              })
+                                ? true
+                                : undefined;
+                            let persistedAssistantParts:
+                              typeof processedMessage.parts | undefined;
                             try {
                               acknowledgement = await observeFinish(
                                 "save_message",
@@ -3294,13 +3476,7 @@ export const createChatHandler = () => {
                                           state.streamFinishReason === "stop",
                                       ),
                                     userInitiatedAbort: isUserInitiatedAbort,
-                                    updateOnly:
-                                      shouldUseUpdateOnlyForAbortedSave({
-                                        isAborted,
-                                        isUserInitiatedAbort,
-                                      })
-                                        ? true
-                                        : undefined,
+                                    updateOnly: useUpdateOnly,
                                     isHidden:
                                       isAutoContinue &&
                                       processedMessage.role === "user"
@@ -3308,6 +3484,13 @@ export const createChatHandler = () => {
                                         : undefined,
                                     wasAborted: isAborted,
                                     wasPreemptiveTimeout: isPreemptiveAbort,
+                                    onPersistedParts:
+                                      processedMessage.role === "assistant" &&
+                                      !useUpdateOnly
+                                        ? (parts) => {
+                                            persistedAssistantParts = parts;
+                                          }
+                                        : undefined,
                                   }),
                                 "primary",
                               );
@@ -3361,6 +3544,29 @@ export const createChatHandler = () => {
                               )
                             ) {
                               finalAssistantSaved = true;
+                            }
+                            if (
+                              processedMessage.role === "assistant" &&
+                              persistedAssistantParts &&
+                              state.latestInRunCompaction
+                            ) {
+                              const checkpoint = state.latestInRunCompaction;
+                              state.latestInRunCompaction = undefined;
+                              await persistLatestInRunCompactionAfterSave({
+                                chatId,
+                                savedMessageId: processedMessage.id,
+                                rawParts: processedMessage.parts,
+                                savedParts: persistedAssistantParts,
+                                checkpoint,
+                                maxTokens:
+                                  ctxMaxTokens ||
+                                  getMaxTokensForSubscription(subscription, {
+                                    mode,
+                                  }),
+                                registerBackgroundWork:
+                                  registerBackgroundStreamWork,
+                              });
+                              await drainBackgroundStreamWork();
                             }
                           }
                           return finalAssistantSaved;
@@ -3536,7 +3742,7 @@ export const createChatHandler = () => {
 
       // Handle ChatSDKErrors (including authentication errors)
       if (error instanceof ChatSDKError) {
-        chatLogger?.emitChatError(error);
+        chatLogger?.emitChatError(error, editRejection);
         return error.toResponse();
       }
 

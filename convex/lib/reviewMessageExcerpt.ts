@@ -25,6 +25,22 @@ export type ReviewExcerptMessage = {
 };
 
 /**
+ * What the read left out of the messages eligible for review, least to most
+ * uncertain; the read reports the last one that applies.
+ * `incomplete_read` covers every stop at a limit and any archive recovery or
+ * gap, where user messages may be missing without being seen. Messages
+ * excluded by design, such as copies and hidden messages, do not count.
+ */
+const REVIEW_READ_CONTEXTS = [
+  "complete",
+  "assistant_only",
+  "user_clipped",
+  "user_omitted",
+  "incomplete_read",
+] as const;
+export type ReviewReadContext = (typeof REVIEW_READ_CONTEXTS)[number];
+
+/**
  * Visible text of one account's messages created in [from, to), returned
  * oldest first. `newest` keeps the messages closest to `to` when the read
  * stops early; otherwise the oldest are kept. Copied and hidden messages,
@@ -37,6 +53,10 @@ export type ReviewExcerptMessage = {
  * read; a gone chat is allowed for them. Live rows win, results stay in
  * creation order under the same caps, and any recovery or incomplete archive
  * read sets `truncated`, so the result never supports automatic enforcement.
+ *
+ * `truncated` is set exactly when the read context is not `complete`. The
+ * context itself is returned only with `includeContext`, so callers with a
+ * strict return validator keep their shape.
  */
 export async function readReviewMessageExcerpt(
   ctx: QueryCtx,
@@ -49,11 +69,13 @@ export async function readReviewMessageExcerpt(
     messageChars: number;
     totalChars: number;
     archiveSince?: number;
+    includeContext?: boolean;
   },
 ): Promise<{
   messages: ReviewExcerptMessage[];
   truncated: boolean;
   recoveredCount?: number;
+  context?: ReviewReadContext;
 }> {
   const messages: RecoveredMessage[] = [];
   const chatStatus = new Map<string, "owned" | "excluded" | "missing">();
@@ -62,7 +84,13 @@ export async function readReviewMessageExcerpt(
   let frontier: number | undefined;
   let bytesRead = 0;
   let charsReturned = 0;
-  let truncated = false;
+  let context: ReviewReadContext = "complete";
+  const limitedBy = (next: ReviewReadContext) => {
+    if (
+      REVIEW_READ_CONTEXTS.indexOf(next) > REVIEW_READ_CONTEXTS.indexOf(context)
+    )
+      context = next;
+  };
   for await (const message of ctx.db
     .query("messages")
     .withIndex("by_user_id", (q) =>
@@ -76,7 +104,7 @@ export async function readReviewMessageExcerpt(
       messages.length >= MAX_REVIEW_MESSAGES ||
       bytesRead >= REVIEW_READ_BYTES
     ) {
-      truncated = true;
+      limitedBy("incomplete_read");
       frontier = message._creationTime;
       break;
     }
@@ -95,29 +123,32 @@ export async function readReviewMessageExcerpt(
     }
     const status = await lookupChat(message.chat_id);
     if (status === undefined) {
-      truncated = true;
+      limitedBy("incomplete_read");
       frontier = message._creationTime;
       break;
     }
     if (status !== "owned") continue;
     if (args.asOfCutoff && message.update_time >= args.to) {
       // The original text at payment time is unavailable after an edit.
-      truncated = true;
+      limitedBy(message.role === "user" ? "user_omitted" : "assistant_only");
       continue;
     }
-    const { text, truncated: messageTruncated } =
-      extractMessageTextWithCoverage(message.parts, args.messageChars);
-    truncated ||= messageTruncated;
+    const { text, truncated: clipped } = extractMessageTextWithCoverage(
+      message.parts,
+      args.messageChars,
+    );
+    if (clipped)
+      limitedBy(message.role === "user" ? "user_clipped" : "assistant_only");
     if (!text) continue;
     if (charsReturned + text.length > args.totalChars) {
-      truncated = true;
+      limitedBy("incomplete_read");
       frontier = message._creationTime;
       break;
     }
     charsReturned += text.length;
     messages.push({ at: message._creationTime, role: message.role, text });
   }
-  if (args.archiveSince === undefined) return finish(messages, truncated);
+  if (args.archiveSince === undefined) return finish(messages);
 
   const archived = await readArchivedReviewMessages(ctx, {
     userId: args.userId,
@@ -138,8 +169,9 @@ export async function readReviewMessageExcerpt(
       frontier === undefined ||
       (newest ? message.at > frontier : message.at < frontier),
   );
-  if (archived.incomplete || archived.messages.length > 0) truncated = true;
-  if (recovered.length === 0) return finish(messages, truncated);
+  if (archived.incomplete || archived.messages.length > 0)
+    limitedBy("incomplete_read");
+  if (recovered.length === 0) return finish(messages);
 
   const merged = [...messages, ...recovered].sort((a, b) =>
     newest ? b.at - a.at : a.at - b.at,
@@ -159,7 +191,7 @@ export async function readReviewMessageExcerpt(
     recovered.includes(message),
   ).length;
   return {
-    ...finish(kept, true),
+    ...finish(kept),
     ...(recoveredCount > 0 ? { recoveredCount } : {}),
   };
 
@@ -182,11 +214,12 @@ export async function readReviewMessageExcerpt(
     return status;
   }
 
-  function finish(entries: RecoveredMessage[], incomplete: boolean) {
+  function finish(entries: RecoveredMessage[]) {
     if (args.keep === "newest") entries.reverse();
     return {
       messages: entries.map(({ role, text }) => ({ role, text })),
-      truncated: incomplete,
+      truncated: context !== "complete",
+      ...(args.includeContext ? { context } : {}),
     };
   }
 }

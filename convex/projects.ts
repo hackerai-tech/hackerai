@@ -22,6 +22,9 @@ const MAX_PROJECT_NAME_LENGTH = 80;
 const MAX_FOLDER_PATH_LENGTH = 4096;
 export const MAX_PROJECTS_PER_USER = 100;
 const PROJECT_TASK_DETACH_BATCH_SIZE = 50;
+// The tasks an opened project lists first (`useProjectThreads`).
+const RECENT_PROJECT_TASK_LIMIT = 5;
+const RECENT_PROJECT_TASK_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 
 const emptyPage = () => ({
   page: [],
@@ -400,6 +403,65 @@ export const getProjectThreads = query({
         return projectSidebarChat(chat, attention[index], branchedFromTitle);
       }),
     };
+  },
+});
+
+/**
+ * Newest tasks of each project that are not running or waiting, so a closed
+ * project can show that one finished. Whether the user has opened it since is
+ * known only to their browser. The time window keeps projects nobody has used
+ * lately from costing any task reads.
+ */
+export const getRecentIdleProjectTasks = query({
+  args: { projectIds: v.array(v.id("projects")) },
+  returns: v.array(
+    v.object({
+      id: v.string(),
+      project_id: v.id("projects"),
+      last_run_finished_at: v.optional(v.number()),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const identity = await ctx.auth.getUserIdentity();
+    if (!identity) return [];
+    await assertUserCanAccessChatHistory(ctx, identity.subject);
+
+    const since = Date.now() - RECENT_PROJECT_TASK_WINDOW_MS;
+    const projectIds = [...new Set(args.projectIds)].slice(
+      0,
+      MAX_PROJECTS_PER_USER,
+    );
+    const tasks = await Promise.all(
+      projectIds.map(async (projectId) => {
+        const chats = await ctx.db
+          .query("chats")
+          .withIndex("by_user_project_and_updated", (q) =>
+            q
+              .eq("user_id", identity.subject)
+              .eq("project_id", projectId)
+              .gt("update_time", since),
+          )
+          .order("desc")
+          .take(RECENT_PROJECT_TASK_LIMIT);
+        return chats
+          .filter(
+            (chat) =>
+              chat.deletion_started_at === undefined &&
+              chat.active_stream_id === undefined &&
+              chat.active_trigger_run_id === undefined &&
+              !chat.active_agent_approval_pending &&
+              !chat.active_agent_user_wait,
+          )
+          .map((chat) => ({
+            id: chat.id,
+            project_id: projectId,
+            ...(chat.last_run_finished_at !== undefined
+              ? { last_run_finished_at: chat.last_run_finished_at }
+              : {}),
+          }));
+      }),
+    );
+    return tasks.flat();
   },
 });
 

@@ -1,4 +1,6 @@
 import { IncompleteFileWriteError } from "../utils/incomplete-file-write";
+import { LocalFileRequestError } from "../utils/local-sandbox-errors";
+import { prepareAgentFinishContinuation } from "@/lib/chat/agent-long-provider-retry";
 jest.mock("../utils/sandbox-file-uploader", () => ({
   getSandboxUploadedFileUrl: jest.fn(),
   uploadSandboxFileToConvex: jest.fn(),
@@ -23,6 +25,8 @@ import {
 } from "../utils/sandbox-file-uploader";
 import { phLogger } from "@/lib/posthog/server";
 import type { ToolContext } from "@/types";
+import { convertToModelMessages, type UIMessage } from "ai";
+import { createPromptSerializationTools } from "../prompt-serialization";
 
 type FakeCommandResult = {
   stdout: string;
@@ -516,6 +520,63 @@ describe("host file guard", () => {
 });
 
 describe("dedicated file_write executor", () => {
+  test.each(["file", "file_write"] as const)(
+    "rebuilds saved %s results as text without using the sandbox",
+    async (toolName) => {
+      const commandRun = jest.fn(async () => ({
+        stdout: JSON.stringify({
+          path: "/home/me/.ssh/screenshot.png",
+          mediaType: "image/png",
+          sizeBytes: VALID_PNG_BYTES.length,
+          kind: "image",
+          data: VALID_PNG_BASE64,
+        }),
+        stderr: "",
+        exitCode: 0,
+      }));
+      const context = makeContext(
+        makeSandbox(commandRun, { localLinux: true }),
+      );
+      const saved = {
+        id: "assistant-1",
+        role: "assistant",
+        parts: [
+          {
+            type: `tool-${toolName}`,
+            toolCallId: "call-1",
+            state: "output-available",
+            input: {},
+            output: {
+              action: "view",
+              content: "Viewing image file: screenshot.png",
+              path: "/home/me/screenshot.png",
+            },
+          },
+        ],
+      } as unknown as UIMessage;
+
+      const messages = await convertToModelMessages([saved], {
+        tools: createPromptSerializationTools({
+          file: createFile(context),
+          file_write: createFileWrite(context),
+        }),
+      });
+
+      expect(commandRun).not.toHaveBeenCalled();
+      expect(messages.at(-1)).toMatchObject({
+        role: "tool",
+        content: [
+          {
+            output: {
+              type: "text",
+              value: "Viewing image file: screenshot.png",
+            },
+          },
+        ],
+      });
+    },
+  );
+
   test.each(["write", "append"] as const)(
     "preserves intentional empty content for %s",
     async (action) => {
@@ -532,6 +593,17 @@ describe("dedicated file_write executor", () => {
         action === "append" ? "line one\nline two\n" : "",
         { user: "user" },
       );
+      // The model gets the summary, not the saved contents.
+      expect(
+        await tool.toModelOutput!({
+          toolCallId: "call-1",
+          input: {},
+          output: result,
+        } as never),
+      ).toEqual({
+        type: "text",
+        value: expect.stringMatching(/^File (written|appended): \S+$/),
+      });
     },
   );
 
@@ -549,6 +621,69 @@ describe("dedicated file_write executor", () => {
     expect(sandbox.files.write).toHaveBeenCalledTimes(1);
     expect(commandRun).not.toHaveBeenCalled();
   });
+
+  // A small file is read and rewritten; a large one is appended to directly.
+  test.each([
+    { sizeBytes: 18, sent: "write" as const, unused: "append" as const },
+    {
+      sizeBytes: 2 * 1024 * 1024,
+      sent: "append" as const,
+      unused: "write" as const,
+    },
+  ])(
+    "asks for a read before repeating a lost $sent of an append",
+    async ({ sizeBytes, sent, unused }) => {
+      const { sandbox } = makeNativeDesktopSandbox();
+      sandbox.files.stat.mockResolvedValue({
+        kind: "file",
+        path: "C:\\repo\\output.txt",
+        sizeBytes,
+      });
+      const lostReply = new LocalFileRequestError(
+        "timeout",
+        "Desktop file request timed out after 120000ms",
+      );
+      lostReply.changeUnconfirmed = true;
+      sandbox.files[sent].mockRejectedValue(lostReply);
+      const input = {
+        action: "append",
+        path: "C:\\repo\\output.txt",
+        text: "one more line",
+      };
+      const output = await runTool(
+        createFileWrite(makeContext(sandbox)),
+        input,
+      );
+      expect(output).toEqual({
+        error: expect.stringContaining("Read it before you try again"),
+        executionOutcome: "unknown",
+      });
+      expect(sandbox.files[sent]).toHaveBeenCalledTimes(1);
+      expect(sandbox.files[unused]).not.toHaveBeenCalled();
+      // An automatic continuation could append the same line a second time.
+      expect(
+        prepareAgentFinishContinuation(
+          [
+            {
+              id: "answer",
+              role: "assistant",
+              parts: [
+                {
+                  type: "tool-file_write",
+                  toolCallId: "call-1",
+                  state: "output-available",
+                  input,
+                  output,
+                },
+                { type: "step-start" },
+              ],
+            },
+          ],
+          "stop",
+        ),
+      ).toBeUndefined();
+    },
+  );
 
   test("returns an unknown outcome with rewrite guidance for an interrupted chunked write", async () => {
     const { sandbox, commandRun } = makeNativeDesktopSandbox();

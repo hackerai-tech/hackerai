@@ -33,10 +33,12 @@ export const RUN_TERMINAL_MAX_TIMEOUT_SECONDS = 600;
 
 export const createRunTerminalCmdToolSchema = ({
   approvalGated = false,
+  connectedFullAccess = false,
   modelName,
   cloudBackgroundServices = false,
 }: {
   approvalGated?: boolean;
+  connectedFullAccess?: boolean;
   modelName?: string;
   /** Cloud sandboxes detach background commands with a log file. */
   cloudBackgroundServices?: boolean;
@@ -74,7 +76,7 @@ If you have this tool, note that you DO have the ability to run commands directl
 Commands run in the selected sandbox environment.${approvalGated ? " The platform will pause execution after you call this tool and ask the user to approve it; do not ask in chat instead of calling the tool when a command is needed." : ""}
 ${approvalGated ? "For every approval-gated command, provide a concise, user-facing justification describing the intended outcome; HackerAI displays it in the approval prompt, so do not merely repeat the command. prefix_rule is optional: provide it only for a narrow, useful category of similar commands the user can safely approve for this conversation. It must be an exact argv prefix represented as separate array elements. Prefer a stable safe prefix over copying the complete command, and omit it when no reusable scope is appropriate. Never provide prefix_rule for destructive commands, shell wrappers, compound commands, redirects, substitutions, environment assignments, wildcards, or other dynamic shell syntax." : ""}
 In using these tools, adhere to the following guidelines:
-${commandCompositionGuidance}
+${commandCompositionGuidance}${connectedFullAccess ? '\n   - For disposable build staging or smoke tests in Bash or Git Bash, prefer temporary_directory=true. Use a fresh subdirectory of "$HACKERAI_SCRATCH" per artifact or iteration. No manual cleanup is needed. Copy final results out before the command exits.' : ""}
 2. NEVER run code directly via interpreter inline commands (like \`python3 -c "..."\` or \`node -e "..."\`). ALWAYS save code to a file first, then execute the file. If the file tool reports a transport failure, reconnect the Desktop app before retrying. Never substitute a terminal write to bypass a rejected file operation or project-root boundary. A timeout or lost response may hide a completed write: inspect the file before retrying, especially before append.
 3. For ANY commands that would require user interaction, ASSUME THE USER IS NOT AVAILABLE TO INTERACT and PASS THE NON-INTERACTIVE FLAGS (e.g. --yes for npx).
 ${pagerGuidance}
@@ -88,6 +90,16 @@ ${largeOutputGuidance}
    - To read files, prefer the file tool over \`cat\`/\`head\`/\`tail\` when practical.`,
     inputSchema: z.object({
       command: z.string().describe("The shell command to execute"),
+      ...(connectedFullAccess
+        ? {
+            temporary_directory: z
+              .boolean()
+              .optional()
+              .describe(
+                'Provide a fresh "$HACKERAI_SCRATCH" directory for this foreground, non-interactive Bash command. Cleanup runs on shell exit. A forced stop can leave files behind.',
+              ),
+          }
+        : {}),
       brief: createToolBriefSchema({ modelName }),
       ...(approvalGated
         ? {

@@ -150,7 +150,7 @@ function start({
     directGlmVisionEnabled: false,
     sandboxContext: undefined,
     agentPermissionMode: "full_access",
-    genericDelegationEnabled: false,
+    delegationAvailable: false,
     cloudSandboxProvider: "e2b",
   };
   return new Function(...Object.keys(dependencies), body)(
@@ -224,11 +224,13 @@ describe("when the early lookup fails", () => {
     process.off("unhandledRejection", unhandled);
   });
 
-  it("continues without notes and does not look them up again", async () => {
+  it("points the Agent to list_notes and does not look them up again", async () => {
     const { messages } = await start({
       beforeInjection: async () => void (await drain()),
     });
-    expect(messages).toEqual([userMessage]);
+    expect(messages[0].parts[0].text).toMatch(
+      /could not be loaded.*list_notes/,
+    );
     expect(mockRecallCandidates).toHaveBeenCalledTimes(1);
     expect(eventNames()).toEqual(["notes_recall_result"]);
     expect(unhandled).not.toHaveBeenCalled();

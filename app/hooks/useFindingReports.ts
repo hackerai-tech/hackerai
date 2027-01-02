@@ -69,7 +69,8 @@ export function useFindingReportRun(id: string, at: number) {
 
 export async function updateFindingReport(
   action: "save" | "pause" | "resume" | "run" | "archive" | "delete",
-  target?: string | Pick<ReportSchedule, "id" | "revision">,
+  target?:
+    string | (Pick<ReportSchedule, "id" | "revision"> & Partial<ScheduleDraft>),
   definition?: ScheduleDraft,
   /** Saves a retest reminder for this finding instead of a report. */
   findingId?: string,
@@ -88,6 +89,15 @@ export async function updateFindingReport(
         revision:
           action === "resume" && typeof target === "object"
             ? target.revision
+            : undefined,
+        // The saved values an edit started from, to refuse overwriting newer ones.
+        base:
+          action === "save" && typeof target === "object"
+            ? {
+                name: target.name,
+                timing: target.timing,
+                prompt: target.prompt,
+              }
             : undefined,
         definition: definition && schedule,
         findingId,

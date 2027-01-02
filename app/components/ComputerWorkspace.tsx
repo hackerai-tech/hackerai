@@ -81,6 +81,10 @@ import {
   recordDesktopAction,
   useDesktopWorkflow,
 } from "@/app/contexts/DesktopWorkflow";
+import {
+  CloudSandboxHealthButton,
+  CloudSandboxHealthNotice,
+} from "./CloudSandboxHealth";
 
 // Below Tailwind `sm`, previews replace the tab strip with back navigation.
 const PHONE_QUERY = "(width < 40rem)";
@@ -292,7 +296,7 @@ export function ComputerWorkspace({
   const [expanded, setExpanded] = useState(false);
   const overlay = useComputerSidebarOverlay();
   const phone = useMediaQuery(PHONE_QUERY);
-  const fullscreen = expanded && !overlay;
+  const fullscreen = open && expanded && !overlay;
   const frame = useRef<HTMLDivElement>(null);
   const tabStrip = useRef<HTMLDivElement>(null);
   const tabMenuAnchor = useRef<HTMLElement | null>(null);
@@ -673,7 +677,7 @@ export function ComputerWorkspace({
   }, [active, open, prefix, overlay, phonePreview]);
 
   useEffect(() => {
-    if (!open || !fullscreen) return;
+    if (!fullscreen) return;
     const previous =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
@@ -682,7 +686,7 @@ export function ComputerWorkspace({
     return () => {
       if (previous?.isConnected) previous.focus();
     };
-  }, [open, fullscreen]);
+  }, [fullscreen]);
 
   useEffect(() => {
     const strip = tabStrip.current;
@@ -851,6 +855,10 @@ export function ComputerWorkspace({
     // The overlay returns focus itself. Do not scroll the chat to the opener.
     if (!overlay && openerRef.current?.isConnected)
       openerRef.current.focus({ preventScroll: true });
+  };
+  const revealChat = () => {
+    if (overlay) closePanel();
+    else setExpanded(false);
   };
 
   return (
@@ -1137,6 +1145,11 @@ export function ComputerWorkspace({
               </DropdownMenuContent>
             </DropdownMenu>
           )}
+          <CloudSandboxHealthButton
+            phone={phone}
+            open={open}
+            onRevealChat={revealChat}
+          />
           {!overlay && (
             <button
               ref={expandButton}
@@ -1155,6 +1168,13 @@ export function ComputerWorkspace({
             {overlay ? <X size={20} /> : <PanelRight size={16} />}
           </button>
         </div>
+        {/* The chat shows this warning unless Computer is covering it. */}
+        {open && (overlay || fullscreen) && (
+          <CloudSandboxHealthNotice
+            placement="computer"
+            onRevealChat={revealChat}
+          />
+        )}
         <div className="min-h-0 flex-1 p-2 sm:p-3">
           <div
             role="tabpanel"

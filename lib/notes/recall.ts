@@ -1,4 +1,8 @@
 import type { UIMessage } from "ai";
+import { splitAgentSteerMessages } from "@/lib/chat/agent-steer";
+import { STOPPED_REQUEST_NOTE } from "@/lib/chat/stopped-request-note";
+import { isContextSummaryText } from "@/lib/chat/summarization/prompts";
+import { isServerGeneratedContinuation } from "@/lib/chat/summarization/user-message-context";
 import { getNoteRecallCandidates } from "@/lib/db/actions";
 import { getPostHogBooleanFlagDecisionForUser } from "@/lib/posthog/server";
 import { safeCountTokens } from "@/lib/token-utils";
@@ -62,7 +66,7 @@ export async function isNotesRelevantRecallEnabled(
 
 /** Server-derived recall scope for one request; never model-controlled. */
 export type RelevantRecallScope = {
-  /** The latest real user task, captured once at request start. */
+  /** The latest real user task, from `getLatestUserTaskText`. */
   taskText: string;
   /** Server-validated project of the current chat. */
   projectId?: string;
@@ -75,34 +79,46 @@ export type RecallCandidate = Awaited<
 const stripReminders = (text: string) =>
   text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, " ");
 
+/** "Yes" and "ok" are left out: they may accept a switch the Agent suggested. */
+const PLAIN_CONTINUATION =
+  /^(?:continue|keep going|carry on|go on|resume)[\s.!…]*$/i;
+
 /**
- * The user's own latest request. Automatic continuations and injected
- * reminders are not tasks, and tool output never defines the target. A
- * latest message without text (e.g. attachments only) is an empty task; an
- * earlier request never stands in for it.
+ * The user's own latest request, messages sent while the Agent was working
+ * included. A plain continuation stands for the message before it. Any other
+ * message is the task, even when it names no target or has no text (e.g.
+ * attachments only); an earlier request never stands in for it. Automatic
+ * continuations, summaries and injected notes are not tasks, and tool output
+ * never defines the target.
  */
 export function getLatestUserTaskText(
-  messages: readonly Pick<UIMessage, "role" | "metadata" | "parts">[],
+  messages: readonly UIMessage[],
+  /** The task when no message sets one, such as the active goal. */
+  fallback = "",
 ): string {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const message = messages[i];
-    if (message.role !== "user") continue;
+  const turns = splitAgentSteerMessages([...messages]);
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const message = turns[i];
+    if (message.role !== "user" || isServerGeneratedContinuation(message))
+      continue;
+    const isStopNote = (part: UIMessage["parts"][number]) =>
+      part.type === "text" && part.text === STOPPED_REQUEST_NOTE;
+    const parts = message.parts.filter((part) => !isStopNote(part));
+    if (parts.length === 0 && message.parts.length > 0) continue;
+    const text = stripReminders(
+      parts
+        .flatMap((part) => (part.type === "text" ? [part.text] : []))
+        .join("\n"),
+    ).trim();
+    if (isContextSummaryText(text)) continue;
     if (
-      (message.metadata as { isAutoContinue?: boolean } | undefined)
-        ?.isAutoContinue
+      PLAIN_CONTINUATION.test(text) &&
+      parts.every((part) => part.type === "text")
     )
       continue;
-    return stripReminders(
-      (message.parts ?? [])
-        .flatMap((part) =>
-          part.type === "text" ? [(part as { text: string }).text] : [],
-        )
-        .join("\n"),
-    )
-      .trim()
-      .slice(0, TASK_TEXT_LIMIT);
+    return text.slice(0, TASK_TEXT_LIMIT);
   }
-  return "";
+  return fallback.trim().slice(0, TASK_TEXT_LIMIT);
 }
 
 const termsOf = (text: string) =>

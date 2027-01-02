@@ -80,7 +80,7 @@ describe("security validation subagent runtime contracts", () => {
       "const systemPrompt = profile.buildSystemPrompt(row)",
     );
     expect(read("trigger/agent-long.ts")).toContain(
-      "search_skills: createSearchSkillsTool()",
+      "search_skills: createSearchSkillsTool(delegationAvailable)",
     );
     expect(read("trigger/agent-long.ts")).toContain(
       "load_skill: createLoadSkillTool()",
@@ -509,7 +509,10 @@ describe("security validation subagent runtime contracts", () => {
     expect(cleanup).toContain(".take(DELETE_CHAT_SUBAGENT_BATCH_SIZE + 1)");
     expect(cleanup).not.toContain(".collect()");
     expect(cleanup).toContain(
-      "if (transcript.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true",
+      'if (transcript.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work"',
+    );
+    expect(cleanup).toContain(
+      'return deletedAny ? "more_work" : "waiting_on_active"',
     );
   });
 });

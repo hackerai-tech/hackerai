@@ -730,6 +730,60 @@ describe("ChatItem project actions", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("shows how many findings a task has, also to screen readers", () => {
+    const view = render(
+      <ChatItem id="chat-1" title="SSRF check" findingCount={1} />,
+    );
+    expect(screen.getByTestId("chat-item-finding-count")).toHaveTextContent(
+      "1",
+    );
+    expect(
+      screen.getByRole("button", { name: "Open task: SSRF check, 1 finding" }),
+    ).toBeInTheDocument();
+
+    view.rerender(
+      <ChatItem id="chat-1" title="SSRF check" findingCount={120} />,
+    );
+    expect(screen.getByTestId("chat-item-finding-count")).toHaveTextContent(
+      "99+",
+    );
+    expect(
+      screen.getByRole("button", {
+        name: "Open task: SSRF check, 120 findings",
+      }),
+    ).toBeInTheDocument();
+
+    view.rerender(<ChatItem id="chat-1" title="SSRF check" />);
+    expect(
+      screen.queryByTestId("chat-item-finding-count"),
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows when an idle task last ran, and its menu in that place on hover", () => {
+    const now = Date.now();
+    const view = render(
+      <ChatItem
+        id="chat-1"
+        title="Long scan"
+        updatedAt={now - 3 * 60 * 60_000}
+        lastRunFinishedAt={now - 5 * 60_000}
+      />,
+    );
+    expect(screen.getByTestId("chat-item-age")).toHaveTextContent("5m");
+
+    fireEvent.mouseEnter(screen.getByTestId("chat-item-chat-1"));
+    expect(screen.queryByTestId("chat-item-age")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Open task options" }),
+    ).toBeInTheDocument();
+    fireEvent.mouseLeave(screen.getByTestId("chat-item-chat-1"));
+
+    view.rerender(
+      <ChatItem id="chat-1" title="Long scan" updatedAt={now} isStreaming />,
+    );
+    expect(screen.queryByTestId("chat-item-age")).not.toBeInTheDocument();
+  });
+
   it("reserves space for streaming and task actions on mobile", () => {
     mockUseIsMobile.mockReturnValue(true);
     render(<ChatItem id="chat-1" title="Running task" isStreaming />);

@@ -3,7 +3,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { recordDesktopAction } from "../contexts/DesktopWorkflow";
-import { extractMessageText } from "@/lib/utils/message-utils";
+import {
+  extractMessageText,
+  stripInlineMarkdown,
+} from "@/lib/utils/message-utils";
 import {
   hasOpenShortcutOverlay,
   isShortcutTargetBlocked,
@@ -16,6 +19,8 @@ type CachedMessageSearchText = {
   text: string;
   lower: string;
   localeLower?: string;
+  /** Without inline formatting marks, as the reply reads on screen. */
+  visibleLower?: string;
 };
 
 const messageSearchTextCache = new WeakMap<
@@ -113,6 +118,13 @@ export const TaskFind = memo(function TaskFind({
         entry.localeLower = entry.text.toLocaleLowerCase();
       }
       if (entry.localeLower.includes(termLocaleLower)) {
+        matched.push(message.id);
+        continue;
+      }
+      if (entry.visibleLower === undefined) {
+        entry.visibleLower = stripInlineMarkdown(entry.text).toLowerCase();
+      }
+      if (entry.visibleLower.includes(termLower)) {
         matched.push(message.id);
       }
     }

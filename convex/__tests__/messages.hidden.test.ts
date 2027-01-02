@@ -151,6 +151,15 @@ describe("saveMessage — is_hidden handling", () => {
         };
       }
 
+      if (table === "message_file_refs") {
+        return {
+          withIndex: jest.fn().mockReturnValue({
+            collect: jest.fn<any>().mockResolvedValue([]),
+            first: jest.fn<any>().mockResolvedValue(null),
+          }),
+        };
+      }
+
       return {
         withIndex: jest.fn().mockReturnValue({
           first: jest
@@ -1053,9 +1062,12 @@ describe("saveMessage — is_hidden handling", () => {
       "messages",
       expect.objectContaining({ file_ids: ["preview-1"] }),
     );
-    expect(mockCtx.db.patch).toHaveBeenCalledWith("preview-1", {
-      is_attached: true,
-    });
+    expect(mockCtx.db.patch).toHaveBeenCalledWith(
+      "preview-1",
+      expect.objectContaining({
+        is_attached: true,
+      }),
+    );
   });
 
   it("merges previews with existing attachments and repairs an unattached reference", async () => {
@@ -1082,7 +1094,10 @@ describe("saveMessage — is_hidden handling", () => {
       }),
     );
     for (const id of ["preview-1", "preview-2"]) {
-      expect(mockCtx.db.patch).toHaveBeenCalledWith(id, { is_attached: true });
+      expect(mockCtx.db.patch).toHaveBeenCalledWith(
+        id,
+        expect.objectContaining({ is_attached: true }),
+      );
     }
     expect(mockCtx.db.patch).not.toHaveBeenCalledWith("original", {
       is_attached: true,

@@ -33,8 +33,10 @@ import {
   validateImageBytes,
 } from "@/lib/utils/image-validation";
 import { validateDownloadUrl } from "./utils/path-validation";
+import { createPureFileModelOutput } from "./prompt-serialization";
 import type { FileViewPreviewUrlResolver } from "./utils/file-view-preview-urls";
 import { IncompleteFileWriteError } from "./utils/incomplete-file-write";
+import { LocalFileRequestError } from "./utils/local-sandbox-errors";
 import { writeE2BTextFile } from "./utils/e2b-file-transfer";
 import {
   getUserFacingE2BErrorMessage,
@@ -2645,6 +2647,7 @@ export const createFile = (
               target: path,
               brief,
               hostCommandGuard,
+              hostRiskCategory: hostFileRisks[0].category,
             });
             if (!approval.approved) {
               return { error: approval.reason, approvalDenied: true };
@@ -2700,7 +2703,12 @@ export const createFile = (
                       : {}),
                   complete: autoReviewContentComplete,
                 },
-                ...(hostCommandGuard ? { hostCommandGuard } : {}),
+                ...(hostCommandGuard
+                  ? {
+                      hostCommandGuard,
+                      hostRiskCategory: hostFileRisks[0].category,
+                    }
+                  : {}),
               });
               if (approval && !approval.approved) {
                 return {
@@ -3277,6 +3285,11 @@ export const createFile = (
               confirmedChunks: error.confirmedChunks,
               totalChunks: error.totalChunks,
             };
+          if (error instanceof LocalFileRequestError && error.changeUnconfirmed)
+            return {
+              error: `${resolveToolErrorMessage(error)}. The file may already have been changed. Read it before you try again.`,
+              executionOutcome: "unknown" as const,
+            };
           return {
             error: resolveToolErrorMessage(error),
           };
@@ -3506,7 +3519,8 @@ export const createFileWrite = (context: ToolContext) => {
       modelName: context.getCurrentModelName?.() ?? context.modelName,
     }),
     execute: (input, options) => file.execute!(input, options),
-    toModelOutput: file.toModelOutput,
+    // Writes return text only, so formatting one never needs the sandbox.
+    toModelOutput: createPureFileModelOutput,
   });
 };
 

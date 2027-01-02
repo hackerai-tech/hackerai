@@ -1727,7 +1727,7 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
       /isAutomaticContinuation:\s*rawIsAutomaticContinuation/,
     );
     // Continuation is Agent-only; the Ask behavior is covered end to end in
-    // chat-handler-free-agent-activation.test.ts.
+    // chat-handler-free-ask.test.ts.
     expect(chatHandlerSrc).toMatch(
       /const isAutoContinue =\s*isAgentMode\(mode\) && rawIsAutoContinue === true/,
     );
@@ -1877,11 +1877,13 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
         /createStream\([\s\S]{0,150}\[blockedProviderModel\]/,
       );
     }
-    expect([
-      ...chatHandlerSrc.matchAll(
-        /state\.providerError \?\?[\s\S]{0,100}createProviderContentBlockedFinishReasonError\(\)/g,
-      ),
-    ]).toHaveLength(2);
+    // The Ask fallback gets the same error from the shared helper below.
+    expect(chatHandlerSrc).toMatch(
+      /state\.providerError \?\?[\s\S]{0,100}createProviderContentBlockedFinishReasonError\(\)/,
+    );
+    expect(chatHandlerSrc).toMatch(
+      /retryTerminalError = retryAborted\s*\? undefined\s*: getTerminalProviderStreamError\(state\)/,
+    );
 
     const terminalHelperIdx = providerTerminalErrorSrc.indexOf(
       "const getTerminalProviderStreamError",
@@ -2911,17 +2913,20 @@ describe("agent-long task — Trigger.dev dashboard error visibility", () => {
     );
   });
 
-  test("Approve for me passes historyTruncated into authorization context for main and delegated runs", () => {
+  test("Approve for me reads one authorization context for main and delegated runs, never the model's history", () => {
     const calls = [
       ...taskSrc.matchAll(
         /extractAgentAutoReviewAuthorizationContext\(([\s\S]*?)\)/g,
       ),
     ];
-    expect(calls).toHaveLength(2);
-    for (const match of calls) {
-      expect(match[1]).toContain("messagesForProcessing");
-      expect(match[1]).toMatch(/historyTruncated:\s*fetched\.historyTruncated/);
-    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toContain("authorizationHistory.messages");
+    expect(calls[0][1]).toMatch(
+      /historyTruncated:\s*authorizationHistory\.historyTruncated/,
+    );
+    expect(
+      taskSrc.match(/^\s*readAutoReviewAuthorizationContext,$/gm),
+    ).toHaveLength(2);
   });
 
   test("agent-long groups provider transport alerts by failure category", () => {

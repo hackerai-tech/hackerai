@@ -37,6 +37,7 @@ function expectPacketBudgets(text: string) {
     g: _liveOtherPreconnectHeld,
     m: _multiHeldOverlap,
     mk: _multiHeldKept,
+    a1: _olderWrapperAge,
     ...previousContext
   } = JSON.parse(text);
   expect(
@@ -1890,6 +1891,260 @@ it("drops the close-proof code before sd1 or any other helper field at the 544 c
   const justOver = near(opted, 545 - Buffer.byteLength(complete));
   expect(JSON.parse(justOver)).toEqual(existing);
 });
+
+// The observed Preview GET status: its selected socket missing after a plain OPEN that
+// returned 0 with an owned socket, then a later completed exit-0 other wrapper. No PID,
+// version sidecar, close record or close proof; the CLI was not checked at prepare.
+const OBSERVED_AT = 1_800_000_000_000;
+const olderWrapper = (
+  wrapperAgeMs: number,
+  overrides: {
+    receipt?: Record<string, unknown>;
+    open?: Record<string, unknown>;
+    openAgeMs?: number;
+  } = {},
+  options: Parameters<typeof daemon>[0] = {},
+) =>
+  daemon({
+    ...missingSocket,
+    request: {
+      action: "stream_status",
+      recognize_closed: true,
+      observe_progress: true,
+    },
+    now: () => OBSERVED_AT,
+    cliReceipt: [1, 2],
+    receipt: {
+      ...receipt,
+      action: "other",
+      exit: 0,
+      at: OBSERVED_AT - wrapperAgeMs,
+      k1: 6,
+      lr: [1, 0, 0],
+      history: [1, true, false],
+      open_receipt_support: 1,
+      close_receipt_support: 1,
+      ...overrides.receipt,
+    },
+    openReceipt: {
+      ...receipt,
+      action: "open",
+      exit: 0,
+      at: OBSERVED_AT - (overrides.openAgeMs ?? wrapperAgeMs + 60_000),
+      idle_env_version: 1,
+      idle_env: "lt_15m",
+      os1: 1,
+      o1: 0,
+      ...overrides.open,
+    },
+    ...options,
+  });
+const statusExit2 = (d: ReturnType<typeof daemon>) => {
+  expect(d.exit.mock.calls).toEqual([[2]]);
+  expect(d.connect).not.toHaveBeenCalled();
+  return d.output.mock.calls[0][0] as string;
+};
+
+it.each([
+  [300_000, 1],
+  [359_999, 1],
+  [360_000, 2],
+  [86_400_000, 2],
+])(
+  "appends only the older wrapper's age code last to the observed missing-socket packet (%i ms: %i)",
+  (ageMs, code) => {
+    const text = statusExit2(olderWrapper(ageMs));
+    const { a1, ...existing } = JSON.parse(text);
+    expect(a1).toBe(code);
+    // The existing packet, its values and its key order are unchanged before the code.
+    expect(text).toBe(JSON.stringify(existing).slice(0, -1) + `,"a1":${code}}`);
+    expect(existing).toMatchObject({
+      diagnostic_reason: "socket_stat",
+      diagnostic_error: "missing",
+      cp1: 0,
+      wrapper_age: "older",
+      open_age: "older",
+      os1: 1,
+      o1: 0,
+    });
+    expectPacketBudgets(text);
+    // Never a timestamp, path, name or private receipt value.
+    expect(text).not.toMatch(
+      /PRIVATE|\/dev\/shm|default|\.sock|1800000|\d{4,}/,
+    );
+  },
+);
+
+it.each<
+  [
+    string,
+    number,
+    Parameters<typeof olderWrapper>[1] & {
+      options?: Parameters<typeof daemon>[0];
+    },
+  ]
+>([
+  ["a wrapper under five minutes old", 299_999, {}],
+  ["a future wrapper timestamp", -1_000, { openAgeMs: 400_000 }],
+  ["a wrapper recorded before that OPEN", 400_000, { openAgeMs: 300_000 }],
+  ["a failed latest wrapper", 400_000, { receipt: { exit: 1 } }],
+  ["an unrecorded wrapper exit", 400_000, { receipt: { exit: undefined } }],
+  [
+    "a still-started latest wrapper",
+    400_000,
+    { receipt: { phase: "started" } },
+  ],
+  [
+    "another session's latest wrapper",
+    400_000,
+    { receipt: { session_key: "a".repeat(64) } },
+  ],
+  [
+    "another session's OPEN",
+    400_000,
+    { open: { session_key: "a".repeat(64) } },
+  ],
+  ["a failed OPEN", 400_000, { open: { exit: 1 } }],
+  ["a still-started OPEN", 400_000, { open: { phase: "started" } }],
+  ["a missing socket at OPEN return", 400_000, { open: { os1: 2 } }],
+  [
+    "an unmeasured socket at OPEN return",
+    400_000,
+    { open: { os1: undefined } },
+  ],
+  ["informational OPEN tokens", 400_000, { open: { o1: 2 } }],
+  ["unmeasured OPEN tokens", 400_000, { open: { o1: undefined } }],
+  [
+    "a screenshot request",
+    400_000,
+    { options: { request: { action: "screenshot", recognize_closed: true } } },
+  ],
+  [
+    "an unreadable status socket",
+    400_000,
+    { options: { missingCode: "EACCES" } },
+  ],
+  [
+    "a missing sockets directory",
+    400_000,
+    { options: { missingPath: directory + "/sockets" } },
+  ],
+])(
+  "omits the older wrapper's age code for %s without changing the failure",
+  (_case, ageMs, { options, ...overrides }) => {
+    const value = JSON.parse(
+      statusExit2(olderWrapper(ageMs, overrides, options)),
+    );
+    expect(value).toHaveProperty("diagnostic_reason");
+    expect(value).not.toHaveProperty("a1");
+    expect(JSON.stringify(value)).not.toContain("PRIVATE");
+  },
+);
+
+it("never adds the older wrapper's age code to a connected status deadline", () => {
+  const d = olderWrapper(400_000, {}, { missingPath: undefined });
+  expect(d.connect).toHaveBeenCalledTimes(1);
+  d.timeout();
+  expect(d.exit.mock.calls).toEqual([[3]]);
+  expect(JSON.parse(d.output.mock.calls[0][0])).not.toHaveProperty("a1");
+});
+
+it.each([[[1, 0]], [[1, 1, 39003]], [[1, 3]], [[1, 4]]])(
+  "appends the older wrapper's age code only into room left beside CLI %j, never displacing a field",
+  (cliReceipt) => {
+    const complete = statusExit2(olderWrapper(400_000, {}, { cliReceipt }));
+    const fits = 544 - Buffer.byteLength(complete);
+    for (const over of [0, 1, 7, 8, 16, 32, 64, 100]) {
+      const options = { cliReceipt, chargedBytes: fits + over };
+      const text = statusExit2(olderWrapper(400_000, {}, options));
+      // Byte-identical, but the wrapper precedes that OPEN, so no code is eligible.
+      const reference = statusExit2(
+        olderWrapper(400_000, { openAgeMs: 300_000 }, options),
+      );
+      const { a1, ...existing } = JSON.parse(text);
+      // Exactly the existing drop policy's packet, in order, with the code last or absent.
+      expect(JSON.stringify(existing)).toBe(reference);
+      expect(a1).toBe(
+        existing.os1 === 1 &&
+          existing.o1 === 0 &&
+          Buffer.byteLength(reference) + 7 + options.chargedBytes <= 544
+          ? 2
+          : undefined,
+      );
+      if (over === 0) expect(text).toBe(complete);
+      // One byte over the cap: the code alone is omitted; every existing field remains.
+      if (over === 1) expect(text).toBe(complete.replace(/,"a1":2}$/, "}"));
+    }
+  },
+);
+
+it.each([
+  [300_000, 1],
+  [400_000, 2],
+])(
+  "keeps the older wrapper's age over the unchecked CLI placeholder beside another session's CLOSE (%i ms: %i)",
+  (ageMs, code) => {
+    const options = {
+      closeReceipt: {
+        ...receipt,
+        session_key: "b".repeat(64),
+        exit: 0,
+        at: OBSERVED_AT - 600_000,
+      },
+    };
+    // The same observations without an eligible code fill the real cap exactly.
+    const reference = statusExit2(
+      olderWrapper(400_000, { openAgeMs: 300_000 }, options),
+    );
+    expect(Buffer.byteLength(reference)).toBe(544);
+    expect(JSON.parse(reference)).toMatchObject({
+      wrapper_age: "older",
+      open_age: "older",
+      close_receipt: [
+        1,
+        "recorded",
+        "completed",
+        0,
+        "other_session",
+        "older",
+        "unavailable",
+      ],
+      cv: [1, 2],
+    });
+    const text = statusExit2(olderWrapper(ageMs, {}, options));
+    // Only the placeholder leaves; every other field, value and position is unchanged.
+    expect(text).toBe(reference.replace(',"cv":[1,2]}', `,"a1":${code}}`));
+    expectPacketBudgets(text);
+  },
+);
+
+it.each([
+  ["both fit exactly", 0, 2, true],
+  ["one byte over", 1, 2, false],
+  ["the existing packet fills the cap", 7, 2, false],
+  ["the existing policy drops cp1, leaving exact room", 8, 2, true],
+  ["the last byte before o1 is dropped", 28, 2, false],
+  ["o1 is dropped, so the code is ineligible", 29, undefined, true],
+])(
+  "trades only the unchecked CLI placeholder for the older wrapper's age when %s",
+  (_case, over, code, keepsCli) => {
+    const complete = statusExit2(olderWrapper(400_000));
+    const chargedBytes = 544 - Buffer.byteLength(complete) + over;
+    const { a1, ...existing } = JSON.parse(
+      statusExit2(olderWrapper(400_000, {}, { chargedBytes })),
+    );
+    const { cv, ...others } = JSON.parse(
+      statusExit2(
+        olderWrapper(400_000, { openAgeMs: 300_000 }, { chargedBytes }),
+      ),
+    );
+    expect(cv).toEqual([1, 2]);
+    expect(a1).toBe(code);
+    expect(JSON.stringify(existing)).toBe(
+      JSON.stringify(keepsCli ? { ...others, cv } : others),
+    );
+  },
+);
 
 // A selected CLOSE returned 0 after a matching OPEN, then the socket was missing.
 // No CLI-at-prepare receipt (cv [1, 0]); no PID or version sidecar.

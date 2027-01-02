@@ -4,6 +4,12 @@ import { z } from "zod";
 
 import { myProvider } from "@/lib/ai/providers";
 import { getFallbackSlugs } from "@/lib/api/chat-stream-helpers";
+import { isAgentSteerPart } from "@/lib/chat/agent-steer";
+import {
+  isCompactPlaceholderOutput,
+  isShortenedForStorage,
+  isUserWordsOmittedPart,
+} from "@/lib/chat/compaction/storage-compaction";
 import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
 import { getProviderUsageRawModelCost } from "@/lib/provider-usage-cost";
 import {
@@ -26,7 +32,7 @@ const MAX_UNTRUSTED_CONTEXT_CHARS = 16_000;
 const MAX_UNTRUSTED_ENTRY_CHARS = 4_000;
 const MAX_UNTRUSTED_VALUE_STRING_CHARS = 2_000;
 const MAX_UNTRUSTED_VALUE_NODES = 400;
-const USER_INSTRUCTION_SEPARATOR =
+export const USER_INSTRUCTION_SEPARATOR =
   "\n\n--- next retained user instruction ---\n\n";
 const CONVERSATION_CONTEXT_SEPARATOR =
   "\n\n--- next retained conversation item ---\n\n";
@@ -210,6 +216,55 @@ const defaultApprovalCheckRunner = createModelRunner(
   approvalCheckOutputSchema,
 );
 
+/**
+ * What the user wrote, in order: their messages, and the instructions and
+ * wait_for_user replies saved inside the Agent's answers. Incomplete when
+ * storage shortened or dropped any of those, or when their order is unknown.
+ */
+export const extractUserAuthoredMessages = (
+  messages: UIMessage[],
+): { messages: UIMessage[]; incomplete: boolean } => {
+  const authored: UIMessage[] = [];
+  let incomplete = false;
+  const add = (id: string, text: string) => {
+    if (isShortenedForStorage(text)) incomplete = true;
+    authored.push({ id, role: "user", parts: [{ type: "text", text }] });
+  };
+  for (const message of messages) {
+    if (message.role === "user") {
+      authored.push(message);
+      continue;
+    }
+    let repliedInStep = false;
+    for (const part of message.parts ?? []) {
+      if (part?.type === "step-start") repliedInStep = false;
+      if (isUserWordsOmittedPart(part)) incomplete = true;
+      if (isAgentSteerPart(part)) {
+        // The Agent read it once the wait was over, but it may have been sent
+        // before the reply.
+        if (repliedInStep) incomplete = true;
+        add(part.id, part.data.text);
+      }
+      if (part?.type !== "tool-wait_for_user") continue;
+      const { state, output } = part as { state?: unknown; output?: unknown };
+      if (
+        isCompactPlaceholderOutput(output) ||
+        (state === "output-available" &&
+          (typeof output !== "object" || output === null))
+      ) {
+        incomplete = true;
+        continue;
+      }
+      const reply = (output as { reply?: unknown } | undefined)?.reply;
+      if (typeof reply === "string") {
+        repliedInStep = true;
+        add("user-reply", reply);
+      }
+    }
+  }
+  return { messages: authored, incomplete };
+};
+
 const textFromUserMessage = (message: UIMessage): string =>
   (message.parts ?? [])
     .filter(
@@ -224,13 +279,19 @@ const textFromUserMessage = (message: UIMessage): string =>
 
 export const extractAgentAutoReviewAuthorizationContext = (
   messages: UIMessage[],
-  options?: { historyTruncated?: boolean },
+  options?: {
+    historyTruncated?: boolean;
+    /** What the user wrote after `messages`, in order. */
+    followUps?: readonly string[];
+  },
 ): Required<AgentAutoReviewAuthorizationContext> => {
-  const historyTruncated = options?.historyTruncated === true;
-  const userMessages = messages
-    .filter((message) => message.role === "user")
-    .map(textFromUserMessage)
-    .filter(Boolean);
+  const authored = extractUserAuthoredMessages(messages);
+  const historyTruncated =
+    options?.historyTruncated === true || authored.incomplete;
+  const userMessages = [
+    ...authored.messages.map(textFromUserMessage),
+    ...(options?.followUps ?? []).map((text) => text.trim()),
+  ].filter(Boolean);
   const joined = userMessages.join(USER_INSTRUCTION_SEPARATOR);
   if (joined.length <= MAX_TRUSTED_CONTEXT_CHARS) {
     return {

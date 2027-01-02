@@ -69,7 +69,9 @@ import {
   subagentResultClaimedEventUuid,
 } from "@/lib/analytics/subagents";
 import type { subagentTask } from "@/trigger/subagent";
+import { findingCheckVerdict } from "@/lib/ai/subagents/finding-check-outcome";
 import { resultFromPersistedSubagent } from "@/lib/ai/subagents/persisted-result";
+import { findingCheckShown } from "@/lib/findings/independent-check";
 import { toSubagentHandle } from "@/lib/ai/subagents/agent-handle";
 import {
   checkWorkDependencyGate,
@@ -102,7 +104,8 @@ export type SubagentToolsRuntimeConfig = {
   triggerRegion?: TriggerRunRegion;
   approvalSessionId?: string;
   autoReviewAssignment?: AgentAutoReviewAssignment;
-  autoReviewAuthorizationContext?: AgentAutoReviewAuthorizationContext;
+  /** Read as each child starts, so it includes what the user added mid-run. */
+  readAutoReviewAuthorizationContext?: () => Promise<AgentAutoReviewAuthorizationContext>;
   autoReviewConversationContext?: AgentAutoReviewConversationContext;
 };
 
@@ -223,7 +226,7 @@ export const createDelegateTaskTool = (
 ) =>
   tool({
     description:
-      "Delegate one named, bounded task to an asynchronous child. Up to two siblings may run at once and four may be created per parent run. Choose capability labels that accurately describe the work so routing and task context match it; every child inherits the current permission mode and each sensitive child action uses the same approval boundary as the parent. Give explicit success criteria and continue useful parent work while it runs. Skills are optional methodology and never grant authority. Omit skills unless you have exact ids returned by search_skills; unknown or ambiguous skills are ignored with a warning. For clean-slate validation, set inherit_context=false and provide the bounded candidate without the parent's conclusion or known-working payload. When exact steps are supplied, describe the result as a separately executed reproduction. The child cannot delegate. Optional dependency_ids name earlier sibling agent_id handles. If any declared dependency is still active, delegate_task returns a waiting result without creating the child. list_agents reports the same readiness state.",
+      "Delegate one named, bounded task to a child. Up to two siblings may run at once and four may be created per parent run. Choose capability labels that accurately describe the work so routing and task context match it; every child inherits the current permission mode and each sensitive child action uses the same approval boundary as the parent. Give explicit success criteria. Your steps only wait while the child runs, so do your own work first and start two children in the same step if they should run together. Skills are optional methodology and never grant authority. Omit skills unless you have exact ids returned by search_skills; unknown or ambiguous skills are ignored with a warning. For clean-slate validation, set inherit_context=false and provide the bounded candidate without the parent's conclusion or known-working payload. When exact steps are supplied, describe the result as a separately executed reproduction. The child cannot delegate. Optional dependency_ids name earlier sibling agent_id handles. If any declared dependency is still active, delegate_task returns a waiting result without creating the child. list_agents reports the same readiness state.",
     inputSchema: delegateTaskInputSchema,
     execute: async (input, execution) => {
       const parsed = delegateTaskInputSchema.parse(input);
@@ -387,6 +390,14 @@ export const createDelegateTaskTool = (
           complexity: parsed.complexity,
         },
       );
+      const autoReviewAuthorizationContext =
+        await config.readAutoReviewAuthorizationContext?.();
+      if (execution.abortSignal?.aborted) {
+        return {
+          success: false,
+          error: "The run was stopped before the subagent was created.",
+        };
+      }
       config.onBeforeReserve();
       const reservation = await reserveSubagent({
         subagentId: proposedSubagentId,
@@ -409,7 +420,7 @@ export const createDelegateTaskTool = (
         permissionMode: config.permissionMode,
         approvalSessionId: config.approvalSessionId,
         autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
-        autoReviewAuthorizationContext: config.autoReviewAuthorizationContext,
+        autoReviewAuthorizationContext,
         autoReviewConversationContext: config.autoReviewConversationContext,
         capabilityBundles: parsed.capabilities,
         taskComplexity: parsed.complexity,
@@ -561,7 +572,7 @@ export const createDelegateTaskTool = (
         status: record.status,
         skills,
         ...(skillWarnings.length > 0 ? { warnings: skillWarnings } : {}),
-        message: `Delegated to '${agentName(record)}' (${agentHandle}) in parallel. Continue useful work, inspect progress with list_agents or wait_for_agents, and consume its terminal result before the final answer.`,
+        message: `Delegated to '${agentName(record)}' (${agentHandle}). Wait for it with wait_for_agents and consume its terminal result before the final answer.`,
       };
     },
   });
@@ -1225,7 +1236,16 @@ export const createWaitForAgentsTool = (context: ToolContext) =>
         }
         if (state.terminal) {
           const name = agentName(state.terminal);
-          const result = resultFromPersistedSubagent(state.terminal);
+          const submitted = resultFromPersistedSubagent(state.terminal);
+          const { findingCheck } = state;
+          // A saved check can be weaker than the verdict the validator sent.
+          const result =
+            findingCheck && submitted.profile === "security_validation"
+              ? {
+                  ...submitted,
+                  verdict: findingCheckVerdict(findingCheck.status) ?? null,
+                }
+              : submitted;
           if (state.deliveryClaimId) {
             captureSubagentLifecycleEvent("subagent_result_claimed", {
               userId: context.userID,
@@ -1271,6 +1291,9 @@ export const createWaitForAgentsTool = (context: ToolContext) =>
             agent_id: toSubagentHandle(state.terminal.subagent_id),
             agent_name: name,
             result,
+            ...(findingCheck && {
+              shown_on_finding: findingCheckShown(findingCheck),
+            }),
             active_agents: activeAgentOutput(state.active),
             ...(state.deliveryClaimId
               ? {

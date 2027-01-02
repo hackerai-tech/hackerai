@@ -1,15 +1,6 @@
 import { PostHog } from "posthog-node";
 import { getPostHogFlagWithoutExposure } from "../posthog/flag-assignment";
 
-/**
- * Holdout experiment for the abandoned-checkout reminder. Assignment happens
- * only after a reminder passes every eligibility check, and both arms record
- * exposure at that point, so `control` is "would have been emailed".
- * Unconfigured PostHog or a disabled flag sends nothing.
- */
-export const CHECKOUT_RECOVERY_EMAIL_FLAG = "checkout-recovery-email";
-export const CHECKOUT_RECOVERY_EMAIL_EXPOSURE =
-  "checkout_recovery_email_exposure";
 export const CHECKOUT_RECOVERY_EMAIL_OUTCOME =
   "checkout_recovery_email_outcome";
 
@@ -19,7 +10,7 @@ export type CheckoutRecoveryAnalytics = {
   /** "off": flag disabled for this user. "unavailable": evaluation failed. */
   assign(
     userId: string,
-    flag?: string,
+    flag: string,
   ): Promise<CheckoutRecoveryVariant | "off" | "unavailable">;
   /** A boolean rollout flag. "unavailable": evaluation failed. */
   enabled(userId: string, flag: string): Promise<boolean | "unavailable">;
@@ -45,7 +36,7 @@ export function checkoutRecoveryAnalytics(): CheckoutRecoveryAnalytics | null {
     featureFlagsRequestTimeoutMs: 3_000,
   });
   return {
-    async assign(userId, flag = CHECKOUT_RECOVERY_EMAIL_FLAG) {
+    async assign(userId, flag) {
       try {
         const variant = await getPostHogFlagWithoutExposure(
           client,

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@jest/globals";
 
 import {
+  createSearchSkillsTool,
   loadSubagentSkills,
   searchSubagentSkills,
 } from "../subagent-skill-tools";
@@ -19,6 +20,15 @@ describe("on-demand subagent skill tools", () => {
       false,
     );
     expect(JSON.stringify(result)).not.toContain("<specialized_knowledge>");
+  });
+
+  it("names delegate_task only to a run that can delegate", () => {
+    expect(createSearchSkillsTool(true).description).toMatch(
+      /Use returned exact ids with load_skill or delegate_task\.$/,
+    );
+    expect(createSearchSkillsTool().description).toMatch(
+      /Use returned exact ids with load_skill\.$/,
+    );
   });
 
   it("finds exact ids from metadata without returning full skill bodies", () => {

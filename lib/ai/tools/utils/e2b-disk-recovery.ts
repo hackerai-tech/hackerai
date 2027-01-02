@@ -48,6 +48,18 @@ export class DiskRecoveryError extends Error {
   }
 }
 
+// The operation that stopped a customer recovery within its inventory stage.
+export type DiskRecoveryInventoryStep =
+  | "probe_write"
+  | "probe_read"
+  | "probe_mismatch"
+  | "readiness"
+  | "listing"
+  | "inventory_bound"
+  | "metadata"
+  | "runtime_diagnostics"
+  | "claim_record";
+
 const hmac = (key: string, value: string) =>
   createHmac("sha256", key).update(value).digest("hex");
 const matchesHmac = (actual: string, expected: string) =>
@@ -151,21 +163,27 @@ function assertTemplateSnapshotSupport(templateBuildVersion: string): void {
 async function observeWorkspace(
   sandbox: Sandbox,
   key: string,
+  reportStep: (step: DiskRecoveryInventoryStep) => void = () => {},
 ): Promise<{ count: number; metadataHmacSha256: string }> {
+  reportStep("readiness");
   const command = await sandbox.commands.run("true", {
     timeoutMs: VERIFICATION_TIMEOUT_MS,
     requestTimeoutMs: VERIFICATION_TIMEOUT_MS,
   });
   if (command.exitCode !== 0)
     throw new DiskRecoveryError("readiness", "Harmless command failed");
+  reportStep("listing");
   const entries = await sandbox.files.list(WORKSPACE_PATH, {
     requestTimeoutMs: VERIFICATION_TIMEOUT_MS,
   });
-  if (entries.length > 1000)
+  if (entries.length > 1000) {
+    reportStep("inventory_bound");
     throw new DiskRecoveryError(
       "inventory",
       "Top-level inventory exceeds safe bound",
     );
+  }
+  reportStep("metadata");
   const metadata = entries
     .map(({ name, type, size, modifiedTime }) => ({
       name,
@@ -283,6 +301,7 @@ export async function recoverE2BDiskOnly(
     }),
   });
   let stage = "identity";
+  let inventoryStep: DiskRecoveryInventoryStep = "probe_write";
   const startedAt = Date.now();
   let runtimeAfter: Awaited<
     ReturnType<typeof readE2BRuntimeDiagnostics>
@@ -323,21 +342,28 @@ export async function recoverE2BDiskOnly(
     await sandbox.files.write(probePath, probe, {
       requestTimeoutMs: VERIFICATION_TIMEOUT_MS,
     });
+    inventoryStep = "probe_read";
     if (
       (await sandbox.files.read(probePath, {
         requestTimeoutMs: VERIFICATION_TIMEOUT_MS,
       })) !== probe
-    )
+    ) {
+      inventoryStep = "probe_mismatch";
       throw new DiskRecoveryError(
         "file_access",
         "Recovery probe readback failed",
       );
-    const observed = await observeWorkspace(sandbox, fingerprintKey);
+    }
+    const observed = await observeWorkspace(sandbox, fingerprintKey, (step) => {
+      inventoryStep = step;
+    });
+    inventoryStep = "runtime_diagnostics";
     runtimeAfter = await readE2BRuntimeDiagnostics(
       readyInfo,
       connectionOptions,
       sandbox,
     );
+    inventoryStep = "claim_record";
     await claim.update({ step: "inventory_observed", ...observed });
     stage = "backup";
     // This backs up recovered state, not the pre-reboot memory. Original RAM
@@ -539,6 +565,8 @@ export async function recoverE2BDiskOnly(
             ? (error as { statusCode: unknown }).statusCode
             : undefined,
         reason: error instanceof Error ? error.name : "unknown",
+        // Customer analytics only: the operator command prints every detail.
+        ...(customer && stage === "inventory" && { inventoryStep }),
       },
     );
   }

@@ -3176,10 +3176,20 @@ describe("useChatHandlers steer todo handoff", () => {
             : result.current[method]();
       });
       rerender("Reconnect your computer");
-      await act(async () => {
-        finishStop(null);
-        await action;
-      });
+      if (method === "handleEditMessage") {
+        await act(async () => {
+          finishStop(null);
+          await expect(action).rejects.toMatchObject({
+            name: "SendDisabledEditError",
+            message: "Reconnect your computer",
+          });
+        });
+      } else {
+        await act(async () => {
+          finishStop(null);
+          await action;
+        });
+      }
       expect(mockSetTodos).not.toHaveBeenCalled();
       expect(mockSetMessages).not.toHaveBeenCalled();
       expect(mockDeleteLastAssistantMessage).not.toHaveBeenCalled();
@@ -3187,6 +3197,35 @@ describe("useChatHandlers steer todo handoff", () => {
       expect(regenerate).not.toHaveBeenCalled();
     },
   );
+
+  it("rejects handleEditMessage with SendDisabledEditError before stopping when sending is disabled", async () => {
+    const { result } = renderHook(() =>
+      useChatHandlers({
+        chatId: "chat-1",
+        messages,
+        sendMessage: mockSendMessage,
+        stop: mockStop,
+        regenerate: jest.fn(),
+        setMessages: mockSetMessages,
+        isExistingChat: true,
+        status: "ready",
+        isSendingNowRef: { current: false },
+        hasManuallyStoppedRef: { current: false },
+        sendDisabledReason: "Reconnect your computer",
+      }),
+    );
+
+    await expect(
+      result.current.handleEditMessage("user-1", "preserved draft edit"),
+    ).rejects.toMatchObject({
+      name: "SendDisabledEditError",
+      message: "Reconnect your computer",
+    });
+
+    expect(mockCancelStream).not.toHaveBeenCalled();
+    expect(mockRegenerateWithNewContent).not.toHaveBeenCalled();
+    expect(mockSetMessages).not.toHaveBeenCalled();
+  });
 
   it("preserves the draft and queue when a computer is disconnected", async () => {
     mockInput = "continue";

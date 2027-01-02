@@ -6,6 +6,22 @@ import { isMissingConvexFunctionError } from "@/lib/utils/convex-errors";
 // A slow read delays the next model step; an unread steer is queued later.
 const CLAIM_TIMEOUT_MS = 2_000;
 
+/**
+ * Follow-ups sent to a run that no saved response shows yet, whether or not
+ * the Agent has read them. Claims none. Throws when they cannot be read.
+ */
+export const readOpenRunSteers = async (run: {
+  userId: string;
+  chatId: string;
+  runId: string;
+}): Promise<AgentSteer[]> =>
+  (
+    await getConvexClient(AbortSignal.timeout(CLAIM_TIMEOUT_MS)).query(
+      api.agentSteers.peekPendingForBackend,
+      { serviceKey: process.env.CONVEX_SERVICE_ROLE_KEY!, ...run },
+    )
+  ).steers;
+
 /** The parent Agent run's inbox for follow-ups sent while it works. */
 export function createRunSteerInbox({
   userId,

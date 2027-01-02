@@ -720,6 +720,7 @@ export default defineSchema({
     .index("by_chat_id", ["chat_id"])
     .index("by_feedback_id", ["feedback_id"])
     .index("by_user_id", ["user_id"])
+    .index("by_user_source_message_id", ["user_id", "source_message_id"])
     .searchIndex("search_content", {
       searchField: "content",
       filterFields: ["user_id"],
@@ -1216,11 +1217,33 @@ export default defineSchema({
     image_validated: v.optional(v.boolean()),
     validated_media_type: v.optional(v.string()),
     is_attached: v.boolean(),
+    // Set when newly attached files are tracked in `message_file_refs` from birth,
+    // allowing O(1) reference-count cleanup without scanning historical messages.
+    ref_tracked: v.optional(v.boolean()),
+    // Set to the original root message's `id` when a legacy (untracked) file is
+    // detached from or deleted with its original root message after this release
+    // while branched copies survive. Distinguishes a known post-release root
+    // deletion from a pre-release broken chain where an intermediate branch was
+    // deleted before release.
+    legacy_deleted_root_message_id: v.optional(v.string()),
     upload_reservation_id: v.optional(v.id("file_upload_reservations")),
   })
     .index("by_user_id", ["user_id"])
     .index("by_is_attached", ["is_attached"])
     .index("by_s3_key", ["s3_key"]),
+
+  // Compact per-(file, message) reference rows (~120 bytes each) so deleting or
+  // editing original or branched messages can check surviving file references in
+  // O(1) without reading full message payloads.
+  message_file_refs: defineTable({
+    user_id: v.string(),
+    file_id: v.id("files"),
+    message_id: v.string(),
+    chat_id: v.string(),
+  })
+    .index("by_file_id", ["file_id"])
+    .index("by_message_id", ["message_id"])
+    .index("by_user_id", ["user_id"]),
 
   // Count only outstanding reservations without indexing historical files
   // or loading their contents. Released on confirmation or file deletion.
@@ -2035,8 +2058,8 @@ export default defineSchema({
     .index("by_user_and_source", ["user_id", "source_id"])
     .index("by_customer_and_status", ["stripe_customer_id", "status"]),
 
-  // One reminder per expired, unpaid subscription Checkout Session; skipped
-  // sessions keep a canceled row with the reason. See checkoutRecovery.ts.
+  // Verification reminders, promotions declines and historical expiry mail.
+  // Keep previous deliveries for cooldown and unsubscribe lookups.
   checkout_recovery_emails: defineTable({
     user_id: v.string(),
     stripe_checkout_session_id: v.string(),
@@ -2049,7 +2072,7 @@ export default defineSchema({
     promotions_consent: v.optional(
       v.union(v.literal("opt_in"), v.literal("opt_out")),
     ),
-    // Holdout arm, set once when an eligible reminder is assigned.
+    // Historical expiry reminder assignment.
     variant: v.optional(v.union(v.literal("control"), v.literal("test"))),
     // Set only on a reminder queued while the session was still open, after
     // a bank verification failure: when it failed and a SHA-256 digest of

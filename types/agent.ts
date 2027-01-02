@@ -8,6 +8,10 @@ import type { PtySessionManager } from "@/lib/ai/tools/utils/pty-session-manager
 import type { PtyParserLogBudget } from "@/lib/ai/tools/utils/pty-output-formatter";
 import type { AgentPermissionMode, ChatMode, SubscriptionTier } from "./chat";
 import type { CentrifugoSandbox } from "@/lib/ai/tools/utils/centrifugo-sandbox";
+import type {
+  HostCommandRiskCategory,
+  HostRiskReason,
+} from "@/lib/ai/tools/utils/host-command-guard";
 import type { SandboxFallbackInfo } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import type { CloudSandboxProvider } from "@/lib/ai/tools/utils/cloud-sandbox-provider";
 import type { S3StorageRegion } from "@/lib/constants/s3";
@@ -674,6 +678,10 @@ export type AgentToolApprovalRequest = {
    * so only a person can approve it.
    */
   hostCommandGuard?: string;
+  /** The guard's category for `hostCommandGuard`; used only for measurement. */
+  hostRiskCategory?: HostCommandRiskCategory;
+  /** Narrows `hostRiskCategory` for measured rules; never affects approval. */
+  hostRiskReason?: HostRiskReason;
 };
 
 export type AgentToolApprovalPendingRequest = {

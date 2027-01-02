@@ -144,20 +144,50 @@ function createCtx(identitySubject: string | null = OWNER) {
                 eq: (field: string, value: string) => unknown;
               }) => unknown,
             ) => {
-              let value: string | undefined;
+              const filters = new Map<string, string>();
               const q = {
-                eq: (_field: string, v: string) => {
-                  value = v;
+                eq: (field: string, v: string) => {
+                  filters.set(field, v);
                   return q;
                 },
               };
               build?.(q);
+              const matchedBySource = () =>
+                live().filter(
+                  (msg) =>
+                    msg.user_id === filters.get("user_id") &&
+                    (msg as any).source_message_id ===
+                      filters.get("source_message_id"),
+                );
               return {
                 // by_message_id lookup
                 first: async () =>
                   index === "by_message_id"
-                    ? (live().find((msg) => msg.id === value) ?? null)
+                    ? (live().find((msg) => msg.id === filters.get("id")) ??
+                      null)
                     : null,
+                take: async (limit: number) =>
+                  index === "by_user_source_message_id"
+                    ? matchedBySource().slice(0, limit)
+                    : [],
+                paginate: async ({
+                  cursor,
+                  numItems,
+                }: {
+                  cursor: string | null;
+                  numItems: number;
+                }) => {
+                  const rows =
+                    index === "by_user_source_message_id"
+                      ? matchedBySource()
+                      : [];
+                  const offset = Number(cursor ?? 0);
+                  return {
+                    page: rows.slice(offset, offset + numItems),
+                    isDone: offset + numItems >= rows.length,
+                    continueCursor: String(offset + numItems),
+                  };
+                },
                 // by_chat_id newest-first walk
                 order: () => ({
                   async *[Symbol.asyncIterator]() {
@@ -675,4 +705,83 @@ describe("deleteLastAssistantMessage (existing public path, shared deletion)", (
     await expect(run()).rejects.toThrow("Unauthorized");
     expect(deleted).toEqual([]);
   });
+});
+
+describe("admitted Free Ask edits", () => {
+  const edit = async (overrides: Record<string, unknown> = {}) => {
+    const { editFreeAskForBackend } = await import("../messages");
+    return (editFreeAskForBackend as any).handler(ctx, {
+      serviceKey: "service-key",
+      userId: OWNER,
+      chatId: CHAT_ID,
+      requestStartedAt: 1000,
+      messageId: "u2",
+      expectedAssistantIds: OLD_IDS,
+      newContent: "Edited question",
+      fileIds: [],
+      ...overrides,
+    });
+  };
+  it.each([1000, 1001])(
+    "leaves the saved turn intact when Stop is recorded at %i before the subscriber sees it",
+    async (canceledAt) => {
+      const { deleted, patches } = createCtx();
+      chat!.canceled_at = canceledAt;
+      await expect(edit()).resolves.toBe(false);
+      expect(patches).toEqual([]);
+      expect(deleted).toEqual([]);
+    },
+  );
+  it("updates the latest question and removes only the matched response chain", async () => {
+    const { deleted, patches } = createCtx();
+    await expect(edit()).resolves.toBe(true);
+    expect(patches).toContainEqual([
+      "doc-u2",
+      expect.objectContaining({
+        parts: [{ type: "text", text: "Edited question" }],
+      }),
+    ]);
+    expect(deleted.filter((id) => id.startsWith("doc-"))).toEqual([
+      "doc-a2",
+      "doc-a2-continued",
+    ]);
+  });
+  it("replaces a question whose first answer was stopped before it was saved", async () => {
+    messages = messages.filter(({ id }) => !OLD_IDS.includes(id));
+    const { deleted, patches } = createCtx();
+    await expect(edit({ expectedAssistantIds: ["streaming"] })).resolves.toBe(
+      true,
+    );
+    expect(patches).toContainEqual([
+      "doc-u2",
+      expect.objectContaining({ content: "Edited question" }),
+    ]);
+    expect(deleted).toEqual([]);
+  });
+  it("removes the saved answer when the rerun replacing it was stopped", async () => {
+    const { deleted } = createCtx();
+    await expect(
+      edit({ expectedAssistantIds: ["streaming", ...OLD_IDS] }),
+    ).resolves.toBe(true);
+    expect(deleted.filter((id) => id.startsWith("doc-"))).toEqual([
+      "doc-a2",
+      "doc-a2-continued",
+    ]);
+  });
+  it.each([
+    { messageId: "u1" },
+    { expectedAssistantIds: ["a2"] },
+    // Another tab replaced the answer this one still shows.
+    { expectedAssistantIds: ["replaced-elsewhere"] },
+    { fileIds: ["unknown-file"] },
+    { userId: OTHER },
+  ])(
+    "preserves saved history on a stale or unauthorized edit %#",
+    async (overrides) => {
+      const { deleted, patches } = createCtx();
+      await expect(edit(overrides)).rejects.toThrow();
+      expect(patches).toEqual([]);
+      expect(deleted).toEqual([]);
+    },
+  );
 });

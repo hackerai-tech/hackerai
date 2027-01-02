@@ -50,6 +50,7 @@ jest.mock("@/lib/analytics/subagents", () => ({
 import {
   createContinueAgentTool,
   createDelegateTaskTool,
+  createWaitForAgentsTool,
 } from "../subagent-tools";
 import { SUBAGENT_PAID_TEXT_MODEL } from "@/lib/ai/subagents/model-routing";
 import { DEEPSEEK_FLASH_LATEST_MODEL_KEY } from "@/lib/experiments/paid-deepseek-1017";
@@ -255,6 +256,49 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       }),
       expect.anything(),
     );
+  });
+
+  it("creates no child when the run stops while the user's messages are read", async () => {
+    const controller = new AbortController();
+    const onBeforeReserve = jest.fn();
+    const delegateTool = createDelegateTaskTool(makeToolContext(), {
+      onBeforeReserve,
+      sandboxPreference: "e2b",
+      permissionMode: "auto_review",
+      subscription: "pro",
+      parentModel: "model-test",
+      billingPolicy: "included_or_extra",
+      triggerRegion: "us-east-1",
+      readAutoReviewAuthorizationContext: async () => {
+        controller.abort();
+        return { text: "Test app.example.test.", complete: true };
+      },
+    });
+
+    const result = await delegateTool.execute!(
+      {
+        name: "Recon helper",
+        task: "Check robots.txt",
+        success_criteria: [],
+        inherit_context: false,
+        context_refs: null,
+        skills: null,
+        capabilities: ["terminal"],
+        complexity: "low",
+        expected_duration_minutes: 3,
+        output_kind: "answer",
+      },
+      {
+        toolCallId: "tc_stopped",
+        messages: [],
+        abortSignal: controller.signal,
+      },
+    );
+
+    expect(result).toMatchObject({ success: false });
+    expect(onBeforeReserve).not.toHaveBeenCalled();
+    expect(mockConvexMutation).not.toHaveBeenCalled();
+    expect(mockTasksTrigger).not.toHaveBeenCalled();
   });
 
   it("does not acquire a sandbox or reserve a child while a dependency is active", async () => {
@@ -490,5 +534,72 @@ describe("delegate_task and continue_agent model and override forwarding", () =>
       }),
       expect.anything(),
     );
+  });
+});
+
+describe("wait_for_agents after an independent check of a finding", () => {
+  const waitForCheck = async (findingCheck?: Record<string, unknown>) => {
+    mockConvexMutation.mockResolvedValueOnce([]).mockResolvedValueOnce({
+      terminal: {
+        subagent_id: "sa_check_1",
+        parent_message_id: "msg_parent_1",
+        profile: "security_validation",
+        name: "Independent check",
+        status: "completed",
+        structured_result: {
+          verdict: "confirmed",
+          confidence: "high",
+          summary: "Account A read account B's invoice.",
+          evidence_refs: ["/tmp/check/pair.txt"],
+          limitations: [],
+          recommended_severity: "high",
+        },
+      },
+      ...(findingCheck && { findingCheck }),
+      active: [],
+      unmatchedTargetAgentIds: [],
+      pendingDeliveryCount: 1,
+    });
+    return createWaitForAgentsTool(makeToolContext()).execute!(
+      { reason: "Wait for the check", timeout_seconds: 30 },
+      { toolCallId: "tc_wait", messages: [] },
+    );
+  };
+
+  it.each([
+    [
+      { status: "inconclusive", reason: "evidence_unverified" },
+      "inconclusive",
+      "Inconclusive",
+      /could not be verified/,
+    ],
+    [
+      { status: "confirmed", outdated: true },
+      "confirmed",
+      "Outdated",
+      /edited after this check started/,
+    ],
+    [
+      { status: "not_checked", reason: "result_unreadable" },
+      null,
+      "Not checked",
+      /ended before it had a result/,
+    ],
+  ])(
+    "reports what the finding shows for %j",
+    async (check, verdict, result, reason) => {
+      await expect(
+        waitForCheck({ outdated: false, ...check }),
+      ).resolves.toMatchObject({
+        result: { verdict, summary: "Account A read account B's invoice." },
+        shown_on_finding: { result, reason: expect.stringMatching(reason) },
+      });
+    },
+  );
+
+  it("passes on the submitted verdict while the backend does not send the saved one", async () => {
+    const output = await waitForCheck();
+    expect(output).toMatchObject({ result: { verdict: "confirmed" } });
+    expect(output).not.toHaveProperty("shown_on_finding");
   });
 });

@@ -87,7 +87,7 @@ describe("paid bucket adapter", () => {
     expect(evalMock).toHaveBeenCalledWith(
       expect.any(String),
       ["usage:monthly:user_29:pro"],
-      [250000, 30 * 24 * 60 * 60 * 1000, 1790700000000, 0, 0, "", 290000],
+      [250000, 30 * 24 * 60 * 60 * 1000, 1790700000000, 0, 0, "", 290000, 0],
     );
   });
 

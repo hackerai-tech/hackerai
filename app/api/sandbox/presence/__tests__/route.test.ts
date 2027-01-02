@@ -56,6 +56,7 @@ import { Centrifuge } from "centrifuge";
 import { generateCentrifugoToken } from "@/lib/centrifugo/jwt";
 import { HybridSandboxManager } from "@/lib/ai/tools/utils/hybrid-sandbox-manager";
 import { LOCAL_SANDBOX_RETIRE_AFTER_MS } from "@/lib/centrifugo/presence";
+import { phLogger } from "@/lib/posthog/server";
 import { GET } from "../route";
 
 const flush = async () => {
@@ -385,5 +386,51 @@ describe("presence short-circuit and HTTP Server API batch probe", () => {
       serviceKey: "test-key",
       connectionId: "two",
     });
+  });
+
+  it("preserves partial online results and tolerates teardown errors in GET /api/sandbox/presence", async () => {
+    mockQuery.mockResolvedValue([
+      { connectionId: "one", lastSeen: Date.now() },
+      {
+        connectionId: "two",
+        lastSeen: Date.now() - LOCAL_SANDBOX_RETIRE_AFTER_MS - 10_000,
+      },
+    ]);
+    mockDisconnect.mockImplementationOnce(() => {
+      throw new Error("disconnect failed");
+    });
+
+    const responsePromise = GET({} as NextRequest);
+    await flush();
+    mockSubs[0].presence.mockResolvedValue({
+      clients: { local: { connInfo: { connectionId: "one" } } },
+    });
+    mockSubs[0].emit("subscribed", {});
+    await flush();
+    mockSubs[1].emit("error", { error: { message: "unavailable" } });
+
+    const response = await responsePromise;
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({
+      connections: [
+        expect.objectContaining({ connectionId: "one", online: true }),
+        expect.objectContaining({ connectionId: "two", online: false }),
+      ],
+      onlineCount: 1,
+    });
+    expect(phLogger.warn).toHaveBeenCalledWith(
+      "sandbox_presence_probe_unavailable",
+      expect.objectContaining({
+        event: "sandbox.presence_probe_unavailable",
+        connection_count: 2,
+        online_connection_count: 1,
+      }),
+    );
+    expect(mockMutation).not.toHaveBeenCalled();
+    expect(mockDisconnect).toHaveBeenCalledTimes(1);
+    for (const sub of mockSubs) {
+      expect(sub.unsubscribe).toHaveBeenCalledTimes(1);
+      expect(sub.eventNames()).toEqual([]);
+    }
   });
 });

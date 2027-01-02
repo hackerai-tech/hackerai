@@ -32,6 +32,7 @@ import {
   createAgentSteerPart,
   type AgentSteerInbox,
 } from "@/lib/chat/agent-steer";
+import { getLatestUserTaskText } from "@/lib/notes/recall";
 import { recoverBrowserHandoffCompletion } from "@/lib/ai/browser-handoff/completion-recovery";
 import {
   getAgentContextBudget,
@@ -124,6 +125,7 @@ import {
   buildProviderOptions,
   buildSystemPrompt,
   applyPrepareStepReminders,
+  buildPostCompactionNotesReminder,
   runSummarizationStep,
   getFallbackSlugs,
   isXaiSafetyError,
@@ -202,6 +204,7 @@ import {
   type CompactModelMessagesInRunOptions,
   type InRunModelCompactionResult,
 } from "@/lib/chat/summarization";
+import type { InRunCompactionCheckpoint } from "@/lib/chat/summarization/in-run-persistence";
 import {
   isPreparedCompactionWindow,
   PreparedRollingCompaction,
@@ -221,6 +224,7 @@ import {
   boundModelMessagesForSummarization,
   compactModelMessagesForSummarization,
   estimateSummaryInputTokens,
+  isSummaryMessage,
 } from "@/lib/chat/summarization/helpers";
 import {
   buildCompactedRollingBase,
@@ -520,8 +524,21 @@ export type AgentStreamState = {
   finalMessages: UIMessage[];
   /** UI history before injected reminders/notes, kept for source-derived checkpoints. */
   sourceUiMessages?: UIMessage[];
+  /**
+   * Older messages dropped strictly by pre-summarization token truncation at
+   * history load. Merged back into the step-0 durable summarization input so
+   * early turns (e.g. Turn 1 scope/specs) are summarized rather than silently
+   * lost when a single turn pushes history past the loading budget.
+   */
+  preSummarizationDroppedMessages?: UIMessage[];
   /** Raw UI messages captured before in-memory pruning, for transcript sidecars. */
   transcriptSourceMessages?: UIMessage[];
+  /**
+   * Latest accepted in-run compaction checkpoint from this stream attempt.
+   * Persisted to `chat_summaries` after `saveMessage` so 850 KB storage
+   * compaction does not discard early-phase discoveries across turns.
+   */
+  latestInRunCompaction?: InRunCompactionCheckpoint;
   /** Context-window usage data; updated after summarization and each step. */
   ctxUsage: { usedTokens: number; maxTokens: number };
   lastStepInputTokens: number;
@@ -666,6 +683,7 @@ export const resetAgentStreamStateForRetry = (
 ): void => {
   state.openRouterMetadata = {};
   state.lastStepInputTokens = 0;
+  state.latestInRunCompaction = undefined;
   state.budgetStepFinish = undefined;
   state.stoppedDueToStepLimit = false;
   state.streamFinishReason = undefined;
@@ -1131,6 +1149,11 @@ export type AgentStreamContext = {
   chatId: string;
   fileTokens: Record<string, number>;
   noteInjectionOpts: NoteInjectionOpts;
+  /**
+   * Active saved-goal contract reminder to re-inject after context compaction
+   * so verification commands, constraints, and boundaries stay visible.
+   */
+  postCompactionGoalReminder?: string;
   systemPromptTokens: number;
   ctxSystemTokens: number;
   ctxMaxTokens: number;
@@ -2727,6 +2750,25 @@ export async function createAgentStream(
     }
     return inbox.delivered();
   };
+  /** A message the user sent during the run can move it to another target. */
+  const currentNoteInjectionOpts = (): NoteInjectionOpts => {
+    const scope = ctx.noteInjectionOpts.relevantRecall;
+    if (!scope) return ctx.noteInjectionOpts;
+    const taskText = getLatestUserTaskText(
+      (ctx.steerInbox?.delivered() ?? []).map(({ id, text }) => ({
+        id,
+        role: "user",
+        parts: [{ type: "text", text }],
+      })),
+      scope.taskText,
+    );
+    return taskText === scope.taskText
+      ? ctx.noteInjectionOpts
+      : {
+          ...ctx.noteInjectionOpts,
+          relevantRecall: { ...scope, taskText },
+        };
+  };
   let preparedRuntimeCheckpoint = false;
   let preparedLimitWrapUp = false;
   let preparedFinalReport = false;
@@ -3405,6 +3447,7 @@ export async function createAgentStream(
               ctx.userId,
               compactionRunId,
               promptVariant,
+              ctx.triggerRunId,
             );
             if (promptVariant) {
               exposePreparedPrompt(ctx.userId, promptVariant, compactionRunId);
@@ -3537,7 +3580,7 @@ export async function createAgentStream(
             withBrowserGuidance(prunedSendMessages() as ModelMessage[]),
             {
               toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
+              noteInjectionOpts: currentNoteInjectionOpts(),
             },
           )) as ModelMessage[];
           if (loopRecovery.nudge) {
@@ -3587,6 +3630,97 @@ export async function createAgentStream(
             ) +
             (await getToolSchemaInputEstimate());
         }
+
+        const NOTES_REMINDER_BLOCK_PATTERN =
+          /<system-reminder>\s*<notes>[\s\S]*?<\/notes>\s*<\/system-reminder>/;
+        const GOAL_REMINDER_BLOCK_PATTERN =
+          /<system-reminder>\s*[\s\S]*?Current user-approved saved goal state[\s\S]*?<\/system-reminder>/;
+
+        const userMessagesContainReminderBlock = (
+          candidateMessages: readonly ModelMessage[],
+          pattern: RegExp,
+        ): boolean =>
+          candidateMessages.some((msg) => {
+            if (msg.role !== "user") return false;
+            const texts: string[] = [];
+            if (typeof msg.content === "string") {
+              texts.push(msg.content);
+            } else if (Array.isArray(msg.content)) {
+              for (const part of msg.content) {
+                if (part.type === "text" && typeof part.text === "string") {
+                  texts.push(part.text);
+                }
+              }
+            }
+            const combined = texts.join("\n");
+            // Never mistake summary prose or quoted text inside a synthetic
+            // context_summary message for an injected reminder block.
+            if (
+              combined.includes("<context_summary>") &&
+              combined.includes("</context_summary>")
+            ) {
+              return false;
+            }
+            return pattern.test(combined);
+          });
+
+        const withoutNotesBlocks = (messages: ModelMessage[]): ModelMessage[] =>
+          messages.flatMap((message): ModelMessage[] => {
+            if (message.role !== "user") return [message];
+            const strip = (text: string) =>
+              text.replace(NOTES_REMINDER_BLOCK_PATTERN, "").trimEnd();
+            if (typeof message.content === "string") {
+              const content = strip(message.content);
+              return content ? [{ ...message, content }] : [];
+            }
+            const content = message.content.flatMap((part): (typeof part)[] => {
+              if (part.type !== "text") return [part];
+              const text = strip(part.text);
+              return text ? [{ ...part, text }] : [];
+            });
+            return content.length > 0 ? [{ ...message, content }] : [];
+          });
+
+        const appendPostCompactionContextReminders = async (
+          compactedMessages: ModelMessage[],
+        ): Promise<ModelMessage[]> => {
+          const noteInjectionOpts = currentNoteInjectionOpts();
+          // A block kept from the start of the run is for the earlier target.
+          const baseMessages =
+            noteInjectionOpts === ctx.noteInjectionOpts
+              ? compactedMessages
+              : withoutNotesBlocks(compactedMessages);
+          const additions: ModelMessage[] = [];
+          if (
+            noteInjectionOpts.shouldIncludeNotes &&
+            typeof buildPostCompactionNotesReminder === "function" &&
+            !userMessagesContainReminderBlock(
+              baseMessages,
+              NOTES_REMINDER_BLOCK_PATTERN,
+            )
+          ) {
+            const notesReminder =
+              await buildPostCompactionNotesReminder(noteInjectionOpts);
+            if (notesReminder) {
+              additions.push({ role: "user", content: notesReminder });
+            }
+          }
+          if (
+            ctx.postCompactionGoalReminder &&
+            !userMessagesContainReminderBlock(
+              baseMessages,
+              GOAL_REMINDER_BLOCK_PATTERN,
+            )
+          ) {
+            additions.push({
+              role: "user",
+              content: `<system-reminder>\n${ctx.postCompactionGoalReminder}\n</system-reminder>`,
+            });
+          }
+          return additions.length > 0
+            ? [...baseMessages, ...additions]
+            : baseMessages;
+        };
 
         if (
           canSummarizeAgain() &&
@@ -3661,11 +3795,161 @@ export async function createAgentStream(
                 inputTokens: durablePreparedInputTokens,
               };
             }
+            const preSummarizationDropped =
+              state.preSummarizationDroppedMessages;
+            const hasPreSummarizationDropped =
+              Array.isArray(preSummarizationDropped) &&
+              preSummarizationDropped.length > 0;
+            // Saved dropped attachments may only carry `fileId` (no `url`),
+            // because `preSummarizationDroppedMessages` bypasses live file
+            // preparation. Convert URL-less file parts into safe text
+            // descriptors so `convertToModelMessages` never emits an invalid
+            // file part without `data`.
+            const normalizeDroppedMessageForSummary = (
+              message: UIMessage,
+            ): UIMessage => {
+              if (!Array.isArray(message.parts)) return message;
+              let changed = false;
+              const nextParts = message.parts.map((part) => {
+                if (part?.type !== "file") return part;
+                const filePart = part as unknown as Record<string, unknown>;
+                const url = filePart.url;
+                if (typeof url === "string" && url.length > 0) return part;
+                changed = true;
+                const name =
+                  typeof filePart.filename === "string"
+                    ? filePart.filename
+                    : typeof filePart.name === "string"
+                      ? filePart.name
+                      : "attachment";
+                const mediaType =
+                  typeof filePart.mediaType === "string"
+                    ? filePart.mediaType
+                    : "";
+                return {
+                  type: "text" as const,
+                  text: `[Attached file: ${name}${mediaType ? ` (${mediaType})` : ""}]`,
+                };
+              });
+              return changed ? { ...message, parts: nextParts } : message;
+            };
+            const mergeSameIdMessage = (
+              prepared: UIMessage,
+              rawFull: UIMessage,
+            ): UIMessage => {
+              // Keep prepared attachment/document parts intact on `prepared`;
+              // prepend earlier parts dropped by retained-tail projection and
+              // restore text parts truncated with `[Earlier text shortened]`.
+              const droppedPrefixCount = Math.max(
+                0,
+                rawFull.parts.length - prepared.parts.length,
+              );
+              const prefixParts =
+                droppedPrefixCount > 0
+                  ? rawFull.parts.slice(0, droppedPrefixCount)
+                  : [];
+              const mergedTail = prepared.parts.map((part, idx) => {
+                const rawPart = rawFull.parts[droppedPrefixCount + idx];
+                if (
+                  part?.type === "text" &&
+                  rawPart?.type === "text" &&
+                  typeof (part as { text?: unknown }).text === "string" &&
+                  (part as { text: string }).text.includes(
+                    "[Earlier text shortened]",
+                  ) &&
+                  typeof (rawPart as { text?: unknown }).text === "string"
+                ) {
+                  return rawPart;
+                }
+                return part;
+              });
+              return { ...prepared, parts: [...prefixParts, ...mergedTail] };
+            };
+            const mergePreSummarizationDropped = (
+              base: UIMessage[],
+            ): UIMessage[] => {
+              if (!hasPreSummarizationDropped) return base;
+              const normalizedDropped = preSummarizationDropped.map(
+                normalizeDroppedMessageForSummary,
+              );
+              // When a retained-tail projection partially trimmed a message,
+              // merge missing prefix/shortened text without discarding
+              // prepared attachment content on the live message.
+              const fullById = new Map<string, UIMessage>();
+              const baseIds = new Set(base.map((message) => message.id));
+              const prefixOnly: UIMessage[] = [];
+              for (const dropped of normalizedDropped) {
+                if (baseIds.has(dropped.id)) {
+                  fullById.set(dropped.id, dropped);
+                } else {
+                  baseIds.add(dropped.id);
+                  prefixOnly.push(dropped);
+                }
+              }
+              const hydratedBase =
+                fullById.size > 0
+                  ? base.map((message) => {
+                      const rawFull = fullById.get(message.id);
+                      return rawFull
+                        ? mergeSameIdMessage(message, rawFull)
+                        : message;
+                    })
+                  : base;
+              if (prefixOnly.length === 0) return hydratedBase;
+              if (
+                hydratedBase.length > 0 &&
+                isSummaryMessage(hydratedBase[0])
+              ) {
+                return [
+                  hydratedBase[0],
+                  ...prefixOnly,
+                  ...hydratedBase.slice(1),
+                ];
+              }
+              return [...prefixOnly, ...hydratedBase];
+            };
+            const effectiveProjectionAuthoritative = hasPreSummarizationDropped
+              ? false
+              : projectionAuthoritative;
+            // The prepared request omits restored turns, so normally only the
+            // UI estimate of the merged history decides. That estimate also
+            // omits tool schemas: a projected send already over the hard
+            // budget must still force a summary. It stays non-authoritative,
+            // so it can never suppress the UI estimate.
+            const restoredHistoryInputPressure =
+              startupGateInputTokens !== undefined &&
+              startupGateInputTokens > activeContextBudget
+                ? startupGateInputTokens
+                : undefined;
+            const effectiveDurablePreparedInputTokens =
+              hasPreSummarizationDropped
+                ? restoredHistoryInputPressure
+                : durablePreparedInputTokens;
+            const summarizationMessages = mergePreSummarizationDropped(
+              state.finalMessages,
+            );
+            const summarizationSourceUiMessages = mergePreSummarizationDropped(
+              state.sourceUiMessages ?? state.finalMessages,
+            );
+            const summarizationTranscriptMessages =
+              state.transcriptSourceMessages
+                ? mergePreSummarizationDropped(state.transcriptSourceMessages)
+                : hasPreSummarizationDropped
+                  ? summarizationMessages
+                  : undefined;
+            // Clear once consumed so a failed or skipped startup summary falls
+            // back cleanly to the budget-bounded `state.finalMessages`.
+            state.preSummarizationDroppedMessages = undefined;
             const result = await runSummarizationStep({
               compactionPolicy,
-              messages: state.finalMessages,
-              sourceUiMessages: state.sourceUiMessages,
-              modelMessages: rawModelMessages,
+              messages: summarizationMessages,
+              sourceUiMessages: summarizationSourceUiMessages,
+              // When dropped turns are restored for startup compaction, omit
+              // the bounded `rawModelMessages` so both summary generation and
+              // transcript saving use the full merged UI history.
+              modelMessages: hasPreSummarizationDropped
+                ? undefined
+                : rawModelMessages,
               subscription: ctx.subscription,
               languageModel: effectiveModelInfo.languageModel,
               mode: ctx.mode,
@@ -3681,14 +3965,15 @@ export async function createAgentStream(
                 (ctx.contextUsageOn ? runtimePromptTokens : 0),
               ctxMaxTokens: activeContextBudget,
               providerInputTokens: state.lastStepInputTokens,
-              preparedInputTokens: durablePreparedInputTokens,
-              preparedInputTokensAuthoritative: projectionAuthoritative,
+              preparedInputTokens: effectiveDurablePreparedInputTokens,
+              preparedInputTokensAuthoritative:
+                effectiveProjectionAuthoritative,
               chatSystemPrompt: ctx.currentSystemPrompt + cloudNetworkSection,
               tools: ctx.tools,
               providerOptions: getStepProviderOptions(
                 effectiveModelInfo.modelName,
               ),
-              transcriptMessages: state.transcriptSourceMessages,
+              transcriptMessages: summarizationTranscriptMessages,
               providerPromptPressure,
               onPhaseDuration: ctx.onStartupPhaseDuration,
               ...(generationStepIndex === 0 &&
@@ -3702,6 +3987,20 @@ export async function createAgentStream(
 
             if (result.summarizationAttempted) {
               compactionAttempts.record(rawModelMessages.length);
+            } else if (
+              result.summarizationSkipReason &&
+              durablePreparedInputTokens !== undefined
+            ) {
+              contextBudgetDecision = {
+                source: "durable_check",
+                inputTokens: durablePreparedInputTokens,
+                summarySkip: {
+                  reason: result.summarizationSkipReason,
+                  input: hasPreSummarizationDropped
+                    ? "restored_history"
+                    : "prepared_request",
+                },
+              };
             }
 
             if (result.needsSummarization && result.summarizedMessages) {
@@ -3714,6 +4013,7 @@ export async function createAgentStream(
                 state.ctxUsage = result.contextUsage;
               }
               state.finalMessages = result.summarizedMessages;
+              state.latestInRunCompaction = undefined;
               if (ctx.mode === "agent")
                 initialSourceDigests = providerRecoverySourceDigests(
                   await convertToModelMessagesWithSteers(state.finalMessages, {
@@ -3754,16 +4054,17 @@ export async function createAgentStream(
               state.postSummarizationContinuationActive = true;
               state.postSummarizationToolCallCount = 0;
               state.postSummarizationText = "";
-              summarizedModelMessages = [
-                ...summarizedModelMessages,
-                {
-                  role: "user",
-                  content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
-                },
-                ...(parentGate.reminder
-                  ? [{ role: "user" as const, content: parentGate.reminder }]
-                  : []),
-              ];
+              summarizedModelMessages =
+                await appendPostCompactionContextReminders([
+                  ...summarizedModelMessages,
+                  {
+                    role: "user",
+                    content: POST_SUMMARIZATION_CONTINUATION_PROMPT,
+                  },
+                  ...(parentGate.reminder
+                    ? [{ role: "user" as const, content: parentGate.reminder }]
+                    : []),
+                ]);
               rollingContextCheckpoint = {
                 baseMessages: summarizedModelMessages,
                 rawMessageCursor: rawModelMessages.length,
@@ -3862,6 +4163,8 @@ export async function createAgentStream(
             let inRunResult: InRunModelCompactionResult | null = null;
             let compactedBase:
               Awaited<ReturnType<typeof buildCompactedRollingBase>> | undefined;
+            let preparedUncoveredStepCount = 0;
+            let preparedUncoveredToolCallIds: string[] = [];
             try {
               if (preparedOpportunity) {
                 const newMessages = preparedOpportunity.newMessages(
@@ -3914,6 +4217,27 @@ export async function createAgentStream(
                       inRunResult = adopted;
                       compactedBase = adoptedBase;
                       preparedOutcome = "adopted";
+                      preparedUncoveredStepCount = newMessages.filter(
+                        (msg) => msg.role === "assistant",
+                      ).length;
+                      const uncoveredIds: string[] = [];
+                      for (const msg of newMessages) {
+                        if (!Array.isArray(msg.content)) continue;
+                        for (const part of msg.content) {
+                          if (
+                            part &&
+                            typeof part === "object" &&
+                            "toolCallId" in part &&
+                            typeof (part as { toolCallId?: unknown })
+                              .toolCallId === "string"
+                          ) {
+                            uncoveredIds.push(
+                              (part as { toolCallId: string }).toolCallId,
+                            );
+                          }
+                        }
+                      }
+                      preparedUncoveredToolCallIds = [...new Set(uncoveredIds)];
                     }
                   }
                 }
@@ -3990,6 +4314,26 @@ export async function createAgentStream(
                   inRunResult.summarizationUsage,
                   ctx.usageTracker,
                 );
+                state.latestInRunCompaction = {
+                  checkpointText:
+                    inRunResult.checkpointText ?? inRunResult.summaryText,
+                  summaryText: inRunResult.summaryText,
+                  summarizationMarkerId: `summarization-status-${ctx.summarizationTracker.summarizationCount}`,
+                  atStep: steps.length,
+                  ...(preparedUncoveredStepCount > 0
+                    ? { uncoveredStepCount: preparedUncoveredStepCount }
+                    : {}),
+                  ...(preparedUncoveredToolCallIds.length > 0
+                    ? { uncoveredToolCallIds: preparedUncoveredToolCallIds }
+                    : {}),
+                  transcriptPath: inRunResult.transcriptPath,
+                  transcriptSavePromise: inRunResult.transcriptSavePromise,
+                  model:
+                    inRunResult.compactionModel ??
+                    inRunResult.summarizationUsage?.model,
+                  reason: inRunResult.compactionReason,
+                  historyReadAt: ctx.streamStartTime,
+                };
                 writeSummarizationCompleted(
                   ctx.writer,
                   ctx.summarizationTracker.summarizationCount,
@@ -4011,23 +4355,28 @@ export async function createAgentStream(
                     retained_model_tail_message_count: retainedModelTail.length,
                   }),
                 );
+                const nextBaseWithContext =
+                  await appendPostCompactionContextReminders(nextBaseMessages);
                 rollingContextCheckpoint = {
-                  baseMessages: nextBaseMessages,
+                  baseMessages: nextBaseWithContext,
                   rawMessageCursor: rawModelMessages.length,
                 };
                 modelPruneCheckpoint.prunedToolCallIds.clear();
                 modelPruneCheckpoint.elidedImageKeys.clear();
                 browserGuidanceAnchor = undefined;
                 extendedBrowserGuidanceAnchor = undefined;
-                saveProviderRecoveryContext(nextBaseMessages, rawModelMessages);
+                saveProviderRecoveryContext(
+                  nextBaseWithContext,
+                  rawModelMessages,
+                );
                 rollingModelMessages = withHandoffNotes(
-                  nextBaseMessages,
+                  nextBaseWithContext,
                   compactedMessageCount,
                 );
                 streamHasImageViewResults =
                   !ctx.auxiliaryVisionEnabled &&
                   limitModelImageToolResults(
-                    nextBaseMessages as Array<Record<string, unknown>>,
+                    nextBaseWithContext as Array<Record<string, unknown>>,
                   ).totalImageCount > 0;
                 routeModelName = resolveAgentModelAfterSummarization(
                   routeModelName,
@@ -4047,7 +4396,10 @@ export async function createAgentStream(
                 );
                 const continuationMessages = withRecoveryNudge(
                   withBrowserGuidance(
-                    withHandoffNotes(nextBaseMessages, compactedMessageCount),
+                    withHandoffNotes(
+                      nextBaseWithContext,
+                      compactedMessageCount,
+                    ),
                   ),
                 );
                 const preparedMessages =
@@ -4066,7 +4418,7 @@ export async function createAgentStream(
                   source: "summarized_prepare_step",
                   messages: preparedMessages,
                   rawMessages: rawModelMessages,
-                  rollingMessages: nextBaseMessages,
+                  rollingMessages: nextBaseWithContext,
                   providerOptions,
                   activeTools,
                   system: continuationSystemPrompt,
@@ -4109,7 +4461,7 @@ export async function createAgentStream(
             ) as typeof currentMessages,
             {
               toolResults,
-              noteInjectionOpts: ctx.noteInjectionOpts,
+              noteInjectionOpts: currentNoteInjectionOpts(),
             },
           ));
 

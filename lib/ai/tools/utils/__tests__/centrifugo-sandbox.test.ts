@@ -1,7 +1,9 @@
 import {
+  getAttachmentCommandPublishUncertainty,
   getAttachmentDownloadFailureContext,
   recordAttachmentDownloadFailure,
 } from "../attachment-download-diagnostics";
+import { uploadSandboxFileToConvex } from "../sandbox-file-uploader";
 import { AcknowledgedCommandOutput } from "@/packages/local/src/acknowledged-command-output";
 import {
   createTerminalRecordStore,
@@ -90,6 +92,14 @@ import {
 } from "@/lib/centrifugo/desktop-file-errors";
 
 jest.mock("server-only", () => ({}), { virtual: true });
+jest.mock("@/convex/s3Utils", () => ({
+  generateS3UploadUrl: jest.fn(async () => ({
+    uploadUrl: "https://s3.example/PRIVATE_UPLOAD",
+    s3Key: "PRIVATE_KEY",
+    storageLocation: { region: "us-west-2", bucket: "test-bucket" },
+  })),
+}));
+jest.mock("@/lib/db/convex-client", () => ({ getConvexClient: jest.fn() }));
 jest.mock("@/lib/centrifugo/traffic", () => ({
   ...jest.requireActual("@/lib/centrifugo/traffic"),
   recordRelayReceivedBytes: jest.fn(),
@@ -217,6 +227,30 @@ function createDesktopSandbox(
     defaultConfig,
     workingDirectory,
   );
+}
+
+/** Starts saving one terminal checkpoint through the sandbox's file relay. */
+function startCheckpoint(
+  sandbox: CentrifugoSandbox,
+  output = "PRIVATE_OUTPUT",
+) {
+  const store = createTerminalRecordStore(sandbox, "user", "scope");
+  const saved = store.save({
+    version: 1,
+    session: "abcd1234",
+    sandboxInstance: terminalSandboxInstance(sandbox),
+    command: "PRIVATE_COMMAND",
+    pid: 1,
+    status: "running",
+    exitCode: null,
+    exitReason: null,
+    createdAt: 1,
+    updatedAt: 2,
+    output,
+    outputTruncated: false,
+    artifactPaths: [],
+  });
+  return { store, saved };
 }
 
 /**
@@ -465,6 +499,10 @@ describe("CentrifugoSandbox", () => {
         retryable: false,
       });
       expect((await result).message).toContain("Command timeout after 45000ms");
+      // Neither a readiness timeout nor an untyped error names a stage.
+      expect(
+        getAttachmentCommandPublishUncertainty(await result),
+      ).toBeUndefined();
       expect(control.publish).toHaveBeenCalledTimes(1);
       expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
       expect(jest.getTimerCount()).toBe(0);
@@ -639,6 +677,323 @@ describe("CentrifugoSandbox", () => {
       await jest.advanceTimersByTimeAsync(5000);
       expect(jest.getTimerCount()).toBe(0);
     });
+
+    /**
+     * Save one checkpoint whose publish ends uncertain, let it reach its
+     * deadline, and return the fields of its single warning.
+     */
+    async function unconfirmedCheckpointWarning(
+      publish: () => Promise<Response>,
+      output?: string,
+    ) {
+      const otherCalls = global.fetch;
+      global.fetch = jest.fn((url: string | URL | Request) =>
+        String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+      ) as typeof fetch;
+      const sandbox = createSandbox({
+        isDesktop: true,
+        capabilities: { commands: true, files: true, operationChannels: true },
+      });
+      const { store, saved } = startCheckpoint(sandbox, output);
+      await jest.advanceTimersByTimeAsync(0);
+      const reply = mockSubscriptions[0];
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(6000);
+      // The uncertain publish keeps the original request waiting.
+      expect(reply.unsubscribe).not.toHaveBeenCalled();
+      reply.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(119_000);
+      await expect(saved).resolves.toBeNull();
+      expect(publishCalls()).toHaveLength(1);
+      expect(reply.publish).not.toHaveBeenCalled();
+      expect(mockClients).toHaveLength(1);
+      expect(jest.getTimerCount()).toBe(0);
+
+      store.reportCheckpointIssue({
+        terminalSessionId: "abcd1234",
+        sessionKind: "pty",
+        reason: "save_unacknowledged",
+      });
+      const warnings = guardLog.mock.calls.filter(
+        ([event]) => event === "terminal_record_checkpoint_unconfirmed",
+      );
+      expect(warnings).toHaveLength(1);
+      expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+      return warnings[0][1];
+    }
+    const httpStatus = (status: number) => async () =>
+      ({
+        ok: false,
+        status,
+        body: { cancel: async () => {} },
+      }) as unknown as Response;
+    const unreadBody = (error: () => Error) => async () =>
+      ({
+        ok: true,
+        json: async () => {
+          throw error();
+        },
+      }) as unknown as Response;
+    const timeoutError = () =>
+      new DOMException("PRIVATE_TIMEOUT", "TimeoutError");
+    it.each<[string, () => Promise<Response>]>([
+      ["request_timeout", () => Promise.reject(timeoutError())],
+      [
+        "request_transport",
+        () => Promise.reject(new TypeError("PRIVATE fetch failed")),
+      ],
+      ["http_5xx", httpStatus(503)],
+      ["response_timeout", unreadBody(timeoutError)],
+      ["response_unreadable", unreadBody(() => new SyntaxError("PRIVATE"))],
+    ])(
+      "reports %s for a terminal checkpoint's unacknowledged publish without replaying it",
+      async (stage, publish) => {
+        const fields = await unconfirmedCheckpointWarning(publish);
+        expect(fields).toMatchObject({
+          failure_category: "timeout",
+          local_file_timeout_phase_v1: "request_publication_started",
+          local_file_timeout_wait_v1: "publish_unacknowledged",
+          local_file_publish_uncertainty_v1: stage,
+        });
+        // Only an HTTP 5xx answer has a status to report.
+        expect("local_file_publish_http_status_v1" in fields).toBe(
+          stage === "http_5xx",
+        );
+        expect("checkpoint_record_size_band_v1" in fields).toBe(
+          stage === "http_5xx",
+        );
+      },
+    );
+
+    // The larger records are published as fragments; the first one fails.
+    it.each([
+      [500, "ASCII", "x", 1, "up_to_8_kib"],
+      // 5,000 characters but 10,000 UTF-8 bytes.
+      [502, "multi-byte", "é", 5_000, "over_8_to_32_kib"],
+      [503, "ASCII", "x", 40_000, "over_32_to_128_kib"],
+      [504, "ASCII", "x", 150_000, "over_128_kib"],
+    ] as const)(
+      "reports HTTP %s and the size band of a checkpoint with %s output %s x %s as %s",
+      async (status, _encoding, character, count, band) => {
+        await expect(
+          unconfirmedCheckpointWarning(
+            httpStatus(status),
+            character.repeat(count),
+          ),
+        ).resolves.toMatchObject({
+          local_file_publish_uncertainty_v1: "http_5xx",
+          local_file_publish_http_status_v1: status,
+          checkpoint_record_size_band_v1: band,
+        });
+      },
+    );
+
+    it("omits the status and size band when the checkpoint was split into several writes", async () => {
+      const fields = await unconfirmedCheckpointWarning(
+        httpStatus(503),
+        "x".repeat(262_144),
+      );
+      expect(fields).toHaveProperty("failure_category");
+      for (const field of [
+        "local_file_timeout_phase_v1",
+        "local_file_publish_http_status_v1",
+        "checkpoint_record_size_band_v1",
+      ])
+        expect(fields).not.toHaveProperty(field);
+    });
+
+    it.each<
+      [string, number | undefined, "late" | "no", () => Promise<Response>]
+    >([
+      ["http_5xx", 500, "late", httpStatus(500)],
+      ["http_5xx", 500, "no", httpStatus(500)],
+      [
+        "request_transport",
+        undefined,
+        "late",
+        () => Promise.reject(new TypeError("PRIVATE fetch failed")),
+      ],
+      [
+        "request_timeout",
+        undefined,
+        "no",
+        () => Promise.reject(timeoutError()),
+      ],
+      ["response_timeout", undefined, "late", unreadBody(timeoutError)],
+      [
+        "response_unreadable",
+        undefined,
+        "no",
+        unreadBody(() => new SyntaxError("PRIVATE")),
+      ],
+    ])(
+      "reports %s (HTTP status %s) for a Desktop command with %s output and never executes it again",
+      async (stage, status, output, publish) => {
+        const otherCalls = global.fetch;
+        global.fetch = jest.fn((url: string | URL | Request) =>
+          String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+        ) as typeof fetch;
+        const sandbox = createSandbox({
+          isDesktop: true,
+          capabilities: { commands: true, operationChannels: true },
+        });
+        const result = sandbox.commands
+          .run("PRIVATE_COMMAND", { timeoutMs: 10_000 })
+          .catch((error) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(11_000);
+        expect(reply.unsubscribe).not.toHaveBeenCalled();
+        reply.emit("subscribed");
+        if (output === "late") {
+          reply.emit("publication", {
+            data: {
+              type: "stdout",
+              commandId: FIXED_UUID,
+              data: "PRIVATE late output",
+            },
+          });
+          reply.emit("publication", {
+            data: { type: "exit", commandId: FIXED_UUID, exitCode: 0 },
+          });
+          await expect(result).resolves.toMatchObject({
+            stdout: "PRIVATE late output",
+            exitCode: 0,
+          });
+        } else {
+          await jest.advanceTimersByTimeAsync(33_999);
+          expect(reply.unsubscribe).not.toHaveBeenCalled();
+          await jest.advanceTimersByTimeAsync(1);
+          await expect(result).resolves.toMatchObject({
+            dispatched: true,
+            retryable: false,
+          });
+          expect((await result).message).toContain(
+            "Command timeout after 45000ms",
+          );
+        }
+        expect(publishCalls()).toHaveLength(1);
+        expect(reply.publish).not.toHaveBeenCalled();
+        expect(reply.unsubscribe).toHaveBeenCalledTimes(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        const records = receiverRecords();
+        const uncertain = records.filter(
+          (record) => "dispatch_uncertain_reason" in record,
+        );
+        expect(uncertain.map((record) => record.phase)).toEqual([
+          "dispatch_uncertain",
+          "command_wait",
+          "cleanup",
+        ]);
+        for (const record of uncertain) {
+          expect(record).toMatchObject({
+            dispatch_uncertain_version: 1,
+            dispatch_uncertain_reason: "publish_timeout",
+            dispatch_uncertain_stage_v1: stage,
+          });
+          expect(record.dispatch_uncertain_http_status_v1).toBe(status);
+        }
+        expect(JSON.stringify(records)).not.toContain("PRIVATE");
+      },
+    );
+
+    it.each<[string, number | undefined, () => Promise<Response>]>([
+      ["http_5xx", 500, httpStatus(500)],
+      ["request_timeout", undefined, () => Promise.reject(timeoutError())],
+    ])(
+      "reports %s (HTTP status %s) on the transfer event of a Desktop upload that reached its deadline",
+      async (stage, status, publish) => {
+        const logs = (["warn", "error"] as const).map((level) =>
+          jest.spyOn(console, level).mockImplementation(() => {}),
+        );
+        try {
+          process.env.NEXT_PUBLIC_CONVEX_URL = "https://convex.example";
+          process.env.CONVEX_SERVICE_ROLE_KEY = "service-key";
+          const otherCalls = global.fetch;
+          global.fetch = jest.fn((url: string | URL | Request) =>
+            String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+          ) as typeof fetch;
+          const sandbox = createSandbox({
+            isDesktop: true,
+            capabilities: {
+              commands: true,
+              files: true,
+              operationChannels: true,
+            },
+            osInfo: {
+              platform: "win32",
+              arch: "x64",
+              release: "10.0.22631",
+              hostname: "WIN-DEV",
+            },
+          });
+          // Leave the upload itself as the only command.
+          Object.assign(sandbox, {
+            shellKind: "cmd",
+            httpClient: "curl",
+            curlCaps: {
+              retryAllErrors: false,
+              retryConnrefused: false,
+              sslNoRevoke: false,
+            },
+          });
+          sandbox.files.stat = jest.fn(async () => ({
+            kind: "file",
+            sizeBytes: 12,
+          })) as never;
+          const run = sandbox.commands.run;
+          const rejections: unknown[] = [];
+          sandbox.commands.run = (...args: Parameters<typeof run>) =>
+            run(...args).catch((error: unknown) => {
+              rejections.push(error);
+              throw error;
+            });
+          const onTransferAttemptFailure = jest.fn();
+          const upload = uploadSandboxFileToConvex({
+            sandbox,
+            userId: "user-1",
+            fullPath: "C:\\PRIVATE\\report.txt",
+            onTransferAttemptFailure,
+          }).catch((error: unknown) => error);
+          for (let i = 0; i < 20 && mockSubscriptions.length === 0; i++)
+            await jest.advanceTimersByTimeAsync(0);
+          const reply = mockSubscriptions[0];
+          reply.emit("subscribed");
+          await jest.advanceTimersByTimeAsync(154_999);
+          expect(onTransferAttemptFailure).not.toHaveBeenCalled();
+          await jest.advanceTimersByTimeAsync(1);
+
+          const error = await upload;
+          expect(rejections).toHaveLength(1);
+          expect(error).toBe(rejections[0]);
+          expect(error).toMatchObject({ dispatched: true, retryable: false });
+          expect(publishCalls()).toHaveLength(1);
+          expect(reply.publish).not.toHaveBeenCalled();
+          expect(mockClients).toHaveLength(1);
+
+          expect(onTransferAttemptFailure).toHaveBeenCalledTimes(1);
+          const [failure] = onTransferAttemptFailure.mock.lastCall!;
+          expect(failure).toMatchObject({
+            transfer_attempt_kind: "native",
+            sandbox_type: "desktop",
+            desktop_native_attempt_publication_started_v1: true,
+            dispatch_uncertain_stage_v1: stage,
+          });
+          expect(failure.dispatch_uncertain_http_status_v1).toBe(status);
+          expect(JSON.stringify(failure)).not.toMatch(
+            /PRIVATE|conn-1|cmd-test|Centrifugo/,
+          );
+          // Attachment events export this context whole; it must not grow.
+          expect(
+            Object.keys(getAttachmentDownloadFailureContext(error)!),
+          ).not.toContain("dispatch_uncertain_stage_v1");
+        } finally {
+          for (const log of logs) log.mockRestore();
+        }
+      },
+    );
   });
 
   describe("a readiness reply after the Desktop readiness wait timed out", () => {
@@ -3945,17 +4300,29 @@ describe("CentrifugoSandbox", () => {
 
         beforeEach(() => emitLog.mockClear());
 
+        // Holds the step just before publication until released.
+        const stallAuthorization = () => {
+          const authorization = deferred<string>();
+          jest
+            .mocked(authorizeDesktopOperation)
+            .mockReturnValueOnce(authorization.promise);
+          return () => authorization.resolve("b".repeat(64));
+        };
+
         // Publishes the probe and lets its deadline expire without a reply.
         const expireProbe = async ({
           generatedId = requestId,
           operationChannels = true,
           stall,
+          releaseAt,
           readyAt,
           replyState,
         }: {
           generatedId?: string;
           operationChannels?: boolean;
           stall?: () => () => void;
+          /** Releases `stall` before the deadline instead of after it. */
+          releaseAt?: number;
           readyAt?: number;
           replyState?: () => unknown;
         }) => {
@@ -3977,6 +4344,13 @@ describe("CentrifugoSandbox", () => {
           }
           reply.emit("subscribed");
           await jest.advanceTimersByTimeAsync(0);
+          if (releaseAt !== undefined) {
+            await jest.advanceTimersByTimeAsync(releaseAt);
+            expect(fileStatPublishes()).toBe(0);
+            release?.();
+            await jest.advanceTimersByTimeAsync(0);
+            expect(fileStatPublishes()).toBe(1);
+          }
           if (readyAt !== undefined) {
             await jest.advanceTimersByTimeAsync(readyAt);
             reply.emit("publication", {
@@ -3984,11 +4358,13 @@ describe("CentrifugoSandbox", () => {
             });
           }
           // The deadline is unchanged whenever readiness arrives.
-          await jest.advanceTimersByTimeAsync(2999 - (readyAt ?? 0));
+          await jest.advanceTimersByTimeAsync(
+            2999 - (releaseAt ?? 0) - (readyAt ?? 0),
+          );
           expect(mirrored()).toEqual([]);
           await jest.advanceTimersByTimeAsync(1);
           if (readyAt !== undefined) expect(mirrored()).toHaveLength(1);
-          release?.();
+          if (releaseAt === undefined) release?.();
           // The existing 5s readiness timer is released after the probe.
           await jest.advanceTimersByTimeAsync(5000);
           const error = await pending;
@@ -4027,6 +4403,8 @@ describe("CentrifugoSandbox", () => {
                 ...timeoutAttributes,
                 sender_phase: "operation_ready",
                 sender_publication_started: true,
+                // When the wait began, not the 3s at which it expired.
+                sender_operation_ready_start_v1: "lt_1s",
                 sender_file_request_sha256: requestSha256,
               },
             },
@@ -4036,6 +4414,84 @@ describe("CentrifugoSandbox", () => {
           await expect(sandbox.confirmNativeFileRelay()).rejects.toBe(error);
           expect(fileStatPublishes()).toBe(1);
           expect(mirrored()).toHaveLength(1);
+        });
+
+        const readinessAttributes = {
+          ...timeoutAttributes,
+          sender_phase: "operation_ready",
+          sender_publication_started: true,
+          sender_file_request_sha256: requestSha256,
+        };
+
+        it.each<[number, string]>([
+          [999, "lt_1s"],
+          [1000, "lt_2s"],
+          [1999, "lt_2s"],
+          [2000, "gte_2s"],
+          [2999, "gte_2s"],
+        ])(
+          "buckets a readiness wait that begins at %ims",
+          async (releaseAt, bucket) => {
+            await expireProbe({ stall: stallAuthorization, releaseAt });
+
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...readinessAttributes,
+                sender_operation_ready_start_v1: bucket,
+              },
+            ]);
+            // OTLP-only; the console receipt keeps its fields.
+            expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(
+              "sender_operation_ready",
+            );
+          },
+        );
+
+        it.each<[string, () => number]>([
+          [
+            "throws",
+            () => {
+              throw new Error("PRIVATE_CLOCK_FAILURE");
+            },
+          ],
+          ["is not finite", () => Number.NaN],
+          ["runs backwards", () => 999],
+        ])(
+          "omits only the readiness wait timing if the clock %s",
+          async (_name, later) => {
+            const clock = jest
+              .spyOn(performance, "now")
+              .mockImplementation(later)
+              .mockImplementationOnce(() => 1000);
+            try {
+              await expireProbe({ replyState: () => "subscribed" });
+              expect(fileStatPublishes()).toBe(1);
+              expect(mirrored().map((entry) => entry.attributes)).toEqual([
+                {
+                  ...readinessAttributes,
+                  sender_operation_ready_subscription_v1: "subscribed",
+                },
+              ]);
+            } finally {
+              clock.mockRestore();
+            }
+          },
+        );
+
+        it("reads the readiness wait's reply subscription at expiry", async () => {
+          // Subscribed when the wait begins, resubscribing when it expires, and
+          // unsubscribed by cleanup before the mirror is emitted.
+          let state = "subscribed";
+          setTimeout(() => (state = "subscribing"), 2500);
+          await expireProbe({ replyState: () => state });
+
+          expect(mirrored().map((entry) => entry.attributes)).toEqual([
+            {
+              ...readinessAttributes,
+              sender_operation_ready_start_v1: "lt_1s",
+              sender_operation_ready_subscription_v1: "subscribing",
+            },
+          ]);
         });
 
         it("records the shared connection when a published probe gets no reply", async () => {
@@ -4162,6 +4618,40 @@ describe("CentrifugoSandbox", () => {
           },
         );
 
+        it.each<[string, () => unknown, string | undefined]>([
+          ["subscribed", () => "subscribed", "subscribed"],
+          ["unsubscribed", () => "unsubscribed", "unsubscribed"],
+          ["an unknown state", () => "PRIVATE_STATE", undefined],
+          ["a throwing read", throwingState, undefined],
+        ])(
+          "records only the readiness wait's reply subscription for %s",
+          async (_name, replyState, recorded) => {
+            const { sandbox } = await expireProbe({ replyState });
+
+            expect(mirrored().map((entry) => entry.attributes)).toEqual([
+              {
+                ...readinessAttributes,
+                sender_operation_ready_start_v1: "lt_1s",
+                ...(recorded && {
+                  sender_operation_ready_subscription_v1: recorded,
+                }),
+              },
+            ]);
+            // The read never changes the abort, cleanup or console receipt.
+            expect(fileStatPublishes()).toBe(1);
+            expect(mockSubscriptions[0].unsubscribe).toHaveBeenCalledTimes(1);
+            expect(mockClients).toHaveLength(1);
+            expect(mockClients[0].disconnect).toHaveBeenCalled();
+            expect(sandbox.supportsNativeFileRelay()).toBe(false);
+            expect(
+              JSON.stringify([receiverLog.mock.calls, emitLog.mock.calls]),
+            ).not.toContain("PRIVATE");
+            expect(JSON.stringify(receiverLog.mock.calls)).not.toContain(
+              "sender_operation_ready",
+            );
+          },
+        );
+
         it.each([
           {
             name: "a shared response wait",
@@ -4169,20 +4659,24 @@ describe("CentrifugoSandbox", () => {
             phase: "response_wait",
           },
           {
-            name: "an isolated readiness wait",
-            options: {},
-            phase: "operation_ready",
+            name: "a deadline before publication",
+            options: { stall: stallAuthorization },
+            phase: "publish",
           },
         ])(
-          "omits the reply subscription for $name",
+          "omits isolated wait evidence for $name",
           async ({ options, phase }) => {
             await expireProbe({ ...options, replyState: () => "subscribed" });
 
             const [entry] = mirrored();
             expect(entry.attributes).toMatchObject({ sender_phase: phase });
-            expect(entry.attributes).not.toHaveProperty(
+            for (const field of [
+              "sender_operation_ready_start_v1",
+              "sender_operation_ready_subscription_v1",
+              "sender_response_wait_start_v1",
               "sender_response_wait_subscription_v1",
-            );
+            ])
+              expect(entry.attributes).not.toHaveProperty(field);
           },
         );
 
@@ -4195,15 +4689,7 @@ describe("CentrifugoSandbox", () => {
           },
           {
             name: "a deadline before publication",
-            options: {
-              stall: () => {
-                const authorization = deferred<string>();
-                jest
-                  .mocked(authorizeDesktopOperation)
-                  .mockReturnValueOnce(authorization.promise);
-                return () => authorization.resolve("b".repeat(64));
-              },
-            },
+            options: { stall: stallAuthorization },
             phase: "publish",
             published: false,
           },
@@ -4219,6 +4705,9 @@ describe("CentrifugoSandbox", () => {
                   ...timeoutAttributes,
                   sender_phase: phase,
                   sender_publication_started: published,
+                  ...(published && {
+                    sender_operation_ready_start_v1: "lt_1s",
+                  }),
                 },
               }),
             ]);
@@ -9219,6 +9708,66 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    it.each([
+      ["publish reply lost", true, "request", "publish_unacknowledged"],
+      ["ready, no result", true, "request", "result_after_ready"],
+      ["published, no result", false, "request", "result_after_shared_publish"],
+      ["publish still pending", false, "request", "dispatch_pending"],
+      ["readiness reply lost", true, "readiness", undefined],
+    ] as const)(
+      "reports a terminal checkpoint's final wait after: %s (isolated=%s)",
+      async (state, operationChannels, kind, wait) => {
+        const sandbox = createSandbox({
+          isDesktop: true,
+          capabilities: { commands: true, files: true, operationChannels },
+        });
+        const { store, saved } = startCheckpoint(sandbox);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        const control = new MockSubscription();
+        const sender = operationChannels ? control : reply;
+        if (operationChannels)
+          mockClients[0].newSubscription.mockReturnValueOnce(control);
+        if (state === "publish reply lost")
+          sender.publish.mockRejectedValueOnce({ code: 1, message: "timeout" });
+        if (state === "publish still pending")
+          sender.publish.mockReturnValueOnce(new Promise(() => {}));
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(0);
+        if (state === "ready, no result")
+          reply.emit("publication", {
+            data: { type: "operation_ready", requestId: FIXED_UUID },
+          });
+        // Reconnecting must neither resend the change nor alter its deadline.
+        await jest.advanceTimersByTimeAsync(6000);
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(119_000);
+        await expect(saved).resolves.toBeNull();
+        expect(sender.publish).toHaveBeenCalledTimes(1);
+        expect(mockClients).toHaveLength(1);
+        expect(jest.getTimerCount()).toBe(0);
+
+        store.reportCheckpointIssue({
+          terminalSessionId: "abcd1234",
+          sessionKind: "pty",
+          reason: "save_unacknowledged",
+        });
+        const warnings = guardLog.mock.calls.filter(
+          ([event]) => event === "terminal_record_checkpoint_unconfirmed",
+        );
+        expect(warnings).toHaveLength(1);
+        expect(warnings[0][1]).toMatchObject({
+          failure_category: "timeout",
+          local_file_timeout_phase_v1: `${kind}_publication_started`,
+        });
+        expect(warnings[0][1].local_file_timeout_wait_v1).toBe(wait);
+        expect(warnings[0][1].local_file_publish_uncertainty_v1).toBe(
+          wait === "publish_unacknowledged" ? "non_server_api" : undefined,
+        );
+        expect(JSON.stringify(warnings)).not.toContain("PRIVATE");
+      },
+    );
+
     it("keeps isolated file presence rejection distinct from a dispatch error", async () => {
       const sandbox = createSandbox({
         isDesktop: true,
@@ -9794,6 +10343,52 @@ describe("CentrifugoSandbox", () => {
       expect(error.message).toContain("rewrite the whole file");
       // The remaining chunk is never sent after the interruption.
       expect(mockSubscriptions).toHaveLength(2);
+    });
+
+    it("marks a file change as unconfirmed only once it was sent and never answered", async () => {
+      const sandbox = createDesktopSandbox();
+      const failureOf = (request: Promise<unknown>) =>
+        request.then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+
+      const neverSent = failureOf(sandbox.files.write("C:\\repo\\a.txt", "a"));
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(await neverSent).toMatchObject({ changeUnconfirmed: false });
+      expect(await neverSent).not.toHaveProperty(
+        "dispatchWait",
+        expect.anything(),
+      );
+
+      for (const change of ["write", "append", "remove"] as const) {
+        const unanswered = failureOf(
+          change === "remove"
+            ? sandbox.files.remove("C:\\repo\\a.txt")
+            : sandbox.files[change]("C:\\repo\\a.txt", "a"),
+        );
+        await jest.advanceTimersByTimeAsync(0);
+        const subscription = mockSubscriptions.at(-1)!;
+        subscription.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(130_000);
+        expect(subscription.publish).toHaveBeenCalledTimes(1);
+        expect(await unanswered).toMatchObject({ changeUnconfirmed: true });
+      }
+
+      // Reading changes nothing, so it is always safe to repeat.
+      const unansweredRead = failureOf(
+        sandbox.files.readText("C:\\repo\\a.txt"),
+      );
+      await jest.advanceTimersByTimeAsync(0);
+      const readSubscription = mockSubscriptions.at(-1)!;
+      readSubscription.emit("subscribed");
+      await jest.advanceTimersByTimeAsync(130_000);
+      expect(readSubscription.publish).toHaveBeenCalledTimes(1);
+      expect(await unansweredRead).toMatchObject({ changeUnconfirmed: false });
+      expect(await unansweredRead).not.toHaveProperty(
+        "dispatchWait",
+        expect.anything(),
+      );
     });
 
     it("batches isolated-channel Desktop writes up to 256 KiB as single UTF-8 file_write without inner base64 and keeps frames <= 15", async () => {

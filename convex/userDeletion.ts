@@ -21,10 +21,17 @@ export const USER_DELETION_TABLE_POLICY = {
     "chats",
     "chat_history_access",
     "chat_summaries",
+    "model_history",
+    "agent_goals",
+    "agent_steers",
+    "queued_messages",
+    "agent_queue_settings",
     "engagement_scope_events",
     "engagement_scopes",
     "messages",
+    "message_file_refs",
     "files",
+    "file_upload_reservations",
     "feedback",
     "findings",
     "finding_report_schedules",
@@ -117,6 +124,8 @@ export const USER_DELETION_TABLE_POLICY = {
 type AnyDoc = { _id: Id<any>; [key: string]: any };
 type CleanupMode = "execute" | "dryRun";
 type OrphanSubagentTable = "subagent_events" | "subagent_work_items";
+type OrphanChatChildTable =
+  "model_history" | "agent_steers" | "queued_messages";
 
 // Convex counts full document payloads toward a mutation's 16 MiB read limit.
 // Share one document budget across the entire cleanup pass; the account
@@ -159,6 +168,11 @@ type CleanupStats = {
   orphanSubagentRowsScanned: number;
   orphanSubagentRowsIsDone: boolean;
   orphanSubagentRowsContinueCursor?: string;
+  orphanChatChildRowsTable?: OrphanChatChildTable;
+  orphanChatChildRowsDeleted: number;
+  orphanChatChildRowsScanned: number;
+  orphanChatChildRowsIsDone: boolean;
+  orphanChatChildRowsContinueCursor?: string;
   s3ObjectsQueued: number;
 };
 
@@ -183,6 +197,17 @@ const cleanupStatsValidator = v.object({
   orphanSubagentRowsScanned: v.number(),
   orphanSubagentRowsIsDone: v.boolean(),
   orphanSubagentRowsContinueCursor: v.optional(v.string()),
+  orphanChatChildRowsTable: v.optional(
+    v.union(
+      v.literal("model_history"),
+      v.literal("agent_steers"),
+      v.literal("queued_messages"),
+    ),
+  ),
+  orphanChatChildRowsDeleted: v.number(),
+  orphanChatChildRowsScanned: v.number(),
+  orphanChatChildRowsIsDone: v.boolean(),
+  orphanChatChildRowsContinueCursor: v.optional(v.string()),
   s3ObjectsQueued: v.number(),
 });
 
@@ -200,6 +225,9 @@ function createStats(): CleanupStats {
     orphanSubagentRowsDeleted: 0,
     orphanSubagentRowsScanned: 0,
     orphanSubagentRowsIsDone: true,
+    orphanChatChildRowsDeleted: 0,
+    orphanChatChildRowsScanned: 0,
+    orphanChatChildRowsIsDone: true,
     s3ObjectsQueued: 0,
   };
 }
@@ -233,6 +261,12 @@ function mergeStats(target: CleanupStats, source: CleanupStats) {
   target.orphanSubagentRowsIsDone = source.orphanSubagentRowsIsDone;
   target.orphanSubagentRowsContinueCursor =
     source.orphanSubagentRowsContinueCursor;
+  target.orphanChatChildRowsTable = source.orphanChatChildRowsTable;
+  target.orphanChatChildRowsDeleted += source.orphanChatChildRowsDeleted;
+  target.orphanChatChildRowsScanned += source.orphanChatChildRowsScanned;
+  target.orphanChatChildRowsIsDone = source.orphanChatChildRowsIsDone;
+  target.orphanChatChildRowsContinueCursor =
+    source.orphanChatChildRowsContinueCursor;
 }
 
 function uniqueDocs<T extends AnyDoc>(docs: Array<T | null | undefined>): T[] {
@@ -409,9 +443,15 @@ async function deleteFiles(
 
   for (const file of unique) {
     // The pass already refused a held account.
+    const linkedReservation = file.upload_reservation_id
+      ? await ctx.db.get(file.upload_reservation_id)
+      : null;
     await scheduleFileDeletion(ctx, file, undefined, { notHeld: true });
     await fileCountAggregate.deleteIfExists(ctx, file);
     await ctx.db.delete(file._id);
+    if (linkedReservation) {
+      increment(stats.deleted, "file_upload_reservations", 1);
+    }
   }
 }
 
@@ -489,17 +529,28 @@ async function cleanupUserDataForUser(
   const { summaries: chatSummaries, incompleteChatIds } =
     await collectChatSummariesForChats(ctx, budget, chats, stats);
 
-  // Legacy events have no user ID. Keep the owning chat as the lookup key
-  // until both indexes are drained within this mutation's shared read budget.
+  // Keep the owning chat as the lookup key until every chat-scoped table
+  // without a user index (and chat-bound state tables) is drained within this
+  // mutation's shared read budget.
+  const chatScopedGoalIds = new Set<string>();
   for (const chat of chats) {
     if (incompleteChatIds.has(chat.id)) continue;
-    for (const [table, index] of [
-      ["engagement_scope_events", "by_chat_source"],
-      ["engagement_scopes", "by_chat_id"],
+    for (const [table, index, field] of [
+      ["engagement_scope_events", "by_chat_source", "chat_id"],
+      ["engagement_scopes", "by_chat_id", "chat_id"],
+      ["model_history", "by_chat_id", "chat_id"],
+      ["agent_steers", "by_chat_id", "chat_id"],
+      ["queued_messages", "by_chat_and_sent", "chat_id"],
+      ["agent_goals", "by_chatId", "chatId"],
     ] as const) {
       const batch = await collectByIndexBatch(ctx, budget, table, index, (q) =>
-        q.eq("chat_id", chat.id),
+        q.eq(field, chat.id),
       );
+      if (table === "agent_goals") {
+        for (const doc of batch.docs) {
+          chatScopedGoalIds.add(String(doc._id));
+        }
+      }
       await deleteDocs(ctx, stats, table, batch.docs, mode);
       if (batch.hasMore) {
         incompleteChatIds.add(chat.id);
@@ -507,6 +558,19 @@ async function cleanupUserDataForUser(
       }
     }
   }
+
+  const agentGoalsBatch = await collectByIndexBatch<Doc<"agent_goals">>(
+    ctx,
+    budget,
+    "agent_goals",
+    "by_userId_and_state",
+    (q) => q.eq("userId", userId),
+  );
+  const agentQueueSettingsBatch = await collectByIndexBatch<
+    Doc<"agent_queue_settings">
+  >(ctx, budget, "agent_queue_settings", "by_user_id", (q) =>
+    q.eq("user_id", userId),
+  );
 
   const projectsBatch = await collectByIndexBatch<Doc<"projects">>(
     ctx,
@@ -521,6 +585,11 @@ async function cleanupUserDataForUser(
     "files",
     "by_user_id",
     (q) => q.eq("user_id", userId),
+  );
+  const messageFileRefsBatch = await collectByIndexBatch<
+    Doc<"message_file_refs">
+  >(ctx, budget, "message_file_refs", "by_user_id", (q) =>
+    q.eq("user_id", userId),
   );
   const taskOutcomeSurveysBatch = await collectByIndexBatch<
     Doc<"task_outcome_surveys">
@@ -776,7 +845,10 @@ async function cleanupUserDataForUser(
   const deletionBatches = [
     projectsBatch,
     chatsBatch,
+    agentGoalsBatch,
+    agentQueueSettingsBatch,
     filesBatch,
+    messageFileRefsBatch,
     findingsBatch,
     findingReportSchedulesBatch,
     findingSourcesBatch,
@@ -904,6 +976,22 @@ async function cleanupUserDataForUser(
   await deleteDocs(ctx, stats, "feedback", feedback, mode);
   await deleteDocs(ctx, stats, "messages", messages, mode);
   await deleteDocs(ctx, stats, "chat_summaries", chatSummaries, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "agent_goals",
+    agentGoalsBatch.docs.filter(
+      (doc) => !chatScopedGoalIds.has(String(doc._id)),
+    ),
+    mode,
+  );
+  await deleteDocs(
+    ctx,
+    stats,
+    "agent_queue_settings",
+    agentQueueSettingsBatch.docs,
+    mode,
+  );
   await deleteDocs(ctx, stats, "subagent_messages", subagentMessages, mode);
   await deleteDocs(ctx, stats, "subagent_events", subagentEvents, mode);
   await deleteDocs(ctx, stats, "subagent_work_items", subagentWorkItems, mode);
@@ -945,7 +1033,32 @@ async function cleanupUserDataForUser(
   );
   await deleteDocs(ctx, stats, "chats", chatsReadyToDelete, mode);
   await deleteDocs(ctx, stats, "projects", projects, mode);
+  await deleteDocs(
+    ctx,
+    stats,
+    "message_file_refs",
+    messageFileRefsBatch.docs,
+    mode,
+  );
   await deleteFiles(ctx, stats, files, mode);
+  // Deleting unconfirmed files releases their linked upload_reservation_id via
+  // contentDeletionGuard; only collect and sweep remaining orphan reservations
+  // once file cleanup has finished so we never delete the same reservation twice.
+  if (!filesBatch.hasMore) {
+    const remainingReservationsBatch = await collectByIndexBatch<
+      Doc<"file_upload_reservations">
+    >(ctx, budget, "file_upload_reservations", "by_user_id", (q) =>
+      q.eq("user_id", userId),
+    );
+    stats.hasMore ||= remainingReservationsBatch.hasMore;
+    await deleteDocs(
+      ctx,
+      stats,
+      "file_upload_reservations",
+      remainingReservationsBatch.docs,
+      mode,
+    );
+  }
   await deleteDocs(ctx, stats, "findings", findings, mode);
   await deleteDocs(
     ctx,
@@ -1569,6 +1682,44 @@ async function cleanupOrphanSubagentRows(
   return stats;
 }
 
+async function cleanupOrphanChatChildRows(
+  ctx: MutationCtx,
+  mode: CleanupMode,
+  table: OrphanChatChildTable,
+  opts: { cursor?: string | null; numItems: number },
+) {
+  const stats = createStats();
+  const page = await (ctx.db.query(table) as any).paginate({
+    cursor: opts.cursor ?? null,
+    numItems: Math.min(opts.numItems, MAX_ORPHAN_DOCS_PER_MUTATION),
+  });
+
+  stats.orphanChatChildRowsTable = table;
+  stats.orphanChatChildRowsScanned = page.page.length;
+  stats.orphanChatChildRowsIsDone = page.isDone;
+  stats.orphanChatChildRowsContinueCursor = page.continueCursor ?? undefined;
+  stats.hasMore = !page.isDone;
+
+  const orphanRows: Array<
+    Doc<"model_history"> | Doc<"agent_steers"> | Doc<"queued_messages">
+  > = [];
+  for (const row of page.page as Array<
+    Doc<"model_history"> | Doc<"agent_steers"> | Doc<"queued_messages">
+  >) {
+    const chat = await firstByIndex<Doc<"chats">>(
+      ctx,
+      "chats",
+      "by_chat_id",
+      (q) => q.eq("id", row.chat_id),
+    );
+    if (!chat) orphanRows.push(row);
+  }
+
+  stats.orphanChatChildRowsDeleted = orphanRows.length;
+  await deleteDocs(ctx, stats, table, orphanRows, mode);
+  return stats;
+}
+
 /**
  * Preserve the legacy public function as a fail-closed compatibility shim.
  * Account deletion must run through the server route so Trigger runs and
@@ -1673,6 +1824,13 @@ export const cleanupDeletedUserResidue = mutation({
     orphanSubagentTable: v.optional(
       v.union(v.literal("subagent_events"), v.literal("subagent_work_items")),
     ),
+    orphanChatChildTable: v.optional(
+      v.union(
+        v.literal("model_history"),
+        v.literal("agent_steers"),
+        v.literal("queued_messages"),
+      ),
+    ),
     orphanCursor: v.optional(v.union(v.string(), v.null())),
     orphanNumItems: v.optional(v.number()),
   },
@@ -1685,7 +1843,8 @@ export const cleanupDeletedUserResidue = mutation({
     const userIds = args.userIds ?? [];
     const orphanOperations =
       Number(args.deleteOrphanChatSummaries === true) +
-      Number(args.orphanSubagentTable !== undefined);
+      Number(args.orphanSubagentTable !== undefined) +
+      Number(args.orphanChatChildTable !== undefined);
 
     if (userIds.length === 0 && orphanOperations === 0) {
       throw new Error("Pass at least one userId or select one orphan cleanup");
@@ -1729,6 +1888,16 @@ export const cleanupDeletedUserResidue = mutation({
         await cleanupOrphanSubagentRows(ctx, mode, args.orphanSubagentTable, {
           cursor: args.orphanCursor,
           numItems: Math.min(Math.max(args.orphanNumItems ?? 100, 1), 100),
+        }),
+      );
+    }
+
+    if (args.orphanChatChildTable) {
+      mergeStats(
+        stats,
+        await cleanupOrphanChatChildRows(ctx, mode, args.orphanChatChildTable, {
+          cursor: args.orphanCursor,
+          numItems: Math.min(Math.max(args.orphanNumItems ?? 100, 1), 1000),
         }),
       );
     }

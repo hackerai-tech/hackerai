@@ -126,7 +126,15 @@ it.each([
 );
 
 describe("delivered exit attribution", () => {
-  const failed = { exitCode: 127, stdout: "", stderr: "secret stderr" };
+  const FRAME = '  File "<string>", line 44, in <module>\n';
+  // Noise that makes `text` end exactly at the inspected stderr limit.
+  const endingAtLimit = (text: string) =>
+    `${"x".repeat(16_384 - text.length - 1)}\n${text}`;
+  const failed = {
+    exitCode: 127,
+    stdout: "",
+    stderr: `secret stderr\n${FRAME}`,
+  };
   const reject = (extra = {}) =>
     accessLocalWorkspaceFiles(
       "owner",
@@ -160,18 +168,54 @@ describe("delivered exit attribution", () => {
   });
 
   it.each([
-    ["empty", ""],
-    ["python_traceback", "Traceback (most recent call last):\nsecret frame"],
-    ["python_traceback", "Traceback (most recent call last):\r\nsecret frame"],
-    ["xcode_select", "xcode-select: note: secret tools prompt\nsecret more"],
-    ["other", "secret stderr"],
-    ["other", "secret line\nTraceback (most recent call last):\nsecret"],
-    ["other", "secret line\nxcode-select: note: secret"],
-    ["other", " Traceback (most recent call last):\nsecret"],
-    ["other", "Traceback (most recent call last): secret\nsecret"],
+    ["empty", undefined, ""],
+    [
+      "python_traceback",
+      undefined,
+      `Traceback (most recent call last):\n${FRAME}secret`,
+    ],
+    [
+      "python_traceback",
+      undefined,
+      "Traceback (most recent call last):\r\nsecret frame",
+    ],
+    ["xcode_select", undefined, `xcode-select: note: secret\n${FRAME}secret`],
+    ["other", "not_observed", "secret stderr"],
+    [
+      "other",
+      "not_observed",
+      "secret line\nTraceback (most recent call last):\nsecret",
+    ],
+    ["other", "not_observed", "secret line\nxcode-select: note: secret"],
+    ["other", "not_observed", " Traceback (most recent call last):\nsecret"],
+    [
+      "other",
+      "not_observed",
+      "Traceback (most recent call last): secret\nsecret",
+    ],
+    // Login shell noise before a traceback, then the syntax-error form.
+    [
+      "other",
+      "observed",
+      `secret\nTraceback (most recent call last):\n${FRAME}secret`,
+    ],
+    ["other", "observed", '  File "<string>", line 2\r\n    secret\r\n'],
+    // Near misses: mid-line, another file, no positive line, trailing text.
+    ["other", "not_observed", `secret${FRAME}`],
+    ["other", "not_observed", '  File "secret.py", line 44, in <module>\n'],
+    ["other", "not_observed", '  File "<string>", line 0, in <module>\n'],
+    ["other", "not_observed", '  File "<string>", line 44 secret\n'],
+    // The inspected prefix ends after, just before, and inside a line.
+    ["other", "observed", endingAtLimit(FRAME)],
+    ["other", "not_observed", `x${endingAtLimit(FRAME)}`],
+    [
+      "other",
+      "not_observed",
+      `${endingAtLimit('  File "<string>", line 4')} secret\n`,
+    ],
   ])(
-    "adds the closed %s stderr class to a delivered exit_1 list",
-    async (stderrClass, stderr) => {
+    "adds the closed %s stderr class and %s command frame to a delivered exit_1 list",
+    async (stderrClass, commandFrame, stderr) => {
       const exit1 = { exitCode: 1, stdout: "", stderr };
       run.mockResolvedValue(exit1);
       deliveredExitCategory.mockImplementation((result) =>
@@ -185,6 +229,9 @@ describe("delivered exit attribution", () => {
       expect((error as { diagnostics?: unknown }).diagnostics).toEqual({
         local_reader_delivered_exit_v1: "exit_1",
         local_reader_exit_1_stderr_v1: stderrClass,
+        ...(commandFrame
+          ? { local_reader_exit_1_command_frame_v1: commandFrame }
+          : {}),
       });
       expect(JSON.stringify(error)).not.toContain("secret");
       expect(close).toHaveBeenCalled();
@@ -197,7 +244,7 @@ describe("delivered exit attribution", () => {
   ] as const)(
     "omits stderr for exit 1 on a %s",
     async (_, extra, registered) => {
-      const result = { exitCode: 1, stdout: "", stderr: "secret" };
+      const result = { exitCode: 1, stdout: "", stderr: `secret\n${FRAME}` };
       run.mockResolvedValue(registered ? result : { ...result });
       deliveredExitCategory.mockImplementation((value) =>
         value === result ? "exit_1" : undefined,

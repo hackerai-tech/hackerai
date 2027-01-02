@@ -536,6 +536,51 @@ describe("scheduled Agent tasks", () => {
     expect(task.prompt).toBe("Re-run recon on example.com and api.example.com");
   });
 
+  it("refuses an edit that started from an older version, but not one after a pause", async () => {
+    const { ctx, task } = agentFixture();
+    jest.spyOn(Date, "now").mockReturnValue(100_000);
+    const base = {
+      name: task.name,
+      timing: task.timing,
+      prompt: task.prompt,
+    };
+    const edit = (prompt: string, from: object | null = base) =>
+      save.handler(ctx, {
+        ...service,
+        id: "task",
+        name: "Weekly recon",
+        timing: { type: "interval", minutes: 360 },
+        prompt,
+        userConfirmed: true,
+        ...(from && { base: from }),
+      });
+
+    // Pausing raises the revision without changing what the form shows.
+    await setState.handler(ctx, { ...service, id: "task", state: "paused" });
+    await edit("Check api.example.com");
+
+    for (const stale of [
+      base,
+      { ...base, prompt: "Check api.example.com", name: "Old name" },
+      {
+        ...base,
+        prompt: "Check api.example.com",
+        timing: { type: "interval", minutes: 720 },
+      },
+    ])
+      await expect(edit("Check example.com again", stale)).rejects.toThrow(
+        "changed somewhere else",
+      );
+    expect(task.prompt).toBe("Check api.example.com");
+
+    // The same save sent again, after its response was lost, is accepted.
+    await edit("Check api.example.com");
+
+    // A tab opened before this check sends no starting version.
+    await edit("Check www.example.com", null);
+    expect(task.prompt).toBe("Check www.example.com");
+  });
+
   it("keeps a report a report and counts a resumed task against the limit", async () => {
     const { ctx, schedules, task } = agentFixture();
     jest.spyOn(Date, "now").mockReturnValue(100_000);

@@ -250,6 +250,28 @@ describe("Notes recall domain evaluation (context selection only)", () => {
       ],
       expected: ["beta-debug", "beta-scope", "pref-readonly"],
     },
+    {
+      scenario: "continuing after a switch to another host",
+      messages: [
+        user("Retest https://shop.acme.example invoices", "t1"),
+        { ...user("Done."), id: "r1", role: "assistant" as const },
+        user("Now look at portal.beta.example instead", "t2"),
+        { ...user("Checking."), id: "r2", role: "assistant" as const },
+        user("continue"),
+      ],
+      expected: ["beta-debug", "beta-scope", "pref-readonly"],
+    },
+    {
+      scenario: "continuing after a switch to a client without notes",
+      messages: [
+        user("Retest https://shop.acme.example invoices", "t1"),
+        { ...user("Done."), id: "r1", role: "assistant" as const },
+        user("now test Umbrella Corp", "t2"),
+        { ...user("Checking."), id: "r2", role: "assistant" as const },
+        user("continue"),
+      ],
+      expected: ["pref-readonly"],
+    },
   ])(
     "$scenario: injects exactly the applicable notes",
     async ({ messages, expected }) => {

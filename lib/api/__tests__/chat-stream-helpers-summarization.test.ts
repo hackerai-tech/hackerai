@@ -1,6 +1,7 @@
 import {
   SummarizationTracker,
   createAgentCompactionReporter,
+  runSummarizationStep,
   type AgentCompactionTallyOutcome,
 } from "@/lib/api/chat-stream-helpers";
 
@@ -48,6 +49,35 @@ const makeUsageTracker = () => {
   });
   return tracker;
 };
+
+describe("runSummarizationStep", () => {
+  it("forwards why the durable summary check made no attempt", async () => {
+    const write = jest.fn();
+    const result = await runSummarizationStep({
+      messages: [
+        { id: "user-1", role: "user", parts: [{ type: "text", text: "Hi" }] },
+      ],
+      subscription: "pro",
+      languageModel: { modelId: "test-model" } as any,
+      mode: "agent",
+      writer: { write } as any,
+      chatId: "chat",
+      fileTokens: {},
+      todos: [],
+      systemPromptTokens: 100,
+      ctxSystemTokens: 100,
+      ctxMaxTokens: 100_000,
+      chatSystemPrompt: "system",
+    });
+
+    expect(result).toEqual({
+      summarizationAttempted: false,
+      summarizationSkipReason: "below_threshold",
+      needsSummarization: false,
+    });
+    expect(write).not.toHaveBeenCalled();
+  });
+});
 
 describe("SummarizationTracker", () => {
   it("tracks and bills every summarization round", () => {

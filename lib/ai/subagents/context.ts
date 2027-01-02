@@ -4,6 +4,7 @@ import type {
   ToolSet,
   UIMessageStreamWriter,
 } from "ai";
+import { exceedsAbliterationImageLimit } from "@/lib/ai/abliteration-media";
 import { getAgentContextBudget } from "@/lib/ai/agent-context-budget";
 import { createBrowserHandoffNoteProjector } from "@/lib/ai/browser-handoff/context";
 import {
@@ -246,6 +247,9 @@ export function createSubagentModelContext(
       checkpointCreatedThisAttempt = false;
     },
 
+    /** Whether an attached or viewed image is in the canonical history. */
+    hasImages: (): boolean => exceedsAbliterationImageLimit(history, 0),
+
     resolveBudget,
 
     /**
@@ -300,10 +304,12 @@ export function createSubagentModelContext(
       const canAttemptCompaction =
         attempts.canCompact() &&
         rawMessages.length !== attempts.lastRawMessageCount;
-      let precomputedImageLimited:
+      let precomputedPrepared:
         | {
-            messages: ModelMessage[];
+            imageLimitedMessages: ModelMessage[];
+            prunedMessages?: ModelMessage[];
             elidedImageKeys: Set<string>;
+            prunedToolCallIds?: Set<string>;
             serializedBytes: number;
             exactTokens?: number;
           }
@@ -313,27 +319,49 @@ export function createSubagentModelContext(
         if (lastProviderInputTokens > budget.thresholdTokens) {
           shouldCompact = true;
         } else {
-          const estimateImageCheckpoint: ModelPruneCheckpointState = {
+          const estimateCheckpoint: ModelPruneCheckpointState = {
             prunedToolCallIds: new Set(modelPruneCheckpoint.prunedToolCallIds),
             elidedImageKeys: new Set(modelPruneCheckpoint.elidedImageKeys),
           };
           const imageLimitedMessages = limitModelImageToolResults(
             rolling as Array<Record<string, unknown>>,
             undefined,
-            estimateImageCheckpoint,
+            estimateCheckpoint,
           ).messages as ModelMessage[];
-          const serializedBytes = utf8ByteLength(
+          let serializedBytes = utf8ByteLength(
             serializeMessages(imageLimitedMessages),
           );
+          let prunedMessages: ModelMessage[] | undefined;
+          let prunedToolCallIds: Set<string> | undefined;
           let exactTokens: number | undefined;
           if (serializedBytes + overheadTokens > budget.thresholdTokens) {
-            exactTokens =
-              estimateSummaryInputTokens(imageLimitedMessages) + overheadTokens;
-            shouldCompact = exactTokens > budget.thresholdTokens;
+            // Apply tool-output pruning before checking the compaction
+            // threshold so the trigger measures the actual provider request,
+            // matching the main Agent loop.
+            const pruneEstimate = pruneModelMessages(
+              imageLimitedMessages as Array<Record<string, unknown>>,
+              undefined,
+              undefined,
+              estimateCheckpoint,
+            );
+            prunedMessages = pruneEstimate.messages as ModelMessage[];
+            prunedToolCallIds = estimateCheckpoint.prunedToolCallIds;
+            if (prunedMessages !== imageLimitedMessages) {
+              serializedBytes = utf8ByteLength(
+                serializeMessages(prunedMessages),
+              );
+            }
+            if (serializedBytes + overheadTokens > budget.thresholdTokens) {
+              exactTokens =
+                estimateSummaryInputTokens(prunedMessages) + overheadTokens;
+              shouldCompact = exactTokens > budget.thresholdTokens;
+            }
           }
-          precomputedImageLimited = {
-            messages: imageLimitedMessages,
-            elidedImageKeys: estimateImageCheckpoint.elidedImageKeys,
+          precomputedPrepared = {
+            imageLimitedMessages,
+            prunedMessages,
+            elidedImageKeys: estimateCheckpoint.elidedImageKeys,
+            prunedToolCallIds,
             serializedBytes,
             exactTokens,
           };
@@ -341,7 +369,7 @@ export function createSubagentModelContext(
       }
 
       if (shouldCompact) {
-        precomputedImageLimited = undefined;
+        precomputedPrepared = undefined;
         attempts.record(rawMessages.length);
         const result = await compactModelMessagesInRun({
           compactionPolicy,
@@ -414,36 +442,54 @@ export function createSubagentModelContext(
         compactedPrefixLength,
       );
       const canReusePrecomputed =
-        precomputedImageLimited !== undefined &&
+        precomputedPrepared !== undefined &&
         projected.length === rolling.length &&
         projected.every((message, index) => message === rolling[index]);
-      let imageLimitedMessages: Array<Record<string, unknown>>;
-      if (canReusePrecomputed && precomputedImageLimited) {
-        for (const key of precomputedImageLimited.elidedImageKeys) {
+      let prepared: ModelMessage[];
+      let reusablePrecomputed: typeof precomputedPrepared;
+      if (canReusePrecomputed && precomputedPrepared) {
+        for (const key of precomputedPrepared.elidedImageKeys) {
           modelPruneCheckpoint.elidedImageKeys.add(key);
         }
-        imageLimitedMessages = precomputedImageLimited.messages as Array<
-          Record<string, unknown>
-        >;
+        if (precomputedPrepared.prunedMessages !== undefined) {
+          if (precomputedPrepared.prunedToolCallIds) {
+            for (const id of precomputedPrepared.prunedToolCallIds) {
+              modelPruneCheckpoint.prunedToolCallIds.add(id);
+            }
+          }
+          prepared = precomputedPrepared.prunedMessages;
+          reusablePrecomputed = precomputedPrepared;
+        } else {
+          const pruneResult = pruneModelMessages(
+            precomputedPrepared.imageLimitedMessages as Array<
+              Record<string, unknown>
+            >,
+            undefined,
+            undefined,
+            modelPruneCheckpoint,
+          );
+          prepared = pruneResult.messages as ModelMessage[];
+          if (
+            pruneResult.messages ===
+            (precomputedPrepared.imageLimitedMessages as unknown)
+          ) {
+            reusablePrecomputed = precomputedPrepared;
+          }
+        }
       } else {
-        imageLimitedMessages = limitModelImageToolResults(
+        const imageLimitedMessages = limitModelImageToolResults(
           projected as Array<Record<string, unknown>>,
           undefined,
           modelPruneCheckpoint,
         ).messages;
+        const pruneResult = pruneModelMessages(
+          imageLimitedMessages,
+          undefined,
+          undefined,
+          modelPruneCheckpoint,
+        );
+        prepared = pruneResult.messages as ModelMessage[];
       }
-
-      const pruneResult = pruneModelMessages(
-        imageLimitedMessages,
-        undefined,
-        undefined,
-        modelPruneCheckpoint,
-      );
-      const prepared = pruneResult.messages as ModelMessage[];
-      const reusablePrecomputed =
-        canReusePrecomputed && pruneResult.messages === imageLimitedMessages
-          ? precomputedImageLimited
-          : undefined;
       const preparedBytes = reusablePrecomputed
         ? reusablePrecomputed.serializedBytes
         : utf8ByteLength(serializeMessages(prepared));

@@ -441,6 +441,57 @@ export const getFileByS3Key = internalQuery({
   },
 });
 
+/** An upload is pending from its reservation until it is saved or discarded. */
+const isPendingUpload = (file: Doc<"files">) =>
+  file.upload_reservation_id !== undefined && !file.is_attached;
+
+/** Resolve the user's pending upload by its S3 key. */
+export const getPendingUpload = internalQuery({
+  args: {
+    s3Key: v.string(),
+    userId: v.string(),
+  },
+  returns: fileForStorageLookupValidator,
+  handler: async (ctx, args) => {
+    await assertUserCanAccessChatHistory(ctx, args.userId);
+    const file = await ctx.db
+      .query("files")
+      .withIndex("by_s3_key", (q) => q.eq("s3_key", args.s3Key))
+      .unique();
+    return file && file.user_id === args.userId && isPendingUpload(file)
+      ? toFileForStorageLookup(file)
+      : null;
+  },
+});
+
+/**
+ * Discard a pending upload that failed its checks. Another request may have
+ * saved it since those checks began, so each transaction rereads the row: an
+ * upload is saved or discarded, never both. The unattached row stays for the
+ * purge, which deletes an object uploaded again before its URL expired.
+ */
+export const discardPendingUpload = internalMutation({
+  args: {
+    s3Key: v.string(),
+    userId: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const file = await ctx.db
+      .query("files")
+      .withIndex("by_s3_key", (q) => q.eq("s3_key", args.s3Key))
+      .unique();
+    if (!file || file.user_id !== args.userId || !isPendingUpload(file))
+      return null;
+
+    await scheduleUntrackedFileObjectDeletion(ctx, file);
+    if (file.upload_reservation_id)
+      await ctx.db.delete(file.upload_reservation_id);
+    await ctx.db.patch(file._id, { upload_reservation_id: undefined });
+    return null;
+  },
+});
+
 export const createPendingS3File = internalMutation({
   args: {
     s3Key: v.string(),
@@ -502,6 +553,7 @@ export const createPendingS3File = internalMutation({
       size: args.size,
       file_token_size: 0,
       is_attached: false,
+      ref_tracked: true,
       upload_reservation_id: await ctx.db.insert("file_upload_reservations", {
         user_id: args.userId,
       }),
@@ -561,6 +613,14 @@ export const saveFileToDb = internalMutation({
           message: "Uploaded file size does not match reserved size.",
         });
       }
+      if (!isPendingUpload(existing)) {
+        // Saving a generated file again, after a lost reply, changes nothing.
+        if (args.trustedServiceGenerated) return existing._id;
+        throw new ConvexError({
+          code: "MISSING_UPLOAD_RESERVATION",
+          message: "This upload is no longer pending.",
+        });
+      }
 
       if (existing.upload_reservation_id)
         await ctx.db.delete(existing.upload_reservation_id);
@@ -610,6 +670,7 @@ export const saveFileToDb = internalMutation({
       file_token_size: args.fileTokenSize,
       content: args.content,
       is_attached: false,
+      ref_tracked: true,
       ...(args.imageValidated !== undefined
         ? { image_validated: args.imageValidated }
         : {}),

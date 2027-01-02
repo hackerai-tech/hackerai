@@ -33,6 +33,11 @@ import {
 import { deriveAgentApprovalTargetGrant } from "@/lib/chat/agent-approval-grants";
 import { fixIncompleteMessageParts } from "@/lib/chat/chat-processor";
 import {
+  classifyHostCommand,
+  describeHostCommandRisks,
+  getHostRiskReason,
+} from "@/lib/ai/tools/utils/host-command-guard";
+import {
   APPROVAL_EXPIRED_TOOL_ERROR_TEXT,
   INTERRUPTED_TOOL_ERROR_TEXT,
   markExpiredApprovalTools,
@@ -197,7 +202,10 @@ const buildRequester = ({
     resolveSandboxIdentity: async () => "e2b",
     revalidateAfterSuspend,
     revalidateAfterAutoReview: jest.fn(async () => undefined),
-    autoReviewAuthorizationContext: { text: "", complete: true },
+    readAutoReviewAuthorizationContext: async () => ({
+      text: "",
+      complete: true,
+    }),
     autoReviewConversationContext: { text: "", complete: true },
     onAutoReviewCircuitBreaker: jest.fn(),
     onPostWaitAuthorizationDenied,
@@ -1272,6 +1280,75 @@ describe("buildAgentToolApprovalRequester Auto review verdicts", () => {
     expect(slotClaims()).toBe(0);
   });
 
+  const scope = "Test app.example.test.";
+  const narrowed = `${scope} Leave /admin alone.`;
+
+  it("reviews each action with what the user has written by then", async () => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    let text = scope;
+    const { requester } = buildRequester({
+      ...autoReview,
+      readAutoReviewAuthorizationContext: async () => ({
+        text,
+        complete: true,
+      }),
+    });
+
+    await requester(request);
+    text = narrowed;
+    await requester({ ...request, toolCallId: "tool-call-2" });
+
+    expect(
+      mockReviewAgentToolAction.mock.calls.map(
+        ([review]) => review.authorizationContext.text,
+      ),
+    ).toEqual([scope, narrowed]);
+  });
+
+  it.each([
+    [
+      "the user wrote something during the review",
+      { text: narrowed, complete: true },
+      "missing_context",
+    ],
+    [
+      "new messages cannot be read after the review",
+      { text: scope, complete: false },
+      "context_truncated",
+    ],
+  ])("asks the user when %s", async (_name, afterReview, failureClass) => {
+    mockReviewAgentToolAction.mockResolvedValue(approval);
+    const { requester } = buildRequester({
+      ...autoReview,
+      readAutoReviewAuthorizationContext: jest
+        .fn<Promise<{ text: string; complete: boolean }>, []>()
+        .mockResolvedValueOnce({ text: scope, complete: true })
+        .mockResolvedValue(afterReview),
+    });
+
+    const result = track(requester(request));
+    await flush();
+    expect(result.settled).toBe(false);
+    expect(mockSetActiveAgentApprovalPending).toHaveBeenCalledWith(
+      expect.objectContaining({
+        pending: true,
+        request: expect.objectContaining({
+          autoReview: expect.objectContaining({
+            verdict: "ask_user",
+            failureClass,
+          }),
+        }),
+      }),
+    );
+
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "deny"),
+    });
+    await flush();
+    expect(result.value).toMatchObject({ approved: false });
+  });
+
   it("withholds an approval when the sandbox changed during review", async () => {
     mockReviewAgentToolAction.mockResolvedValue(approval);
     const { requester } = buildRequester({
@@ -1383,7 +1460,10 @@ describe("host command guard approvals", () => {
     resolveSandboxIdentity: async () => "e2b",
     revalidateAfterSuspend: jest.fn(async () => undefined),
     revalidateAfterAutoReview: jest.fn(async () => undefined),
-    autoReviewAuthorizationContext: { text: "", complete: true },
+    readAutoReviewAuthorizationContext: async () => ({
+      text: "",
+      complete: true,
+    }),
     autoReviewConversationContext: { text: "", complete: true },
     onAutoReviewCircuitBreaker: jest.fn(),
     onPostWaitAuthorizationDenied: jest.fn(),
@@ -1461,6 +1541,10 @@ describe("host command guard approvals", () => {
       await flush();
 
       expect(pendingRequest().runPermissionMode).toBe(agentPermissionMode);
+      expect(phLogger.event).not.toHaveBeenCalledWith(
+        "agent_host_approval_requested",
+        expect.anything(),
+      );
     },
   );
 
@@ -1580,6 +1664,149 @@ describe("host command guard approvals", () => {
     expect(mockReviewAgentToolAction).not.toHaveBeenCalled();
     expect(slotClaims()).toBe(1);
     expect(result.settled).toBe(false);
+  });
+
+  it.each(["approved", "denied", "expired", "cancelled"] as const)(
+    "measures one host prompt and its %s outcome without command text",
+    async (outcome) => {
+      const start = Date.UTC(2026, 11, 1, 12);
+      const now = jest.spyOn(Date, "now").mockReturnValue(start);
+      const stop = new AbortController();
+      const { requestHostCommandApproval } = buildAgentApprovalRequesters(
+        requesterOptions({ signal: stop.signal }),
+      );
+      const result = track(
+        requestHostCommandApproval!({
+          ...guardedRequest,
+          hostRiskCategory: "secret_access",
+        }),
+      );
+      await flush();
+      // Multiple session records can arrive during a single interruption.
+      mockSessionWaits[0].resolve({
+        ok: true,
+        output: { type: "unrelated-session-record" },
+      });
+      await flush();
+      const waitMs = outcome === "expired" ? 3 * 60 * 60 * 1000 : 5000;
+      now.mockReturnValue(start + waitMs);
+      if (outcome === "expired" || outcome === "cancelled") {
+        if (outcome === "cancelled") stop.abort();
+        mockSessionWaits[1].resolve({
+          ok: false,
+          error: new Error(outcome === "expired" ? "Timed out" : "Stopped"),
+        });
+      } else {
+        mockSessionWaits[1].resolve({
+          ok: true,
+          output: signedDecision(
+            pendingApprovalId(),
+            outcome === "approved" ? "approve" : "deny",
+            "private reason",
+          ),
+        });
+      }
+      await flush();
+      expect(result.value).toMatchObject({ approved: outcome === "approved" });
+      const common = {
+        userId: "user-1",
+        trigger_run_id: "run-1",
+        operation: "terminal_execute",
+        run_permission_mode: "full_access",
+        host_risk_category: "secret_access",
+        $process_person_profile: false,
+      };
+      expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+        ["agent_host_approval_requested", common],
+        [
+          "agent_host_approval_resolved",
+          { ...common, outcome, wait_ms: waitMs },
+        ],
+      ]);
+    },
+  );
+
+  it.each([
+    {
+      name: "records a recursive delete",
+      command: "rm -rf ./private-dir",
+      expected: { host_risk_reason: "recursive_delete" },
+    },
+    {
+      name: "records a recursive delete combined with another risk",
+      command: "git reset --hard private-ref && rm -rf ./private-dir",
+      expected: { host_risk_reason: "recursive_delete" },
+    },
+    {
+      name: "omits the reason for another destructive command",
+      command: "git reset --hard private-ref",
+      expected: {},
+    },
+    {
+      name: "drops a reason outside the allowlist",
+      command: "rm -rf ./private-dir",
+      reason: "rm -rf ./private-dir" as never,
+      expected: {},
+    },
+  ])(
+    "$name in both host approval events",
+    async ({ command, reason, expected }) => {
+      const risks = classifyHostCommand(command);
+      const { requestHostCommandApproval } =
+        buildAgentApprovalRequesters(requesterOptions());
+      const result = track(
+        requestHostCommandApproval!({
+          ...request,
+          target: command,
+          hostCommandGuard: describeHostCommandRisks(risks),
+          hostRiskCategory: risks[0].category,
+          hostRiskReason: reason ?? getHostRiskReason(risks),
+        }),
+      );
+      await flush();
+      mockSessionWaits[0].resolve({
+        ok: true,
+        output: signedDecision(pendingApprovalId(), "deny", "private reason"),
+      });
+      await flush();
+      expect(result.value).toMatchObject({ approved: false });
+      // Exact payloads: any added field, such as command text, fails here.
+      const common = {
+        userId: "user-1",
+        trigger_run_id: "run-1",
+        operation: "terminal_execute",
+        run_permission_mode: "full_access",
+        host_risk_category: "destructive",
+        ...expected,
+        $process_person_profile: false,
+      };
+      expect(jest.mocked(phLogger.event).mock.calls).toEqual([
+        ["agent_host_approval_requested", common],
+        [
+          "agent_host_approval_resolved",
+          { ...common, outcome: "denied", wait_ms: expect.any(Number) },
+        ],
+      ]);
+    },
+  );
+
+  it("keeps the person's decision when measurement fails", async () => {
+    jest.mocked(phLogger.event).mockImplementationOnce(() => {
+      throw new Error("unavailable");
+    });
+    const { requestHostCommandApproval } =
+      buildAgentApprovalRequesters(requesterOptions());
+    const result = track(requestHostCommandApproval!(guardedRequest));
+    await flush();
+    mockSessionWaits[0].resolve({
+      ok: true,
+      output: signedDecision(pendingApprovalId(), "approve"),
+    });
+    await flush();
+    expect(result.value).toMatchObject({
+      approved: true,
+      sandboxIdentity: "e2b",
+    });
   });
 
   it("does not claim the approval slot or wait before the suspend hook has finished", async () => {

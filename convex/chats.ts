@@ -9,6 +9,13 @@ import { deleteAgentSteersForChat } from "./lib/agentSteers";
 import { deleteQueuedMessagesForChat } from "./lib/queuedMessages";
 import { goalTimingForState } from "../lib/goals/timing";
 import { scheduleFileDeletion } from "./lib/fileDeletion";
+import {
+  createLegacyFileRefScanBudget,
+  filterUnreferencedMessageFileIds,
+  reparentBranchedChildrenByParentId,
+  reparentBranchedChildrenOnDelete,
+  type LegacyFileRefScanBudget,
+} from "./lib/messageFileReferences";
 import { deleteModelHistory } from "./lib/modelHistoryHelpers";
 import { deleteLoadedDocument } from "./lib/contentDeletionGuard";
 import { deleteFindingRetestsForChatBatch } from "./findingRetests";
@@ -219,30 +226,85 @@ const emptyChatsPage = () => ({
 async function getMessageCreationTimeById(
   ctx: MutationCtx,
   messageId: string,
+  expectedChatId?: string,
 ): Promise<number | null> {
   const message = await ctx.db
     .query("messages")
     .withIndex("by_message_id", (q) => q.eq("id", messageId))
     .first();
 
-  return message?._creationTime ?? null;
+  if (!message) return null;
+  if (
+    expectedChatId !== undefined &&
+    typeof message.chat_id === "string" &&
+    message.chat_id !== expectedChatId
+  ) {
+    return null;
+  }
+  return message._creationTime;
 }
 
-async function scheduleDeleteAllChatsBatch(ctx: MutationCtx, userId: string) {
-  await ctx.scheduler.runAfter(0, internal.chats.deleteAllChatsBatch, {
-    userId,
-  });
+const SUBAGENT_SETTLE_BACKOFF_MS = [2_000, 5_000, 15_000, 30_000] as const;
+const MAX_DEFERRED_DELETE_ALL_CHATS = 50;
+
+function getSubagentSettleDelayMs(waitAttempt: number): number {
+  const index = Math.min(
+    Math.max(0, Math.floor(waitAttempt)),
+    SUBAGENT_SETTLE_BACKOFF_MS.length - 1,
+  );
+  return SUBAGENT_SETTLE_BACKOFF_MS[index];
+}
+
+async function scheduleDeleteAllChatsBatch(
+  ctx: MutationCtx,
+  userId: string,
+  options: {
+    delayMs?: number;
+    skipChatIds?: string[];
+    subagentWaitAttempt?: number;
+    attachedFileSweepCursor?: string | null;
+  } = {},
+) {
+  await ctx.scheduler.runAfter(
+    options.delayMs ?? 0,
+    internal.chats.deleteAllChatsBatch,
+    {
+      userId,
+      ...(options.skipChatIds && options.skipChatIds.length > 0
+        ? { skipChatIds: options.skipChatIds }
+        : {}),
+      ...(options.subagentWaitAttempt
+        ? { subagentWaitAttempt: options.subagentWaitAttempt }
+        : {}),
+      ...(options.attachedFileSweepCursor !== undefined
+        ? { attachedFileSweepCursor: options.attachedFileSweepCursor }
+        : {}),
+    },
+  );
 }
 
 async function scheduleDeleteChatDocumentBatch(
   ctx: MutationCtx,
   chatId: string,
   userId: string,
+  options: {
+    delayMs?: number;
+    subagentWaitAttempt?: number;
+    resumeDeleteAllSweep?: boolean;
+  } = {},
 ) {
-  await ctx.scheduler.runAfter(0, internal.chats.deleteChatForBackendBatch, {
-    chatId,
-    userId,
-  });
+  await ctx.scheduler.runAfter(
+    options.delayMs ?? 0,
+    internal.chats.deleteChatForBackendBatch,
+    {
+      chatId,
+      userId,
+      ...(options.subagentWaitAttempt
+        ? { subagentWaitAttempt: options.subagentWaitAttempt }
+        : {}),
+      ...(options.resumeDeleteAllSweep ? { resumeDeleteAllSweep: true } : {}),
+    },
+  );
 }
 
 async function publishDeletionCancellation(ctx: MutationCtx, chatId: string) {
@@ -292,12 +354,26 @@ async function prepareChatForDeletion(ctx: MutationCtx, chat: Doc<"chats">) {
 async function deleteMessageForChatDeletion(
   ctx: MutationCtx,
   message: Doc<"messages">,
-) {
-  // Copied messages reference the original task's files.
-  const fileIdsToDelete =
-    !message.source_message_id && message.file_ids?.length
-      ? [...new Set(message.file_ids)]
-      : [];
+  scanBudget?: LegacyFileRefScanBudget,
+): Promise<"deleted" | "more_work"> {
+  if (message.source_message_id) {
+    const reparent = await reparentBranchedChildrenOnDelete(
+      ctx,
+      message,
+      scanBudget,
+    );
+    if (reparent.hasMore) {
+      return "more_work";
+    }
+  }
+  const fileIdsToDelete = message.file_ids?.length
+    ? await filterUnreferencedMessageFileIds(
+        ctx,
+        message,
+        message.file_ids,
+        scanBudget,
+      )
+    : [];
   const [files, feedback] = await Promise.all([
     fileIdsToDelete.length > 0
       ? Promise.all(fileIdsToDelete.map((fileId) => ctx.db.get(fileId)))
@@ -319,6 +395,75 @@ async function deleteMessageForChatDeletion(
   }
 
   await deleteLoadedDocument(ctx.db, "messages", message);
+  return "deleted";
+}
+
+/**
+ * Once `deleteAllChats` has removed every chat and every message for a user,
+ * sweep any attached files (for example legacy files retained when a giant
+ * branch tree exceeded the per-mutation scan budget) and leftover reference
+ * rows. Unattached uploads (`is_attached: false`) are never touched.
+ */
+async function sweepOrphanedAttachedFilesAfterDeleteAll(
+  ctx: MutationCtx,
+  userId: string,
+  cursor: string | null,
+): Promise<{ hasMore: boolean; continueCursor?: string }> {
+  const anyMessage = await ctx.db
+    .query("messages")
+    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .first();
+  if (anyMessage) {
+    return { hasMore: false };
+  }
+
+  const staleRefs = await ctx.db
+    .query("message_file_refs")
+    .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+    .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
+  for (const ref of staleRefs.slice(0, DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE)) {
+    await ctx.db.delete(ref._id);
+  }
+  if (staleRefs.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
+    return { hasMore: true, continueCursor: cursor ?? undefined };
+  }
+
+  if (cursor === null) {
+    const anyFile = await ctx.db
+      .query("files")
+      .withIndex("by_user_id", (q) => q.eq("user_id", userId))
+      .first();
+    if (!anyFile) {
+      return { hasMore: false };
+    }
+  }
+
+  const page: {
+    page: Doc<"files">[];
+    isDone: boolean;
+    continueCursor: string;
+  } = await (
+    ctx.db
+      .query("files")
+      .withIndex("by_user_id", (q) => q.eq("user_id", userId)) as any
+  ).paginate({
+    cursor,
+    numItems: DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
+    maximumRowsRead: DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
+    maximumBytesRead: 2 * 1024 * 1024,
+  });
+
+  for (const file of page.page) {
+    if (!file.is_attached) continue;
+    await scheduleFileDeletion(ctx, file);
+    await fileCountAggregate.deleteIfExists(ctx, file);
+    await ctx.db.delete(file._id);
+  }
+
+  if (!page.isDone) {
+    return { hasMore: true, continueCursor: page.continueCursor };
+  }
+  return { hasMore: false };
 }
 
 async function deleteFindingsForChatBatch(
@@ -379,14 +524,19 @@ async function syncFindingSourceChatTitle(
   }
 }
 
+type SubagentDeletionResult = "done" | "more_work" | "waiting_on_active";
+
 async function deleteSubagentDataForChat(
   ctx: MutationCtx,
   chatId: string,
-): Promise<boolean> {
+): Promise<SubagentDeletionResult> {
   const children = await ctx.db
     .query("subagent_runs")
     .withIndex("by_chat_id", (q) => q.eq("chat_id", chatId))
     .take(DELETE_CHAT_SUBAGENT_BATCH_SIZE + 1);
+
+  let deletedAny = false;
+  let sawActive = false;
 
   for (const child of children.slice(0, DELETE_CHAT_SUBAGENT_BATCH_SIZE)) {
     if (
@@ -394,7 +544,8 @@ async function deleteSubagentDataForChat(
       child.status === "running" ||
       child.status === "finalizing"
     ) {
-      return true;
+      sawActive = true;
+      continue;
     }
     const transcript = await ctx.db
       .query("subagent_messages")
@@ -407,8 +558,9 @@ async function deleteSubagentDataForChat(
       DELETE_CHAT_SUBAGENT_BATCH_SIZE,
     )) {
       await ctx.db.delete(message._id);
+      deletedAny = true;
     }
-    if (transcript.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
+    if (transcript.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
 
     const events = await ctx.db
       .query("subagent_events")
@@ -416,8 +568,9 @@ async function deleteSubagentDataForChat(
       .take(DELETE_CHAT_SUBAGENT_BATCH_SIZE + 1);
     for (const event of events.slice(0, DELETE_CHAT_SUBAGENT_BATCH_SIZE)) {
       await ctx.db.delete(event._id);
+      deletedAny = true;
     }
-    if (events.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
+    if (events.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
 
     const workItems = await ctx.db
       .query("subagent_work_items")
@@ -428,13 +581,21 @@ async function deleteSubagentDataForChat(
       DELETE_CHAT_SUBAGENT_BATCH_SIZE,
     )) {
       await ctx.db.delete(workItem._id);
+      deletedAny = true;
     }
-    if (workItems.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
+    if (workItems.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
 
     await ctx.db.delete(child._id);
+    deletedAny = true;
   }
-  if (children.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return true;
-  return false;
+  if (children.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE && deletedAny) {
+    return "more_work";
+  }
+  if (sawActive) {
+    return deletedAny ? "more_work" : "waiting_on_active";
+  }
+  if (children.length > DELETE_CHAT_SUBAGENT_BATCH_SIZE) return "more_work";
+  return "done";
 }
 
 /**
@@ -459,10 +620,23 @@ async function deleteChatStateBatch(ctx: MutationCtx, chatId: string) {
   );
 }
 
-async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
+async function deleteChatDocument(
+  ctx: MutationCtx,
+  chat: Doc<"chats">,
+  subagentWaitAttempt = 0,
+  resumeDeleteAllSweep = false,
+) {
+  const continuationOpts = resumeDeleteAllSweep
+    ? { resumeDeleteAllSweep: true }
+    : undefined;
   await prepareChatForDeletion(ctx, chat);
   if (await deleteChatStateBatch(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
@@ -482,7 +656,12 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
@@ -494,21 +673,54 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
     .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE + 1);
 
   if (messages.length > 0) {
+    const scanBudget = createLegacyFileRefScanBudget();
     for (const message of messages.slice(
       0,
       DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE,
     )) {
-      await deleteMessageForChatDeletion(ctx, message);
+      const result = await deleteMessageForChatDeletion(
+        ctx,
+        message,
+        scanBudget,
+      );
+      if (result === "more_work") {
+        await scheduleDeleteChatDocumentBatch(
+          ctx,
+          chat.id,
+          chat.user_id,
+          continuationOpts,
+        );
+        return;
+      }
     }
 
     if (messages.length > DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE) {
-      await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+      await scheduleDeleteChatDocumentBatch(
+        ctx,
+        chat.id,
+        chat.user_id,
+        continuationOpts,
+      );
       return;
     }
   }
 
-  if (await deleteSubagentDataForChat(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+  const subagentResult = await deleteSubagentDataForChat(ctx, chat.id);
+  if (subagentResult === "more_work") {
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
+    return;
+  }
+  if (subagentResult === "waiting_on_active") {
+    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id, {
+      delayMs: getSubagentSettleDelayMs(subagentWaitAttempt),
+      subagentWaitAttempt: subagentWaitAttempt + 1,
+      ...(resumeDeleteAllSweep ? { resumeDeleteAllSweep: true } : {}),
+    });
     return;
   }
 
@@ -533,33 +745,103 @@ async function deleteChatDocument(ctx: MutationCtx, chat: Doc<"chats">) {
   }
 
   if (summaries.length > DELETE_ALL_CHATS_SUMMARY_BATCH_SIZE) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
   if (await deleteScopeBatch(ctx, chat.id)) {
-    await scheduleDeleteChatDocumentBatch(ctx, chat.id, chat.user_id);
+    await scheduleDeleteChatDocumentBatch(
+      ctx,
+      chat.id,
+      chat.user_id,
+      continuationOpts,
+    );
     return;
   }
 
   // Delete the chat itself
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
+
+  // When this chat was deferred from Delete all chats (due to an active
+  // subagent), resume the final orphan sweep once no chats remain.
+  if (resumeDeleteAllSweep) {
+    const remainingChat = await ctx.db
+      .query("chats")
+      .withIndex("by_user_and_updated", (q) => q.eq("user_id", chat.user_id))
+      .first();
+    if (!remainingChat) {
+      const hasRemainingRef = await ctx.db
+        .query("message_file_refs")
+        .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
+        .first();
+      const hasRemainingFile = hasRemainingRef
+        ? null
+        : await ctx.db
+            .query("files")
+            .withIndex("by_user_id", (q) => q.eq("user_id", chat.user_id))
+            .first();
+      if (hasRemainingRef || hasRemainingFile) {
+        await scheduleDeleteAllChatsBatch(ctx, chat.user_id, {
+          attachedFileSweepCursor: null,
+        });
+      }
+    }
+  }
 }
 
-async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
-  const chat = await ctx.db
-    .query("chats")
-    .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
-    .first();
+async function deleteNextUserChatBatch(
+  ctx: MutationCtx,
+  userId: string,
+  options: {
+    skipChatIds?: string[];
+    subagentWaitAttempt?: number;
+    /** Set (null to start) once only the final file sweep is left. */
+    attachedFileSweepCursor?: string | null;
+  } = {},
+) {
+  const skipChatIds = options.skipChatIds ?? [];
+  const skipSet = new Set(skipChatIds);
+  // The sweep only runs after every chat is gone, so a chat that exists by then
+  // is one the user started since. Never pick it up here.
+  const candidates =
+    options.attachedFileSweepCursor !== undefined
+      ? []
+      : await ctx.db
+          .query("chats")
+          .withIndex("by_user_and_updated", (q) => q.eq("user_id", userId))
+          .take(skipSet.size + 1);
+  const chat = candidates.find((candidate) => !skipSet.has(candidate.id));
 
   if (!chat) {
+    // A deferred chat is still here. It resumes the sweep when it finishes.
+    if (candidates.length > 0) {
+      return false;
+    }
+    const swept = await sweepOrphanedAttachedFilesAfterDeleteAll(
+      ctx,
+      userId,
+      options.attachedFileSweepCursor ?? null,
+    );
+    if (swept.hasMore) {
+      await scheduleDeleteAllChatsBatch(ctx, userId, {
+        attachedFileSweepCursor: swept.continueCursor ?? null,
+      });
+      return true;
+    }
     return false;
   }
 
+  const nextOptions = skipChatIds.length > 0 ? { skipChatIds } : undefined;
+
   await prepareChatForDeletion(ctx, chat);
   if (await deleteChatStateBatch(ctx, chat.id)) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
@@ -579,7 +861,7 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     (await deleteFindingRetestsForChatBatch(ctx, chat.user_id, chat.id)) ||
     (await deleteFindingsForChatBatch(ctx, chat))
   ) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
@@ -591,11 +873,19 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
     .take(DELETE_ALL_CHATS_MESSAGE_BATCH_SIZE);
 
   if (messages.length > 0) {
+    const scanBudget = createLegacyFileRefScanBudget();
     for (const message of messages) {
-      await deleteMessageForChatDeletion(ctx, message);
+      const result = await deleteMessageForChatDeletion(
+        ctx,
+        message,
+        scanBudget,
+      );
+      if (result === "more_work") {
+        break;
+      }
     }
 
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
@@ -609,23 +899,46 @@ async function deleteNextUserChatBatch(ctx: MutationCtx, userId: string) {
       await ctx.db.delete(summary._id);
     }
 
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
-  if (await deleteSubagentDataForChat(ctx, chat.id)) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+  const subagentResult = await deleteSubagentDataForChat(ctx, chat.id);
+  if (subagentResult === "more_work") {
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
+    return true;
+  }
+  if (subagentResult === "waiting_on_active") {
+    // Hand off the waiting chat to its own backed-off cleanup loop so
+    // deleteAllChats can keep deleting the user's remaining chats.
+    if (skipChatIds.length < MAX_DEFERRED_DELETE_ALL_CHATS) {
+      await scheduleDeleteChatDocumentBatch(ctx, chat.id, userId, {
+        delayMs: getSubagentSettleDelayMs(0),
+        subagentWaitAttempt: 1,
+        resumeDeleteAllSweep: true,
+      });
+      await scheduleDeleteAllChatsBatch(ctx, userId, {
+        skipChatIds: [...skipChatIds, chat.id],
+      });
+      return true;
+    }
+    const waitAttempt = options.subagentWaitAttempt ?? 0;
+    await scheduleDeleteAllChatsBatch(ctx, userId, {
+      delayMs: getSubagentSettleDelayMs(waitAttempt),
+      skipChatIds,
+      subagentWaitAttempt: waitAttempt + 1,
+    });
     return true;
   }
 
   if (await deleteScopeBatch(ctx, chat.id)) {
-    await scheduleDeleteAllChatsBatch(ctx, userId);
+    await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
     return true;
   }
 
   await deleteChatHistoryAccess(ctx, chat.id);
   await ctx.db.delete(chat._id);
-  await scheduleDeleteAllChatsBatch(ctx, userId);
+  await scheduleDeleteAllChatsBatch(ctx, userId, nextOptions);
   return true;
 }
 
@@ -1706,6 +2019,8 @@ export const deleteChatForBackendBatch = internalMutation({
   args: {
     chatId: v.string(),
     userId: v.string(),
+    subagentWaitAttempt: v.optional(v.number()),
+    resumeDeleteAllSweep: v.optional(v.boolean()),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
@@ -1737,7 +2052,12 @@ export const deleteChatForBackendBatch = internalMutation({
       return null;
     }
 
-    await deleteChatDocument(ctx, chat);
+    await deleteChatDocument(
+      ctx,
+      chat,
+      args.subagentWaitAttempt ?? 0,
+      args.resumeDeleteAllSweep ?? false,
+    );
     return null;
   },
 });
@@ -1941,16 +2261,43 @@ export const deleteAllChats = mutation({
   },
 });
 
+export const reparentDetachedBranchChildrenBatch = internalMutation({
+  args: {
+    userId: v.string(),
+    oldParentMessageId: v.string(),
+    newParentMessageId: v.string(),
+  },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const result = await reparentBranchedChildrenByParentId(ctx, args);
+    if (result.hasMore) {
+      await ctx.scheduler.runAfter(
+        0,
+        internal.chats.reparentDetachedBranchChildrenBatch,
+        args,
+      );
+    }
+    return null;
+  },
+});
+
 export const deleteAllChatsBatch = internalMutation({
   args: {
     userId: v.string(),
+    skipChatIds: v.optional(v.array(v.string())),
+    subagentWaitAttempt: v.optional(v.number()),
+    attachedFileSweepCursor: v.optional(v.union(v.string(), v.null())),
   },
   returns: v.null(),
   handler: async (ctx, args) => {
     // A ban stops a deletion already in progress; the rest is kept.
     if (await isUserBlockedFromChatHistory(ctx, args.userId)) return null;
     try {
-      await deleteNextUserChatBatch(ctx, args.userId);
+      await deleteNextUserChatBatch(ctx, args.userId, {
+        skipChatIds: args.skipChatIds,
+        subagentWaitAttempt: args.subagentWaitAttempt,
+        attachedFileSweepCursor: args.attachedFileSweepCursor,
+      });
       return null;
     } catch (error) {
       console.error("Failed to delete all chats batch:", error);
@@ -2671,6 +3018,66 @@ export const deleteAllChatsForUser = mutation({
   },
 });
 
+async function isSameCutoffRetainedTailAdvance(
+  ctx: MutationCtx,
+  chatId: string,
+  summaryUpToMessageId: string,
+  cutoffCreationTime: number,
+  previousTail: RetainedTailDoc | undefined,
+  incomingTail: RetainedTailDoc | undefined,
+): Promise<boolean> {
+  if (!previousTail || previousTail.start_message_id !== summaryUpToMessageId) {
+    return false;
+  }
+
+  if (!incomingTail) {
+    return true;
+  }
+
+  if (incomingTail.start_message_id === summaryUpToMessageId) {
+    return (
+      Number.isFinite(incomingTail.start_part_index) &&
+      Number.isFinite(previousTail.start_part_index) &&
+      incomingTail.start_part_index > previousTail.start_part_index
+    );
+  }
+
+  const incomingTailCreationTime = await getMessageCreationTimeById(
+    ctx,
+    incomingTail.start_message_id,
+    chatId,
+  );
+  return (
+    incomingTailCreationTime !== null &&
+    incomingTailCreationTime >= cutoffCreationTime
+  );
+}
+
+/**
+ * A run's checkpoint covers only what the run read. A message the user sent
+ * while it ran can be stored before its answer, and the next turn, which
+ * reloads from the answer on, would then never see it.
+ */
+async function hidesUnreadUserMessage(
+  ctx: MutationCtx,
+  cutoff: Doc<"messages">,
+  historyReadAt: number,
+): Promise<boolean> {
+  const unread = await ctx.db
+    .query("messages")
+    .withIndex("by_chat_id", (q) =>
+      q
+        .eq("chat_id", cutoff.chat_id)
+        .gt("_creationTime", historyReadAt)
+        .lt("_creationTime", cutoff._creationTime),
+    )
+    .filter((q) =>
+      q.and(q.eq(q.field("role"), "user"), q.neq(q.field("is_hidden"), true)),
+    )
+    .first();
+  return unread !== null;
+}
+
 /**
  * Save conversation summary for a chat (backend only, agent mode)
  * Optimized: stores summary in separate table and references ID in chat
@@ -2704,6 +3111,8 @@ export const saveLatestSummary = mutation({
         estimatedCompactedInputTokens: v.optional(v.number()),
         transcriptPath: v.optional(v.string()),
         retainedTail: v.optional(retainedTailValidator),
+        // Only for a run's own checkpoint: when the run read the chat.
+        historyReadAt: v.optional(v.number()),
       }),
     ),
   },
@@ -2723,13 +3132,30 @@ export const saveLatestSummary = mutation({
         return null;
       }
 
-      const incomingCutoffCreationTime = await getMessageCreationTimeById(
-        ctx,
-        args.summaryUpToMessageId,
-      );
+      const cutoffMessage = await ctx.db
+        .query("messages")
+        .withIndex("by_message_id", (q) =>
+          q.eq("id", args.summaryUpToMessageId),
+        )
+        .first();
 
-      if (incomingCutoffCreationTime === null) {
+      if (!cutoffMessage) {
         convexLogger.warn("chat_summary_cutoff_missing", {
+          service: "convex",
+          environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV,
+          chat_id: args.chatId,
+          summary_up_to_message_id: args.summaryUpToMessageId,
+        });
+        return null;
+      }
+      const incomingCutoffCreationTime = cutoffMessage._creationTime;
+
+      const historyReadAt = args.metadata?.historyReadAt;
+      if (
+        historyReadAt !== undefined &&
+        (await hidesUnreadUserMessage(ctx, cutoffMessage, historyReadAt))
+      ) {
+        convexLogger.info("chat_summary_unread_message_save_skipped", {
           service: "convex",
           environment: process.env.VERCEL_ENV ?? process.env.NODE_ENV,
           chat_id: args.chatId,
@@ -2777,13 +3203,25 @@ export const saveLatestSummary = mutation({
               oldSummary.summary_up_to_message_id,
             ));
 
+          const isSameCutoffMessage =
+            previousSummaryCutoffCreationTime !== null &&
+            incomingCutoffCreationTime === previousSummaryCutoffCreationTime &&
+            args.summaryUpToMessageId === oldSummary.summary_up_to_message_id;
+          const isSameCutoffAdvance =
+            isSameCutoffMessage &&
+            (await isSameCutoffRetainedTailAdvance(
+              ctx,
+              args.chatId,
+              args.summaryUpToMessageId,
+              incomingCutoffCreationTime,
+              oldSummary.retained_tail,
+              args.metadata?.retainedTail,
+            ));
+
           const isStaleSummary =
             previousSummaryCutoffCreationTime !== null &&
             (incomingCutoffCreationTime < previousSummaryCutoffCreationTime ||
-              (incomingCutoffCreationTime ===
-                previousSummaryCutoffCreationTime &&
-                args.summaryUpToMessageId ===
-                  oldSummary.summary_up_to_message_id));
+              (isSameCutoffMessage && !isSameCutoffAdvance));
 
           if (isStaleSummary) {
             convexLogger.info("chat_summary_stale_save_skipped", {
@@ -2946,7 +3384,10 @@ export const attachLatestSummaryTranscript = mutation({
     const summary = await ctx.db.get(chat.latest_summary_id);
     if (
       !summary ||
-      summary.summary_up_to_message_id !== args.summaryUpToMessageId
+      summary.summary_up_to_message_id !== args.summaryUpToMessageId ||
+      summary.transcript_path !== undefined ||
+      summary.summary_text.length === 0 ||
+      !args.summaryText.startsWith(summary.summary_text)
     ) {
       return false;
     }

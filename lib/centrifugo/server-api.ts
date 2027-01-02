@@ -48,6 +48,22 @@ interface CentrifugoServerApiConfig {
 }
 
 /**
+ * Where this server stopped learning a sent request's outcome. Diagnostics
+ * only: no value says whether Centrifugo received or published the request.
+ * - request_timeout: the deadline passed before response headers arrived.
+ * - request_transport: fetch rejected without proof that nothing was sent.
+ * - http_5xx: Centrifugo or a proxy in front of it answered with a 5xx.
+ * - response_timeout: the deadline passed while reading a 2xx body.
+ * - response_unreadable: a 2xx body could not be read or parsed as JSON.
+ */
+export type CentrifugoUncertainStage =
+  | "request_timeout"
+  | "request_transport"
+  | "http_5xx"
+  | "response_timeout"
+  | "response_unreadable";
+
+/**
  * Error raised by Centrifugo HTTP Server API calls.
  * When delivery outcome is uncertain (request timeout, post-send transport
  * failure, HTTP 5xx, or HTTP 200 body/JSON read failure), `code` is set to `1` so
@@ -59,6 +75,8 @@ export class CentrifugoServerApiError extends Error {
   readonly apiCode?: number;
   readonly code?: number;
   readonly timedOut: boolean;
+  /** Set only with `code: 1`; never a decision input. */
+  readonly uncertainStage?: CentrifugoUncertainStage;
 
   constructor(
     message: string,
@@ -67,6 +85,7 @@ export class CentrifugoServerApiError extends Error {
       apiCode?: number;
       code?: number;
       timedOut?: boolean;
+      uncertainStage?: CentrifugoUncertainStage;
       cause?: unknown;
     },
   ) {
@@ -76,6 +95,7 @@ export class CentrifugoServerApiError extends Error {
     this.apiCode = options?.apiCode;
     this.code = options?.code;
     this.timedOut = options?.timedOut ?? false;
+    this.uncertainStage = options?.uncertainStage;
   }
 }
 
@@ -222,7 +242,12 @@ async function postCentrifugoServerApi<TResponse>(
     ) {
       throw new CentrifugoServerApiError(
         `Centrifugo server API ${path} timed out after ${timeoutMs}ms`,
-        { code: 1, timedOut: true, cause: error },
+        {
+          code: 1,
+          timedOut: true,
+          uncertainStage: "request_timeout",
+          cause: error,
+        },
       );
     }
     const definitePreSend = isDefinitePreSendNetworkError(error);
@@ -231,7 +256,9 @@ async function postCentrifugoServerApi<TResponse>(
         error instanceof Error ? error.message : String(error)
       }`,
       {
-        ...(definitePreSend ? {} : { code: 1 }),
+        ...(definitePreSend
+          ? {}
+          : { code: 1, uncertainStage: "request_transport" }),
         cause: error,
       },
     );
@@ -246,7 +273,9 @@ async function postCentrifugoServerApi<TResponse>(
       `Centrifugo server API ${path} returned HTTP ${response.status}`,
       {
         status: response.status,
-        ...(response.status >= 500 ? { code: 1 } : {}),
+        ...(response.status >= 500
+          ? { code: 1, uncertainStage: "http_5xx" }
+          : {}),
       },
     );
   }
@@ -264,12 +293,17 @@ async function postCentrifugoServerApi<TResponse>(
     ) {
       throw new CentrifugoServerApiError(
         `Centrifugo server API ${path} response timed out after ${timeoutMs}ms`,
-        { code: 1, timedOut: true, cause: error },
+        {
+          code: 1,
+          timedOut: true,
+          uncertainStage: "response_timeout",
+          cause: error,
+        },
       );
     }
     throw new CentrifugoServerApiError(
       `Centrifugo server API ${path} returned invalid JSON`,
-      { code: 1, cause: error },
+      { code: 1, uncertainStage: "response_unreadable", cause: error },
     );
   }
 

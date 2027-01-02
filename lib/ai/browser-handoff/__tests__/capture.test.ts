@@ -3603,6 +3603,141 @@ it("never projects a close proof decision for a lookup without the closed opt-in
   expect(context).not.toHaveProperty("capture_close_proof_publication_v1");
 });
 
+/** The helper's observed exit2 packet: a missing status socket after a plain owned-socket
+ * OPEN and a later completed exit-0 other wrapper, both older (the realistic 511 bytes). */
+const olderWrapperPacket = (override: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    diagnostic_reason: "socket_stat",
+    diagnostic_error: "missing",
+    cp1: 0,
+    wrapper_receipt_version: 1,
+    wrapper_action: "other",
+    wrapper_phase: "completed",
+    wrapper_exit: 0,
+    wrapper_session_matches: true,
+    wrapper_age: "older",
+    open_receipt_version: 1,
+    open_receipt_status: "recorded",
+    k1: 6,
+    l1: [1, 0, 0],
+    h1: 1,
+    open_phase: "completed",
+    open_exit: 0,
+    open_session_matches: true,
+    open_age: "older",
+    close_receipt: [1, "not_observed"],
+    open_idle: [1, "lt_15m"],
+    p1: [1, 0, 0],
+    os1: 1,
+    o1: 0,
+    dv: [1, 2],
+    cv: [1, 2],
+    a1: 1,
+    ...override,
+  });
+
+it.each([
+  [1, "lt6m", true],
+  [2, "gte6m", true],
+  [1, "lt6m", false],
+  [2, "gte6m", false],
+])(
+  "projects the GET's own older-wrapper age code %j as %s (fresh: %s) as one field",
+  async (a1, age, requireFresh) => {
+    const packet = olderWrapperPacket({ a1 });
+    expect(Buffer.byteLength(packet)).toBe(511);
+    const context = await observeStatusExit(2, packet, requireFresh);
+    const { capture_wrapper_older_age_v1: projected, ...existing } = context;
+    expect(projected).toBe(age);
+    // An older helper's packet projects every existing field unchanged.
+    expect(existing).toEqual(
+      await observeStatusExit(
+        2,
+        olderWrapperPacket({ a1: undefined }),
+        requireFresh,
+      ),
+    );
+    expect(existing).toMatchObject({
+      capture_stage: "stream_status",
+      capture_command_exit_code: 2,
+      capture_precondition_reason: "socket_stat",
+      capture_precondition_error: "missing",
+      capture_close_proof_failure_v1: "proof_absent",
+      capture_wrapper_action: "other",
+      capture_wrapper_phase: "completed",
+      capture_wrapper_exit_code: 0,
+      capture_wrapper_age: "older",
+      capture_open_age: "older",
+      capture_open_socket_return_status: "owned_socket",
+      capture_open_info_flags: "none",
+      capture_daemon_pid_status: "missing",
+      capture_daemon_version_file_status: "missing",
+      capture_cli_at_prepare_status: "not_checked",
+      capture_close_receipt_status: "not_observed",
+      capture_open_idle_env: "lt_15m",
+    });
+  },
+);
+
+it.each<[string, Record<string, unknown>, number?]>([
+  ["an older helper", { a1: undefined }],
+  ["a zero code", { a1: 0 }],
+  ["an out-of-range code", { a1: 3 }],
+  ["a fractional code", { a1: 1.5 }],
+  ["a string code", { a1: "1" }],
+  ["a null code", { a1: null }],
+  ["an array code", { a1: [1] }],
+  ["a private value", { a1: "PRIVATE" }],
+  ["a wrapper under five minutes old", { wrapper_age: "lt5m" }],
+  ["an unknown wrapper age", { wrapper_age: "unknown" }],
+  ["a sticky OPEN newer than five minutes", { open_age: "lt5m" }],
+  ["a failed latest wrapper", { wrapper_exit: 1 }],
+  [
+    "a still-started latest wrapper",
+    { wrapper_phase: "started", wrapper_exit: "none" },
+  ],
+  ["another session's latest wrapper", { wrapper_session_matches: false }],
+  ["another session's OPEN", { open_session_matches: false }],
+  ["a failed OPEN", { open_exit: 1 }],
+  ["a still-started OPEN", { open_phase: "started", open_exit: "none" }],
+  ["a missing socket at OPEN return", { os1: 2 }],
+  ["an unmeasured socket at OPEN return", { os1: undefined }],
+  ["informational OPEN tokens", { o1: 2 }],
+  ["unmeasured OPEN tokens", { o1: undefined }],
+  ["an unreadable status socket", { diagnostic_error: "permission" }],
+  ["a missing sockets directory", { diagnostic_reason: "sockets_stat" }],
+  ["a deadline exit", { deadline: [1, "awaiting_response"] }, 3],
+  ["a refused response", { r1: [1, 2] }, 5],
+])(
+  "omits the older-wrapper age field for %s",
+  async (_case, override, exitCode = 2) => {
+    const context = await observeStatusExit(
+      exitCode,
+      olderWrapperPacket(override),
+    );
+    expect(context.capture_command_exit_code).toBe(exitCode);
+    expect(context).not.toHaveProperty("capture_wrapper_older_age_v1");
+    expect(JSON.stringify(context)).not.toContain("PRIVATE");
+  },
+);
+
+it.each([true, false])(
+  "never projects the older-wrapper age for a lookup without the closed opt-in (fresh: %s)",
+  async (requireFresh) => {
+    const context = await observeStatusExit(
+      2,
+      olderWrapperPacket(),
+      requireFresh,
+      {},
+    );
+    expect(context).toMatchObject({
+      capture_precondition_reason: "socket_stat",
+      capture_wrapper_age: "older",
+    });
+    expect(context).not.toHaveProperty("capture_wrapper_older_age_v1");
+  },
+);
+
 it("never projects a close-proof code from the GET's fresh screenshot", async () => {
   const sandbox = fixture();
   const run = sandbox.commands.run.getMockImplementation()!;

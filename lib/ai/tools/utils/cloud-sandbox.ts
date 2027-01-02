@@ -46,6 +46,8 @@ import {
   claimCloudWorkspaceCleanup,
   registerE2BWorkspaceLease,
 } from "./cloud-workspace-guard";
+import { deleteAllCloudWorkspaceBackupsForUser } from "@/lib/cloud-backups/cleanup";
+import { withdrawRestoreInProgress } from "@/lib/cloud-backups/store";
 
 export type CloudSandboxAcquisitionContext = {
   resolveTemplateBuild?: typeof resolveE2BTemplateBuild;
@@ -455,6 +457,7 @@ export async function terminateCloudSandboxesForUser(
   try {
     if (cleanup.migration && !process.env.E2B_API_KEY?.trim())
       throw new CloudWorkspaceUnavailableError();
+    await withdrawRestoreInProgress(userId);
     const totals = { total: 0, killed: 0, alreadyGone: 0 };
     const failures: unknown[] = [];
     for (const cluster of getConfiguredE2BClustersForCleanup()) {
@@ -534,6 +537,12 @@ export async function terminateCloudSandboxesForUser(
     if (failures.length === 1) throw failures[0];
     if (failures.length > 1)
       throw new AggregateError(failures, "Cloud sandbox cleanup failed");
+    // Delete automatic user backup snapshots owned by this user while keeping
+    // incident/support snapshots strictly untouched.
+    await deleteAllCloudWorkspaceBackupsForUser(userId, {
+      permanent: !!options.permanent,
+      clearKeys: true,
+    }).catch(() => {});
     success = true;
     return totals;
   } finally {

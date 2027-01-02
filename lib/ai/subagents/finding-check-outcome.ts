@@ -1,5 +1,6 @@
 import {
   securityValidationResultSchema,
+  type SecurityValidationResult,
   type SubagentStatus,
 } from "./contracts";
 import { resultFromPersistedSubagent } from "./persisted-result";
@@ -15,6 +16,19 @@ export type FindingCheckOutcome = {
   limitations: string[];
   unverified_assumptions: string[];
 };
+
+/**
+ * The verdict that counts for a saved check. It can be weaker than the one the
+ * validator submitted, and there is none when the check has no result.
+ */
+export const findingCheckVerdict = (
+  status: FindingCheckOutcome["status"] | "checking",
+): SecurityValidationResult["verdict"] | undefined =>
+  status === "refuted"
+    ? "rejected"
+    : status === "confirmed" || status === "inconclusive"
+      ? status
+      : undefined;
 
 /**
  * Turn a finished validator run into what the finding may show. Confirmed and

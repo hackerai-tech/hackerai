@@ -7,26 +7,45 @@
  * seat continues from there. A seat bought partway through a billing period
  * joins the list with only the usage its prorated price paid for.
  *
- * A vacant seat with its full allowance is not listed, so a new member who
- * finds the list empty starts with a full allowance. A paid renewal gives every
- * seat a full allowance again and empties the list.
+ * New members take the seat with the most usage left. A vacant seat with its
+ * full allowance is listed when someone is invited, so it goes before a cheaper
+ * or used one. A new member who finds the list empty starts with a full
+ * allowance. A paid renewal gives every seat a full allowance again and empties
+ * the list. Until a monthly Team's renewal is paid, no seat has any usage to give.
  */
 import { createRedisClient } from "./redis";
-import { getMonthlyBucketKey } from "./token-bucket";
-import type { BillingCreditTransitionIdentity } from "./token-bucket";
+import {
+  PAID_BUCKET_RESET_LUA,
+  RATE_LIMIT_SERVICE_NOT_CONFIGURED,
+  getMonthlyBucketKey,
+  paidBucketResetArgs,
+  toPaidCreditResetResult,
+} from "./token-bucket";
+import type {
+  BillingCreditTransitionIdentity,
+  PaidBucketResetArgs,
+  PaidBucketResetReply,
+  PaidCreditResetResult,
+} from "./token-bucket";
 import { MONTHLY_CREDITS } from "./usage-pricing";
 
 const USAGE_CYCLE_MS = 30 * 24 * 60 * 60 * 1000;
-/** Outlasts any monthly period, after which a renewal has cleared the list. */
-const SEAT_STATE_TTL_SECONDS = 35 * 24 * 60 * 60;
+/**
+ * Outlasts any billing period, yearly included, after which a renewal has
+ * cleared the list. If it expired earlier, a used seat could go before a full one.
+ */
+const SEAT_STATE_TTL_SECONDS = 400 * 24 * 60 * 60;
 
 /** Included usage one full-price seat receives per usage cycle, in points. */
 export const TEAM_SEAT_POINTS = MONTHLY_CREDITS["team"] ?? 0;
 
-/** Redis hash with the Team's vacant seats that have less than a full allowance. */
+/** Redis hash with the Team's vacant seats. Full ones may be missing. */
 const vacantSeatsKey = (orgId: string) => `team:vacant_seats:${orgId}`;
 
-/** Redis hash with the latest paid renewal and when its billing period ends. */
+/**
+ * Redis hash with the latest paid renewal and when its billing period ends. No
+ * end is known for yearly Teams, or for older ones until their next renewal.
+ */
 const seatCycleKey = (orgId: string) => `team:removed_usage_reset:${orgId}`;
 
 const seatsAddedKey = (orgId: string, invoiceId: string) =>
@@ -55,44 +74,102 @@ local seatPoints = tonumber(ARGV[2])
 local now = tonumber(ARGV[3])
 local interval = tonumber(ARGV[4])
 local take = ARGV[5] == "1"
+local paidSeats = tonumber(ARGV[6])
 
 local periodEnd = tonumber(redis.call("HGET", cycleKey, "billingPeriodEndMs")) or 0
-if periodEnd <= now then periodEnd = 0 end
+-- The paid month is over and the renewal is not paid yet, so no seat has usage.
+local unpaid = periodEnd > 0 and periodEnd <= now
 
 local function needsSeat(bucketKey)
   if redis.call("EXISTS", bucketKey) == 0 then return true end
   if redis.call("HEXISTS", bucketKey, "vacatedAtMs") == 1 then return true end
   -- They were not a member when the current period was paid for.
   local ownPeriodEnd = tonumber(redis.call("HGET", bucketKey, "billingPeriodEndMs"))
-  return ownPeriodEnd ~= nil and ownPeriodEnd <= now and periodEnd > 0
+  return ownPeriodEnd ~= nil and ownPeriodEnd <= now and periodEnd > now
+end
+
+local fullSeat = {
+  allocationPoints = seatPoints,
+  remainingPoints = seatPoints,
+  refreshesAtMs = 0,
+  usedUntilMs = now
+}
+
+local emptySeat = {
+  allocationPoints = seatPoints,
+  remainingPoints = 0,
+  refreshesAtMs = 0,
+  usedUntilMs = now
+}
+
+local function isRefreshed(seat)
+  return seat.refreshesAtMs > 0 and now >= seat.refreshesAtMs
 end
 
 -- The seat with the most usage left goes first.
 local function bestSeat()
+  if unpaid then return emptySeat end
   local best, bestId
   local entries = redis.call("HGETALL", seatsKey)
   for i = 1, #entries, 2 do
     local seat = cjson.decode(entries[i + 1])
-    local refreshed = seat.refreshesAtMs > 0 and now >= seat.refreshesAtMs
-    if not refreshed and (not best or seat.remainingPoints > best.remainingPoints) then
+    if isRefreshed(seat) then seat = fullSeat end
+    if not best or seat.remainingPoints > best.remainingPoints then
       best, bestId = seat, entries[i]
     end
   end
-  return best or {
-    allocationPoints = seatPoints,
-    remainingPoints = seatPoints,
-    refreshesAtMs = 0
-  }, bestId
+  return best or fullSeat, bestId
 end
 
--- A run that was still going when they left kept using their old allowance.
-local function usedSinceLeaving(bucketKey)
+-- A run that was still going when they left kept using their old allowance, and
+-- got its unused reservation back there if it failed. Also returns what does not
+-- fit on this seat.
+local function remainingFor(bucketKey, seat)
+  if unpaid then return 0, 0 end
   local left = tonumber(redis.call("HGET", bucketKey, "vacatedPoints"))
-  if not left then return 0 end
+  if not left or redis.call("HGET", bucketKey, "seatOrgId") ~= orgId then
+    return seat.remainingPoints, 0
+  end
   local ownPeriodEnd = tonumber(redis.call("HGET", bucketKey, "billingPeriodEndMs"))
   local refilledAt = tonumber(redis.call("HGET", bucketKey, "refilledAt")) or now
-  if now >= (ownPeriodEnd or refilledAt + interval) then return 0 end
-  return math.max(0, left - (tonumber(redis.call("HGET", bucketKey, "tokens")) or left))
+  if now >= (ownPeriodEnd or refilledAt + interval) then return seat.remainingPoints, 0 end
+  local changed = (tonumber(redis.call("HGET", bucketKey, "tokens")) or left) - left
+  local remaining = seat.remainingPoints + changed
+  return math.max(0, math.min(seat.allocationPoints, remaining)),
+    math.max(0, remaining - seat.allocationPoints)
+end
+
+-- Usage given back stays with the Team when the seat just taken has no room.
+local function addToVacantSeats(points)
+  local entries = redis.call("HGETALL", seatsKey)
+  for i = 1, #entries, 2 do
+    local seat = cjson.decode(entries[i + 1])
+    local added = math.min(points, seat.allocationPoints - seat.remainingPoints)
+    if added > 0 and not isRefreshed(seat) then
+      seat.remainingPoints = seat.remainingPoints + added
+      redis.call("HSET", seatsKey, entries[i], cjson.encode(seat))
+      points = points - added
+    end
+  end
+end
+
+-- A late notice of a failed payment must not hold a seat taken after the renewal
+-- that settled it. A later billing event for the member stays in charge.
+local function recordRenewal(bucketKey)
+  local renewal = redis.call(
+    "HMGET", cycleKey,
+    "billingTransitionAtMs", "billingSubscriptionId", "billingInvoiceId"
+  )
+  local renewedAt = tonumber(renewal[1])
+  local ownEventAt = tonumber(redis.call("HGET", bucketKey, "billingTransitionAtMs"))
+  if not renewedAt or (ownEventAt and ownEventAt >= renewedAt) then return end
+  redis.call(
+    "HSET", bucketKey,
+    "billingTransitionType", "paid",
+    "billingTransitionAtMs", renewal[1],
+    "billingSubscriptionId", renewal[2],
+    "billingInvoiceId", renewal[3]
+  )
 end
 
 if not take then
@@ -101,7 +178,8 @@ if not take then
   local reset = periodEnd > 0 and periodEnd
     or seat.refreshesAtMs > 0 and seat.refreshesAtMs
     or now + interval
-  return {seat.allocationPoints, seat.remainingPoints, reset}
+  local remaining = remainingFor(KEYS[3], seat)
+  return {seat.allocationPoints, remaining, reset}
 end
 
 for i = 3, #KEYS do
@@ -110,9 +188,10 @@ for i = 3, #KEYS do
     if redis.call("HGET", bucketKey, "seatOrgId") ~= orgId then
       redis.call("DEL", bucketKey)
     end
-    local usedSince = usedSinceLeaving(bucketKey)
     local seat, seatId = bestSeat()
+    local remaining, excess = remainingFor(bucketKey, seat)
     if seatId then redis.call("HDEL", seatsKey, seatId) end
+    addToVacantSeats(excess)
     redis.call(
       "HDEL", bucketKey,
       "vacatedAtMs", "vacatedPoints", "debitCycleId", "cycleAllocation",
@@ -121,7 +200,7 @@ for i = 3, #KEYS do
     redis.call(
       "HSET", bucketKey,
       "seatOrgId", orgId,
-      "tokens", math.max(0, seat.remainingPoints - usedSince),
+      "tokens", remaining,
       "cycleTierMax", seatPoints,
       "cycleStartedAt", now
     )
@@ -134,6 +213,7 @@ for i = 3, #KEYS do
         "billingPeriodEndMs", periodEnd,
         "refilledAt", periodEnd - interval
       )
+      recordRenewal(bucketKey)
     elseif redis.call("HGET", bucketKey, "billingTransitionType") ~= "payment_failed" then
       -- Without a known renewal date, the seat keeps its own 30-day schedule.
       redis.call("HDEL", bucketKey, "billingPeriodEndMs")
@@ -148,19 +228,27 @@ for i = 3, #KEYS do
     redis.call("PERSIST", bucketKey)
   end
 end
+
+-- Every member has a seat now. Paid seats beyond theirs that are not on the list
+-- were never used this period, or it would hold them.
+local unlisted = paidSeats - (#KEYS - 2) - redis.call("HLEN", seatsKey)
+for i = 1, unlisted do
+  redis.call("HSET", seatsKey, "full:" .. ARGV[3] .. ":" .. i, cjson.encode(fullSeat))
+end
+if unlisted > 0 then redis.call("EXPIRE", seatsKey, tonumber(ARGV[7])) end
 return false
 `;
 
 const runTakeTeamSeats = async (
   orgId: string,
   userIds: string[],
-  take: boolean,
+  { take, paidSeats = 0 }: { take: boolean; paidSeats?: number },
 ): Promise<[number, number, number] | null> => {
   const redis = createRedisClient();
   if (!redis || userIds.length === 0) return null;
 
   return redis.eval<
-    [string, number, number, number, number],
+    [string, number, number, number, number, number, number],
     [number, number, number] | null
   >(
     TAKE_TEAM_SEATS_SCRIPT,
@@ -169,7 +257,15 @@ const runTakeTeamSeats = async (
       seatCycleKey(orgId),
       ...userIds.map((userId) => getMonthlyBucketKey(userId, "team")),
     ],
-    [orgId, TEAM_SEAT_POINTS, Date.now(), USAGE_CYCLE_MS, take ? 1 : 0],
+    [
+      orgId,
+      TEAM_SEAT_POINTS,
+      Date.now(),
+      USAGE_CYCLE_MS,
+      take ? 1 : 0,
+      paidSeats,
+      SEAT_STATE_TTL_SECONDS,
+    ],
   );
 };
 
@@ -178,7 +274,7 @@ export const nextTeamSeat = async (
   userId: string,
   orgId: string,
 ): Promise<{ limit: number; remaining: number; reset: number } | null> => {
-  const seat = await runTakeTeamSeats(orgId, [userId], false);
+  const seat = await runTakeTeamSeats(orgId, [userId], { take: false });
   return seat && { limit: seat[0], remaining: seat[1], reset: seat[2] };
 };
 
@@ -190,7 +286,20 @@ export const takeTeamSeats = async (
   orgId: string,
   userIds: string[],
 ): Promise<void> => {
-  await runTakeTeamSeats(orgId, userIds, true);
+  await runTakeTeamSeats(orgId, userIds, { take: true });
+};
+
+/**
+ * Before someone is invited, list the paid seats nobody has used, so the new
+ * member gets one of those ahead of a seat that was bought late or used. Call
+ * this under the Team lock with every member and every seat bought so far.
+ */
+export const listFullTeamSeats = async (
+  orgId: string,
+  memberUserIds: string[],
+  paidSeats: number,
+): Promise<void> => {
+  await runTakeTeamSeats(orgId, memberUserIds, { take: true, paidSeats });
 };
 
 // The bucket stays, so a run that is still going can settle. The mark makes the
@@ -228,6 +337,11 @@ redis.call(
   "vacatedPoints", remaining
 )
 redis.call("EXPIRE", bucketKey, ttl)
+
+-- A member admitted after the paid month ended was blocked without taking
+-- a vacant seat. Keep the departure mark, but do not give back a zero seat.
+local startedAt = tonumber(redis.call("HGET", bucketKey, "cycleStartedAt"))
+if periodEnd and startedAt and startedAt >= periodEnd then return 0 end
 
 local refreshed = not held and refreshesAt > 0 and now >= refreshesAt
 if refreshed or remaining >= seatPoints then return 0 end
@@ -271,6 +385,8 @@ const ADD_TEAM_SEATS_SCRIPT = `
 local ttl = tonumber(ARGV[1])
 if not redis.call("SET", KEYS[3], "1", "NX", "EX", ttl) then return 0 end
 local monthlyPeriodEnd = tonumber(ARGV[2])
+-- Also after the last paid month. A renewal paid once this invoice has replaced
+-- it as the latest one is skipped, so nothing else would record the new month.
 if monthlyPeriodEnd > 0 then
   redis.call("HSET", KEYS[2], "billingPeriodEndMs", monthlyPeriodEnd)
 end
@@ -322,8 +438,8 @@ export const addTeamSeats = async (
 };
 
 /**
- * Vacant seats with less than a full allowance. Throws when Redis cannot
- * answer, so used seats are never priced as unused.
+ * The listed vacant seats, which include every one that is not full. Throws when
+ * Redis cannot answer, so used seats are never priced as unused.
  */
 export const getVacantSeats = async (orgId: string): Promise<VacantSeat[]> => {
   const redis = createRedisClient();
@@ -379,22 +495,25 @@ export const restoreVacantSeats = async (
     .exec();
 };
 
-const START_TEAM_SEAT_CYCLE_SCRIPT = `
+// One transaction, so a renewal never reaches only part of the Team. A repeated
+// delivery therefore changes nothing: whoever has no allowance from this renewal
+// joined after it, and takes a vacant seat with what is left on it.
+const RENEW_TEAM_SEATS_SCRIPT = `${PAID_BUCKET_RESET_LUA}
 local seatsKey = KEYS[1]
 local cycleKey = KEYS[2]
-local transitionAtMs = tonumber(ARGV[1])
-local subscriptionId = ARGV[2]
-local invoiceId = ARGV[3]
-local periodEndMs = tonumber(ARGV[4])
+local results = {}
 
-local existingTransitionAtMs = tonumber(redis.call("HGET", cycleKey, "billingTransitionAtMs"))
+local function sameForEveryMember(outcome)
+  for i = 3, #KEYS do results[i - 2] = {outcome, 0, 0} end
+  return results
+end
+
 if redis.call("HGET", cycleKey, "billingSubscriptionId") == subscriptionId
   and redis.call("HGET", cycleKey, "billingInvoiceId") == invoiceId then
-  return 2
+  return sameForEveryMember(2)
 end
-if existingTransitionAtMs and existingTransitionAtMs >= transitionAtMs then
-  return 0
-end
+local renewedAt = tonumber(redis.call("HGET", cycleKey, "billingTransitionAtMs"))
+if renewedAt and renewedAt >= transitionAtMs then return sameForEveryMember(0) end
 
 redis.call("DEL", seatsKey)
 redis.call(
@@ -405,47 +524,68 @@ redis.call(
   "billingPeriodEndMs", periodEndMs
 )
 redis.call("PERSIST", cycleKey)
-return 1
+for i = 3, #KEYS do
+  local result = resetPaidBucket(KEYS[i])
+  -- A yearly member who has not started yet must not lose their seat.
+  if result[1] == 1 then redis.call("PERSIST", KEYS[i]) end
+  results[i - 2] = result
+end
+return results
 `;
 
-export type TeamSeatCycleOutcome =
-  "applied" | "already_applied" | "stale" | "skipped";
-
 /**
- * Empty the list of vacant seats once per paid renewal. Duplicate, concurrent
- * or older deliveries leave seats vacated in the new period alone. Monthly
- * Teams also record when the period ends, for members who join during it.
+ * Give every seat a full allowance once per paid renewal: empty the list of
+ * vacant seats and reset each member's bucket. Repeated or older deliveries
+ * change nothing. Monthly Teams also record when the period ends, for members
+ * who join during it. Results are in the order of `memberUserIds`.
  */
-export const startTeamSeatCycle = async (
+export const renewTeamSeats = async (
   orgId: string,
+  memberUserIds: string[],
   transition: BillingCreditTransitionIdentity,
   periodEndSeconds?: number,
-): Promise<TeamSeatCycleOutcome> => {
+  seatAllocationPoints?: number,
+): Promise<PaidCreditResetResult[]> => {
   const redis = createRedisClient();
-  if (!redis) return "skipped";
+  if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
 
-  const transitionAtMs =
-    Number.isFinite(transition.occurredAtMs) && transition.occurredAtMs > 0
-      ? Math.floor(transition.occurredAtMs)
-      : Date.now();
-
-  const outcomeCode = await redis.eval<
-    [number, string, string, number],
-    number
-  >(
-    START_TEAM_SEAT_CYCLE_SCRIPT,
-    [vacantSeatsKey(orgId), seatCycleKey(orgId)],
+  const replies = await redis.eval<PaidBucketResetArgs, PaidBucketResetReply[]>(
+    RENEW_TEAM_SEATS_SCRIPT,
     [
-      transitionAtMs,
-      transition.subscriptionId,
-      transition.invoiceId,
-      (periodEndSeconds ?? 0) * 1000,
+      vacantSeatsKey(orgId),
+      seatCycleKey(orgId),
+      ...memberUserIds.map((userId) => getMonthlyBucketKey(userId, "team")),
     ],
+    paidBucketResetArgs(
+      "team",
+      transition,
+      periodEndSeconds,
+      seatAllocationPoints,
+    ),
   );
+  return replies.map(toPaidCreditResetResult);
+};
 
-  return outcomeCode === 1
-    ? "applied"
-    : outcomeCode === 2
-      ? "already_applied"
-      : "stale";
+const CLEAR_TEAM_PAID_PERIOD_SCRIPT = `
+local current = redis.call("HGET", KEYS[1], "billingSubscriptionId")
+if current and current ~= ARGV[1] then return 0 end
+return redis.call("HDEL", KEYS[1], "billingPeriodEndMs")
+`;
+
+/**
+ * Forget when the paid month ends, because this subscription ended or is now
+ * yearly. Otherwise the old date would block members the Team has paid for.
+ */
+export const clearTeamPaidPeriod = async (
+  orgId: string,
+  subscriptionId: string,
+): Promise<void> => {
+  const redis = createRedisClient();
+  if (!redis) throw new Error(RATE_LIMIT_SERVICE_NOT_CONFIGURED);
+
+  await redis.eval(
+    CLEAR_TEAM_PAID_PERIOD_SCRIPT,
+    [seatCycleKey(orgId)],
+    [subscriptionId],
+  );
 };

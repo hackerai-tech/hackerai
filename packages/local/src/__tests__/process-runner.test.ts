@@ -9,7 +9,11 @@ jest.mock(
 );
 
 import { ProcessRunner, splitPtyOutput } from "../process-runner";
-import { fragmentCentrifugoMessage } from "../centrifugo-transport";
+import {
+  CentrifugoPublishQueue,
+  fragmentCentrifugoMessage,
+  RELAY_QUEUE_MAX_BYTES,
+} from "../centrifugo-transport";
 
 type ExitListener = (event: { exitCode?: number }) => void;
 
@@ -170,6 +174,35 @@ describe("ProcessRunner", () => {
         expect(frames[0].type).toBe("pty_data");
       }
     }
+  });
+
+  it("queues a colored burst within the byte limit while the relay stalls", async () => {
+    const proc = makePtyProcess();
+    mockSpawn.mockReturnValue(proc);
+    const runner = new ProcessRunner();
+    let resume!: () => void;
+    const stalled = new Promise<void>((resolve) => (resume = resolve));
+    const queue = new CentrifugoPublishQueue(() => stalled);
+    const sends: Promise<void>[] = [];
+    let bytes = 0;
+    runner.on("data", (sessionId, data) => {
+      const message = { type: "pty_data", sessionId, data };
+      bytes += Buffer.byteLength(JSON.stringify(message));
+      sends.push(queue.publish(message));
+    });
+    runner.run("noisy", "npm test");
+
+    const burst = "\u001b[32mOK\u001b[0m ".repeat(1366);
+    for (let index = 0; index < 132; index++) proc.__data(burst);
+    resume();
+
+    expect(sends.length).toBeGreaterThan(256);
+    expect(bytes).toBeGreaterThan(RELAY_QUEUE_MAX_BYTES * 0.9);
+    expect(bytes).toBeLessThan(RELAY_QUEUE_MAX_BYTES);
+    const results = await Promise.allSettled(sends);
+    expect(results.filter(({ status }) => status === "rejected")).toEqual([]);
+    proc.__exit();
+    runner.dispose();
   });
 
   it("delivers the final buffered output before exit and cancels its timer", () => {

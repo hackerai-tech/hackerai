@@ -43,10 +43,18 @@ import {
   AgentAutoReviewDenialTracker,
   reviewAgentToolAction,
   shouldAutoReviewAgentToolAction,
+  type AgentAutoReviewAuthorizationContext,
   type AgentAutoReviewDecision,
 } from "@/lib/chat/agent-auto-review";
 
 type ApprovalUiStreamPart = Parameters<UIMessageStreamWriter["write"]>[0];
+
+/**
+ * The person's response, or why none arrived. Stop, a closed session, an
+ * unreadable response and errors are "cancelled". An approval can still be
+ * withheld afterwards, for example if the sandbox changed.
+ */
+type HostApprovalOutcome = "approved" | "denied" | "expired" | "cancelled";
 
 export type AgentApprovalRequesterSource = {
   runId: string;
@@ -249,7 +257,7 @@ export const buildAgentToolApprovalRequester = ({
   revalidateAfterSuspend,
   revalidateAfterAutoReview,
   autoReviewAssignment,
-  autoReviewAuthorizationContext,
+  readAutoReviewAuthorizationContext,
   autoReviewConversationContext,
   onAutoReviewCost,
   onAutoReviewCircuitBreaker,
@@ -294,7 +302,11 @@ export const buildAgentToolApprovalRequester = ({
     toolCallId: string;
   }) => Promise<void>;
   autoReviewAssignment?: AgentAutoReviewAssignment;
-  autoReviewAuthorizationContext: { text: string; complete: boolean };
+  /**
+   * The user's words as of now. Read for each review and again before its
+   * approval counts. Incomplete, never a throw, when they cannot be read.
+   */
+  readAutoReviewAuthorizationContext: () => Promise<AgentAutoReviewAuthorizationContext>;
   autoReviewConversationContext: { text: string; complete: boolean };
   onAutoReviewCost?: (costDollars: number) => void;
   onAutoReviewCircuitBreaker: () => void;
@@ -502,7 +514,44 @@ export const buildAgentToolApprovalRequester = ({
         startedAt: autoReviewStartedAt,
       });
     };
+    // Parent and child runs share this boundary. Track the human decision,
+    // independently of whether the subsequent execution is still authorized.
+    let hostApprovalRequestedAt: number | undefined;
+    const observeHostApproval = (outcome?: HostApprovalOutcome) => {
+      if (!request.hostCommandGuard) return;
+      const started = hostApprovalRequestedAt;
+      if (outcome && started === undefined) return;
+      const now = Date.now();
+      hostApprovalRequestedAt = outcome ? undefined : now;
+      try {
+        phLogger.event(
+          outcome
+            ? "agent_host_approval_resolved"
+            : "agent_host_approval_requested",
+          {
+            userId,
+            trigger_run_id: runId,
+            operation: request.operation,
+            run_permission_mode: runPermissionMode,
+            host_risk_category: request.hostRiskCategory ?? "unknown",
+            // Emit only this literal, never the request's own string.
+            ...(request.hostRiskReason === "recursive_delete" && {
+              host_risk_reason: "recursive_delete",
+            }),
+            ...(outcome &&
+              started !== undefined && {
+                outcome,
+                wait_ms: Math.max(0, now - started),
+              }),
+            $process_person_profile: false,
+          },
+        );
+      } catch {
+        // Measurement must never change an approval decision.
+      }
+    };
     const expireApproval = () => {
+      observeHostApproval("expired");
       completeAutoReviewLifecycle("dismissed");
       metadata.set("approvalStatus", "expired");
       triggerLogger.warn("[agent-long] tool approval expired", {
@@ -596,10 +645,12 @@ export const buildAgentToolApprovalRequester = ({
         });
         activeRuntimeBudget.pause();
         let decision: AgentAutoReviewDecision;
+        let authorizationContext: AgentAutoReviewAuthorizationContext;
         try {
+          authorizationContext = await readAutoReviewAuthorizationContext();
           decision = await reviewAgentToolAction({
             request,
-            authorizationContext: autoReviewAuthorizationContext,
+            authorizationContext,
             conversationContext: autoReviewConversationContext,
             signal,
             prefixBoundaryNonce: autoReviewPrefixBoundaryNonce,
@@ -722,18 +773,47 @@ export const buildAgentToolApprovalRequester = ({
                     "The selected sandbox changed during automatic review. The operation was not run. Retry it in the current sandbox.",
                 };
               }
-              metadata
-                .set("approvalStatus", "auto_review_approved")
-                .set("approvalToolName", request.toolName)
-                .set("approvalOperation", request.operation);
-              denialTracker.record("approve");
-              completeAutoReviewLifecycle("approved");
-              return {
-                approved: true,
-                approvalId,
-                sandboxIdentity,
-                approvalSource: "auto_review",
+              const currentContext = await readAutoReviewAuthorizationContext();
+              if (
+                currentContext.complete &&
+                currentContext.text === authorizationContext.text
+              ) {
+                metadata
+                  .set("approvalStatus", "auto_review_approved")
+                  .set("approvalToolName", request.toolName)
+                  .set("approvalOperation", request.operation);
+                denialTracker.record("approve");
+                completeAutoReviewLifecycle("approved");
+                return {
+                  approved: true,
+                  approvalId,
+                  sandboxIdentity,
+                  approvalSource: "auto_review",
+                };
+              }
+              const failureClass = currentContext.complete
+                ? "missing_context"
+                : "context_truncated";
+              autoReviewDecision = {
+                ...decision,
+                verdict: "ask_user",
+                riskCategory: "unknown",
+                rationale: currentContext.complete
+                  ? "A new message arrived during the review, so the user must decide."
+                  : "HackerAI could not check for new messages, so the user must decide.",
+                source: "failure",
+                failureClass,
+                rolloutPhase: autoReviewRolloutPhase,
               };
+              phLogger.event("agent_auto_review_revalidation", {
+                userId,
+                rollout_phase: autoReviewRolloutPhase,
+                verdict: "ask_user",
+                risk_category: "unknown",
+                failure_class: failureClass,
+                outcome: "require_user",
+                surface: reviewSurface,
+              });
             }
           }
           // A reviewer denial means the action is not safe to approve
@@ -902,6 +982,7 @@ export const buildAgentToolApprovalRequester = ({
         toolCallId: request.toolCallId,
         approvalId,
       } as ApprovalUiStreamPart);
+      observeHostApproval();
 
       triggerLogger.info("[agent-long] waiting for tool approval", {
         event: "agent_tool_approval_waiting",
@@ -981,6 +1062,9 @@ export const buildAgentToolApprovalRequester = ({
         metadata
           .set("approvalStatus", next.output.decision)
           .set("approvalResolvedAt", Date.now());
+        observeHostApproval(
+          next.output.decision === "approve" ? "approved" : "denied",
+        );
 
         if (next.output.decision === "approve") {
           try {
@@ -1165,6 +1249,8 @@ export const buildAgentToolApprovalRequester = ({
         reason: "The Agent run was stopped before approval was received.",
       };
     } finally {
+      // Stop, session close, an unreadable response or an error.
+      observeHostApproval("cancelled");
       if (waitLeaseSuspended) {
         waitLeaseSuspended = false;
         onWaitResume?.();

@@ -7,7 +7,7 @@ import {
   acquireTeamInvitationLock,
   TeamInvitationLockUnavailableError,
 } from "@/lib/billing/team-invitation-lock";
-import { addTeamSeats } from "@/lib/rate-limit";
+import { addTeamSeats, listFullTeamSeats } from "@/lib/rate-limit";
 
 jest.mock("next/server", () => ({
   NextResponse: {
@@ -49,6 +49,7 @@ jest.mock("../../../stripe", () => ({
 jest.mock("@/lib/rate-limit", () => ({
   TEAM_SEAT_POINTS: 400_000,
   addTeamSeats: jest.fn(),
+  listFullTeamSeats: jest.fn(),
   takeTeamSeats: jest.fn(),
 }));
 
@@ -92,6 +93,9 @@ const mockListInvoices = stripe.invoices.list as jest.MockedFunction<
   typeof stripe.invoices.list
 >;
 const mockAddSeats = addTeamSeats as jest.MockedFunction<typeof addTeamSeats>;
+const mockListFullSeats = listFullTeamSeats as jest.MockedFunction<
+  typeof listFullTeamSeats
+>;
 const mockListMemberships = workos.userManagement
   .listOrganizationMemberships as jest.MockedFunction<
   typeof workos.userManagement.listOrganizationMemberships
@@ -222,6 +226,10 @@ describe("POST /api/team/invite", () => {
     mockAddSeats.mockImplementation(async (_orgId, invoiceId, added) => {
       steps.push(`${invoiceId}: ${added.seats} x ${added.allocationPoints}`);
     });
+    // Counting before the late seat is recorded would list it as a full one.
+    mockListFullSeats.mockImplementation(async (_orgId, members, paidSeats) => {
+      steps.push(`${members.join()} on ${paidSeats} paid seats`);
+    });
     mockSendInvitation.mockImplementation((async () => {
       steps.push("invite");
     }) as never);
@@ -229,7 +237,11 @@ describe("POST /api/team/invite", () => {
     const response = await POST(request());
 
     expect(response.status).toBe(200);
-    expect(steps).toEqual(["in_increase: 1 x 40000", "invite"]);
+    expect(steps).toEqual([
+      "in_increase: 1 x 40000",
+      "user_m1 on 2 paid seats",
+      "invite",
+    ]);
   });
 
   it("rejects a concurrent invitation before reading seat state", async () => {

@@ -2004,6 +2004,64 @@ describe("checkAndSummarizeIfNeeded", () => {
     },
   );
 
+  it.each([
+    {
+      reason: "no_messages",
+      // Only the synthetic checkpoint is left, so even an oversized prepared
+      // request has nothing to summarize.
+      messages: [buildSummaryMessage("Prior checkpoint", [])],
+      input: {
+        preparedInputTokens: 110_000,
+        preparedInputTokensAuthoritative: true,
+      },
+    },
+    {
+      reason: "below_threshold",
+      messages: fourMessages,
+      input: {},
+    },
+    {
+      reason: "no_summarizable_head",
+      // Provider pressure alone does not force a history that fits the tail.
+      messages: fourMessages,
+      input: { providerInputTokens: 95_000 },
+    },
+    {
+      reason: "missing_cutoff",
+      // The prior checkpoint is summarizable, but every real message fits the
+      // tail, so there is no message to record as the cutoff.
+      messages: [buildSummaryMessage("Prior checkpoint", []), ...fourMessages],
+      input: { providerInputTokens: 95_000 },
+    },
+  ])(
+    "reports the $reason guard without attempting a summary",
+    async ({ reason, messages, input }) => {
+      const result = await checkAndSummarizeIfNeeded({
+        uiMessages: messages,
+        subscription: "pro",
+        languageModel: mockLanguageModel,
+        mode: "agent",
+        writer: mockWriter,
+        chatId: "skip-reason",
+        maxTokensOverride: 100_000,
+        ...input,
+      });
+
+      expect(result).toEqual({
+        summarizationAttempted: false,
+        summarizationSkipReason: reason,
+        needsSummarization: false,
+        summarizedMessages: messages,
+        cutoffMessageId: null,
+        summaryText: null,
+      });
+      expect(result.summarizedMessages).toBe(messages);
+      expect(mockGenerateText).not.toHaveBeenCalled();
+      expect(mockWriter.write).not.toHaveBeenCalled();
+      expect(mockSaveChatSummary).not.toHaveBeenCalled();
+    },
+  );
+
   it("still compacts an oversized authoritative projection", async () => {
     mockGenerateText.mockResolvedValue({
       finishReason: "stop",
@@ -2021,6 +2079,7 @@ describe("checkAndSummarizeIfNeeded", () => {
       maxTokensOverride: 100_000,
     });
     expect(result.needsSummarization).toBe(true);
+    expect(result).not.toHaveProperty("summarizationSkipReason");
     expect(mockSaveChatSummary).toHaveBeenCalledTimes(1);
   });
 
@@ -2037,6 +2096,8 @@ describe("checkAndSummarizeIfNeeded", () => {
       maxTokensOverride: 100_000,
     });
     expect(result.summarizationAttempted).toBe(true);
+    // A failed attempt is not a skip.
+    expect(result).not.toHaveProperty("summarizationSkipReason");
     expect(result.needsSummarization).toBe(false);
     expect(result.summarizedMessages).toBe(fourMessages);
     expect(mockSaveChatSummary).not.toHaveBeenCalled();

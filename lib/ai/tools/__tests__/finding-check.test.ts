@@ -279,6 +279,24 @@ describe("startFindingCheck", () => {
     expect(mockMutation).not.toHaveBeenCalled();
   });
 
+  it("reserves nothing when the run stops while the user's messages are read", async () => {
+    const controller = new AbortController();
+    await expect(
+      startFindingCheck(
+        setup().context,
+        {
+          ...config,
+          readAutoReviewAuthorizationContext: async () => {
+            controller.abort();
+            return { text: "Test app.example.test.", complete: true };
+          },
+        },
+        { ...request, abortSignal: controller.signal },
+      ),
+    ).resolves.toEqual({ started: false, reason: "aborted" });
+    expect(mockMutation).not.toHaveBeenCalled();
+  });
+
   it("refuses a retried reservation whose existing check already ended, and preserves running status", async () => {
     mockMutation.mockResolvedValueOnce({
       outcome: "existing",

@@ -178,7 +178,7 @@ interface UseChatHandlersProps {
   ) => void | Promise<void>;
   /**
    * Resolves at admission rather than stream end: durable run admission for
-   * goals, HTTP OK for gate-eligible free Ask. Rejects when not admitted.
+   * goals, HTTP OK for Ask. Rejects on an account gate refusal.
    */
   sendAdmittedMessage?: (
     message: any,
@@ -191,8 +191,8 @@ interface UseChatHandlersProps {
     wording?: AdmissionWording,
   ) => Promise<void>;
   /**
-   * Gate-eligible free Ask regeneration that the server admits before it
-   * deletes the saved answer. Rejects on a definitive gate refusal.
+   * Free Ask keeps the stored answer until its replacement is saved.
+   * Rejects on a Terms refusal.
    */
   regenerateAdmitted?: (options: {
     body: Record<string, unknown> & { agentRunRequestId: string };
@@ -224,8 +224,6 @@ interface UseChatHandlersProps {
   ) => void;
   onStopCallback?: () => void;
   resetAutoContinueCount?: () => void;
-  /** Explicit submit/Send now cancels a pending activation-gate queue fence. */
-  onExplicitSend?: () => void;
   /** Tabbed Computer stays open when its Activity entry is deleted. */
   computerTabsEnabled?: boolean;
   /**
@@ -242,17 +240,6 @@ const AUTH_LOADING_MESSAGE =
 /** Server bound for `deferredRegenerateAssistantIds` (exact chain IDs). */
 const MAX_DEFERRED_REGENERATE_ASSISTANT_IDS = 256;
 const STOP_SAVE_WAIT_MS = 5_000;
-
-/**
- * Editing a free Ask message that the activation gate may refuse would rewrite
- * saved history first. Messages matches this `name` to keep the editor open.
- */
-export class FreeAskEditBlockedError extends Error {
-  constructor() {
-    super("Send this revision as a new message to keep your saved answer.");
-    this.name = "FreeAskEditBlockedError";
-  }
-}
 
 export type RetryOptions = {
   /** The one-shot return from checkout already consumed its resume flag. */
@@ -299,7 +286,6 @@ export const useChatHandlers = ({
   onAgentRunAlreadyFinished,
   onStopCallback,
   resetAutoContinueCount,
-  onExplicitSend,
   sendDisabledReason,
   agentComputerSendDisabledReason,
   pendingUserWait,
@@ -314,13 +300,6 @@ export const useChatHandlers = ({
   const isSubmittingReplyRef = useRef(false);
   const { setIsAutoResuming } = useDataStreamDispatch();
   const sendDisabledReasonRef = useCommittedRef(sendDisabledReason);
-  const onExplicitSendRef = useCommittedRef(onExplicitSend);
-  // An explicit submit or Send now releases a manual stop and any pending
-  // activation-gate fence, so the run it starts never re-pauses the queue.
-  const releaseExplicitSend = () => {
-    hasManuallyStoppedRef.current = false;
-    onExplicitSendRef.current?.();
-  };
   const stopInProgressRef = useRef<Promise<unknown> | undefined>(undefined);
   /**
    * The composer unlocks before a Stop is saved. A message that overtakes it
@@ -361,7 +340,6 @@ export const useChatHandlers = ({
     desktopEnvironmentId,
     agentPermissionMode,
     selectedModel,
-    freeAskAwaitsAdmission,
   } = useGlobalStateCoreCompat();
   const { setSidebarContent, closeSidebar } = useSidebarActionsCompat();
   const getSidebarSnapshot = useSidebarSnapshotGetterCompat();
@@ -386,11 +364,16 @@ export const useChatHandlers = ({
   const desktopEnvironmentIdRef = useCommittedRef(desktopEnvironmentId);
   const agentPermissionModeRef = useCommittedRef(agentPermissionMode);
   const subscriptionRef = useLatestRef(subscription);
-  const freeAskAwaitsAdmissionRef = useLatestRef(freeAskAwaitsAdmission);
   const goalGenerationRef = useLatestRef(goalGeneration);
   const goalStateRef = useLatestRef(goalState);
   const recoveryPendingRef = useRef(false);
   const retryPendingRef = useRef(false);
+  // A Free Ask rerun leaves the old answer saved until the new one is, so an
+  // edit made while the new one streams has to replace both.
+  const answersBeingReplacedRef = useRef<{
+    questionId?: string;
+    ids: string[];
+  }>({ ids: [] });
   const currentChatIdRef = useLatestRef(chatId);
   // Ends with each chat visit, so returning to a chat cannot revive an action
   // that started during an earlier visit. Ownership changes during the commit,
@@ -1358,7 +1341,7 @@ export const useChatHandlers = ({
     }
 
     // A failed wait reply must not restart work held by an earlier Stop.
-    if (!pendingUserWait) releaseExplicitSend();
+    if (!pendingUserWait) hasManuallyStoppedRef.current = false;
     resetAutoContinueCount?.();
 
     // Prevent submission if files are still uploading
@@ -1453,7 +1436,7 @@ export const useChatHandlers = ({
           currentChatIdRef.current === chatId &&
           stopGenerationRef.current === stopGeneration
         ) {
-          releaseExplicitSend();
+          hasManuallyStoppedRef.current = false;
         }
         clearSubmittedDraft();
         return true;
@@ -1550,7 +1533,7 @@ export const useChatHandlers = ({
         stopGeneration = control.stopGeneration;
         stoppedGoalForMessage = control.stoppedRun;
         // This user message deliberately replaces the stopped goal's work.
-        if (stoppedGoalForMessage) releaseExplicitSend();
+        if (stoppedGoalForMessage) hasManuallyStoppedRef.current = false;
         toast.info(
           "Goal paused for your message. Resume it from the goal panel when ready.",
         );
@@ -1720,7 +1703,7 @@ export const useChatHandlers = ({
         ...goalSettings,
       },
     };
-    // Either account gate can refuse Ask before the server saves the message.
+    // The server can refuse Ask before saving the message.
     // Keep the draft until admission without waiting for the stream.
     const awaitAskAdmission =
       !goalCommand &&
@@ -2036,24 +2019,22 @@ export const useChatHandlers = ({
     }
   };
 
-  // The activation gate can refuse a free Ask (test variant or unknown status)
-  // before the server saves anything, so saved history must not change first.
-  const mayRefuseFreeAsk = () =>
-    chatModeRef.current === "ask" &&
-    subscriptionRef.current === "free" &&
-    freeAskAwaitsAdmissionRef.current === true;
-  // Let the server delete the saved chain only after admission.
+  // Free Ask can still be refused (for example, after a Terms update).
+  // Only the Free Ask endpoint accepts deferred replacement IDs.
+  const isFreeAskReplacement = () =>
+    chatModeRef.current === "ask" && subscriptionRef.current === "free";
+  // Let the server replace the exact saved chain after persistence.
   const shouldDeferRegenerateDeletion = (chainAssistantIds: string[]) =>
     chainAssistantIds.length > 0 &&
     chainAssistantIds.length <= MAX_DEFERRED_REGENERATE_ASSISTANT_IDS &&
-    mayRefuseFreeAsk() &&
+    isFreeAskReplacement() &&
     !!regenerateAdmitted;
   // Beyond the deferred protocol bound there is no safe rerun: refuse it
   // rather than deleting saved work before admission.
   const refuseUnboundedFreeAskRerun = (chainAssistantIds: string[]) => {
     if (
       chainAssistantIds.length <= MAX_DEFERRED_REGENERATE_ASSISTANT_IDS ||
-      !mayRefuseFreeAsk()
+      !isFreeAskReplacement()
     )
       return false;
     toast.error("This answer is too long to rerun. It is unchanged.", {
@@ -2074,12 +2055,15 @@ export const useChatHandlers = ({
       snapshot,
       trimmedMessages,
       cleanTodos,
+      reviseKept,
     }: {
       snapshot: ChatMessage[];
       trimmedMessages: ChatMessage[];
       cleanTodos: (current: typeof todos) => typeof todos;
+      /** Applies the admitted revision to the messages that remain. */
+      reviseKept?: (remaining: ChatMessage[]) => ChatMessage[];
     },
-  ) => {
+  ): Promise<"admitted" | "refused" | "settled" | "failed"> => {
     // The trailing chain: old assistant replies and hidden continuations.
     const oldChainIds = new Set(
       snapshot.slice(trimmedMessages.length).map((message) => message.id),
@@ -2110,17 +2094,25 @@ export const useChatHandlers = ({
         body,
         onAdmitted: () => {
           if (currentChatIdRef.current !== chatId) return;
+          answersBeingReplacedRef.current = {
+            questionId: trimmedMessages.at(-1)?.id,
+            ids: getAutoContinueChainAssistantIds(snapshot),
+          };
           const currentTodos = todosRef.current;
           const nextTodos = cleanTodos(currentTodos);
           if (nextTodos !== currentTodos) setTodos(nextTodos);
           reconcileSidebar(trimmedMessages);
-          setMessages((current) =>
-            current.filter((message) => !oldChainIds.has(message.id)),
-          );
+          setMessages((current) => {
+            const remaining = current.filter(
+              (message) => !oldChainIds.has(message.id),
+            );
+            return reviseKept ? reviseKept(remaining) : remaining;
+          });
         },
       });
       // A definite non-gate refusal deleted nothing; its error stays in-thread.
       if (outcome === "refused") restoreSavedResponse();
+      return outcome;
     } catch (error) {
       restoreSavedResponse();
       toast.error(
@@ -2128,6 +2120,7 @@ export const useChatHandlers = ({
           ? error.message
           : "Your saved answer is unchanged. Try again later.",
       );
+      return "failed";
     }
   };
 
@@ -2230,12 +2223,12 @@ export const useChatHandlers = ({
       return;
     }
 
-    // Delete the trailing response chain and clear summaries that may include
-    // that deleted work, so regeneration starts from the original request.
+    // Delete the trailing response chain; Convex invalidates or rolls back
+    // any summary that overlaps the deleted messages while keeping valid
+    // pre-cutoff summaries intact.
     if (chainAssistantIds.length > 0) {
       await deleteLastAssistantMessage({
         chatId,
-        resetSummary: true,
         todos: cleanedTodos,
       });
     }
@@ -2382,7 +2375,6 @@ export const useChatHandlers = ({
       if (chainAssistantIds.length > 0) {
         await deleteLastAssistantMessage({
           chatId,
-          resetSummary: true,
           todos: cleanedTodos,
         });
       }
@@ -2404,13 +2396,40 @@ export const useChatHandlers = ({
       throw error;
     }
   };
+  // The edit was not admitted and its notice is already shown, so the editor
+  // keeps the draft without another toast.
+  const editNotAdmitted = () => {
+    const error = new Error("Your edit was not sent.");
+    error.name = "EditNotAdmittedError";
+    return error;
+  };
+
+  const answersToReplace = (questionId: string) => {
+    const { questionId: rerunQuestionId, ids } =
+      answersBeingReplacedRef.current;
+    return [
+      ...new Set([
+        ...getAutoContinueChainAssistantIds(messages),
+        ...(rerunQuestionId === questionId ? ids : []),
+      ]),
+    ];
+  };
+
+  const checkSendDisabledForEdit = () => {
+    const disabledReason = sendDisabledReasonRef.current;
+    if (disabledReason) {
+      const error = new Error(disabledReason);
+      error.name = "SendDisabledEditError";
+      throw error;
+    }
+  };
 
   const handleEditMessageImpl = async (
     messageId: string,
     newContent: string,
     remainingFileIds?: string[],
   ) => {
-    if (sendDisabledReasonRef.current) return;
+    checkSendDisabledForEdit();
     const action = captureReplacementAction();
     const lastUserMessageIndex = findLastUserMessageIndex(messages);
     if (
@@ -2420,9 +2439,6 @@ export const useChatHandlers = ({
       toast.error("Only the latest user message can be edited.");
       return;
     }
-    // Editing rewrites saved history before the server can refuse a free Ask.
-    // Refuse before stopping runs or mutating; the editor keeps the revision.
-    if (mayRefuseFreeAsk()) throw new FreeAskEditBlockedError();
 
     const expectedGoalGeneration = goalGenerationRef.current;
     const editsGoal =
@@ -2435,6 +2451,16 @@ export const useChatHandlers = ({
       return;
     }
     checkEditSession();
+    // Free Ask keeps the saved question and answer until the server admits the
+    // revision; it never falls back to the edit mutation, which deletes first.
+    const deferEdit =
+      action.mode === "ask" && subscriptionRef.current === "free";
+    if (deferEdit) {
+      if (!regenerateAdmitted)
+        throw new Error("Free Ask edits need admission-aware delivery.");
+      if (refuseUnboundedFreeAskRerun(answersToReplace(messageId)))
+        throw editNotAdmitted();
+    }
     let stoppedGoalRun = false;
     // Fence scheduled continuations as well as an already attached worker.
     if (
@@ -2445,7 +2471,8 @@ export const useChatHandlers = ({
       )
     ) {
       stoppedGoalRun = (await controlSavedGoal("pause")).stoppedRun;
-      if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+      if (!action.ownsChat()) return;
+      checkSendDisabledForEdit();
       checkEditSession();
     }
     setIsAutoResuming(false);
@@ -2455,8 +2482,81 @@ export const useChatHandlers = ({
     if (!stoppedGoalRun && hasActiveRunToReplace()) {
       if (!(await stopActiveRunForReplacement("edit", action.ownsChat))) return;
     }
-    if (sendDisabledReasonRef.current || !action.ownsChat()) return;
+    if (!action.ownsChat()) return;
+    checkSendDisabledForEdit();
     const agentRunRequestId = uuidv4();
+
+    // Build updated parts: text + remaining file parts
+    const buildUpdatedParts = (currentParts: any[]) => {
+      const newParts: any[] = [];
+
+      // Add text part if there's content
+      if (newContent.trim()) {
+        newParts.push({ type: "text", text: newContent });
+      }
+
+      // Keep file parts that are in remainingFileIds
+      if (remainingFileIds && remainingFileIds.length > 0) {
+        const remainingFileParts = currentParts.filter(
+          (part) =>
+            part.type === "file" &&
+            part.fileId &&
+            remainingFileIds.includes(part.fileId),
+        );
+        newParts.push(...remainingFileParts);
+      }
+
+      return newParts;
+    };
+    const reviseEditedMessage = (message: ChatMessage): ChatMessage => ({
+      ...message,
+      parts: buildUpdatedParts(message.parts),
+      ...(message.metadata?.userStopped
+        ? { metadata: { ...message.metadata, userStopped: undefined } }
+        : {}),
+    });
+
+    if (deferEdit) {
+      // The server applies the revision and replaces these answers only at
+      // admission, so a refusal leaves the saved pair and the draft intact.
+      const discardedIds = messages
+        .slice(lastUserMessageIndex + 1)
+        .map((message) => message.id);
+      const cleanTodos = (current: typeof todos) =>
+        removeTodosBySourceMessages(current, discardedIds);
+      const outcome = await regenerateWithDeferredDeletion(
+        {
+          mode: action.mode,
+          messages: [],
+          regenerate: true,
+          agentRunRequestId,
+          sandboxPreference: action.sandboxPreference,
+          agentPermissionMode: action.agentPermissionMode,
+          selectedModel: action.selectedModel,
+          todos: cleanTodos(todos),
+          deferredAskEdit: {
+            messageId,
+            newContent,
+            fileIds: remainingFileIds ?? [],
+            expectedAssistantIds: answersToReplace(messageId),
+          },
+        },
+        {
+          snapshot: messages,
+          trimmedMessages: messages.slice(0, lastUserMessageIndex + 1),
+          cleanTodos,
+          reviseKept: (remaining) =>
+            remaining.map((message) =>
+              message.id === messageId ? reviseEditedMessage(message) : message,
+            ),
+        },
+      );
+      // Its notice is already shown (in-thread or as a toast). An unknown
+      // outcome is not replayed; the draft stays for the user to decide.
+      if (outcome !== "admitted") throw editNotAdmitted();
+      return;
+    }
+
     let savedGoal:
       | {
           generation: number;
@@ -2555,29 +2655,6 @@ export const useChatHandlers = ({
     setTodos(cleanedTodosForEdit);
     reconcileSidebar(messages.slice(0, editedMessageIndex + 1));
 
-    // Build updated parts: text + remaining file parts
-    const buildUpdatedParts = (currentParts: any[]) => {
-      const newParts: any[] = [];
-
-      // Add text part if there's content
-      if (newContent.trim()) {
-        newParts.push({ type: "text", text: newContent });
-      }
-
-      // Keep file parts that are in remainingFileIds
-      if (remainingFileIds && remainingFileIds.length > 0) {
-        const remainingFileParts = currentParts.filter(
-          (part) =>
-            part.type === "file" &&
-            part.fileId &&
-            remainingFileIds.includes(part.fileId),
-        );
-        newParts.push(...remainingFileParts);
-      }
-
-      return newParts;
-    };
-
     // Update local state to reflect the edit and remove subsequent messages
     setMessages((prevMessages) => {
       const editedMessageIndex = prevMessages.findIndex(
@@ -2587,14 +2664,9 @@ export const useChatHandlers = ({
       if (editedMessageIndex === -1) return prevMessages;
 
       const updatedMessages = prevMessages.slice(0, editedMessageIndex + 1);
-      const currentMessage = updatedMessages[editedMessageIndex];
-      updatedMessages[editedMessageIndex] = {
-        ...currentMessage,
-        parts: buildUpdatedParts(currentMessage.parts),
-        ...(currentMessage.metadata?.userStopped
-          ? { metadata: { ...currentMessage.metadata, userStopped: undefined } }
-          : {}),
-      };
+      updatedMessages[editedMessageIndex] = reviseEditedMessage(
+        updatedMessages[editedMessageIndex],
+      );
 
       return updatedMessages;
     });
@@ -2836,7 +2908,7 @@ export const useChatHandlers = ({
       }
     }
     if (isSummarizingRef.current) {
-      releaseExplicitSend();
+      hasManuallyStoppedRef.current = false;
       setSummarySteer({ chatId, messageId, options, retryAction });
       return;
     }
@@ -2848,7 +2920,7 @@ export const useChatHandlers = ({
     isSendingNowRef.current = true;
 
     // Reset manual stop flag when using Send Now
-    releaseExplicitSend();
+    hasManuallyStoppedRef.current = false;
     if (agentSteeringEnabled)
       captureAuthenticatedEvent("agent_follow_up", {
         telemetry_version: 1,
@@ -2920,10 +2992,9 @@ export const useChatHandlers = ({
         selectedModel: requestSelectedModel,
       };
 
-      // The activation gate can refuse any free Ask before it is saved, whatever
-      // this tab's status snapshot says. Retire the queued item only once
-      // /api/chat admits it; otherwise keep it and hold automatic delivery so a
-      // later status change cannot replay it.
+      // The server can refuse a free Ask before it is saved. Retire the queued
+      // item only once /api/chat admits it; otherwise keep it and hold
+      // automatic delivery so it is not replayed.
       if (
         chatModeRef.current === "ask" &&
         subscriptionRef.current === "free" &&

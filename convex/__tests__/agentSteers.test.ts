@@ -44,6 +44,7 @@ function fixture(user = "owner") {
     queued_messages: [],
     agent_goals: [],
     agent_queue_settings: [],
+    user_deletion_fences: [],
   };
   const select = (table: string, equals: Record<string, unknown>) =>
     rows[table].filter((row) =>

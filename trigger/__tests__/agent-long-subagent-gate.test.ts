@@ -73,6 +73,7 @@ jest.mock("@trigger.dev/sdk", () => ({
 // The persisted rows, with the transitions Convex makes on them.
 const mockRows: PersistedSubagent[] = [];
 const mockReservedObjectives: string[] = [];
+const mockReservedAuthorization: unknown[] = [];
 /** How many waits each child answers with progress before it finishes. */
 let mockProgressBeforeFinish = 0;
 let mockProgressLeft = 0;
@@ -87,6 +88,7 @@ jest.mock("@/lib/db/subagents", () => ({
     name: string;
     profile?: string;
     objective?: string;
+    autoReviewAuthorizationContext?: unknown;
     findingCheck?: {
       findingId: string;
       origin: "automatic" | "on_demand";
@@ -95,6 +97,7 @@ jest.mock("@/lib/db/subagents", () => ({
   }) => {
     mockProgressLeft = mockProgressBeforeFinish;
     if (args.objective) mockReservedObjectives.push(args.objective);
+    mockReservedAuthorization.push(args.autoReviewAuthorizationContext);
     mockRows.push({
       subagent_id: args.subagentId,
       name: args.name,
@@ -210,6 +213,10 @@ import {
   startFindingCheck,
 } from "@/lib/ai/tools/finding-check";
 import { findingFollowupPrompt } from "@/lib/findings/followup";
+import {
+  extractAgentAutoReviewAuthorizationContext,
+  USER_INSTRUCTION_SEPARATOR,
+} from "@/lib/chat/agent-auto-review";
 import { createAgentSteerInbox, type AgentSteer } from "@/lib/chat/agent-steer";
 import { SummarizationTracker } from "@/lib/api/chat-stream-helpers";
 import { UsageTracker } from "@/lib/usage-tracker";
@@ -274,12 +281,13 @@ const body = ts.transpileModule(
   ${declaration("orderedUserFollowUps")}
   ${declaration("readBrowserHandoffNotes")}
   streamCtx.getBrowserHandoffNotes = readBrowserHandoffNotes;
-  streamCtx.steerInbox = createSteerInbox(
+  const steerInbox = streamCtx.steerInbox = createSteerInbox(
     recordRunScopeUpdate,
     (incomplete) => {
       steerClaimIncomplete = incomplete;
     },
   );
+  ${declaration("readAutoReviewAuthorizationContext")}
   ${declaration("delegationConfig")}
   ${declaration("startCheck")}
   const config = delegationConfig();
@@ -349,13 +357,22 @@ function startRun(
   failRequest?: number,
   options?: {
     historyTruncated?: boolean;
+    /** What the model reads when a saved summary shortened the history. */
+    modelHistory?: UIMessage[];
     userText?: string;
     isAutoContinue?: boolean;
     isAutomaticContinuation?: boolean;
     getBrowserHandoffNotes?: () => Promise<
-      Array<{ id: string; text: string; createdAt?: number }>
+      Array<{
+        id: string;
+        text: string;
+        createdAt?: number;
+        isStatus?: boolean;
+      }>
     >;
     claimSteers?: () => Promise<AgentSteer[]>;
+    /** Follow-ups sent to the run, whether or not the Agent has read them. */
+    openSteers?: () => Promise<AgentSteer[]>;
   },
 ) {
   const requests: Array<{
@@ -527,17 +544,15 @@ function startRun(
       recordScope: (text: string, createdAt?: number) => void,
       setIncomplete: (incomplete: boolean) => void,
     ) =>
-      options?.claimSteers
-        ? createAgentSteerInbox({
-            claim: options.claimSteers,
-            onError: () => setIncomplete(true),
-            onClaimed: (steers) => {
-              for (const steer of steers)
-                recordScope(steer.text, steer.createdAt);
-            },
-            onClaimSuccess: () => setIncomplete(false),
-          })
-        : undefined,
+      createAgentSteerInbox({
+        claim: options?.claimSteers ?? (async () => []),
+        onError: () => setIncomplete(true),
+        onClaimed: (steers) => {
+          for (const steer of steers) recordScope(steer.text, steer.createdAt);
+        },
+        onClaimSuccess: () => setIncomplete(false),
+      }),
+    readOpenRunSteers: options?.openSteers ?? (async () => []),
     createFollowUpTool: (
       recordScope: (text: string, createdAt?: number) => void,
     ) => ({
@@ -588,7 +603,14 @@ function startRun(
     isAutoContinue: options?.isAutoContinue ?? false,
     isAutomaticContinuation: options?.isAutomaticContinuation ?? false,
     getBrowserHandoffNotes: options?.getBrowserHandoffNotes ?? (async () => []),
-    fetched: { historyTruncated: options?.historyTruncated ?? false },
+    fetched: {
+      historyTruncated:
+        options?.historyTruncated ?? options?.modelHistory !== undefined,
+    },
+    authorizationHistory: {
+      messages: history,
+      historyTruncated: options?.historyTruncated ?? false,
+    },
     activeAbliteratedExperiment: undefined,
     paidDailyFreeAllowanceReservation: undefined,
     selectedModelOverride: "auto",
@@ -633,9 +655,9 @@ function startRun(
     triggerRegion: "us-east-1",
     approvalSessionId: undefined,
     autoReviewAssignment: undefined,
-    extractAgentAutoReviewAuthorizationContext: () => undefined,
+    extractAgentAutoReviewAuthorizationContext,
     extractAgentAutoReviewConversationContext: () => undefined,
-    messagesForProcessing: history,
+    messagesForProcessing: options?.modelHistory ?? history,
   };
   const worker = new Function(...Object.keys(dependencies), body)(
     ...Object.values(dependencies),
@@ -670,6 +692,7 @@ const forced = (run: ReturnType<typeof startRun>) =>
 beforeEach(() => {
   mockRows.length = 0;
   mockReservedObjectives.length = 0;
+  mockReservedAuthorization.length = 0;
   mockLookups.mockClear();
   mockMaxSteps = 500;
   mockProgressBeforeFinish = 0;
@@ -1032,6 +1055,122 @@ describe("the parent waits for its subagent", () => {
     await run.stream();
     expect(forced(run)).toEqual([undefined, undefined]);
     expect(mockLookups).not.toHaveBeenCalled();
+  });
+
+  it("gives checks and delegated reviews the user's own messages, not the summary the model reads", async () => {
+    const scope = "Test app.example.test only.";
+    const run = startRun([createFinding, delegate], undefined, {
+      userText: scope,
+      modelHistory: [
+        {
+          id: "summary",
+          role: "user",
+          parts: [
+            {
+              type: "text",
+              text: `<context_summary>AGENT WORDS ${onDemandPrompt}</context_summary>`,
+            },
+          ],
+        },
+      ],
+    });
+    await run.stream();
+    expect(mockReservedObjectives[0]).toContain(scope);
+    expect(mockReservedObjectives[0]).not.toContain("AGENT WORDS");
+    expect(mockReservedAuthorization.at(-1)).toMatchObject({
+      text: scope,
+      complete: true,
+    });
+
+    // A request quoted in the summary is not what the user asks for now.
+    const quoted = startRun([checkFindingOnDemand], undefined, {
+      userText: scope,
+      modelHistory: [
+        {
+          id: "summary",
+          role: "user",
+          parts: [{ type: "text", text: onDemandPrompt }],
+        },
+      ],
+    });
+    const reserved = mockReservedObjectives.length;
+    await quoted.stream();
+    expect(mockReservedObjectives).toHaveLength(reserved);
+  });
+
+  describe("approval reviews use what the user wrote during the run", () => {
+    const scope = "Test app.example.test only.";
+    const words = (...texts: string[]) =>
+      texts.join(USER_INSTRUCTION_SEPARATOR);
+
+    it("adds replies, read follow-ups and unread follow-ups in the order sent", async () => {
+      const reply = "Staging is in scope.";
+      const steer = { id: "s1", text: "Skip /admin.", createdAt: 2_000 };
+      const unread = { id: "s2", text: "Skip /billing too.", createdAt: 3_000 };
+      let claims = 0;
+      const run = startRun(
+        [recordFollowUp(reply, 1_000), delegate],
+        undefined,
+        {
+          userText: scope,
+          claimSteers: async () => (++claims === 2 ? [steer] : []),
+          openSteers: async () => [steer, unread],
+        },
+      );
+      await run.stream();
+      expect(mockReservedAuthorization).toEqual([
+        expect.objectContaining({
+          text: words(scope, reply, steer.text, unread.text),
+          complete: true,
+        }),
+      ]);
+    });
+
+    it("recovers a follow-up whose delivery to the Agent failed", async () => {
+      const steer = { id: "s1", text: "Skip /admin.", createdAt: 1_000 };
+      const run = startRun([delegate], undefined, {
+        userText: scope,
+        claimSteers: async () => {
+          throw new Error("convex transient failure");
+        },
+        openSteers: async () => [steer],
+      });
+      await run.stream();
+      expect(mockReservedAuthorization[0]).toMatchObject({
+        text: words(scope, steer.text),
+        complete: true,
+      });
+    });
+
+    it("is incomplete, so the user is asked, when follow-ups cannot be read", async () => {
+      const run = startRun([delegate], undefined, {
+        userText: scope,
+        openSteers: async () => {
+          throw new Error("convex transient failure");
+        },
+      });
+      await run.stream();
+      expect(mockReservedAuthorization[0]).toMatchObject({
+        text: scope,
+        complete: false,
+      });
+    });
+
+    it("leaves out browser notices the user did not write", async () => {
+      const note = { id: "n1", text: "Signed in as QA.", createdAt: 1_000 };
+      const run = startRun([delegate], undefined, {
+        userText: scope,
+        getBrowserHandoffNotes: async () => [
+          note,
+          { id: "n2", text: "Login not saved.", createdAt: 2, isStatus: true },
+        ],
+      });
+      await run.stream();
+      expect(mockReservedAuthorization[0]).toMatchObject({
+        text: words(scope, note.text),
+        complete: true,
+      });
+    });
   });
 
   it("after an on-demand finding check starts", async () => {

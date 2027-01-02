@@ -18,6 +18,29 @@ export const extractMessageText = (parts: MessagePart[]): string => {
 };
 
 /**
+ * Approximates how a Markdown reply reads on screen, for searching it: inline
+ * marks and link targets are removed and each line break becomes a space.
+ */
+export const stripInlineMarkdown = (markdown: string): string => {
+  const withoutEmphasis = (text: string) =>
+    text.replace(/(\*{1,3})([^\s*](?:[^*]*[^\s*])?)\1/g, "$2");
+  // The second pass reaches emphasis that had more emphasis inside it.
+  return withoutEmphasis(
+    withoutEmphasis(
+      markdown
+        .replace(/(`{1,3})([^`]+)\1/g, "$2")
+        .replace(/!?\[([^[\]\n]{1,500})\]\([^()\n]{0,2000}\)/g, "$1"),
+    ),
+  )
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(
+      /(^|[^\p{L}\p{N}_])(_{1,3})([^\s_](?:[^_]*[^\s_])?)\2(?![\p{L}\p{N}_])/gu,
+      "$1$3",
+    )
+    .replace(/\s+/g, " ");
+};
+
+/**
  * Checks if message parts contain any text content
  */
 export const hasTextContent = (parts: MessagePart[]): boolean => {

@@ -8,9 +8,10 @@ import {
 import { SUBAGENT_PAID_TEXT_MODEL } from "@/lib/ai/subagents/model-routing";
 import { getSubagentSandboxIdentity } from "@/lib/ai/subagents/sandbox-identity";
 import { getSandboxWithFallbackGuard } from "@/lib/ai/tools/utils/sandbox-fallback";
-import { extractAgentAutoReviewAuthorizationContext } from "@/lib/chat/agent-auto-review";
-import { splitAgentSteerMessages } from "@/lib/chat/agent-steer";
-import { isCompactPlaceholderOutput } from "@/lib/chat/compaction/storage-compaction";
+import {
+  extractAgentAutoReviewAuthorizationContext,
+  extractUserAuthoredMessages,
+} from "@/lib/chat/agent-auto-review";
 import { getReport } from "@/lib/db/actions";
 import { findingCheckRequest } from "@/lib/findings/independent-check";
 import { reserveSubagent } from "@/lib/db/subagents";
@@ -41,31 +42,11 @@ const isServerGeneratedContinuation = (message: UIMessage): boolean =>
   (message.metadata as { isAutoContinue?: unknown } | undefined)
     ?.isAutoContinue === true;
 
-/** Answers the user gave while an earlier run waited for them. Fails closed if compacted. */
-const extractWaitReplies = (
-  message: UIMessage,
-): { replies: string[]; incomplete: boolean } => {
-  const replies: string[] = [];
-  for (const part of message.parts ?? []) {
-    if (part.type !== "tool-wait_for_user") continue;
-    const toolPart = part as { state?: unknown; output?: unknown };
-    if (
-      isCompactPlaceholderOutput(toolPart.output) ||
-      (toolPart.state === "output-available" &&
-        (typeof toolPart.output !== "object" || toolPart.output === null))
-    ) {
-      return { replies: [], incomplete: true };
-    }
-    const reply = (toolPart.output as { reply?: unknown } | undefined)?.reply;
-    if (typeof reply === "string") replies.push(reply);
-  }
-  return { replies, incomplete: false };
-};
-
 /**
  * The user's own words, which set the scope of a check. Undefined when any of
- * them may be missing: truncated history, a compacted wait_for_user reply, an
- * attached document, or a history summary written by the Agent.
+ * them may be missing: truncated history, an instruction or reply storage
+ * shortened or dropped, an attached document, or a history summary written by
+ * the Agent.
  */
 export const findingCheckUserScope = (
   messages: UIMessage[],
@@ -74,17 +55,14 @@ export const findingCheckUserScope = (
   options?: { historyTruncated?: boolean },
 ): string | undefined => {
   if (options?.historyTruncated) return undefined;
-  const authored: UIMessage[] = [];
-  for (const message of splitAgentSteerMessages(messages)) {
-    if (message.role === "user") {
-      if (isServerGeneratedContinuation(message)) continue;
-      authored.push(message);
-      continue;
-    }
-    const wait = extractWaitReplies(message);
-    if (wait.incomplete) return undefined;
-    for (const reply of wait.replies) authored.push(asUserText(reply));
-  }
+  const { messages: authored, incomplete: wordsMissing } =
+    extractUserAuthoredMessages(
+      messages.filter(
+        (message) =>
+          message.role !== "user" || !isServerGeneratedContinuation(message),
+      ),
+    );
+  if (wordsMissing) return undefined;
   const incomplete = authored
     .flatMap((message) => message.parts ?? [])
     .some(
@@ -215,6 +193,8 @@ async function reserveAndStart(
   const { sandbox } = await getSandboxWithFallbackGuard({
     sandboxManager: context.sandboxManager,
   });
+  const autoReviewAuthorizationContext =
+    await config.readAutoReviewAuthorizationContext?.();
   if (abortSignal?.aborted) return refuse("aborted");
   const input = buildFindingValidationInput({
     report: {
@@ -254,7 +234,7 @@ async function reserveAndStart(
     permissionMode: config.permissionMode,
     approvalSessionId: config.approvalSessionId,
     autoReviewRolloutPhase: config.autoReviewAssignment?.phase,
-    autoReviewAuthorizationContext: config.autoReviewAuthorizationContext,
+    autoReviewAuthorizationContext,
     autoReviewConversationContext: config.autoReviewConversationContext,
     selectedModel: SUBAGENT_PAID_TEXT_MODEL,
     billingPolicy: config.billingPolicy,

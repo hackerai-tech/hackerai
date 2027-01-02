@@ -1286,6 +1286,7 @@ const OTHER_STAGE_CAPTURE_KEYS = [
 // never coexist with the exit-3 deadline or exit-5 response groups.
 const _MISSING_SOCKET_CAPTURE_KEYS = [
   "capture_open_socket_directory_v1",
+  "capture_wrapper_older_age_v1",
 ] as const satisfies ReadonlyArray<keyof BrowserCaptureFailureContext>;
 // The screenshot write order and status socket comparison are exclusive and
 // only a still-started OPEN can carry either field.
@@ -1632,6 +1633,39 @@ describe("actual phLogger to OTLP export", () => {
     ).toEqual(withoutTimestamp(legacy));
     expectBaselineSurvives(attributes, fields);
   });
+
+  it.each(["lt6m", "gte6m"])(
+    "exports wrapper age %s in the last available slot with all earlier attributes intact",
+    async (age) => {
+      const url = previewCaptureUrl(ENDPOINT, true, 1, READER);
+      const baseline = routeFields({
+        ...captureWith(
+          COMMAND_EXIT_CAPTURE_KEYS.filter(
+            (key) => !EXIT_3_OR_5_CAPTURE_KEYS.includes(key),
+          ),
+        ),
+        capture_wrapper_age: "older",
+      });
+      const fields = {
+        ...withPreviewClientContext(
+          baseline,
+          new URL(url, "https://app.example").searchParams,
+        ),
+        capture_negotiated_deferrals_v1: "neither",
+        capture_close_proof_failure_v1: "proof_absent",
+        padding1: 1,
+        padding2: 2,
+      };
+      expect(Object.keys(fields)).toHaveLength(71);
+      const full = { ...fields, capture_wrapper_older_age_v1: age };
+      const attributes = await exported(full, url);
+      expect(attributes).toContainEqual({
+        key: "capture_wrapper_older_age_v1",
+        value: { stringValue: age },
+      });
+      expectBaselineSurvives(attributes, full);
+    },
+  );
 
   it.each([71, 73])(
     "omits the whole tuple for a %i-field baseline, exporting the legacy record",

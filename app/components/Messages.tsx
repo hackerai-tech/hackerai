@@ -502,6 +502,10 @@ export const Messages = memo(function Messages({
   ]);
   // Track edit state for messages
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  // Cancel can leave a stalled save running. It must not close, or be sent
+  // alongside, an edit opened after it.
+  const editSessionRef = useRef(0);
+  const isEditSavePendingRef = useRef(false);
 
   // Track all files dialog state
   const [showAllFilesDialog, setShowAllFilesDialog] = useState(false);
@@ -528,6 +532,7 @@ export const Messages = memo(function Messages({
   const handleStartEdit = useCallback(
     (messageId: string) => {
       if (messageId === editableMessageId) {
+        editSessionRef.current += 1;
         setEditingMessageId(messageId);
       }
     },
@@ -537,19 +542,34 @@ export const Messages = memo(function Messages({
   const handleSaveEdit = useCallback(
     async (newContent: string, remainingFileIds: string[]) => {
       if (editingMessageId && editingMessageId === editableMessageId) {
+        if (isEditSavePendingRef.current) {
+          toast.info(
+            "Your previous edit is still saving. Your draft is kept; please try again shortly.",
+          );
+          return;
+        }
+        const session = editSessionRef.current;
+        isEditSavePendingRef.current = true;
         try {
           await onEditMessage(editingMessageId, newContent, remainingFileIds);
-          setEditingMessageId(null);
+          isEditSavePendingRef.current = false;
+          if (editSessionRef.current === session) setEditingMessageId(null);
         } catch (error) {
-          // Local edit guards keep the draft open and supply the next step.
+          isEditSavePendingRef.current = false;
+          // The user already left this edit, so there is no draft to report on.
+          if (editSessionRef.current !== session) return;
+          // A local edit guard keeps the draft open and supplies the next step.
           if (
             error instanceof Error &&
-            (error.name === "FreeAskEditBlockedError" ||
-              error.name === "EditSessionLoadingError")
+            (error.name === "EditSessionLoadingError" ||
+              error.name === "SendDisabledEditError")
           ) {
             toast.info(error.message);
             return;
           }
+          // A refused edit already reported why; keep the draft quietly.
+          if (error instanceof Error && error.name === "EditNotAdmittedError")
+            return;
           console.error("Failed to edit message:", error);
           toast.error(
             "Could not save your edit. Your draft is kept; please try again.",
@@ -561,6 +581,7 @@ export const Messages = memo(function Messages({
   );
 
   const handleCancelEdit = useCallback(() => {
+    editSessionRef.current += 1;
     setEditingMessageId(null);
   }, []);
 

@@ -338,12 +338,12 @@ const ModelOptionList = ({
               cta_text: "Get access to paid models",
             });
           }}
-          className="flex items-center justify-between rounded-lg border border-primary/40 bg-primary/10 px-2.5 py-2 transition-colors hover:bg-primary/20 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          className="flex items-center justify-between rounded-lg border border-foreground/25 bg-foreground/5 px-2.5 py-2 transition-colors hover:bg-foreground/10 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
           <span className="text-sm font-semibold text-foreground">
             Get access to paid models
           </span>
-          <ChevronRight className="h-4 w-4 text-primary shrink-0" />
+          <ChevronRight className="h-4 w-4 text-foreground shrink-0" />
         </a>
         <div className="my-1.5 border-b border-border/50" />
       </>

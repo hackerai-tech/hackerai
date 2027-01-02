@@ -49,6 +49,7 @@ import {
   getOpenRouterProviderRoutingForModel,
   isAnthropicModel,
   myProvider,
+  supportsMultimodalToolResults,
 } from "@/lib/ai/providers";
 import type { ModelName } from "@/lib/ai/providers";
 import type { AbliteratedAssignment } from "@/lib/experiments/abliterated-model";
@@ -444,6 +445,7 @@ export function isContextUsageEnabled(
 
 export interface SummarizationStepResult {
   summarizationAttempted: boolean;
+  summarizationSkipReason?: import("@/lib/chat/summarization/helpers").SummarizationSkipReason;
   needsSummarization: boolean;
   summarizedMessages?: UIMessage[];
   contextUsage?: ContextUsageData;
@@ -482,6 +484,7 @@ export async function runSummarizationStep(options: {
 }): Promise<SummarizationStepResult> {
   const {
     summarizationAttempted,
+    summarizationSkipReason,
     needsSummarization,
     summarizedMessages,
     summarizationUsage,
@@ -515,7 +518,11 @@ export async function runSummarizationStep(options: {
   });
 
   if (!needsSummarization) {
-    return { summarizationAttempted, needsSummarization: false };
+    return {
+      summarizationAttempted,
+      ...(summarizationSkipReason && { summarizationSkipReason }),
+      needsSummarization: false,
+    };
   }
 
   const contextUsage = isContextUsageEnabled(options.subscription, options.mode)
@@ -1090,7 +1097,8 @@ const CONTENT_FILTER_RETRY_CANDIDATES = [
 /**
  * Pick a retry model that differs from the model OpenRouter actually served.
  * The served model can itself be an internal fallback, so the configured
- * primary model is not sufficient for this decision.
+ * primary model is not sufficient for this decision. A request with images
+ * skips the models that only read text.
  */
 export function getContentFilterRetryModel(
   modelName: ModelName,
@@ -1123,6 +1131,8 @@ export function getContentFilterRetryModel(
   ];
   const retryModel = candidates.find((candidate) => {
     if (paid && GLM_RECOVERY_MODEL_KEYS.has(candidate)) return false;
+    if (options.hasImageInputs && !supportsMultimodalToolResults(candidate))
+      return false;
     const candidateSlug = resolveSlug(candidate);
     return (
       candidateSlug !== undefined &&
@@ -1577,6 +1587,10 @@ async function loadNotesSection(opts: NoteInjectionOpts): Promise<string> {
   return generateNotesSection(await getNotes({ ...opts, throwOnError: true }));
 }
 
+// Without this, a failed lookup looks the same as having no saved notes.
+const NOTES_LOOKUP_FAILED =
+  "Saved notes could not be loaded for this task. Use list_notes before you rely on the user's preferences or earlier observations.";
+
 /**
  * Fetches user notes and injects them into messages via <system-reminder>.
  * Returns the (possibly updated) messages array.
@@ -1592,6 +1606,8 @@ export async function injectNotesIntoMessages(
     preloadedNotes?: Promise<Awaited<ReturnType<typeof getNotes>>>;
     /** The same for relevant recall, from `preloadRelevantNotesSection`. */
     preloadedRecall?: Promise<RelevantNotesSection | undefined>;
+    /** The model can look notes up itself, so tell it when loading failed. */
+    hasNotesTools?: boolean;
   },
 ): Promise<UIMessage[]> {
   if (!opts.shouldIncludeNotes) return messages;
@@ -1613,6 +1629,7 @@ export async function injectNotesIntoMessages(
           getNotes({
             userId: opts.userId,
             subscription: opts.subscription,
+            throwOnError: true,
           })),
       );
     }
@@ -1626,7 +1643,9 @@ export async function injectNotesIntoMessages(
         error instanceof Error ? error.message : String(error),
       ),
     });
-    return messages;
+    return opts.hasNotesTools
+      ? appendSystemReminderToLastUserMessage(messages, NOTES_LOOKUP_FAILED)
+      : messages;
   }
 }
 
@@ -1742,6 +1761,31 @@ export async function getAppendedNotesUpdate(
       : `Current saved notes. This snapshot supersedes earlier saved-note snapshots; it does not change the user's task or permissions.\n${notes || "No saved notes remain."}`;
   } catch {
     return; // A failed lookup must never be represented as notes being deleted.
+  }
+}
+
+/**
+ * Loads the current notes block for re-injection after context compaction so
+ * saved preferences and target observations survive summary replacement.
+ * Fails open to undefined so a transient notes lookup error never aborts a run.
+ */
+export async function buildPostCompactionNotesReminder(
+  opts: NoteInjectionOpts,
+): Promise<string | undefined> {
+  if (!opts.shouldIncludeNotes) return undefined;
+  try {
+    const notes = await loadNotesSection(opts);
+    return notes
+      ? `<system-reminder>\n${notes}\n</system-reminder>`
+      : undefined;
+  } catch (error) {
+    logger.warn("Failed to re-inject notes after compaction", {
+      userId: opts.userId,
+      error: redactSensitiveErrorMessage(
+        error instanceof Error ? error.message : String(error),
+      ),
+    });
+    return undefined;
   }
 }
 

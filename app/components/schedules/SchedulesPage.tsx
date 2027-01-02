@@ -355,12 +355,16 @@ export function SchedulesPage() {
   }
 
   async function save(definition: ScheduleDraft) {
-    await updateFindingReport(
-      "save",
-      editor === "new" ? undefined : editor?.id,
-      definition,
-    );
-    await mutate();
+    try {
+      await updateFindingReport(
+        "save",
+        editor === "new" ? undefined : editor,
+        definition,
+      );
+    } finally {
+      // Also after a refused save, so reopening Edit shows the latest version.
+      await mutate();
+    }
   }
 
   // These dialogs open without a Radix trigger, which would return focus.

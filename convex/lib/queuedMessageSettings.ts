@@ -1,6 +1,7 @@
 import { v } from "convex/values";
 import type { MutationCtx, QueryCtx } from "../_generated/server";
 import type { QueuedMessageSettings } from "../../lib/chat/queued-message";
+import { isUserDeletionFenced } from "./userDeletionFence";
 
 /** See QueuedMessageSettings in lib/chat/queued-message.ts. */
 export const queuedMessageSettingsValidator = v.object({
@@ -34,6 +35,7 @@ export async function saveQueuedMessageSettings(
   userId: string,
   settings: QueuedMessageSettings,
 ) {
+  if (await isUserDeletionFenced(ctx.db, userId)) return;
   const row = await ctx.db
     .query("agent_queue_settings")
     .withIndex("by_user_id", (q) => q.eq("user_id", userId))

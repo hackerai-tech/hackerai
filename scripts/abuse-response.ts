@@ -7,6 +7,10 @@ import { ConvexError } from "convex/values";
 import { createServiceConvexClient } from "../lib/db/service-client";
 import { abuseEvidenceKeyring } from "../lib/abuse/keyring";
 import {
+  RESPONSE_SERVICE,
+  responseServiceKey,
+} from "../lib/abuse/service-operator";
+import {
   createTriggerResponseAdapters,
   type TriggerConnection,
 } from "../lib/abuse/trigger-response";
@@ -39,7 +43,13 @@ const USAGE = `Usage: tsx scripts/abuse-response.ts <import|plan|apply|status|re
 Reads one JSON object from stdin: a pipe, or a regular file readable only by its owner (chmod 600).
 Environment: NEXT_PUBLIC_CONVEX_URL, CONVEX_SERVICE_ROLE_KEY; ABUSE_EVIDENCE_KEYS for import/apply;
 TRIGGER_SECRET_KEY plus --expect-trigger-env for plan/apply/retry (TRIGGER_PREVIEW_BRANCH for preview,
-optional TRIGGER_API_URL).`;
+optional TRIGGER_API_URL).
+For a case delegated by the deployment administrator, use --service-operator
+with CONVEX_ABUSE_RESPONSE_KEY instead of CONVEX_SERVICE_ROLE_KEY. Omit operator
+and review.reviewer from the input. Evidence, plan review and acknowledgments
+are still required. The server enforces CONVEX_ABUSE_RESPONSE_SCOPE, a JSON object
+with reference, userId, chatId, runId and expiresAt (UTC). Applying or resuming
+also requires the reviewed planDigest in that server-side scope.`;
 
 const MESSAGES: Record<string, string> = {
   usage: USAGE,
@@ -91,6 +101,27 @@ class CliError extends Error {
   constructor(readonly code: string) {
     super(code);
   }
+}
+
+function serviceInput(raw: unknown) {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    Array.isArray(raw) ||
+    "operator" in raw
+  )
+    throw new CliError("invalid_input");
+  const input = { ...raw, operator: RESPONSE_SERVICE };
+  if (!("review" in raw)) return input;
+  const review = raw.review;
+  if (
+    !review ||
+    typeof review !== "object" ||
+    Array.isArray(review) ||
+    "reviewer" in review
+  )
+    throw new CliError("invalid_input");
+  return { ...input, review: { ...review, reviewer: RESPONSE_SERVICE } };
 }
 
 export type CliIo = {
@@ -159,6 +190,7 @@ export async function main(
         options: {
           "expect-convex-url": { type: "string" },
           "expect-trigger-env": { type: "string" },
+          "service-operator": { type: "boolean", default: false },
           help: { type: "boolean", default: false },
         },
       });
@@ -175,7 +207,10 @@ export async function main(
       throw new CliError("usage");
     // Explicit identity assertions precede reading input or any network call.
     const convexUrl = env.NEXT_PUBLIC_CONVEX_URL;
-    const serviceKey = env.CONVEX_SERVICE_ROLE_KEY;
+    const service = values["service-operator"];
+    const serviceKey = service
+      ? responseServiceKey(env)
+      : env.CONVEX_SERVICE_ROLE_KEY;
     if (!convexUrl || !serviceKey || convexUrl !== values["expect-convex-url"])
       throw new CliError("environment_mismatch");
     let trigger = NO_TRIGGER;
@@ -202,7 +237,8 @@ export async function main(
         throw new CliError("evidence_keys_unavailable");
       }
     }
-    const input = await io.readInput();
+    const raw = await io.readInput();
+    const input = service ? serviceInput(raw) : raw;
     const deps = {
       convex: factories.createConvex(convexUrl),
       serviceKey,

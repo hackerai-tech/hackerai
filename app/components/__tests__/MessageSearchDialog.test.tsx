@@ -200,6 +200,64 @@ describe("MessageSearchDialog", () => {
     expect(mockRouterPush).toHaveBeenCalledWith("/c/second#message=m%232");
   });
 
+  it("opens a recent task and a search result from the keyboard in the web app", async () => {
+    (useConvex().query as jest.Mock).mockResolvedValue({
+      page: [makeSearchResult("one", "demo"), makeSearchResult("two", "demo")],
+      isDone: true,
+      continueCursor: "",
+    });
+    const chatList = {
+      results: [
+        { id: "newest", title: "Newest", update_time: Date.now() },
+        { id: "older", title: "Older", update_time: Date.now() },
+      ],
+      status: "Exhausted" as const,
+      loadMore: jest.fn(),
+      isLoading: false,
+    };
+    const search = () => (
+      <ChatLayoutListsProvider chatListData={chatList as any}>
+        <MessageSearchDialog isOpen onClose={jest.fn()} />
+      </ChatLayoutListsProvider>
+    );
+    const { unmount } = render(search());
+    const field = screen.getByRole("combobox");
+    // Enter still held from opening search must not open the first task.
+    fireEvent.keyDown(field, { key: "Enter", repeat: true });
+    expect(mockRouterPush).not.toHaveBeenCalled();
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(mockRouterPush).toHaveBeenLastCalledWith("/c/older");
+    unmount();
+
+    render(search());
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "demo" },
+    });
+    await runDebounce();
+    expect(screen.getAllByRole("option")[0]).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+    fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+    // Links to the matching message stay a Desktop feature.
+    expect(mockRouterPush).toHaveBeenLastCalledWith("/c/chat-two");
+  });
+
+  it("leaves Desktop without the workflow as it was", () => {
+    Object.defineProperty(window, "__TAURI_INTERNALS__", {
+      configurable: true,
+      value: {},
+    });
+    try {
+      render(<MessageSearchDialog isOpen onClose={jest.fn()} />);
+      expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    } finally {
+      Reflect.deleteProperty(window, "__TAURI_INTERNALS__");
+    }
+  });
+
   it("keeps a clipped search excerpt from splitting an emoji", async () => {
     const query = useConvex().query as jest.Mock;
     const prefix = `search ${"a".repeat(192)}`;

@@ -31,7 +31,12 @@ export type HostCommandRisk = {
   label: string;
 };
 
+/** Stable, content-free code for one rule. Used only for measurement. */
+export type HostRiskReason = "recursive_delete";
+
 type Rule = { label: string; pattern: RegExp };
+
+const RECURSIVE_DELETE_LABEL = "recursive delete";
 
 const SEP = String.raw`[\\/]`;
 
@@ -118,7 +123,7 @@ const ENV_SECRETS =
 
 const DESTRUCTIVE_RULES: Rule[] = [
   {
-    label: "recursive delete",
+    label: RECURSIVE_DELETE_LABEL,
     pattern: new RegExp(
       [
         String.raw`\b(?:rm|ri|del|erase|rmdir|rd|Remove-Item)\b[^;|&\n]*\s(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive|-Recurse|\/s)(?=\s|$)`,
@@ -392,7 +397,8 @@ const runsFile = (variant: string, file: string): boolean => {
   if (!name) return false;
   return new RegExp(
     [
-      String.raw`\b(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|perl|ruby|node|php|powershell|pwsh|source)\b(?:\s+-\S+)*\s+\S*?${name}(?=\s|$|[;&|)])`,
+      // A word boundary alone treats the .sh in "install.sh URL" as a shell.
+      String.raw`(?<![\w.])(?:(?:ba|z|da|k|fi)?sh|python[\d.]*|perl|ruby|node|php|powershell|pwsh|source)\b(?:\s+-\S+)*\s+\S*?${name}(?=\s|$|[;&|)])`,
       String.raw`(?:^|[;&|(\n]\s*)\.\s+\S*?${name}(?=\s|$|[;&|)])`,
       String.raw`(?:^|[;&|(\n]\s*)(?:\.?[\\/]|[^\s;&|]*[\\/])${name}(?=\s|$|[;&|)])`,
     ].join("|"),
@@ -415,7 +421,21 @@ const anyVariant = (
   test: (variant: string) => boolean,
 ): boolean => variants.some(test);
 
+// Match the entire original command, never a normalized variant or part of
+// a pipeline. Quote removal would lose the distinction between data and code.
+const isLiteralPrint = (command: string): boolean =>
+  /^(?:echo|printf(?:[ \t]+(?:'%s(?:\\n)?'|"%s(?:\\n)?"))?)[ \t]+(?:'[a-zA-Z0-9 ._/:~-]+'|"[a-zA-Z0-9 ._/:~-]+")$/.test(
+    command,
+  );
+
+const isSshDirectoryListing = (command: string): boolean =>
+  /^(?:\/bin\/|\/usr\/bin\/)?ls(?:[ \t]+-[laAd1h]+)*[ \t]+(?:--[ \t]+)?(?:(?:~|\$HOME)\/\.ssh\/?|"\$HOME\/\.ssh\/?")$/.test(
+    command,
+  );
+
 export const classifyHostCommand = (command: string): HostCommandRisk[] => {
+  const raw = command.trim();
+  if (isLiteralPrint(raw) || isSshDirectoryListing(raw)) return [];
   const variants = commandVariants(command);
   const risks: HostCommandRisk[] = [];
   const add = (category: HostCommandRiskCategory, label: string) => {
@@ -482,6 +502,17 @@ export const classifyHostCommand = (command: string): HostCommandRisk[] => {
 
   return risks;
 };
+
+/**
+ * The measured reason for a flagged command, or undefined for every other
+ * rule. A command that also matches other rules still counts.
+ */
+export const getHostRiskReason = (
+  risks: readonly HostCommandRisk[],
+): HostRiskReason | undefined =>
+  risks.some((risk) => risk.label === RECURSIVE_DELETE_LABEL)
+    ? "recursive_delete"
+    : undefined;
 
 const isRelativePath = (path: string): boolean =>
   !/^(?:[\\/~$%]|[A-Za-z]:)/.test(path);
