@@ -40,7 +40,7 @@ let nextId = 0;
 // Sent from this tab during this visit unless a test says otherwise.
 const steer = (text: string, sentAt = Date.now() + 1_000, sentHere = true) => {
   const id = `steer-${++nextId}`;
-  if (sentHere) rememberSteerSentHere(id);
+  if (sentHere) rememberSteerSentHere(id, sentAt);
   return { id, text, runId: "run-1", sentAt };
 };
 const withdrawAll = () =>
@@ -146,6 +146,30 @@ describe("useUnreadSteerRequeue", () => {
         expect.objectContaining({ follow_up_id: held.id, held: true }),
       ),
     );
+  });
+
+  it("sends an older queued message again when Send now was pressed in this visit", async () => {
+    const sendNow = () => {
+      const pressed = steer("Also check X", Date.now() - 3_600_000, false);
+      rememberSteerSentHere(pressed.id);
+      return pressed;
+    };
+    const beforeLeaving = sendNow();
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    withdrawAll();
+    mockPending = [];
+    const { rerender } = render({ runActive: true });
+    const now = sendNow();
+    rememberStoppedRun("run-stopped-later");
+    const stopped = { ...sendNow(), runId: "run-stopped-later" };
+    mockPending = [beforeLeaving, now, stopped];
+    rerender({ runActive: false, chatId: "chat-1" });
+    await waitFor(() => expect(mockWithdraw).toHaveBeenCalledTimes(3));
+    await settle();
+    expect(isQueuedHere(now.id)).toBe(true);
+    // Sent before this visit, or to a run the user stopped: still held.
+    expect(isQueuedHere(beforeLeaving.id)).toBe(false);
+    expect(isQueuedHere(stopped.id)).toBe(false);
   });
 
   it("does not report a requeue under an account that signed in mid-withdrawal", async () => {
