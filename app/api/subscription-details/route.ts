@@ -432,6 +432,21 @@ const handleSubscriptionDetails = async (req: NextRequest) => {
 
       const previewOutcome = await previewOutcomePromise;
       if (!previewOutcome.ok) {
+        // A scheduled cancellation can still have a valid prorated preview.
+        // Only ask for a refresh when Stripe explicitly finds no invoice.
+        const { error } = previewOutcome;
+        if (
+          (subscription.cancel_at_period_end || subscription.cancel_at) &&
+          typeof error === "object" &&
+          error !== null &&
+          "code" in error &&
+          error.code === "invoice_upcoming_none"
+        ) {
+          console.warn(
+            "billing_preview_no_invoice_with_scheduled_cancellation",
+          );
+          return unavailable();
+        }
         console.error("Error fetching invoice preview:", previewOutcome.error);
         return NextResponse.json(
           {

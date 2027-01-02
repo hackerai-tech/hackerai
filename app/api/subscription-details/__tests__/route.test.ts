@@ -905,6 +905,47 @@ describe("POST /api/subscription-details", () => {
     },
   );
 
+  it.each([
+    [false, { cancel_at_period_end: true }, "invoice_upcoming_none", 409],
+    [true, { cancel_at: 1_802_592_000 }, "invoice_upcoming_none", 409],
+    [true, {}, "invoice_upcoming_none", 503],
+    [true, { cancel_at_period_end: true }, "api_error", 503],
+  ] as const)(
+    "fails closed on invoice preview errors (confirm=%s, subscription=%j, code=%s) with HTTP %i",
+    async (confirm, cancellation, code, status) => {
+      mockListSubscriptions.mockResolvedValueOnce({
+        data: [
+          {
+            id: "sub_active",
+            status: "active",
+            items: {
+              data: [
+                { id: "si_active", price: { lookup_key: "pro-monthly-plan" } },
+              ],
+            },
+            ...cancellation,
+          },
+        ],
+      } as never);
+      mockCreatePreview.mockRejectedValueOnce({ code } as never);
+
+      const { POST } = await import("../route");
+      const response = await POST(
+        makeRequest({ plan: "pro-plus-monthly-plan", confirm }),
+      );
+
+      expect(mockCreatePreview).toHaveBeenCalledTimes(1);
+      expect(response.status).toBe(status);
+      expect((await response.json()).error).toContain(
+        status === 409
+          ? "Refresh your billing details"
+          : "Unable to calculate the charge",
+      );
+      expect(mockUpdateSubscription).not.toHaveBeenCalled();
+      expect(mockReserve).not.toHaveBeenCalled();
+    },
+  );
+
   it("persists subscription-change attribution in metadata and analytics", async () => {
     arrangeProToUltraChange();
 
