@@ -8,6 +8,8 @@ export const SHORTCUTS = {
   previousTask: { label: "Previous task", key: "[", mod: true },
   nextTask: { label: "Next task", key: "]", mod: true },
   find: { label: "Find in task", key: "f", mod: true },
+  findNext: { label: "Next match", key: "g", mod: true },
+  findPrevious: { label: "Previous match", key: "g", mod: true, shift: true },
   send: { label: "Send message", key: "Enter" },
   newline: { label: "Insert new line", key: "Enter", shift: true },
   stop: { label: "Stop response", key: "Escape" },

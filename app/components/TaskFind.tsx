@@ -1,6 +1,13 @@
 "use client";
 
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import {
+  memo,
+  useEffect,
+  useEffectEvent,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ChevronDown, ChevronUp, Search, X } from "lucide-react";
 import { recordDesktopAction } from "../contexts/DesktopWorkflow";
 import {
@@ -167,6 +174,36 @@ export const TaskFind = memo(function TaskFind({
   }, [selected, navigation, reveal, highlight]);
   useEffect(() => () => highlight(null), [highlight]);
 
+  const select = (step: number) => {
+    if (!results.length) return;
+    setNavigation((value) => value + 1);
+    setSelection(results[(index + step + results.length) % results.length]);
+  };
+  const isOpen = query !== null;
+  const onStepKey = useEffectEvent((event: KeyboardEvent) => {
+    const step = matchesShortcut(event, "findNext")
+      ? 1
+      : matchesShortcut(event, "findPrevious")
+        ? -1
+        : 0;
+    if (
+      !step ||
+      isShortcutTargetBlocked(event) ||
+      hasOpenShortcutOverlay() ||
+      // The open sidebar covers the task.
+      document.querySelector('[data-shortcuts-scope="navigation"]')
+    )
+      return;
+    event.preventDefault();
+    // Focus stays where it is, so reading or typing elsewhere continues.
+    select(step);
+  });
+  useEffect(() => {
+    if (!isOpen) return;
+    window.addEventListener("keydown", onStepKey);
+    return () => window.removeEventListener("keydown", onStepKey);
+  }, [isOpen]);
+
   if (query === null) return null;
   const close = () => {
     setQuery(null);
@@ -175,8 +212,7 @@ export const TaskFind = memo(function TaskFind({
   };
   const move = (step: number) => {
     if (!results.length) return;
-    setNavigation((value) => value + 1);
-    setSelection(results[(index + step + results.length) % results.length]);
+    select(step);
     input.current?.focus();
   };
   return (

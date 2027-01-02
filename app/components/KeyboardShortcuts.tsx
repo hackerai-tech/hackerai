@@ -30,7 +30,14 @@ import { useStartNewChat } from "../hooks/useStartNewChat";
 
 const desktopGroup: { label: string; shortcuts: ShortcutId[] } = {
   label: "Desktop",
-  shortcuts: ["settings", "previousTask", "nextTask", "find"],
+  shortcuts: [
+    "settings",
+    "previousTask",
+    "nextTask",
+    "find",
+    "findNext",
+    "findPrevious",
+  ],
 };
 
 const groups: { label: string; shortcuts: ShortcutId[] }[] = [
