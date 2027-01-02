@@ -18,7 +18,10 @@ import {
   LocalCommandDispatchError,
   LocalCommandRelayUnsubscribedError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
-import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import type {
+  PublishUncertainty,
+  ReceiverCleanupReason,
+} from "@/lib/centrifugo/receiver-diagnostics";
 import { SandboxError, TimeoutError } from "@/lib/ai/tools/utils/e2b-errors";
 import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
 
@@ -865,8 +868,10 @@ describe("POST rejection diagnostics", () => {
       publicationStarted: boolean,
       publishCompleted: boolean,
       firstMessageObserved = false,
+      publishUncertainty?: PublishUncertainty,
     ) => {
       recordAttachmentCommandReceiver(error, {
+        publishUncertainty,
         reason,
         connectedObserved: true,
         subscribedObserved: true,
@@ -984,6 +989,149 @@ describe("POST rejection diagnostics", () => {
         );
       },
     );
+
+    describe("with a recorded publish uncertainty", () => {
+      const HTTP_503 = {
+        dispatch_uncertain_stage_v1: "http_5xx",
+        dispatch_uncertain_http_status_v1: 503,
+      } as const;
+      const uncertainDispatch = (
+        uncertainty: object,
+        {
+          reason = "deadline" as ReceiverCleanupReason,
+          publicationStarted = true,
+          publishCompleted = false,
+        } = {},
+      ) =>
+        withReceiver(
+          new LocalCommandDispatchError(
+            new Error(`Command timeout connectionId=conn-${MARKER}`),
+            publicationStarted,
+          ),
+          reason,
+          publicationStarted,
+          publishCompleted,
+          false,
+          uncertainty as PublishUncertainty,
+        );
+      const expectListWarning = async (
+        error: unknown,
+        fields: Record<string, unknown>,
+      ) => {
+        failLocalAt("run_reader", error);
+        await expectRejection(
+          POST(sensitive({ environment, path: `${MARKER}/reports` })),
+          503,
+          "workspace_unavailable",
+          {
+            ...unexpected,
+            action: "list",
+            reader: "local",
+            failed_step: "run_reader",
+            reader_failure: "dispatch_error",
+            ...fields,
+          },
+        );
+      };
+      const deadlineFields = {
+        ...publishedDeadlineFields,
+        reader_first_message_observed: false,
+      };
+
+      it.each([
+        ["http_5xx", 500, 500],
+        ["http_5xx", 599, 599],
+        ["http_5xx", 499, undefined],
+        ["http_5xx", 600, undefined],
+        ["http_5xx", 500.5, undefined],
+        ["http_5xx", MARKER, undefined],
+        ["response_timeout", 503, undefined],
+        ["response_unreadable", undefined, undefined],
+        ["request_transport", undefined, undefined],
+        ["request_timeout", undefined, undefined],
+      ])(
+        "bounds publication detail for %s and %s",
+        async (stage, status, expected) => {
+          await expectListWarning(
+            uncertainDispatch({
+              dispatch_uncertain_stage_v1: stage,
+              dispatch_uncertain_http_status_v1: status,
+              private_detail: MARKER,
+            }),
+            {
+              ...deadlineFields,
+              reader_publish_uncertain_stage_v1: stage,
+              ...(expected && {
+                reader_publish_uncertain_http_status_v1: expected,
+              }),
+            },
+          );
+        },
+      );
+
+      it("omits both fields unless this rejection's own deadline left the publish unconfirmed", async () => {
+        await expectListWarning(
+          uncertainDispatch({
+            ...HTTP_503,
+            dispatch_uncertain_stage_v1: MARKER,
+          }),
+          deadlineFields,
+        );
+        await expectListWarning(
+          uncertainDispatch(HTTP_503, { publishCompleted: true }),
+          { ...deadlineFields, reader_publish_completed: true },
+        );
+        await expectListWarning(
+          uncertainDispatch(HTTP_503, { publicationStarted: false }),
+          { ...deadlineFields, reader_publication_started: false },
+        );
+        await expectListWarning(
+          uncertainDispatch(HTTP_503, { reason: "disconnected" }),
+          {
+            ...publishedDeadlineFields,
+            reader_receiver_reason: "disconnected",
+          },
+        );
+        await expectListWarning(
+          new LocalCommandDispatchError(uncertainDispatch(HTTP_503), true),
+          { reader_publication_started: true },
+        );
+      });
+
+      it("omits both fields for other actions, steps and readers", async () => {
+        failLocalAt("run_reader", uncertainDispatch(HTTP_503));
+        await expectRejection(
+          POST(sensitive({ environment, action: "preview", sandboxId: "sbx" })),
+          503,
+          "workspace_unavailable",
+          { ...unexpected, action: "preview" },
+        );
+        failLocalAt("lookup", uncertainDispatch(HTTP_503));
+        await expectRejection(
+          POST(sensitive({ environment })),
+          503,
+          "workspace_unavailable",
+          {
+            ...unexpected,
+            action: "list",
+            reader: "local",
+            failed_step: "lookup",
+          },
+        );
+        jest
+          .mocked(accessCloudWorkspaceFiles)
+          .mockImplementationOnce(async (_user, _region, _input, progress) => {
+            if (progress) progress.step = "run_reader";
+            throw uncertainDispatch(HTTP_503);
+          });
+        await expectRejection(POST(sensitive()), 503, "workspace_unavailable", {
+          ...unexpected,
+          action: "list",
+          reader: "cloud",
+          failed_step: "run_reader",
+        });
+      });
+    });
 
     it("keeps Desktop stop-unconfirmed as its own closed reader code", async () => {
       failLocalAt(

@@ -899,6 +899,69 @@ describe("CentrifugoSandbox", () => {
       },
     );
 
+    it.each<[string, object | undefined, () => Promise<Response>]>([
+      [
+        "an HTTP 503",
+        {
+          dispatch_uncertain_stage_v1: "http_5xx",
+          dispatch_uncertain_http_status_v1: 503,
+        },
+        httpStatus(503),
+      ],
+      [
+        "a request timeout",
+        { dispatch_uncertain_stage_v1: "request_timeout" },
+        () => Promise.reject(timeoutError()),
+      ],
+      // The publish was accepted; only the readiness reply is missing.
+      [
+        "no publish failure",
+        undefined,
+        async () => ({ ok: true, json: async () => ({}) }) as Response,
+      ],
+    ])(
+      "binds %s to an isolated non-Desktop command's own deadline rejection without Desktop logs or a second send",
+      async (_label, uncertainty, publish) => {
+        const otherCalls = global.fetch;
+        global.fetch = jest.fn((url: string | URL | Request) =>
+          String(url).endsWith("/api/publish") ? publish() : otherCalls(url),
+        ) as typeof fetch;
+        const sandbox = createSandbox({
+          isDesktop: false,
+          capabilities: {
+            commands: true,
+            operationChannels: true,
+            sessionRecovery: true,
+          },
+        });
+        const result = sandbox.commands
+          .run("PRIVATE_COMMAND", { timeoutMs: 15_000 })
+          .catch((error) => error);
+        await jest.advanceTimersByTimeAsync(0);
+        const reply = mockSubscriptions[0];
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(6000);
+        // Only the command's own deadline is pending: no Desktop wait snapshot.
+        expect(jest.getTimerCount()).toBe(1);
+        reply.emit("subscribed");
+        await jest.advanceTimersByTimeAsync(43_999);
+        expect(reply.unsubscribe).not.toHaveBeenCalled();
+        await jest.advanceTimersByTimeAsync(1);
+
+        const error = await result;
+        expect(error).toMatchObject({ dispatched: true, retryable: false });
+        expect(error.message).toContain("Command timeout after 50000ms");
+        expect(getAttachmentCommandPublishUncertainty(error)).toEqual(
+          uncertainty,
+        );
+        expect(publishCalls()).toHaveLength(1);
+        expect(reply.publish).not.toHaveBeenCalled();
+        expect(mockClients).toHaveLength(1);
+        expect(receiverRecords()).toEqual([]);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
     it.each<[string, number | undefined, () => Promise<Response>]>([
       ["http_5xx", 500, httpStatus(500)],
       ["request_timeout", undefined, () => Promise.reject(timeoutError())],

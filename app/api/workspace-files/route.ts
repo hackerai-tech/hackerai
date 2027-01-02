@@ -14,12 +14,18 @@ import { getChatById } from "@/lib/db/actions";
 import { ChatSDKError, ERROR_SURFACES, ERROR_TYPES } from "@/lib/errors";
 import { getExecutionRegionForVercelRequest } from "@/lib/api/trigger-region";
 import { CloudWorkspaceUnavailableError } from "@/lib/ai/tools/utils/cloud-workspace-guard";
-import { getAttachmentDownloadFailureContext } from "@/lib/ai/tools/utils/attachment-download-diagnostics";
+import {
+  getAttachmentCommandPublishUncertainty,
+  getAttachmentDownloadFailureContext,
+} from "@/lib/ai/tools/utils/attachment-download-diagnostics";
 import {
   isLocalCommandDispatchError,
   isLocalCommandRelayUnsubscribedError,
 } from "@/lib/ai/tools/utils/local-sandbox-errors";
-import type { ReceiverCleanupReason } from "@/lib/centrifugo/receiver-diagnostics";
+import {
+  PUBLISH_UNCERTAIN_STAGES,
+  type ReceiverCleanupReason,
+} from "@/lib/centrifugo/receiver-diagnostics";
 import { getE2BConnectConflictMessageSignal } from "@/lib/ai/tools/utils/e2b-errors";
 import { checkpointCloudErrorContext } from "@/lib/ai/tools/utils/persistence-failure";
 import { E2B_TIMEOUT_ORIGINS } from "@/lib/ai/tools/utils/e2b-timeout-origin";
@@ -229,11 +235,39 @@ function describeLocalReaderDispatch(error: unknown): Diagnostics {
       ...(typeof firstMessageObserved === "boolean"
         ? { reader_first_message_observed: firstMessageObserved }
         : {}),
+      ...(dispatch &&
+      publicationStarted === true &&
+      reason === "deadline" &&
+      receiver?.reader_publish_completed === false
+        ? describeReaderPublishUncertainty(error)
+        : {}),
     };
   } catch {
     // Optional detail must not drop the existing rejection fields.
     return {};
   }
+}
+
+/** Only the exact publish attempt. A missing readiness reply after an
+ * accepted publish can also leave reader_publish_completed false. */
+function describeReaderPublishUncertainty(error: unknown): Diagnostics {
+  const uncertainty = getAttachmentCommandPublishUncertainty(error);
+  if (!uncertainty) return {};
+  const stage = Object.getOwnPropertyDescriptor(
+    uncertainty,
+    "dispatch_uncertain_stage_v1",
+  )?.value;
+  if (!PUBLISH_UNCERTAIN_STAGES.includes(stage)) return {};
+  const fields: Diagnostics = { reader_publish_uncertain_stage_v1: stage };
+  if (stage === "http_5xx") {
+    const status = Object.getOwnPropertyDescriptor(
+      uncertainty,
+      "dispatch_uncertain_http_status_v1",
+    )?.value;
+    if (Number.isInteger(status) && status >= 500 && status <= 599)
+      fields.reader_publish_uncertain_http_status_v1 = status;
+  }
+  return fields;
 }
 
 const TARGET_FINGERPRINT = /^[a-f0-9]{64}$/;
