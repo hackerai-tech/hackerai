@@ -574,7 +574,16 @@ export async function claimCloudWorkspaceCleanup(
     !(observed.phase === "provisioning" && observed.step === "reserved") &&
     !(permanent && observed.phase === "deleted")
   )
-    throw new CloudWorkspaceUnavailableError("cleanup_blocked");
+    // A stopped recovery needs Support, so an ordinary reset reports that
+    // instead of a generic failure. The denial itself is the same.
+    throw new CloudWorkspaceUnavailableError(
+      !permanent &&
+        !containment &&
+        observed.phase === "recovery" &&
+        observed.step === "support_required"
+        ? "recovery_pending"
+        : "cleanup_blocked",
+    );
   const migration =
     observed?.phase === "e2b"
       ? observed

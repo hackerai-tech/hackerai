@@ -150,6 +150,95 @@ describe("cloud workspace guard", () => {
     ).rejects.toBeInstanceOf(CloudWorkspaceUnavailableError);
   });
 
+  describe("cleanup denial while a recovery fence is held", () => {
+    const supportRequired = {
+      version: 1,
+      phase: "recovery",
+      token: "attempt-1",
+      operatorId: "ticket",
+      sandboxId: "verified-destination",
+      region: "us-east-1",
+      startedAt: "2026-10-15T00:00:00.000Z",
+      previous: recovered,
+      step: "support_required",
+    };
+    const containment = {
+      token: "abuse:case",
+      sandboxId: "verified-destination",
+      region: "us-east-1" as const,
+    };
+
+    it.each([
+      {
+        name: "ordinary reset of a support-required recovery",
+        state: supportRequired,
+        reason: "recovery_pending",
+      },
+      {
+        name: "account deletion of a support-required recovery",
+        state: supportRequired,
+        permanent: true,
+        reason: "cleanup_blocked",
+      },
+      {
+        name: "abuse containment of a support-required recovery",
+        state: supportRequired,
+        containment,
+        reason: "cleanup_blocked",
+      },
+      {
+        name: "ordinary reset of a recovery that has not recorded a step",
+        state: { ...supportRequired, step: undefined },
+        reason: "cleanup_blocked",
+      },
+      {
+        name: "ordinary reset of an in-progress recovery",
+        state: { ...supportRequired, step: "backup_created" },
+        reason: "cleanup_blocked",
+      },
+      {
+        name: "ordinary reset during another cleanup",
+        state: {
+          version: 1,
+          phase: "cleanup",
+          token: "owner",
+          step: "support_required",
+        },
+        reason: "cleanup_blocked",
+      },
+      {
+        name: "ordinary reset while a workspace is being created",
+        state: {
+          version: 1,
+          phase: "provisioning",
+          step: "creating",
+          token: "owner",
+          region: "us-east-1",
+        },
+        reason: "cleanup_blocked",
+      },
+      {
+        name: "ordinary reset of an invalid support-required record",
+        state: { ...supportRequired, sandboxId: "" },
+        reason: "state_unavailable",
+      },
+    ])(
+      "reports $reason without claiming: $name",
+      async ({ state, permanent = false, containment, reason }) => {
+        mockGet.mockResolvedValue(state);
+        await expect(
+          claimCloudWorkspaceCleanup("user-1", permanent, containment),
+        ).rejects.toMatchObject({
+          name: "CloudWorkspaceUnavailableError",
+          cleanupClaimFailureReason: reason,
+        });
+        // Denied from the single state read: the fence is never written.
+        expect(mockGet).toHaveBeenCalledTimes(1);
+        expect(mockEval).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   it("claims only with the activity key absent and releases by exact ownership", async () => {
     mockGet.mockResolvedValue(recovered);
     const recovery = await claimE2BDiskRecovery({
