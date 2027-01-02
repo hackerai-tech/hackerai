@@ -649,6 +649,7 @@ describe("kept copies", () => {
       toolCallId: "card",
       input: { title: "IDOR" },
     };
+    const otherCard = { ...card, toolCallId: "other-card" };
     const text = { type: "text", text: "Summary" };
     for (const userId of ["flagged", "clean"]) {
       await fake.db.insert("messages", {
@@ -657,7 +658,7 @@ describe("kept copies", () => {
         user_id: userId,
         role: "assistant",
         update_time: 1,
-        parts: [text, card],
+        parts: [text, card, otherCard],
       });
       await fake.db.insert("findings", {
         finding_id: `finding-${userId}`,
@@ -677,8 +678,8 @@ describe("kept copies", () => {
     }
 
     expect(fake.tables.messages.map((row) => row.parts)).toEqual([
-      [text],
-      [text],
+      [text, otherCard],
+      [text, otherCard],
     ]);
     const copies = fake.tables.data_hold_archive;
     expect(copies).toEqual([
@@ -693,6 +694,7 @@ describe("kept copies", () => {
     expect(JSON.parse(new TextDecoder().decode(copies[0].data)).parts).toEqual([
       text,
       card,
+      otherCard,
     ]);
   });
 
