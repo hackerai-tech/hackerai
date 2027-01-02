@@ -307,6 +307,16 @@ describe("ImageViewer wheel zoom", () => {
     wheelOverImage({ ctrlKey: true, deltaX: 0, deltaY: -2 });
     expect(zoomLabel()).toHaveTextContent("150%");
   });
+
+  // Browsers read this before the first touch. jsdom has no touch scrolling.
+  it("keeps finger drags for moving the image only while it is enlarged", () => {
+    const canvas = screen.getByText("Image Viewer").parentElement;
+    expect(canvas).not.toHaveClass("touch-pinch-zoom");
+
+    wheelOverImage({ deltaY: -100 });
+    expect(zoomLabel()).toHaveTextContent("125%");
+    expect(canvas).toHaveClass("touch-pinch-zoom");
+  });
 });
 
 describe("ImageViewer focus", () => {
