@@ -841,7 +841,10 @@ describe("FindingsPage", () => {
         Array.from({ length: count }, (_, index) => ({
           ...mockFinding,
           finding_id: `finding-${from + index}`,
+          title: `Row ${from + index}`,
         }));
+      const row = (index: number) =>
+        screen.getByRole("checkbox", { name: `Select finding: Row ${index}` });
       const selectLoaded = () =>
         fireEvent.click(
           screen.getByRole("checkbox", { name: "Select loaded" }),
@@ -859,6 +862,11 @@ describe("FindingsPage", () => {
       showFindings(rows(0, 60));
       view.rerender(<Page />);
       expect(selectionBar().getByText("50 selected")).toBeVisible();
+      expect(row(59)).toBeChecked();
+
+      // Unchecking one row does not check another in its place.
+      fireEvent.click(row(0));
+      expect(selectionBar().getByText("49 selected")).toBeVisible();
     });
   });
 

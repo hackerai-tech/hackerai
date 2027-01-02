@@ -642,10 +642,16 @@ function FindingsPageContent() {
   const selectedIdSet = new Set(selectedIds);
   const allLoadedSelected =
     loadedIds.length > 0 && selectedIds.length === loadedIds.length;
+  // Checked rows come first, so the limit never swaps them for other rows.
+  const setCheckedIds = (ids: string[]) =>
+    setSelectedIds([
+      ...ids,
+      ...selection.ids.filter((id) => !loadedIdSet.has(id)),
+    ]);
 
   const toggleFindingSelection = (findingId: string) => {
     if (selectedIdSet.has(findingId)) {
-      setSelectedIds(selection.ids.filter((id) => id !== findingId));
+      setCheckedIds(selectedIds.filter((id) => id !== findingId));
       return;
     }
     if (selectedIds.length >= MAX_SELECTED_FINDINGS) {
@@ -654,17 +660,17 @@ function FindingsPageContent() {
       );
       return;
     }
-    setSelectedIds([...selection.ids, findingId]);
+    setCheckedIds([...selectedIds, findingId]);
   };
 
   const toggleLoadedSelection = () => {
     if (allLoadedSelected) {
-      setSelectedIds(selection.ids.filter((id) => !loadedIdSet.has(id)));
+      setCheckedIds(NO_SELECTION);
       return;
     }
     const unselected = loadedIds.filter((id) => !selectedIdSet.has(id));
     const room = Math.max(0, MAX_SELECTED_FINDINGS - selectedIds.length);
-    setSelectedIds([...selection.ids, ...unselected.slice(0, room)]);
+    setCheckedIds([...selectedIds, ...unselected.slice(0, room)]);
     if (unselected.length > room) {
       toast.warning(
         `Selection is limited to ${MAX_SELECTED_FINDINGS} findings. The first ${MAX_SELECTED_FINDINGS} are selected.`,
