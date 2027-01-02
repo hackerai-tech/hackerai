@@ -77,6 +77,8 @@ export const TeamExtraUsageSection = () => {
   const [showSpendingLimitDialog, setShowSpendingLimitDialog] = useState(false);
   const [showAutoReloadDialog, setShowAutoReloadDialog] = useState(false);
   const [memberDialog, setMemberDialog] = useState<Member | null>(null);
+  const editButtonsRef = useRef(new Map<string, HTMLButtonElement>());
+  const editedMemberIdRef = useRef<string | null>(null);
   const capturedBuyCtaImpressionRef = useRef(false);
   const checkoutOpenedInBrowserRef = useRef(false);
   const latestLoadRef = useRef(0);
@@ -130,6 +132,17 @@ export const TeamExtraUsageSection = () => {
   useEffect(() => {
     void load();
   }, [load]);
+
+  // Closing the member form returns focus to the Edit button that opened it.
+  // A save redraws the list, so look the button up once it is back.
+  useEffect(() => {
+    if (memberDialog) {
+      editedMemberIdRef.current = memberDialog.userId;
+    } else if (!loading && editedMemberIdRef.current) {
+      editButtonsRef.current.get(editedMemberIdRef.current)?.focus();
+      editedMemberIdRef.current = null;
+    }
+  }, [memberDialog, loading]);
 
   // Desktop finishes checkout in the system browser. Refresh the pool when
   // the admin returns so the purchased balance shows without a reload.
@@ -505,6 +518,11 @@ export const TeamExtraUsageSection = () => {
                         </p>
                       </div>
                       <Button
+                        ref={(element) => {
+                          if (element)
+                            editButtonsRef.current.set(m.userId, element);
+                          else editButtonsRef.current.delete(m.userId);
+                        }}
                         variant="outline"
                         size="sm"
                         onClick={() => setMemberDialog(m)}

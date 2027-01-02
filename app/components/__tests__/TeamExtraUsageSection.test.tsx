@@ -248,6 +248,13 @@ describe("member spending limits", () => {
     );
     return screen.getByRole("dialog", { name: "Edit limits for Sam" });
   };
+  // Keyboard users go on from the member they were editing.
+  const expectFocusOnEdit = () =>
+    waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Edit limits for Sam" }),
+      ).toHaveFocus(),
+    );
   const expectSavedLimit = (monthlyLimitDollars: number) =>
     waitFor(() =>
       expect(fetchMock).toHaveBeenCalledWith(
@@ -279,12 +286,18 @@ describe("member spending limits", () => {
     await user.click(screen.getByRole("button", { name: "Save" }));
 
     await expectSavedLimit(12.5);
+    await expectFocusOnEdit();
   });
 
   it.each([
     [
       "Escape",
       (user: ReturnType<typeof userEvent.setup>) => user.keyboard("{Escape}"),
+    ],
+    [
+      "Cancel",
+      (user: ReturnType<typeof userEvent.setup>) =>
+        user.click(screen.getByRole("button", { name: "Cancel" })),
     ],
     [
       "a click outside",
@@ -313,5 +326,6 @@ describe("member spending limits", () => {
     expect(form).not.toBeInTheDocument();
     expect(onSettingsOpenChange).not.toHaveBeenCalled();
     expect(screen.getByRole("dialog", { name: "Settings" })).toBeVisible();
+    await expectFocusOnEdit();
   });
 });
