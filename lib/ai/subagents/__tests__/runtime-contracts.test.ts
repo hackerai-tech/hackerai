@@ -80,7 +80,7 @@ describe("security validation subagent runtime contracts", () => {
       "const systemPrompt = profile.buildSystemPrompt(row)",
     );
     expect(read("trigger/agent-long.ts")).toContain(
-      "search_skills: createSearchSkillsTool()",
+      "search_skills: createSearchSkillsTool(delegationAvailable)",
     );
     expect(read("trigger/agent-long.ts")).toContain(
       "load_skill: createLoadSkillTool()",

@@ -137,10 +137,10 @@ export const loadSubagentSkills = (input: LoadSkillInput) => {
   };
 };
 
-export const createSearchSkillsTool = () =>
+/** Subagents never delegate, and some runs cannot, so naming it is opt-in. */
+export const createSearchSkillsTool = (canDelegate = false) =>
   tool({
-    description:
-      "Search the server-reviewed security skill library without loading full skill content. With no query or category, returns category counts. Use returned exact ids with load_skill or delegate_task.",
+    description: `Search the server-reviewed security skill library without loading full skill content. With no query or category, returns category counts. Use returned exact ids with load_skill${canDelegate ? " or delegate_task" : ""}.`,
     inputSchema: searchSkillsInputSchema,
     execute: async (input) => searchSubagentSkills(input),
   });
