@@ -34,7 +34,7 @@ export type ReceiverCleanupReason =
 export type DispatchUncertainReason =
   "publish_timeout" | "operation_ready_timeout";
 
-const PUBLISH_UNCERTAIN_STAGES = [
+export const PUBLISH_UNCERTAIN_STAGES = [
   "request_timeout",
   "request_transport",
   "http_5xx",
@@ -249,17 +249,19 @@ export function createReceiverDiagnostics(
     ) {
       emit(phase);
     },
-    /** `error` only refines a publish timeout; it is never retained or logged. */
+    /** `error` only refines a publish timeout; it is never retained or logged.
+     * Its finite values are kept even when transition logs are disabled. */
     dispatchUncertain(reason: DispatchUncertainReason, error?: unknown) {
       dispatchPhase = "uncertain";
       uncertainReason = reason;
       uncertainPublish =
-        context.enabled && !closed && reason === "publish_timeout"
+        !closed && reason === "publish_timeout"
           ? publishUncertainty(error)
           : undefined;
       emit("dispatch_uncertain", uncertainty());
     },
-    /** The finite values already logged for this receiver, if any. */
+    /** This receiver's finite publish uncertainty, if any. Logged here only
+     * when transition logs are enabled. */
     publishUncertainty: () => uncertainPublish,
     /** An `operation_ready` reply on this command's own receiver. Records
      * only that one arrived after the readiness wait timed out; it implies
